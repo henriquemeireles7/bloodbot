@@ -8,6 +8,39 @@ namespace bloodbot
 
 const MAX_RECENT_MEMORIES: u64 = 12u64
 
+// A turn's bookkeeping rows commit together: one durable flush per phase
+// instead of one per row. Writes stay best-effort, as before, so a failed
+// BEGIN simply falls back to per-row autocommit.
+priv fn begin_write_batch(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } {
+    try {
+        let _ = db.exec("BEGIN IMMEDIATE")?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+priv fn end_write_batch(mut db: bsqlite.Database, began: bool, keep: bool) needs { std.sys.Fs } {
+    if !began || !db.is_in_transaction() {
+        return
+    }
+    let sql = if keep { "COMMIT" } else { "ROLLBACK" }
+    let done: bool = try {
+        let _ = db.exec(sql)?
+        true
+    } catch {
+        _ => false
+    }
+    if !done && db.is_in_transaction() {
+        let _rolled: bool = try {
+            let _ = db.exec("ROLLBACK")?
+            true
+        } catch {
+            _ => false
+        }
+    }
+}
+
 priv fn build_effective_system_prompt(
     instructions: str,
     memories: Vec<Memory>,
@@ -164,6 +197,7 @@ pub fn run_agent_turn(
     }
 
     let existing_sid = ""
+    let pre_batch = begin_write_batch(mut db)
     match existing_thread_opt {
         .Some(t) => {
             existing_sid = t.provider_session_id.clone()
@@ -193,6 +227,7 @@ pub fn run_agent_turn(
                 _ => false
             }
             if !created {
+                end_write_batch(mut db, pre_batch, false)
                 return TurnOutcome {
                     ok: false,
                     thread_id: eff_tid,
@@ -222,6 +257,9 @@ pub fn run_agent_turn(
     } catch {
         _ => false
     }
+    // Commit before the provider runs: the user message must be visible
+    // (and durable) for the whole length of a slow provider turn.
+    end_write_batch(mut db, pre_batch, true)
 
     // 4. Load memories and build effective system prompt
     let memories: Vec<Memory> = try {
@@ -250,7 +288,8 @@ pub fn run_agent_turn(
     let eff_model = if prov_res.model.is_empty() { agent.model.clone() } else { prov_res.model.clone() }
     let next_sid = if !prov_res.session_id.is_empty() { prov_res.session_id.clone() } else { existing_sid.clone() }
 
-    // 6. Persist tool trace spans
+    // 6. Persist tool trace spans (steps 6-10 commit as one batch)
+    let post_batch = begin_write_batch(mut db)
     for tc in prov_res.tool_calls {
         let tc_err = if tc.status == "error" { truncate_preview(tc.output_preview, 200u64) } else { "" }
         let tool_span = TraceSpan {
@@ -381,6 +420,7 @@ pub fn run_agent_turn(
     } catch {
         _ => false
     }
+    end_write_batch(mut db, post_batch, true)
 
     TurnOutcome {
         ok: prov_res.ok,

@@ -76,11 +76,23 @@ pub fn write_mcp_config_file(
     } catch {
         std.json.Bad { .. } => raw
     }
-    let out_path = std.path.join(dir, "mcp-config.json")
-    try {
-        std.sys.write_text(out_path, "${pretty}\n")?
+    // Browser-off agents get their own file so a concurrent browser-on turn
+    // can never hand them blood-browser tools (and vice versa).
+    let file_name = if browser_enabled { "mcp-config.json" } else { "mcp-config-nobrowser.json" }
+    let out_path = std.path.join(dir, file_name)
+    let body = "${pretty}\n"
+    // Every turn calls this; an unchanged file skips a durable rewrite.
+    let current = try {
+        std.sys.Fs.read_text(out_path)?
     } catch {
-        std.sys.IoError { .. } => ()
+        std.sys.IoError { .. } | std.Malformed { .. } => ""
+    }
+    if current != body {
+        try {
+            std.sys.write_text(out_path, body)?
+        } catch {
+            std.sys.IoError { .. } => ()
+        }
     }
     out_path
 }
