@@ -1,0 +1,264 @@
+namespace bloodbot
+
+priv fn file_exists_quiet(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn which_binary(name: str) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("which")
+    cmd.args.push(name.clone())
+    let out = try {
+        std.sys.Process.run(cmd)?
+    } catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => return .None
+    }
+    let trimmed = out.stdout.trim()
+    if trimmed.is_empty() { .None } else { .Some(trimmed) }
+}
+
+pub fn detect_bloodgate() -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if std.sys.Env.var("BLOODGATE_BIN") is .Some(env_bin) {
+        let p = env_bin.trim()
+        if file_exists_quiet(p) {
+            return (true, p)
+        }
+    }
+    if which_binary("bloodgate") is .Some(found) {
+        if file_exists_quiet(found) {
+            return (true, found)
+        }
+    }
+    let home = default_home_dir()
+    let local_bin = "${home}/.local/bin/bloodgate"
+    if file_exists_quiet(local_bin) {
+        return (true, local_bin)
+    }
+    let sibling = "../bloodgate/build/bloodgate"
+    if file_exists_quiet(sibling) {
+        return (true, sibling)
+    }
+    (false, "")
+}
+
+pub fn is_path_within_workspace(workspace: str, target: str) -> bool {
+    let ws = workspace.trim()
+    let tg = target.trim()
+    if ws.is_empty() || tg.is_empty() {
+        return false
+    }
+    if ws.contains("\0") || tg.contains("\0") {
+        return false
+    }
+
+    let ws_norm = std.path.normalize(ws)
+    let resolved_target = if std.path.is_abs(tg) {
+        std.path.normalize(tg)
+    } else {
+        std.path.normalize(std.path.join(ws_norm, tg))
+    }
+
+    if ws_norm == "/" {
+        return std.path.is_abs(resolved_target)
+    }
+    if ws_norm == "." {
+        if std.path.is_abs(resolved_target) { return false }
+        if resolved_target == ".." || resolved_target.starts_with("../") {
+            return false
+        }
+        return true
+    }
+    if resolved_target == ws_norm {
+        return true
+    }
+    let prefix = "${ws_norm}/"
+    resolved_target.starts_with(prefix)
+}
+
+priv fn collapse_spaces(s: str) -> str {
+    let b = std.text.Builder.new()
+    let prev_space = false
+    for i in 0u64..s.len() {
+        let ch = s.byte(i)
+        let is_sp = ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r'
+        if is_sp {
+            if !prev_space {
+                b.push_str(" ")
+                prev_space = true
+            }
+        } else {
+            let lower = std.text.ascii_lower(ch)
+            if lower < 128u8 {
+                b.push_byte(lower)
+            } else {
+                b.push_str(" ")
+            }
+            prev_space = false
+        }
+    }
+    b.finish().trim()
+}
+
+pub fn classify_command_risk(cmd: str) -> str {
+    let c = collapse_spaces(cmd)
+    if c.is_empty() {
+        return "low"
+    }
+
+    if c.contains("rm -rf /")
+        || c.contains("rm -fr /")
+        || c.contains("rm -rf ~")
+        || c.contains("rm -fr ~")
+        || c.contains("rm -rf *")
+        || c.starts_with("sudo ")
+        || c.contains(" sudo ")
+        || c.contains(";sudo ")
+        || c.contains("&& sudo ")
+        || c.contains("mkfs")
+        || c.contains("dd if=")
+        || c.contains(":(){")
+        || c.contains("chmod -r 777 /")
+        || c.contains("git push --force")
+        || c.contains("git push -f")
+        || c.contains("git reset --hard")
+        || c.contains("drop table")
+        || c.contains("drop database")
+        || c.contains("truncate table")
+        || c.contains("> /dev/sd")
+        || c.contains("shutdown")
+        || c.contains("reboot")
+    {
+        return "high"
+    }
+
+    if (c.contains("curl ") || c.contains("wget "))
+        && (c.contains("| sh") || c.contains("| bash") || c.contains("|sh") || c.contains("|bash"))
+    {
+        return "high"
+    }
+
+    if c.contains("git push")
+        || c.contains("npm publish")
+        || c.contains("cargo publish")
+        || c.contains("railway deploy")
+        || c.contains("railway up")
+        || c.contains("docker push")
+        || c.contains("kubectl apply")
+        || c.contains("kubectl delete")
+        || c.contains("terraform apply")
+        || c.contains("terraform destroy")
+        || c.contains("rm -rf")
+        || c.contains("rm -r ")
+        || c.contains("chmod ")
+        || c.contains("chown ")
+        || c.contains("kill -9")
+        || c.contains("pkill ")
+        || c.contains("systemctl ")
+    {
+        return "medium"
+    }
+
+    "low"
+}
+
+pub fn install_git_hooks(repo_dir: str) -> Result<str, str> needs { std.sys.Fs } {
+    let base = if repo_dir.is_empty() { "." } else { repo_dir }
+    let git_dir = std.path.join(base, ".git")
+    if !file_exists_quiet(git_dir) {
+        return .Err("not a git repository: ${git_dir}")
+    }
+    let hooks_dir = std.path.join(git_dir, "hooks")
+    try {
+        std.sys.Fs.make_dir_all(hooks_dir)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("failed to create hooks directory: ${hooks_dir}")
+    }
+    let hook_path = std.path.join(hooks_dir, "commit-msg")
+    let script = r#"#!/bin/sh
+# Installed by bloodbot hooks install
+# Opt in by setting BLOODBOT_REQUIRE_TASK=1 or creating .bloodbot/hooks.conf
+MSG_FILE="$1"
+if [ -z "$MSG_FILE" ] || [ ! -f "$MSG_FILE" ]; then
+  exit 0
+fi
+REQUIRE="${BLOODBOT_REQUIRE_TASK:-0}"
+if [ "$REQUIRE" != "1" ] && [ -f ".bloodbot/hooks.conf" ]; then
+  if grep -q "require_task=1" ".bloodbot/hooks.conf" 2>/dev/null; then
+    REQUIRE=1
+  fi
+fi
+if [ "$REQUIRE" != "1" ]; then
+  exit 0
+fi
+FIRST_LINE=$(head -n 1 "$MSG_FILE")
+case "$FIRST_LINE" in
+  Merge\ *|Revert\ *|fixup!*|squash!*) exit 0 ;;
+esac
+if grep -Eq '^Task:[[:space:]]+[A-Za-z0-9_.-]+' "$MSG_FILE"; then
+  exit 0
+fi
+echo "bloodbot commit-msg hook: missing 'Task: <id>' trailer." >&2
+echo "Add 'Task: t_<id>' (or 'Task: maintenance') to your commit message, or unset BLOODBOT_REQUIRE_TASK." >&2
+exit 1
+"#
+
+    // Remove existing hook so open_mode_os creates it cleanly with 0755 permissions.
+    try {
+        std.sys.Fs.remove(hook_path)?
+    } catch {
+        std.sys.IoError { .. } => ()
+    }
+
+    let os_path = std.path.OsPath.from_str(hook_path)
+    let fd = try {
+        std.sys.Fs.open_mode_os(os_path, std.sys.OpenHow.Truncate, 493u32)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("failed to open hook file: ${hook_path}")
+    }
+
+    let write_res: Result<bool, str> = try {
+        std.sys.Fs.write_all(fd, std.bytes.of_str(script))?
+        .Ok(true)
+    } catch {
+        std.sys.IoError { .. } => .Err("failed to write hook file: ${hook_path}")
+    }
+    std.sys.Fs.close_quiet(move fd)
+
+    match write_res {
+        .Ok(_) => .Ok(hook_path)
+        .Err(msg) => .Err(msg)
+    }
+}
+
+pub fn run_bloodgate_check(repo_dir: str) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let found = detect_bloodgate()
+    if !found.0 {
+        return (false, "bloodgate not installed")
+    }
+    let base = if repo_dir.is_empty() { "." } else { repo_dir }
+    let cmd = std.sys.command(found.1)
+    cmd.args.push("check")
+    cmd.args.push(base.clone())
+    cmd.args.push("--format")
+    cmd.args.push("json")
+
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return (false, "failed to invoke bloodgate: ${found.1}")
+    }
+    let ok = match out.status {
+        .Code { code } => code == 0u8
+        .Signal { .. } | .Unknown => false
+    }
+    let body = if !out.stdout.trim().is_empty() {
+        out.stdout.trim()
+    } else {
+        out.stderr.trim()
+    }
+    (ok, body)
+}

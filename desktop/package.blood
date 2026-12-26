@@ -1,0 +1,13 @@
+// BloodBot Native Desktop Shell (macOS 15+ Metal / Linux Vulkan via wgpu-native)
+// Requires Xcode CLT 16.3+ on macOS or Vulkan loader + Clang 16+ on Linux.
+Package {
+    name: "bloodbot_desktop"
+    version: "0.1.0"
+    entry: "bloodbot_desktop.main"
+    toolchain: "0.0.23"
+    caps: [.Fs, .Env, .Stdio, .Clock, .Net]
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+    ]
+}

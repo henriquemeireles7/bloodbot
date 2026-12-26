@@ -1,0 +1,300 @@
+namespace bloodbot
+
+// ---------------------------------------------------------------------------
+// Shared SQLite User Tables & System Table Guard (bb_* protected)
+// ---------------------------------------------------------------------------
+
+priv fn tbl_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn tbl_ascii_upper(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 'a' && b <= 'z' {
+            out.push_byte(b - 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn tbl_is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn tbl_is_ident_char(b: u8) -> bool {
+    tbl_is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn tbl_is_safe_ident(name: str) -> bool {
+    if name.is_empty() { return false }
+    if !tbl_is_ident_start(name.byte(0u64)) { return false }
+    for i in 1u64..name.len() {
+        if !tbl_is_ident_char(name.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn tbl_is_system_table(name: str) -> bool {
+    let lo = tbl_ascii_lower(name)
+    lo.starts_with("bb_") || lo.starts_with("sqlite_")
+}
+
+priv fn tbl_is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+// Extracts bare/quoted SQL identifier & keyword tokens (outside single-quoted
+// string literals and -- line comments), lowercased for policy checks.
+priv fn tbl_tokenize_sql(sql: str) -> Vec<str> {
+    let tokens: Vec<str> = []
+    let n = sql.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = sql.byte(i)
+        if tbl_is_ascii_ws(b) {
+            i += 1u64
+            continue
+        }
+        if b == '-' && i + 1u64 < n && sql.byte(i + 1u64) == '-' {
+            i += 2u64
+            while i < n && sql.byte(i) != '\n' {
+                i += 1u64
+            }
+            continue
+        }
+        if b == '\'' {
+            i += 1u64
+            while i < n {
+                if sql.byte(i) == '\'' {
+                    if i + 1u64 < n && sql.byte(i + 1u64) == '\'' {
+                        i += 2u64
+                    } else {
+                        i += 1u64
+                        break
+                    }
+                } else {
+                    i += 1u64
+                }
+            }
+            continue
+        }
+        if b == '"' || b == '`' || b == '[' {
+            let end_ch: u8 = if b == '[' { ']' } else { b }
+            i += 1u64
+            let buf = std.bytes.Bytes.new()
+            while i < n {
+                let c = sql.byte(i)
+                if c == end_ch {
+                    if end_ch != ']' && i + 1u64 < n && sql.byte(i + 1u64) == end_ch {
+                        buf.push_byte(c)
+                        i += 2u64
+                    } else {
+                        i += 1u64
+                        break
+                    }
+                } else {
+                    buf.push_byte(c)
+                    i += 1u64
+                }
+            }
+            tokens.push(tbl_ascii_lower(std.text.from_utf8_lossy(buf.view_of())))
+            continue
+        }
+        if tbl_is_ident_char(b) {
+            let buf = std.bytes.Bytes.new()
+            while i < n && tbl_is_ident_char(sql.byte(i)) {
+                buf.push_byte(sql.byte(i))
+                i += 1u64
+            }
+            tokens.push(tbl_ascii_lower(std.text.from_utf8_lossy(buf.view_of())))
+            continue
+        }
+        if b == ';' {
+            tokens.push(";")
+            i += 1u64
+            continue
+        }
+        if b == '=' {
+            tokens.push("=")
+            i += 1u64
+            continue
+        }
+        i += 1u64
+    }
+    tokens
+}
+
+priv fn tbl_has_trailing_stmt(tokens: Vec<str>) -> bool {
+    let seen_semi = false
+    for tok in tokens {
+        if tok == ";" {
+            seen_semi = true
+        } else if seen_semi {
+            return true
+        }
+    }
+    false
+}
+
+priv fn tbl_is_mutating_kw(tok: str) -> bool {
+    tok == "drop" || tok == "delete" || tok == "update" || tok == "insert" || tok == "alter" || tok == "create" || tok == "replace" || tok == "attach" || tok == "detach" || tok == "vacuum" || tok == "reindex" || tok == "begin" || tok == "commit" || tok == "rollback"
+}
+
+priv fn tbl_refs_system_table(tokens: Vec<str>) -> bool {
+    for tok in tokens {
+        if tok.starts_with("bb_") || tok.starts_with("sqlite_") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn tbl_quote_ident(name: str) -> str {
+    let escaped = name.replace("\"", "\"\"")
+    "\"${escaped}\""
+}
+
+pub fn list_user_tables(mut db: bsqlite.Database, include_system: bool) -> Vec<TableInfo> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name ASC")?
+    let out: Vec<TableInfo> = []
+    for row in rs.rows {
+        let name = row_str(row, 0u64)
+        if name.is_empty() { continue }
+        let is_sys = tbl_is_system_table(name)
+        if !include_system && is_sys { continue }
+        let qname = tbl_quote_ident(name)
+
+        let cols: Vec<str> = []
+        let info_res = try db.query("PRAGMA table_info(${qname})")
+        if info_res is .Ok(info_rs) {
+            for irow in info_rs.rows {
+                let cname = row_str(irow, 1u64)
+                if !cname.is_empty() {
+                    cols.push(cname)
+                }
+            }
+        }
+
+        let row_count: i64 = 0i64
+        let cnt_res = try db.query("SELECT COUNT(*) FROM ${qname}")
+        if cnt_res is .Ok(cnt_rs) {
+            if !cnt_rs.rows.is_empty() {
+                row_count = row_i64(cnt_rs.rows[0u64], 0u64)
+            }
+        }
+
+        out.push(TableInfo {
+            name: name,
+            row_count: row_count,
+            columns: cols,
+            is_system: is_sys,
+        })
+    }
+    out
+}
+
+pub fn query_table_sql(mut db: bsqlite.Database, sql: str) -> QueryResult needs { std.sys.Fs } {
+    let trimmed = sql.trim()
+    if trimmed.is_empty() {
+        return QueryResult { ok: false, error: "empty SQL query" }
+    }
+    let tokens = tbl_tokenize_sql(trimmed)
+    if tokens.is_empty() {
+        return QueryResult { ok: false, error: "empty SQL query" }
+    }
+    if tbl_has_trailing_stmt(tokens) {
+        return QueryResult { ok: false, error: "read-only query allows a single statement only" }
+    }
+    let first = tokens[0u64].clone()
+    if first != "select" && first != "pragma" && first != "with" {
+        return QueryResult { ok: false, error: "read-only query must start with SELECT, PRAGMA, or WITH" }
+    }
+    for tok in tokens {
+        if tbl_is_mutating_kw(tok) {
+            let up = tbl_ascii_upper(tok)
+            return QueryResult { ok: false, error: "read-only query rejects ${up}" }
+        }
+        if first == "pragma" && tok == "=" {
+            return QueryResult { ok: false, error: "read-only query rejects PRAGMA assignment" }
+        }
+    }
+    let res = try db.query(trimmed)
+    match res {
+        .Err(e) => QueryResult { ok: false, error: bsqlite.error_text(e) }
+        .Ok(rs) => {
+            let cols: Vec<str> = []
+            for c in rs.columns {
+                cols.push(c.name.clone())
+            }
+            let rows: Vec<Vec<str>> = []
+            for r in rs.rows {
+                let cells: Vec<str> = []
+                for v in r.vals {
+                    cells.push(val_to_str(v))
+                }
+                rows.push(cells)
+            }
+            QueryResult {
+                ok: true,
+                columns: cols,
+                rows: rows,
+                changes: 0i64,
+                error: "",
+            }
+        }
+    }
+}
+
+priv fn tbl_exec_outcome(mut db: bsqlite.Database, sql: str) -> QueryResult needs { std.sys.Fs } {
+    let res = try db.exec(sql)
+    match res {
+        .Err(e) => QueryResult { ok: false, error: bsqlite.error_text(e) }
+        .Ok(out) => QueryResult {
+            ok: true,
+            columns: [],
+            rows: [],
+            changes: out.changes,
+            error: "",
+        }
+    }
+}
+
+pub fn execute_table_sql(mut db: bsqlite.Database, sql: str) -> QueryResult needs { std.sys.Fs } {
+    let trimmed = sql.trim()
+    if trimmed.is_empty() {
+        return QueryResult { ok: false, error: "empty SQL statement" }
+    }
+    let tokens = tbl_tokenize_sql(trimmed)
+    if tokens.is_empty() {
+        return QueryResult { ok: false, error: "empty SQL statement" }
+    }
+    if tbl_refs_system_table(tokens) {
+        return QueryResult { ok: false, error: "blocked: cannot modify or target system tables (bb_*)" }
+    }
+    tbl_exec_outcome(mut db, trimmed)
+}
+
+pub fn delete_user_table(mut db: bsqlite.Database, name: str) -> QueryResult needs { std.sys.Fs } {
+    let trimmed = name.trim()
+    if !tbl_is_safe_ident(trimmed) {
+        return QueryResult { ok: false, error: "invalid table name: only [a-zA-Z0-9_] allowed" }
+    }
+    if tbl_is_system_table(trimmed) {
+        return QueryResult { ok: false, error: "blocked: cannot delete system table ${trimmed}" }
+    }
+    let qname = tbl_quote_ident(trimmed)
+    tbl_exec_outcome(mut db, "DROP TABLE IF EXISTS ${qname}")
+}

@@ -1,0 +1,256 @@
+namespace bloodbot
+
+priv fn strip_quotes(raw: str) -> str {
+    let s = raw.trim()
+    if s.len() >= 2u64 {
+        let first = s.byte(0u64)
+        let last = s.byte(s.len() - 1u64)
+        if (first == '"' && last == '"') || (first == '\'' && last == '\'') {
+            return s[1u64..(s.len() - 1u64)].clone()
+        }
+    }
+    s
+}
+
+priv fn fallback_skill_name(path: str) -> str {
+    let leaf = try {
+        std.path.file_name(path)?
+    } catch {
+        NotFound {} => path.clone()
+    }
+    if std.text.eq_ignore_ascii_case(leaf, "SKILL.md") {
+        let parent = try {
+            std.path.parent(path)?
+        } catch {
+            NotFound {} => ""
+        }
+        let dir_name = try {
+            std.path.file_name(parent)?
+        } catch {
+            NotFound {} => "skill"
+        }
+        if !dir_name.is_empty() {
+            return dir_name
+        }
+    }
+    if leaf.len() > 3u64 {
+        let tail: view str = leaf[(leaf.len() - 3u64)..]
+        if std.text.eq_ignore_ascii_case(tail, ".md") {
+            return leaf[0u64..(leaf.len() - 3u64)].clone()
+        }
+    }
+    if leaf.is_empty() { "skill" } else { leaf }
+}
+
+pub fn parse_skill_md(path: str, scope: str, content: str) -> SkillInfo {
+    let lines = content.lines()
+    let name: str = ""
+    let description: str = ""
+    let body_start: u64 = 0u64
+
+    if lines.len() >= 2u64 && lines[0u64].trim() == "---" {
+        let close_idx: u64 = 0u64
+        let i: u64 = 1u64
+        while i < lines.len() {
+            if lines[i].trim() == "---" {
+                close_idx = i
+                break
+            }
+            i += 1u64
+        }
+        if close_idx > 0u64 {
+            let j: u64 = 1u64
+            while j < close_idx {
+                let line = lines[j].trim()
+                let colon = try {
+                    line.find(":")?
+                } catch {
+                    NotFound {} => std.u64.MAX
+                }
+                if colon != std.u64.MAX {
+                    let key_view: view str = line[0u64..colon]
+                    let key = std.text.ascii_lower_str(key_view.trim())
+                    let val_view: view str = line[(colon + 1u64)..]
+                    let val = strip_quotes(val_view.clone())
+                    if key == "name" {
+                        name = val
+                    } else if key == "description" {
+                        description = val
+                    }
+                }
+                j += 1u64
+            }
+            body_start = close_idx + 1u64
+        }
+    }
+
+    if name.is_empty() {
+        name = fallback_skill_name(path)
+    }
+
+    let body = if body_start == 0u64 {
+        content.clone()
+    } else {
+        let b = std.text.Builder.new()
+        let k: u64 = body_start
+        while k < lines.len() && lines[k].trim().is_empty() {
+            k += 1u64
+        }
+        let first_line = true
+        while k < lines.len() {
+            if !first_line {
+                b.push_str("\n")
+            }
+            b.push_str(lines[k])
+            first_line = false
+            k += 1u64
+        }
+        b.finish()
+    }
+
+    let id = std.text.ascii_lower_str(name)
+    SkillInfo {
+        id: id,
+        name: name,
+        description: description,
+        source_path: path.clone(),
+        scope: scope.clone(),
+        enabled: true,
+        body: body,
+    }
+}
+
+priv fn try_add_skill_file(
+    path: str,
+    scope: str,
+    mut seen: Set<str>,
+    mut out: Vec<SkillInfo>,
+) needs { std.sys.Fs } {
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return
+    }
+    let info = parse_skill_md(path, scope, text)
+    let key = std.text.ascii_lower_str(info.name)
+    if key.is_empty() || seen.contains(key) {
+        return
+    }
+    let _ = seen.insert(move key)
+    out.push(move info)
+}
+
+priv fn scan_skills_dir(
+    dir: str,
+    scope: str,
+    mut seen: Set<str>,
+    mut out: Vec<SkillInfo>,
+) needs { std.sys.Fs } {
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => return
+    }
+    for entry in entries {
+        let full = std.path.join(dir, entry.name)
+        if entry.kind is .Dir {
+            let upper = std.path.join(full, "SKILL.md")
+            let has_upper = try {
+                std.sys.Fs.exists(upper)?
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if has_upper {
+                try_add_skill_file(upper, scope, mut seen, mut out)
+            } else {
+                let lower = std.path.join(full, "skill.md")
+                let has_lower = try {
+                    std.sys.Fs.exists(lower)?
+                } catch {
+                    std.sys.IoError { .. } => false
+                }
+                if has_lower {
+                    try_add_skill_file(lower, scope, mut seen, mut out)
+                }
+            }
+        } else if entry.kind is .File {
+            if entry.name.len() > 3u64 && !std.text.eq_ignore_ascii_case(entry.name, "README.md") {
+                let tail: view str = entry.name[(entry.name.len() - 3u64)..]
+                if std.text.eq_ignore_ascii_case(tail, ".md") {
+                    try_add_skill_file(full, scope, mut seen, mut out)
+                }
+            }
+        }
+    }
+}
+
+pub fn discover_skills(repo_dir: str) -> Vec<SkillInfo> needs { std.sys.Fs, std.sys.Env } {
+    let seen: Set<str> = Set.new()
+    let out: Vec<SkillInfo> = []
+    let base = if repo_dir.is_empty() { "." } else { repo_dir }
+
+    scan_skills_dir(std.path.join(base, "skills"), "repo", mut seen, mut out)
+    scan_skills_dir(std.path.join(base, ".bloodbot/skills"), "project", mut seen, mut out)
+    scan_skills_dir(std.path.join(base, ".agents/skills"), "project", mut seen, mut out)
+
+    let data_skills = std.path.join(default_data_dir(), "skills")
+    scan_skills_dir(data_skills, "global", mut seen, mut out)
+
+    let home_skills = std.path.join(default_home_dir(), ".bloodbot/skills")
+    if home_skills != data_skills {
+        scan_skills_dir(home_skills, "global", mut seen, mut out)
+    }
+
+    out
+}
+
+pub fn render_skills_prompt(skills: [SkillInfo], enabled_csv: str) -> str {
+    let filter: Set<str> = Set.new()
+    let allow_all = true
+    let trimmed_csv = enabled_csv.trim()
+    if !trimmed_csv.is_empty() {
+        allow_all = false
+        let parts = trimmed_csv.split(",")
+        for part in parts {
+            let tok = std.text.ascii_lower_str(part.trim())
+            if tok == "*" || tok == "all" {
+                allow_all = true
+            } else if !tok.is_empty() {
+                let _ = filter.insert(move tok)
+            }
+        }
+        if filter.len() == 0u64 && !allow_all {
+            allow_all = true
+        }
+    }
+
+    let b = std.text.Builder.new()
+    let count: u64 = 0u64
+    for sk in skills {
+        if !sk.enabled { continue }
+        let matched = if allow_all {
+            true
+        } else {
+            let lname = std.text.ascii_lower_str(sk.name)
+            let lid = std.text.ascii_lower_str(sk.id)
+            filter.contains(lname) || filter.contains(lid)
+        }
+        if !matched { continue }
+        if count == 0u64 {
+            b.push_str("# Available Skills\n")
+            b.push_str("Read the matching SKILL.md before executing specialized workflows:\n")
+        }
+        b.push_str("- ")
+        b.push_str(sk.name)
+        b.push_str(" (")
+        b.push_str(sk.source_path)
+        b.push_str(")")
+        if !sk.description.is_empty() {
+            b.push_str(": ")
+            b.push_str(sk.description)
+        }
+        b.push_str("\n")
+        count += 1u64
+    }
+    b.finish()
+}

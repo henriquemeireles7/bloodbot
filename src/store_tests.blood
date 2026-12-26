@@ -1,0 +1,483 @@
+namespace bloodbot
+
+// ---------------------------------------------------------------------------
+// Store, Board, User Tables, Telemetry & Migration Tests
+// ---------------------------------------------------------------------------
+
+test "store agents crud" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+
+        let a1 = Agent {
+            id: "ag_1",
+            name: "Alpha",
+            title: "Alpha Lead",
+            description: "First agent",
+            provider: "claude",
+            model: "sonnet",
+            workspace: "/tmp/a1",
+            instructions: "Be helpful",
+            section: "core",
+            paused: false,
+            skills_csv: "ship,kaizen",
+            browser_enabled: true,
+            created_ms: 1000i64,
+            updated_ms: 1000i64,
+        }
+        upsert_agent(mut db, a1)?
+
+        if get_agent(mut db, "ag_1")? is .Some(a) {
+            assert a.name == "Alpha" && a.browser_enabled
+        } else {
+            assert false
+        }
+
+        if find_agent_by_name(mut db, "alpha")? is .Some(a) {
+            assert a.id == "ag_1"
+        } else {
+            assert false
+        }
+
+        let a1_upd = Agent { title: "Alpha Updated", paused: true, updated_ms: 2000i64, ..a1 }
+        upsert_agent(mut db, a1_upd)?
+        if get_agent(mut db, "ag_1")? is .Some(a) {
+            assert a.title == "Alpha Updated" && a.paused
+        } else {
+            assert false
+        }
+
+        let all = list_agents(mut db)?
+        assert all.len() == 1u64
+
+        assert delete_agent(mut db, "ag_1")?
+        assert !delete_agent(mut db, "ag_1")?
+        assert get_agent(mut db, "ag_1")?.is_none()
+    }
+}
+
+test "store threads messages and search" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+
+        let t1 = Thread {
+            id: "th_1",
+            agent_id: "ag_1",
+            title: "Release thread",
+            provider_session_id: "",
+            status: "idle",
+            pinned: true,
+            archived: false,
+            created_ms: 100i64,
+            updated_ms: 100i64,
+        }
+        create_thread(mut db, t1)?
+        update_thread_session(mut db, "th_1", "sess_xyz", "running", 250i64)?
+
+        if get_thread(mut db, "th_1")? is .Some(th) {
+            assert th.provider_session_id == "sess_xyz" && th.status == "running" && th.updated_ms == 250i64
+        } else {
+            assert false
+        }
+
+        let threads = list_threads(mut db, "ag_1")?
+        assert threads.len() == 1u64
+
+        add_message(mut db, Message {
+            id: "m_1",
+            thread_id: "th_1",
+            agent_id: "ag_1",
+            role: "user",
+            content: "Please deploy bloodbot v0.1.0",
+            created_ms: 110i64,
+        })?
+        add_message(mut db, Message {
+            id: "m_2",
+            thread_id: "th_1",
+            agent_id: "ag_1",
+            role: "assistant",
+            content: "Deployment verified cleanly",
+            trace_id: "tr_1",
+            created_ms: 120i64,
+        })?
+
+        let msgs = list_messages(mut db, "th_1")?
+        assert msgs.len() == 2u64
+        assert msgs[0u64].id == "m_1" && msgs[1u64].id == "m_2"
+
+        let hits = search_messages(mut db, "bloodbot", 10i64)?
+        assert hits.len() == 1u64
+        assert hits[0u64].id == "m_1"
+    }
+}
+
+test "store memories crud and search" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+
+        add_memory(mut db, Memory {
+            id: "mem_1",
+            agent_id: "ag_1",
+            scope: "agent",
+            inclusion: "always",
+            label: "deploy_rule",
+            content: "Always run bloodgate before shipping",
+            created_ms: 10i64,
+            updated_ms: 10i64,
+        })?
+        add_memory(mut db, Memory {
+            id: "mem_2",
+            agent_id: "ag_2",
+            scope: "shared",
+            inclusion: "searchable",
+            label: "company_policy",
+            content: "Shared sqlite prefix is bb_",
+            created_ms: 20i64,
+            updated_ms: 20i64,
+        })?
+
+        let list1 = list_memories(mut db, "ag_1")?
+        assert list1.len() == 2u64
+
+        let hits = search_memories(mut db, "ag_1", "bloodgate", 10i64)?
+        assert hits.len() == 1u64
+        assert hits[0u64].id == "mem_1"
+
+        assert delete_memory(mut db, "mem_1")?
+        assert !delete_memory(mut db, "mem_1")?
+    }
+}
+
+test "store usage summary and trace spans" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+
+        upsert_agent(mut db, Agent { id: "ag_1", name: "Builder", created_ms: 1i64, updated_ms: 1i64 })?
+        record_usage(mut db, UsageEvent {
+            id: "u_1",
+            agent_id: "ag_1",
+            thread_id: "th_1",
+            trace_id: "tr_1",
+            provider: "claude",
+            model: "sonnet",
+            input_tokens: 1000i64,
+            cached_tokens: 200i64,
+            output_tokens: 400i64,
+            duration_ms: 500i64,
+            turns: 1i64,
+            status: "ok",
+            created_ms: 100i64,
+        })?
+        record_usage(mut db, UsageEvent {
+            id: "u_2",
+            agent_id: "ag_1",
+            thread_id: "th_1",
+            trace_id: "tr_2",
+            provider: "codex",
+            model: "o3",
+            input_tokens: 500i64,
+            cached_tokens: 0i64,
+            output_tokens: 250i64,
+            duration_ms: 300i64,
+            turns: 2i64,
+            status: "ok",
+            created_ms: 200i64,
+        })?
+
+        let evs = list_usage(mut db, 10i64)?
+        assert evs.len() == 2u64
+
+        let sum = summarize_usage(mut db)?
+        assert sum.total_turns == 3i64
+        assert sum.total_input_tokens == 1500i64
+        assert sum.total_cached_tokens == 200i64
+        assert sum.total_output_tokens == 650i64
+        assert sum.total_duration_ms == 800i64
+        assert sum.by_provider.len() == 2u64
+        assert sum.by_agent.len() == 1u64
+        assert sum.by_agent[0u64].agent_name == "Builder"
+
+        record_trace_span(mut db, TraceSpan {
+            id: "sp_1",
+            trace_id: "tr_1",
+            agent_id: "ag_1",
+            thread_id: "th_1",
+            kind: "turn",
+            name: "run_agent_turn",
+            status: "ok",
+            input_preview: "hello",
+            output_preview: "world",
+            started_ms: 100i64,
+            ended_ms: 150i64,
+            duration_ms: 50i64,
+        })?
+        record_trace_span(mut db, TraceSpan {
+            id: "sp_2",
+            trace_id: "tr_2",
+            agent_id: "ag_2",
+            kind: "tool",
+            name: "board_open",
+            status: "ok",
+            started_ms: 200i64,
+            ended_ms: 210i64,
+            duration_ms: 10i64,
+        })?
+
+        assert list_traces(mut db, "tr_1", "", 10i64)?.len() == 1u64
+        assert list_traces(mut db, "", "ag_2", 10i64)?.len() == 1u64
+        assert list_traces(mut db, "", "", 10i64)?.len() == 2u64
+    }
+}
+
+test "store approvals routines and mailbox" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+
+        create_approval(mut db, ApprovalItem {
+            id: "ap_1",
+            agent_id: "ag_1",
+            title: "Increase ad budget",
+            risk: "high",
+            status: "pending",
+            created_ms: 100i64,
+        })?
+        assert list_approvals(mut db, "pending")?.len() == 1u64
+        assert decide_approval(mut db, "ap_1", "approved", "looks good", 200i64)?
+        assert list_approvals(mut db, "pending")?.len() == 0u64
+        assert list_approvals(mut db, "approved")?.len() == 1u64
+
+        upsert_routine(mut db, Routine {
+            id: "rt_1",
+            agent_id: "ag_1",
+            name: "Nightly check",
+            schedule: "0 3 * * *",
+            prompt: "Run health check",
+            enabled: true,
+            created_ms: 100i64,
+        })?
+        update_routine_run(mut db, "rt_1", "ok", 300i64)?
+        let rts = list_routines(mut db)?
+        assert rts.len() == 1u64
+        assert rts[0u64].run_count == 1i64 && rts[0u64].last_status == "ok"
+
+        send_mailbox(mut db, MailboxMessage {
+            id: "mb_1",
+            from_agent: "ag_1",
+            to_agent: "ag_2",
+            subject: "Handoff",
+            body: "Ready for QA",
+            expects_reply: true,
+            status: "unread",
+            created_ms: 100i64,
+        })?
+        assert list_mailbox(mut db, "ag_2", true)?.len() == 1u64
+        assert mark_mailbox_read(mut db, "mb_1")?
+        assert list_mailbox(mut db, "ag_2", true)?.len() == 0u64
+        assert list_mailbox(mut db, "ag_2", false)?.len() == 1u64
+    }
+}
+
+test "board open claim done tree gate and pulse" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+
+        let g0 = board_gate(mut db, "bob")?
+        assert !g0.0 && g0.1 == "idle"
+
+        let root = board_open(mut db, BoardTask {
+            id: "j_root",
+            title: "Build bloodbot storage",
+            project: "bloodbot",
+            owner: "bob",
+            status: "open",
+            tags_csv: "always,code",
+            priority: 90i64,
+            why: "Foundation layer",
+            created_ms: 100i64,
+            updated_ms: 100i64,
+        })?
+        assert root.id == "j_root"
+
+        let _ = board_open(mut db, BoardTask {
+            id: "j_child",
+            parent_id: "j_root",
+            title: "Add user table guard",
+            project: "bloodbot",
+            owner: "",
+            status: "open",
+            tags_csv: "code,security",
+            priority: 80i64,
+            created_ms: 110i64,
+            updated_ms: 110i64,
+        })?
+        let _ = board_open(mut db, BoardTask {
+            id: "j_grand",
+            parent_id: "j_child",
+            title: "Write guard tests",
+            project: "bloodbot",
+            owner: "alice",
+            status: "open",
+            tags_csv: "code,tests",
+            priority: 70i64,
+            created_ms: 120i64,
+            updated_ms: 120i64,
+        })?
+
+        let g1 = board_gate(mut db, "bob")?
+        assert g1.0
+
+        if board_next_claim(mut db, "bob", 200i64)? is .Some(t) {
+            assert t.id == "j_root" && t.status == "in_progress"
+        } else {
+            assert false
+        }
+
+        let bad_done1 = board_done(mut db, "j_root", "", "sha1", "c", "u", "l", "s", 300i64)?
+        assert bad_done1.is_err()
+        let bad_done2 = board_done(mut db, "j_root", "shipped", "   ", "c", "u", "l", "s", 300i64)?
+        assert bad_done2.is_err()
+
+        if board_done(mut db, "j_root", "shipped storage", "commit:abc123", "added store.blood", "none", "keep bb_ prefix", "2ms", 300i64)? is .Ok(closed) {
+            assert closed
+        } else {
+            assert false
+        }
+
+        let g2 = board_gate(mut db, "bob")?
+        assert !g2.0 && g2.1 == "idle"
+
+        send_mailbox(mut db, MailboxMessage {
+            id: "mb_gate",
+            from_agent: "alice",
+            to_agent: "bob",
+            body: "ping",
+            status: "unread",
+            created_ms: 350i64,
+        })?
+        let g3 = board_gate(mut db, "bob")?
+        assert g3.0
+
+        let sec_tasks = board_list(mut db, "open", "", "security")?
+        assert sec_tasks.len() == 1u64 && sec_tasks[0u64].id == "j_child"
+
+        let hits = board_search(mut db, "Foundation", 10i64)?
+        assert hits.len() == 1u64 && hits[0u64].id == "j_root"
+
+        let tree = board_tree(mut db, "j_root")?
+        assert tree.len() == 3u64
+        assert tree[0u64].id == "j_root" && tree[1u64].id == "j_child" && tree[2u64].id == "j_grand"
+
+        board_log_outcome(mut db, BoardOutcome {
+            id: "out_1",
+            task_id: "j_root",
+            metric_name: "query_ms",
+            metric_value: 1.5,
+            notes: "well under 50ms SLO",
+            created_ms: 400i64,
+        })?
+        let outs = board_list_outcomes(mut db, "j_root")?
+        assert outs.len() == 1u64 && outs[0u64].metric_name == "query_ms"
+
+        let pulse = build_pulse(mut db, 500i64)?
+        assert pulse.done_tasks == 1i64
+        assert pulse.open_tasks == 2i64
+        assert pulse.unread_mailbox == 1i64
+        assert pulse.active_tasks.len() == 2u64
+    }
+}
+
+test "user tables crud and system protection" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+
+        let r_create = execute_table_sql(mut db, "CREATE TABLE leads (id INTEGER PRIMARY KEY, email TEXT)")
+        assert r_create.ok
+        let r_ins = execute_table_sql(mut db, "INSERT INTO leads (id, email) VALUES (1, 'a@example.com')")
+        assert r_ins.ok && r_ins.changes == 1i64
+
+        let user_only = list_user_tables(mut db, false)?
+        assert user_only.len() == 1u64
+        assert user_only[0u64].name == "leads"
+        assert user_only[0u64].row_count == 1i64
+        assert !user_only[0u64].is_system
+        assert user_only[0u64].columns.len() == 2u64
+
+        let with_sys = list_user_tables(mut db, true)?
+        assert with_sys.len() >= 12u64
+
+        let q_ok = query_table_sql(mut db, "SELECT id, email FROM leads")
+        assert q_ok.ok && q_ok.columns.len() == 2u64 && q_ok.rows.len() == 1u64
+        assert q_ok.rows[0u64][1u64] == "a@example.com"
+
+        let q_pragma = query_table_sql(mut db, "PRAGMA table_info(leads)")
+        assert q_pragma.ok && q_pragma.rows.len() == 2u64
+
+        let q_with = query_table_sql(mut db, "WITH c AS (SELECT COUNT(*) AS n FROM leads) SELECT n FROM c")
+        assert q_with.ok && q_with.rows.len() == 1u64
+
+        assert !query_table_sql(mut db, "DROP TABLE leads").ok
+        assert !query_table_sql(mut db, "DELETE FROM leads").ok
+        assert !query_table_sql(mut db, "UPDATE leads SET email = 'x'").ok
+        assert !query_table_sql(mut db, "INSERT INTO leads VALUES (2, 'b')").ok
+        assert !query_table_sql(mut db, "ALTER TABLE leads ADD COLUMN x TEXT").ok
+
+        assert !execute_table_sql(mut db, "DROP TABLE bb_agents").ok
+        assert !execute_table_sql(mut db, "DELETE FROM bb_board_tasks").ok
+        assert !execute_table_sql(mut db, "ALTER TABLE \"bb_memories\" ADD COLUMN x TEXT").ok
+
+        assert !delete_user_table(mut db, "bb_agents").ok
+        assert !delete_user_table(mut db, "leads; DROP TABLE bb_agents").ok
+        assert delete_user_table(mut db, "leads").ok
+        assert list_user_tables(mut db, false)?.len() == 0u64
+    }
+}
+
+test "migrate from openbot dry run and live import" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/ob/Agents/agent-neon")?
+            std.sys.Fs.write("/ob/Agents/agent-neon/AGENTS.md", std.bytes.of_str("# Neon CEO\n\nTurns requests into results.\n"))?
+            std.sys.Fs.write("/ob/Agents/agent-neon/.credentials", std.bytes.of_str("TOP_SECRET_NEVER_READ"))?
+
+            std.sys.Fs.make_dir_all("/obcfg/local-skills/ship-fast")?
+            std.sys.Fs.write("/obcfg/local-skills/ship-fast/SKILL.md", std.bytes.of_str("# ship-fast\n"))?
+
+            std.sys.Fs.make_dir_all("/ob/Shared/Data")?
+            {
+                let leg = bsqlite.Database.open_rw("/ob/Shared/Data/agent-data.db")?
+                defer bsqlite.Database.close(move leg)
+                let _ = leg.exec("CREATE TABLE customer_notes (id INTEGER PRIMARY KEY, body TEXT); INSERT INTO customer_notes VALUES (1, 'hello'); CREATE TABLE api_tokens (id INTEGER PRIMARY KEY, tok TEXT); INSERT INTO api_tokens VALUES (1, 'secret');")?
+            }
+
+            let db = open_memory_store()?
+            defer bsqlite.Database.close(move db)
+
+            let dry = migrate_from_openbot(mut db, "/ob", "/obcfg", true)
+            assert dry.dry_run
+            assert dry.agents_found == 1i64 && dry.agents_imported == 0i64
+            assert dry.skills_found == 1i64 && dry.skills_imported == 0i64
+            assert dry.tables_found == 1i64 && dry.tables_imported == 0i64
+
+            let live = migrate_from_openbot(mut db, "/ob", "/obcfg", false)
+            assert !live.dry_run
+            assert live.agents_found == 1i64 && live.agents_imported == 1i64
+            assert live.skills_found == 1i64 && live.skills_imported == 1i64
+            assert live.tables_found == 1i64 && live.tables_imported == 1i64
+
+            if get_agent(mut db, "agent-neon")? is .Some(a) {
+                assert a.name == "Neon CEO" && !a.instructions.contains("TOP_SECRET")
+            } else {
+                assert false
+            }
+
+            let tables = list_user_tables(mut db, false)?
+            assert tables.len() == 1u64 && tables[0u64].name == "customer_notes" && tables[0u64].row_count == 1i64
+        }
+    }
+}

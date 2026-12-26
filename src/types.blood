@@ -1,0 +1,467 @@
+namespace bloodbot
+
+pub const VERSION: str = "0.1.0"
+pub const DEFAULT_PORT: u16 = 7777u16
+
+// ---------------------------------------------------------------------------
+// Core Domain Records (Frozen Contract shared across all modules)
+// ---------------------------------------------------------------------------
+
+@derive(std.Json, Eq, Show)
+pub struct Agent {
+    pub id: str
+    pub name: str
+    pub title: str = ""
+    pub description: str = ""
+    pub provider: str = "claude"
+    pub model: str = ""
+    pub workspace: str = "."
+    pub instructions: str = ""
+    pub section: str = "general"
+    pub paused: bool = false
+    pub skills_csv: str = ""
+    pub browser_enabled: bool = true
+    pub created_ms: i64 = 0
+    pub updated_ms: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Thread {
+    pub id: str
+    pub agent_id: str
+    pub title: str = "New thread"
+    pub provider_session_id: str = ""
+    pub status: str = "idle"
+    pub pinned: bool = false
+    pub archived: bool = false
+    pub created_ms: i64 = 0
+    pub updated_ms: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Message {
+    pub id: str
+    pub thread_id: str
+    pub agent_id: str
+    pub role: str
+    pub content: str
+    pub tool_calls_json: str = "[]"
+    pub trace_id: str = ""
+    pub created_ms: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Memory {
+    pub id: str
+    pub agent_id: str
+    pub scope: str = "agent"
+    pub inclusion: str = "searchable"
+    pub label: str = ""
+    pub content: str
+    pub created_ms: i64 = 0
+    pub updated_ms: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct UsageEvent {
+    pub id: str
+    pub agent_id: str
+    pub thread_id: str
+    pub trace_id: str = ""
+    pub provider: str
+    pub model: str = ""
+    pub input_tokens: i64 = 0
+    pub cached_tokens: i64 = 0
+    pub output_tokens: i64 = 0
+    pub duration_ms: i64 = 0
+    pub turns: i64 = 1
+    pub status: str = "ok"
+    pub created_ms: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct UsageSummary {
+    pub total_turns: i64 = 0
+    pub total_input_tokens: i64 = 0
+    pub total_cached_tokens: i64 = 0
+    pub total_output_tokens: i64 = 0
+    pub total_duration_ms: i64 = 0
+    pub by_provider: Vec<ProviderUsage> = []
+    pub by_agent: Vec<AgentUsage> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ProviderUsage {
+    pub provider: str
+    pub turns: i64 = 0
+    pub input_tokens: i64 = 0
+    pub cached_tokens: i64 = 0
+    pub output_tokens: i64 = 0
+    pub duration_ms: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct AgentUsage {
+    pub agent_id: str
+    pub agent_name: str = ""
+    pub turns: i64 = 0
+    pub input_tokens: i64 = 0
+    pub output_tokens: i64 = 0
+    pub duration_ms: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TraceSpan {
+    pub id: str
+    pub trace_id: str
+    pub parent_span_id: str = ""
+    pub agent_id: str
+    pub thread_id: str = ""
+    pub kind: str
+    pub name: str
+    pub status: str = "ok"
+    pub input_preview: str = ""
+    pub output_preview: str = ""
+    pub error_msg: str = ""
+    pub started_ms: i64 = 0
+    pub ended_ms: i64 = 0
+    pub duration_ms: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BoardTask {
+    pub id: str
+    pub parent_id: str = ""
+    pub title: str
+    pub project: str = "default"
+    pub owner: str = ""
+    pub kind: str = "task"
+    pub status: str = "open"
+    pub tags_csv: str = "always"
+    pub priority: i64 = 50
+    pub why: str = ""
+    pub proof_plan: str = ""
+    pub result: str = ""
+    pub proof_ref: str = ""
+    pub what_changed: str = ""
+    pub unchecked: str = ""
+    pub lesson: str = ""
+    pub speed_note: str = ""
+    pub created_ms: i64 = 0
+    pub updated_ms: i64 = 0
+    pub closed_ms: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BoardOutcome {
+    pub id: str
+    pub task_id: str
+    pub metric_name: str
+    pub metric_value: f64 = 0.0
+    pub notes: str = ""
+    pub created_ms: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ApprovalItem {
+    pub id: str
+    pub agent_id: str
+    pub thread_id: str = ""
+    pub task_id: str = ""
+    pub kind: str = "action"
+    pub title: str
+    pub detail: str = ""
+    pub risk: str = "medium"
+    pub status: str = "pending"
+    pub decision_note: str = ""
+    pub blocked_count: i64 = 1
+    pub created_ms: i64 = 0
+    pub decided_ms: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Routine {
+    pub id: str
+    pub agent_id: str
+    pub name: str
+    pub schedule: str
+    pub prompt: str
+    pub gate_cmd: str = ""
+    pub enabled: bool = true
+    pub last_run_ms: i64 = 0
+    pub last_status: str = "never"
+    pub run_count: i64 = 0
+    pub created_ms: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct MailboxMessage {
+    pub id: str
+    pub from_agent: str
+    pub to_agent: str
+    pub subject: str = ""
+    pub body: str
+    pub expects_reply: bool = false
+    pub status: str = "unread"
+    pub reply_to_id: str = ""
+    pub created_ms: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SkillInfo {
+    pub id: str
+    pub name: str
+    pub description: str = ""
+    pub source_path: str
+    pub scope: str = "global"
+    pub enabled: bool = true
+    pub body: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TableInfo {
+    pub name: str
+    pub row_count: i64 = 0
+    pub columns: Vec<str> = []
+    pub is_system: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct QueryResult {
+    pub ok: bool = true
+    pub columns: Vec<str> = []
+    pub rows: Vec<Vec<str>> = []
+    pub changes: i64 = 0
+    pub error: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ProviderStatus {
+    pub name: str
+    pub available: bool = false
+    pub binary_path: str = ""
+    pub version: str = ""
+    pub auth_detected: bool = false
+    pub note: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DoctorReport {
+    pub ok: bool = true
+    pub version: str = VERSION
+    pub db_path: str = ""
+    pub providers: Vec<ProviderStatus> = []
+    pub blood_browser_path: str = ""
+    pub blood_browser_ok: bool = false
+    pub bloodgate_path: str = ""
+    pub bloodgate_ok: bool = false
+    pub skills_count: i64 = 0
+    pub agents_count: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TurnOutcome {
+    pub ok: bool = true
+    pub thread_id: str = ""
+    pub trace_id: str = ""
+    pub provider: str = ""
+    pub model: str = ""
+    pub session_id: str = ""
+    pub reply: str = ""
+    pub input_tokens: i64 = 0
+    pub cached_tokens: i64 = 0
+    pub output_tokens: i64 = 0
+    pub duration_ms: i64 = 0
+    pub error: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PulsePacket {
+    pub generated_ms: i64 = 0
+    pub agents_total: i64 = 0
+    pub agents_active: i64 = 0
+    pub open_tasks: i64 = 0
+    pub in_progress_tasks: i64 = 0
+    pub done_tasks: i64 = 0
+    pub pending_approvals: i64 = 0
+    pub unread_mailbox: i64 = 0
+    pub total_turns: i64 = 0
+    pub total_tokens: i64 = 0
+    pub active_tasks: Vec<BoardTask> = []
+    pub pending_approval_items: Vec<ApprovalItem> = []
+    pub recent_traces: Vec<TraceSpan> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct MigrationReport {
+    pub dry_run: bool = true
+    pub openbot_dir: str = ""
+    pub openbot_config_dir: str = ""
+    pub agents_found: i64 = 0
+    pub agents_imported: i64 = 0
+    pub skills_found: i64 = 0
+    pub skills_imported: i64 = 0
+    pub tables_found: i64 = 0
+    pub tables_imported: i64 = 0
+    pub notes: Vec<str> = []
+}
+
+// ---------------------------------------------------------------------------
+// Shared Low-Level Helpers (Time, IDs, Strings, bsqlite Value Conversion)
+// ---------------------------------------------------------------------------
+
+pub fn now_ms() -> i64 needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    ts.ns / 1_000_000
+}
+
+pub fn make_id(prefix: str) -> str needs { std.sys.Clock, std.sys.Random } {
+    let ts = std.sys.Clock.wall().ns
+    let rnd: u64 = try {
+        let bs = std.sys.Random.bytes(8u64)?
+        let acc: u64 = 0u64
+        for b in bs {
+            acc = (acc << 8u64) | b.to_u64()
+        }
+        acc
+    } catch {
+        std.os.Errno { .. } => ts.to_u64()
+    }
+    let mixed = (ts.to_u64() ^ rnd) & 0xFFFF_FFFF_FFFFu64
+    let hex = u64_to_hex(mixed)
+    "${prefix}_${hex}"
+}
+
+pub fn u64_to_hex(v: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(16)
+    let x = v
+    if x == 0u64 {
+        return "0"
+    }
+    let tmp: Vec<u8> = []
+    while x > 0u64 {
+        let nib = x & 15u64
+        tmp.push(digits.byte(nib))
+        x = x >> 4u64
+    }
+    let i = tmp.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push_byte(tmp[i])
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn sql_text(s: str) -> bsqlite.OwnedVal {
+    bsqlite.OwnedVal.Text(std.bytes.of_str(s))
+}
+
+pub fn sql_int(v: i64) -> bsqlite.OwnedVal {
+    bsqlite.OwnedVal.Int(v)
+}
+
+pub fn sql_real(v: f64) -> bsqlite.OwnedVal {
+    bsqlite.OwnedVal.Real(v)
+}
+
+pub fn sql_bool(v: bool) -> bsqlite.OwnedVal {
+    if v { bsqlite.OwnedVal.Int(1) } else { bsqlite.OwnedVal.Int(0) }
+}
+
+pub fn val_to_str(v: bsqlite.OwnedVal) -> str {
+    match v {
+        .Null => ""
+        .Int(n) => std.text.show(n)
+        .Real(f) => std.text.show(f)
+        .Text(bs) => std.text.from_utf8_lossy(bs.view_of())
+        .Blob(bs) => std.text.from_utf8_lossy(bs.view_of())
+    }
+}
+
+pub fn val_to_i64(v: bsqlite.OwnedVal) -> i64 {
+    match v {
+        .Int(n) => n
+        .Real(f) => f.to_i64()
+        .Text(bs) => {
+            let s = std.text.from_utf8_lossy(bs.view_of())
+            try { std.num.parse_i64(s)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+        }
+        .Null | .Blob(_) => 0
+    }
+}
+
+pub fn val_to_f64(v: bsqlite.OwnedVal) -> f64 {
+    match v {
+        .Real(f) => f
+        .Int(n) => n.to_f64()
+        .Text(bs) => {
+            let s = std.text.from_utf8_lossy(bs.view_of())
+            try { std.num.parse_f64(s)? } catch { std.Malformed { .. } => 0.0 }
+        }
+        .Null | .Blob(_) => 0.0
+    }
+}
+
+pub fn val_to_bool(v: bsqlite.OwnedVal) -> bool {
+    val_to_i64(v) != 0
+}
+
+pub fn row_str(row: bsqlite.OutRow, idx: u64) -> str {
+    if idx >= row.vals.len() { return "" }
+    val_to_str(row.vals[idx])
+}
+
+pub fn row_i64(row: bsqlite.OutRow, idx: u64) -> i64 {
+    if idx >= row.vals.len() { return 0 }
+    val_to_i64(row.vals[idx])
+}
+
+pub fn row_f64(row: bsqlite.OutRow, idx: u64) -> f64 {
+    if idx >= row.vals.len() { return 0.0 }
+    val_to_f64(row.vals[idx])
+}
+
+pub fn row_bool(row: bsqlite.OutRow, idx: u64) -> bool {
+    if idx >= row.vals.len() { return false }
+    val_to_bool(row.vals[idx])
+}
+
+pub fn default_home_dir() -> str needs { std.sys.Env } {
+    std.sys.Env.var("HOME") ?? "/tmp"
+}
+
+pub fn default_data_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("BLOODBOT_HOME") is .Some(v) {
+        if !v.is_empty() { return v }
+    }
+    let home = default_home_dir()
+    "${home}/.bloodbot"
+}
+
+pub fn default_db_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("BLOODBOT_DB") is .Some(v) {
+        if !v.is_empty() { return v }
+    }
+    let dir = default_data_dir()
+    "${dir}/bloodbot.db"
+}
+
+pub fn truncate_preview(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    let cut = s.floor_char_boundary(max_bytes)
+    let head = s[0u64..cut].clone()
+    "${head}..."
+}
+
+pub fn write_stdout(s: str) needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str(s))?
+    } catch {
+        std.sys.IoError { .. } => ()
+    }
+}
+
+pub fn write_stderr(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}

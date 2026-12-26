@@ -1,0 +1,203 @@
+namespace bloodbot
+
+test "parse_ipv4 handles localhost wildcard and arbitrary addresses" {
+    assert parse_ipv4("").addr == 0x7f00_0001u32
+    assert parse_ipv4("127.0.0.1").addr == 0x7f00_0001u32
+    assert parse_ipv4("localhost").addr == 0x7f00_0001u32
+    assert parse_ipv4("0.0.0.0").addr == 0u32
+    assert parse_ipv4("192.168.1.42").addr == 0xc0a8_012au32
+    assert parse_ipv4("999.1.2.3").addr == 0x7f00_0001u32
+    assert parse_ipv4("bad-host").addr == 0x7f00_0001u32
+}
+
+test "url_decode decodes percent escapes and plus signs" {
+    assert url_decode("hello+world") == "hello world"
+    assert url_decode("a%20b%2Fc%3Fd") == "a b/c?d"
+    assert url_decode("plain-text_123") == "plain-text_123"
+    assert url_decode("bad%ZZesc") == "bad%ZZesc"
+}
+
+test "query_param extracts decoded keys and handles missing values" {
+    let q = "status=in_progress&owner=ops+lead&tag=code%2Cpaid&system"
+    assert query_param(q, "status") == "in_progress"
+    assert query_param(q, "owner") == "ops lead"
+    assert query_param(q, "tag") == "code,paid"
+    assert query_param(q, "system") == "1"
+    assert query_param(q, "missing") == ""
+}
+
+test "parse_http_request parses GET with query and POST with JSON body" {
+    let get_raw = "GET /api/board?status=open&owner=ops%201 HTTP/1.1\r\nHost: 127.0.0.1:7777\r\n\r\n"
+    let r1 = parse_http_request(get_raw)
+    assert r1.is_some()
+    if r1 is .Some(req) {
+        assert req.method == "GET"
+        assert req.path == "/api/board"
+        assert req.query == "status=open&owner=ops%201"
+        assert query_param(req.query, "owner") == "ops 1"
+        assert req.body == ""
+    }
+
+    let payload = "{\"name\":\"Ops\"}"
+    let post_raw = "POST /api/agents HTTP/1.1\r\nHost: localhost\r\nContent-Length: ${payload.len()}\r\nContent-Type: application/json\r\n\r\n${payload}"
+    let r2 = parse_http_request(post_raw)
+    assert r2.is_some()
+    if r2 is .Some(req) {
+        assert req.method == "POST"
+        assert req.path == "/api/agents"
+        assert req.content_length == payload.len()
+        assert req.body == payload
+    }
+}
+
+test "route_api serves health agents board tables usage traces and sse" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        init_schema(mut db)?
+
+        // 1. Health + SSE events
+        let r_health = route_api(mut db, HttpRequest { method: "GET", path: "/api/health", query: "" }, ":memory:", ".")
+        assert r_health.status == 200u16
+        assert r_health.body.contains("\"ok\":true")
+        assert r_health.body.contains(VERSION)
+
+        let r_sse = route_api(mut db, HttpRequest { method: "GET", path: "/api/events", query: "" }, ":memory:", ".")
+        assert r_sse.status == 200u16
+        assert r_sse.is_sse
+        assert r_sse.body.contains("event: pulse")
+
+        // 2. Agents CRUD
+        let r_ag_post = route_api(
+            mut db,
+            HttpRequest {
+                method: "POST",
+                path: "/api/agents",
+                query: "",
+                body: "{\"id\":\"ag_test\",\"name\":\"Verifier\",\"provider\":\"mock\"}",
+            },
+            ":memory:",
+            ".",
+        )
+        assert r_ag_post.status == 200u16
+        assert r_ag_post.body.contains("\"id\":\"ag_test\"")
+
+        let r_ag_list = route_api(mut db, HttpRequest { method: "GET", path: "/api/agents", query: "" }, ":memory:", ".")
+        assert r_ag_list.status == 200u16
+        assert r_ag_list.body.contains("Verifier")
+
+        // 3. Board open -> claim -> done -> tree -> search
+        let r_b_open = route_api(
+            mut db,
+            HttpRequest {
+                method: "POST",
+                path: "/api/board",
+                query: "",
+                body: "{\"id\":\"j_srv1\",\"title\":\"Ship pure HTTP server\",\"tags_csv\":\"always,code\"}",
+            },
+            ":memory:",
+            ".",
+        )
+        assert r_b_open.status == 200u16
+        assert r_b_open.body.contains("j_srv1")
+
+        let r_b_claim = route_api(
+            mut db,
+            HttpRequest { method: "POST", path: "/api/board/j_srv1/claim", query: "", body: "{\"owner\":\"ag_test\"}" },
+            ":memory:",
+            ".",
+        )
+        assert r_b_claim.status == 200u16
+        assert r_b_claim.body.contains("\"ok\":true")
+
+        let r_b_done = route_api(
+            mut db,
+            HttpRequest {
+                method: "POST",
+                path: "/api/board/j_srv1/done",
+                query: "",
+                body: "{\"result\":\"shipped\",\"proof_ref\":\"test\",\"what_changed\":\"server\",\"unchecked\":\"none\",\"lesson\":\"clean\"}",
+            },
+            ":memory:",
+            ".",
+        )
+        assert r_b_done.status == 200u16
+        assert r_b_done.body.contains("\"ok\":true")
+
+        let r_b_tree = route_api(mut db, HttpRequest { method: "GET", path: "/api/board/j_srv1/tree", query: "" }, ":memory:", ".")
+        assert r_b_tree.status == 200u16
+        assert r_b_tree.body.contains("j_srv1")
+
+        let r_b_search = route_api(mut db, HttpRequest { method: "GET", path: "/api/board/search", query: "q=HTTP" }, ":memory:", ".")
+        assert r_b_search.status == 200u16
+        assert r_b_search.body.contains("j_srv1")
+
+        // 4. Tables exec -> query -> list -> delete
+        let r_tbl_exec = route_api(
+            mut db,
+            HttpRequest {
+                method: "POST",
+                path: "/api/tables/exec",
+                query: "",
+                body: "{\"sql\":\"CREATE TABLE demo_items (id INTEGER PRIMARY KEY, label TEXT)\"}",
+            },
+            ":memory:",
+            ".",
+        )
+        assert r_tbl_exec.status == 200u16
+        assert r_tbl_exec.body.contains("\"ok\":true")
+
+        let r_tbl_ins = route_api(
+            mut db,
+            HttpRequest {
+                method: "POST",
+                path: "/api/tables/exec",
+                query: "",
+                body: "{\"sql\":\"INSERT INTO demo_items (id, label) VALUES (1, 'alpha')\"}",
+            },
+            ":memory:",
+            ".",
+        )
+        assert r_tbl_ins.status == 200u16
+
+        let r_tbl_q = route_api(
+            mut db,
+            HttpRequest {
+                method: "POST",
+                path: "/api/tables/query",
+                query: "",
+                body: "{\"sql\":\"SELECT label FROM demo_items\"}",
+            },
+            ":memory:",
+            ".",
+        )
+        assert r_tbl_q.status == 200u16
+        assert r_tbl_q.body.contains("alpha")
+
+        let r_tbl_list = route_api(mut db, HttpRequest { method: "GET", path: "/api/tables", query: "" }, ":memory:", ".")
+        assert r_tbl_list.status == 200u16
+        assert r_tbl_list.body.contains("demo_items")
+
+        let r_tbl_del = route_api(mut db, HttpRequest { method: "DELETE", path: "/api/tables/demo_items", query: "" }, ":memory:", ".")
+        assert r_tbl_del.status == 200u16
+        assert r_tbl_del.body.contains("\"ok\":true")
+
+        // 5. Usage & Traces
+        let r_usg = route_api(mut db, HttpRequest { method: "GET", path: "/api/usage", query: "" }, ":memory:", ".")
+        assert r_usg.status == 200u16
+        assert r_usg.body.contains("\"summary\"")
+        assert r_usg.body.contains("\"events\"")
+
+        let r_trc = route_api(mut db, HttpRequest { method: "GET", path: "/api/traces", query: "" }, ":memory:", ".")
+        assert r_trc.status == 200u16
+        assert r_trc.body.starts_with("[")
+
+        // 6. Agent delete + 404 check
+        let r_ag_del = route_api(mut db, HttpRequest { method: "DELETE", path: "/api/agents/ag_test", query: "" }, ":memory:", ".")
+        assert r_ag_del.status == 200u16
+        assert r_ag_del.body.contains("\"deleted\":true")
+
+        let r_404 = route_api(mut db, HttpRequest { method: "GET", path: "/api/does-not-exist", query: "" }, ":memory:", ".")
+        assert r_404.status == 404u16
+    }
+}

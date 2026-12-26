@@ -1,0 +1,309 @@
+namespace bloodbot
+
+// ---------------------------------------------------------------------------
+// Unified Work Board (bb_board_tasks, bb_board_outcomes, Gate & Pulse)
+// ---------------------------------------------------------------------------
+
+priv const BOARD_TASK_COLS: str = "id, parent_id, title, project, owner, kind, status, tags_csv, priority, why, proof_plan, result, proof_ref, what_changed, unchecked, lesson, speed_note, created_ms, updated_ms, closed_ms"
+priv const BOARD_OUTCOME_COLS: str = "id, task_id, metric_name, metric_value, notes, created_ms"
+
+priv fn board_decode_task(row: bsqlite.OutRow) -> BoardTask {
+    BoardTask {
+        id: row_str(row, 0u64),
+        parent_id: row_str(row, 1u64),
+        title: row_str(row, 2u64),
+        project: row_str(row, 3u64),
+        owner: row_str(row, 4u64),
+        kind: row_str(row, 5u64),
+        status: row_str(row, 6u64),
+        tags_csv: row_str(row, 7u64),
+        priority: row_i64(row, 8u64),
+        why: row_str(row, 9u64),
+        proof_plan: row_str(row, 10u64),
+        result: row_str(row, 11u64),
+        proof_ref: row_str(row, 12u64),
+        what_changed: row_str(row, 13u64),
+        unchecked: row_str(row, 14u64),
+        lesson: row_str(row, 15u64),
+        speed_note: row_str(row, 16u64),
+        created_ms: row_i64(row, 17u64),
+        updated_ms: row_i64(row, 18u64),
+        closed_ms: row_i64(row, 19u64),
+    }
+}
+
+priv fn board_decode_outcome(row: bsqlite.OutRow) -> BoardOutcome {
+    BoardOutcome {
+        id: row_str(row, 0u64),
+        task_id: row_str(row, 1u64),
+        metric_name: row_str(row, 2u64),
+        metric_value: row_f64(row, 3u64),
+        notes: row_str(row, 4u64),
+        created_ms: row_i64(row, 5u64),
+    }
+}
+
+priv fn board_csv_has_tag(tags_csv: str, tag: str) -> bool {
+    let want = tbl_ascii_lower(tag.trim())
+    if want.is_empty() { return true }
+    let parts = tags_csv.split(",")
+    for p in parts {
+        if tbl_ascii_lower(p.trim()) == want {
+            return true
+        }
+    }
+    false
+}
+
+priv fn board_count_scalar(mut db: bsqlite.Database, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query(sql)?
+    if rs.rows.is_empty() { return 0i64 }
+    row_i64(rs.rows[0u64], 0u64)
+}
+
+priv fn board_count_scalar_param(mut db: bsqlite.Database, sql: str, val: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(val)]
+    let rs = db.query_params(sql, params)?
+    if rs.rows.is_empty() { return 0i64 }
+    row_i64(rs.rows[0u64], 0u64)
+}
+
+pub fn board_open(mut db: bsqlite.Database, task: BoardTask) -> BoardTask needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sql = "INSERT OR REPLACE INTO bb_board_tasks (${BOARD_TASK_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(task.id),
+        sql_text(task.parent_id),
+        sql_text(task.title),
+        sql_text(task.project),
+        sql_text(task.owner),
+        sql_text(task.kind),
+        sql_text(task.status),
+        sql_text(task.tags_csv),
+        sql_int(task.priority),
+        sql_text(task.why),
+        sql_text(task.proof_plan),
+        sql_text(task.result),
+        sql_text(task.proof_ref),
+        sql_text(task.what_changed),
+        sql_text(task.unchecked),
+        sql_text(task.lesson),
+        sql_text(task.speed_note),
+        sql_int(task.created_ms),
+        sql_int(task.updated_ms),
+        sql_int(task.closed_ms),
+    ]
+    let _ = db.exec_params(sql, params)?
+    task.clone()
+}
+
+pub fn board_claim(mut db: bsqlite.Database, task_id: str, owner: str, ts: i64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(owner),
+        sql_int(ts),
+        sql_text(task_id),
+    ]
+    let n = db.exec_params("UPDATE bb_board_tasks SET owner = ?, status = 'in_progress', updated_ms = ? WHERE id = ? AND status != 'done'", params)?
+    n > 0i64
+}
+
+pub fn board_next_claim(mut db: bsqlite.Database, owner: str, ts: i64) -> Option<BoardTask> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(owner)]
+    let rs = db.query_params("SELECT ${BOARD_TASK_COLS} FROM bb_board_tasks WHERE status = 'open' AND (owner = '' OR owner = ?) ORDER BY priority DESC, created_ms ASC LIMIT 1", params)?
+    if rs.rows.is_empty() { return .None }
+    let picked_id = row_str(rs.rows[0u64], 0u64)
+    let claimed = board_claim(mut db, picked_id, owner, ts)?
+    if !claimed { return .None }
+    board_get(mut db, picked_id)?
+}
+
+pub fn board_done(mut db: bsqlite.Database, task_id: str, result: str, proof_ref: str, what_changed: str, unchecked: str, lesson: str, speed_note: str, ts: i64) -> Result<bool, str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if result.trim().is_empty() {
+        return .Err("cannot close task: result is required")
+    }
+    if proof_ref.trim().is_empty() {
+        return .Err("cannot close task: proof_ref is required")
+    }
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(result),
+        sql_text(proof_ref),
+        sql_text(what_changed),
+        sql_text(unchecked),
+        sql_text(lesson),
+        sql_text(speed_note),
+        sql_int(ts),
+        sql_int(ts),
+        sql_text(task_id),
+    ]
+    let n = db.exec_params("UPDATE bb_board_tasks SET status = 'done', result = ?, proof_ref = ?, what_changed = ?, unchecked = ?, lesson = ?, speed_note = ?, updated_ms = ?, closed_ms = ? WHERE id = ?", params)?
+    .Ok(n > 0i64)
+}
+
+pub fn board_list(mut db: bsqlite.Database, status: str, owner: str, tag: str) -> Vec<BoardTask> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let has_status = !status.is_empty() && status != "all"
+    let has_owner = !owner.is_empty()
+    let rs = if has_status && has_owner {
+        let params: Vec<bsqlite.OwnedVal> = [sql_text(status), sql_text(owner)]
+        db.query_params("SELECT ${BOARD_TASK_COLS} FROM bb_board_tasks WHERE status = ? AND owner = ? ORDER BY priority DESC, created_ms DESC", params)?
+    } else if has_status {
+        let params: Vec<bsqlite.OwnedVal> = [sql_text(status)]
+        db.query_params("SELECT ${BOARD_TASK_COLS} FROM bb_board_tasks WHERE status = ? ORDER BY priority DESC, created_ms DESC", params)?
+    } else if has_owner {
+        let params: Vec<bsqlite.OwnedVal> = [sql_text(owner)]
+        db.query_params("SELECT ${BOARD_TASK_COLS} FROM bb_board_tasks WHERE owner = ? ORDER BY priority DESC, created_ms DESC", params)?
+    } else {
+        db.query("SELECT ${BOARD_TASK_COLS} FROM bb_board_tasks ORDER BY priority DESC, created_ms DESC")?
+    }
+    let has_tag = !tag.trim().is_empty()
+    let out: Vec<BoardTask> = []
+    for row in rs.rows {
+        let t = board_decode_task(row)
+        if !has_tag || board_csv_has_tag(t.tags_csv, tag) {
+            out.push(t)
+        }
+    }
+    out
+}
+
+pub fn board_get(mut db: bsqlite.Database, id: str) -> Option<BoardTask> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(id)]
+    let rs = db.query_params("SELECT ${BOARD_TASK_COLS} FROM bb_board_tasks WHERE id = ? LIMIT 1", params)?
+    if rs.rows.is_empty() { return .None }
+    .Some(board_decode_task(rs.rows[0u64]))
+}
+
+pub fn board_search(mut db: bsqlite.Database, query: str, limit: i64) -> Vec<BoardTask> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let lim = if limit <= 0i64 { 50i64 } else { limit }
+    let pat = "%${query}%"
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(pat),
+        sql_text(pat),
+        sql_text(pat),
+        sql_text(pat),
+        sql_text(pat),
+        sql_text(pat),
+        sql_int(lim),
+    ]
+    let rs = db.query_params("SELECT ${BOARD_TASK_COLS} FROM bb_board_tasks WHERE title LIKE ? OR why LIKE ? OR result LIKE ? OR lesson LIKE ? OR tags_csv LIKE ? OR id LIKE ? ORDER BY updated_ms DESC LIMIT ?", params)?
+    let out: Vec<BoardTask> = []
+    for row in rs.rows {
+        out.push(board_decode_task(row))
+    }
+    out
+}
+
+pub fn board_tree(mut db: bsqlite.Database, root_id: str) -> Vec<BoardTask> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let root_opt = board_get(mut db, root_id)?
+    let .Some(root) = root_opt else {
+        return []
+    }
+    let out: Vec<BoardTask> = []
+    let visited: Set<str> = Set.new()
+    let queue: Vec<str> = []
+    let _ = visited.insert(root.id.clone())
+    queue.push(root.id.clone())
+    out.push(root)
+
+    let qi: u64 = 0u64
+    while qi < queue.len() {
+        let cur_id = queue[qi].clone()
+        qi += 1u64
+        let params: Vec<bsqlite.OwnedVal> = [sql_text(cur_id)]
+        let rs = db.query_params("SELECT ${BOARD_TASK_COLS} FROM bb_board_tasks WHERE parent_id = ? ORDER BY priority DESC, created_ms ASC", params)?
+        for row in rs.rows {
+            let child = board_decode_task(row)
+            if !visited.contains(child.id) {
+                let _ = visited.insert(child.id.clone())
+                queue.push(child.id.clone())
+                out.push(child)
+            }
+        }
+    }
+    out
+}
+
+pub fn board_log_outcome(mut db: bsqlite.Database, o: BoardOutcome) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sql = "INSERT OR REPLACE INTO bb_board_outcomes (${BOARD_OUTCOME_COLS}) VALUES (?, ?, ?, ?, ?, ?)"
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(o.id),
+        sql_text(o.task_id),
+        sql_text(o.metric_name),
+        sql_real(o.metric_value),
+        sql_text(o.notes),
+        sql_int(o.created_ms),
+    ]
+    let _ = db.exec_params(sql, params)?
+}
+
+pub fn board_list_outcomes(mut db: bsqlite.Database, task_id: str) -> Vec<BoardOutcome> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = if task_id.is_empty() {
+        db.query("SELECT ${BOARD_OUTCOME_COLS} FROM bb_board_outcomes ORDER BY created_ms DESC")?
+    } else {
+        let params: Vec<bsqlite.OwnedVal> = [sql_text(task_id)]
+        db.query_params("SELECT ${BOARD_OUTCOME_COLS} FROM bb_board_outcomes WHERE task_id = ? ORDER BY created_ms DESC", params)?
+    }
+    let out: Vec<BoardOutcome> = []
+    for row in rs.rows {
+        out.push(board_decode_outcome(row))
+    }
+    out
+}
+
+pub fn board_gate(mut db: bsqlite.Database, owner: str) -> (bool, str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let task_count = if owner.is_empty() {
+        board_count_scalar(mut db, "SELECT COUNT(*) FROM bb_board_tasks WHERE status = 'open' OR status = 'in_progress'")?
+    } else {
+        board_count_scalar_param(mut db, "SELECT COUNT(*) FROM bb_board_tasks WHERE owner = ? AND (status = 'open' OR status = 'in_progress')", owner)?
+    }
+    let mail_count = if owner.is_empty() {
+        board_count_scalar(mut db, "SELECT COUNT(*) FROM bb_mailbox WHERE status = 'unread'")?
+    } else {
+        board_count_scalar_param(mut db, "SELECT COUNT(*) FROM bb_mailbox WHERE to_agent = ? AND status = 'unread'", owner)?
+    }
+    if task_count > 0i64 && mail_count > 0i64 {
+        return (true, "pending ${task_count} task(s) and ${mail_count} unread message(s)")
+    }
+    if task_count > 0i64 {
+        return (true, "pending ${task_count} task(s)")
+    }
+    if mail_count > 0i64 {
+        return (true, "pending ${mail_count} unread message(s)")
+    }
+    (false, "idle")
+}
+
+pub fn build_pulse(mut db: bsqlite.Database, ts: i64) -> PulsePacket needs { std.sys.Fs } fails { bsqlite.Error } {
+    let agents_total = board_count_scalar(mut db, "SELECT COUNT(*) FROM bb_agents")?
+    let agents_active = board_count_scalar(mut db, "SELECT COUNT(*) FROM bb_agents WHERE paused = 0")?
+    let open_tasks = board_count_scalar(mut db, "SELECT COUNT(*) FROM bb_board_tasks WHERE status = 'open'")?
+    let in_progress_tasks = board_count_scalar(mut db, "SELECT COUNT(*) FROM bb_board_tasks WHERE status = 'in_progress'")?
+    let done_tasks = board_count_scalar(mut db, "SELECT COUNT(*) FROM bb_board_tasks WHERE status = 'done'")?
+    let pending_approvals = board_count_scalar(mut db, "SELECT COUNT(*) FROM bb_approvals WHERE status = 'pending'")?
+    let unread_mailbox = board_count_scalar(mut db, "SELECT COUNT(*) FROM bb_mailbox WHERE status = 'unread'")?
+    let total_turns = board_count_scalar(mut db, "SELECT COALESCE(SUM(turns), 0) FROM bb_usage_events")?
+    let total_tokens = board_count_scalar(mut db, "SELECT COALESCE(SUM(input_tokens + output_tokens), 0) FROM bb_usage_events")?
+
+    let active_rs = db.query("SELECT ${BOARD_TASK_COLS} FROM bb_board_tasks WHERE status = 'open' OR status = 'in_progress' ORDER BY priority DESC, updated_ms DESC LIMIT 20")?
+    let active_tasks: Vec<BoardTask> = []
+    for row in active_rs.rows {
+        active_tasks.push(board_decode_task(row))
+    }
+
+    let pending_items = list_approvals(mut db, "pending")?
+    let recent_traces = list_traces(mut db, "", "", 20i64)?
+
+    PulsePacket {
+        generated_ms: ts,
+        agents_total: agents_total,
+        agents_active: agents_active,
+        open_tasks: open_tasks,
+        in_progress_tasks: in_progress_tasks,
+        done_tasks: done_tasks,
+        pending_approvals: pending_approvals,
+        unread_mailbox: unread_mailbox,
+        total_turns: total_turns,
+        total_tokens: total_tokens,
+        active_tasks: active_tasks,
+        pending_approval_items: pending_items,
+        recent_traces: recent_traces,
+    }
+}

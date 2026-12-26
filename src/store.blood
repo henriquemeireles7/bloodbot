@@ -1,0 +1,597 @@
+namespace bloodbot
+
+// ---------------------------------------------------------------------------
+// Store Opening & Schema Initialization (all system tables prefixed bb_)
+// ---------------------------------------------------------------------------
+
+pub fn open_store(db_path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _dir_ready: bool = try {
+        let dir = std.path.parent(db_path)?
+        if !dir.is_empty() && dir != "." {
+            std.sys.Fs.make_dir_all(dir)?
+        }
+        true
+    } catch {
+        std.NotFound { .. } | std.sys.IoError { .. } => false
+    }
+    let db = bsqlite.Database.open_rw(db_path)?
+    let res = try init_schema(mut db)
+    if res is .Err(e) {
+        bsqlite.Database.close(move db)
+        fail e
+    }
+    db
+}
+
+pub fn open_memory_store() -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_memory_rw()?
+    let res = try init_schema(mut db)
+    if res is .Err(e) {
+        bsqlite.Database.close(move db)
+        fail e
+    }
+    db
+}
+
+pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let probe = db.query("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'bb_mailbox'")?
+    if !probe.rows.is_empty() && row_i64(probe.rows[0u64], 0u64) > 0i64 {
+        return
+    }
+    let ddl = """
+        CREATE TABLE IF NOT EXISTS bb_agents (
+            id TEXT PRIMARY KEY, name TEXT NOT NULL, title TEXT NOT NULL DEFAULT '',
+            description TEXT NOT NULL DEFAULT '', provider TEXT NOT NULL DEFAULT 'claude',
+            model TEXT NOT NULL DEFAULT '', workspace TEXT NOT NULL DEFAULT '.',
+            instructions TEXT NOT NULL DEFAULT '', section TEXT NOT NULL DEFAULT 'general',
+            paused INTEGER NOT NULL DEFAULT 0, skills_csv TEXT NOT NULL DEFAULT '',
+            browser_enabled INTEGER NOT NULL DEFAULT 1,
+            created_ms INTEGER NOT NULL DEFAULT 0, updated_ms INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_bb_agents_name ON bb_agents(name);
+
+        CREATE TABLE IF NOT EXISTS bb_threads (
+            id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, title TEXT NOT NULL DEFAULT 'New thread',
+            provider_session_id TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'idle',
+            pinned INTEGER NOT NULL DEFAULT 0, archived INTEGER NOT NULL DEFAULT 0,
+            created_ms INTEGER NOT NULL DEFAULT 0, updated_ms INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_bb_threads_agent ON bb_threads(agent_id, updated_ms);
+
+        CREATE TABLE IF NOT EXISTS bb_messages (
+            id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, agent_id TEXT NOT NULL,
+            role TEXT NOT NULL, content TEXT NOT NULL,
+            tool_calls_json TEXT NOT NULL DEFAULT '[]', trace_id TEXT NOT NULL DEFAULT '',
+            created_ms INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_bb_messages_thread ON bb_messages(thread_id, created_ms);
+
+        CREATE TABLE IF NOT EXISTS bb_memories (
+            id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, scope TEXT NOT NULL DEFAULT 'agent',
+            inclusion TEXT NOT NULL DEFAULT 'searchable', label TEXT NOT NULL DEFAULT '',
+            content TEXT NOT NULL, created_ms INTEGER NOT NULL DEFAULT 0,
+            updated_ms INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_bb_memories_agent ON bb_memories(agent_id, scope);
+
+        CREATE TABLE IF NOT EXISTS bb_usage_events (
+            id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, thread_id TEXT NOT NULL,
+            trace_id TEXT NOT NULL DEFAULT '', provider TEXT NOT NULL,
+            model TEXT NOT NULL DEFAULT '', input_tokens INTEGER NOT NULL DEFAULT 0,
+            cached_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0,
+            duration_ms INTEGER NOT NULL DEFAULT 0, turns INTEGER NOT NULL DEFAULT 1,
+            status TEXT NOT NULL DEFAULT 'ok', created_ms INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_bb_usage_created ON bb_usage_events(created_ms);
+
+        CREATE TABLE IF NOT EXISTS bb_trace_spans (
+            id TEXT PRIMARY KEY, trace_id TEXT NOT NULL, parent_span_id TEXT NOT NULL DEFAULT '',
+            agent_id TEXT NOT NULL, thread_id TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL,
+            name TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'ok',
+            input_preview TEXT NOT NULL DEFAULT '', output_preview TEXT NOT NULL DEFAULT '',
+            error_msg TEXT NOT NULL DEFAULT '', started_ms INTEGER NOT NULL DEFAULT 0,
+            ended_ms INTEGER NOT NULL DEFAULT 0, duration_ms INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_bb_traces_trace ON bb_trace_spans(trace_id, started_ms);
+        CREATE INDEX IF NOT EXISTS idx_bb_traces_agent ON bb_trace_spans(agent_id, started_ms);
+
+        CREATE TABLE IF NOT EXISTS bb_board_tasks (
+            id TEXT PRIMARY KEY, parent_id TEXT NOT NULL DEFAULT '', title TEXT NOT NULL,
+            project TEXT NOT NULL DEFAULT 'default', owner TEXT NOT NULL DEFAULT '',
+            kind TEXT NOT NULL DEFAULT 'task', status TEXT NOT NULL DEFAULT 'open',
+            tags_csv TEXT NOT NULL DEFAULT 'always', priority INTEGER NOT NULL DEFAULT 50,
+            why TEXT NOT NULL DEFAULT '', proof_plan TEXT NOT NULL DEFAULT '',
+            result TEXT NOT NULL DEFAULT '', proof_ref TEXT NOT NULL DEFAULT '',
+            what_changed TEXT NOT NULL DEFAULT '', unchecked TEXT NOT NULL DEFAULT '',
+            lesson TEXT NOT NULL DEFAULT '', speed_note TEXT NOT NULL DEFAULT '',
+            created_ms INTEGER NOT NULL DEFAULT 0, updated_ms INTEGER NOT NULL DEFAULT 0,
+            closed_ms INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_bb_tasks_status ON bb_board_tasks(status, priority, created_ms);
+        CREATE INDEX IF NOT EXISTS idx_bb_tasks_owner ON bb_board_tasks(owner, status);
+        CREATE INDEX IF NOT EXISTS idx_bb_tasks_parent ON bb_board_tasks(parent_id);
+
+        CREATE TABLE IF NOT EXISTS bb_board_outcomes (
+            id TEXT PRIMARY KEY, task_id TEXT NOT NULL, metric_name TEXT NOT NULL,
+            metric_value REAL NOT NULL DEFAULT 0.0, notes TEXT NOT NULL DEFAULT '',
+            created_ms INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_bb_outcomes_task ON bb_board_outcomes(task_id, created_ms);
+
+        CREATE TABLE IF NOT EXISTS bb_approvals (
+            id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, thread_id TEXT NOT NULL DEFAULT '',
+            task_id TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL DEFAULT 'action',
+            title TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '', risk TEXT NOT NULL DEFAULT 'medium',
+            status TEXT NOT NULL DEFAULT 'pending', decision_note TEXT NOT NULL DEFAULT '',
+            blocked_count INTEGER NOT NULL DEFAULT 1, created_ms INTEGER NOT NULL DEFAULT 0,
+            decided_ms INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_bb_approvals_status ON bb_approvals(status, created_ms);
+
+        CREATE TABLE IF NOT EXISTS bb_routines (
+            id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, name TEXT NOT NULL,
+            schedule TEXT NOT NULL, prompt TEXT NOT NULL, gate_cmd TEXT NOT NULL DEFAULT '',
+            enabled INTEGER NOT NULL DEFAULT 1, last_run_ms INTEGER NOT NULL DEFAULT 0,
+            last_status TEXT NOT NULL DEFAULT 'never', run_count INTEGER NOT NULL DEFAULT 0,
+            created_ms INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS bb_mailbox (
+            id TEXT PRIMARY KEY, from_agent TEXT NOT NULL, to_agent TEXT NOT NULL,
+            subject TEXT NOT NULL DEFAULT '', body TEXT NOT NULL,
+            expects_reply INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'unread',
+            reply_to_id TEXT NOT NULL DEFAULT '', created_ms INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_bb_mailbox_to ON bb_mailbox(to_agent, status, created_ms);
+    """
+    let _ = db.exec(ddl)?
+}
+
+// ---------------------------------------------------------------------------
+// Row Decoders
+// ---------------------------------------------------------------------------
+
+priv fn store_decode_agent(row: bsqlite.OutRow) -> Agent {
+    Agent {
+        id: row_str(row, 0u64), name: row_str(row, 1u64), title: row_str(row, 2u64),
+        description: row_str(row, 3u64), provider: row_str(row, 4u64), model: row_str(row, 5u64),
+        workspace: row_str(row, 6u64), instructions: row_str(row, 7u64), section: row_str(row, 8u64),
+        paused: row_bool(row, 9u64), skills_csv: row_str(row, 10u64),
+        browser_enabled: row_bool(row, 11u64), created_ms: row_i64(row, 12u64),
+        updated_ms: row_i64(row, 13u64),
+    }
+}
+
+priv fn store_decode_thread(row: bsqlite.OutRow) -> Thread {
+    Thread {
+        id: row_str(row, 0u64), agent_id: row_str(row, 1u64), title: row_str(row, 2u64),
+        provider_session_id: row_str(row, 3u64), status: row_str(row, 4u64),
+        pinned: row_bool(row, 5u64), archived: row_bool(row, 6u64),
+        created_ms: row_i64(row, 7u64), updated_ms: row_i64(row, 8u64),
+    }
+}
+
+priv fn store_decode_message(row: bsqlite.OutRow) -> Message {
+    Message {
+        id: row_str(row, 0u64), thread_id: row_str(row, 1u64), agent_id: row_str(row, 2u64),
+        role: row_str(row, 3u64), content: row_str(row, 4u64),
+        tool_calls_json: row_str(row, 5u64), trace_id: row_str(row, 6u64),
+        created_ms: row_i64(row, 7u64),
+    }
+}
+
+priv fn store_decode_memory(row: bsqlite.OutRow) -> Memory {
+    Memory {
+        id: row_str(row, 0u64), agent_id: row_str(row, 1u64), scope: row_str(row, 2u64),
+        inclusion: row_str(row, 3u64), label: row_str(row, 4u64), content: row_str(row, 5u64),
+        created_ms: row_i64(row, 6u64), updated_ms: row_i64(row, 7u64),
+    }
+}
+
+priv fn store_decode_usage(row: bsqlite.OutRow) -> UsageEvent {
+    UsageEvent {
+        id: row_str(row, 0u64), agent_id: row_str(row, 1u64), thread_id: row_str(row, 2u64),
+        trace_id: row_str(row, 3u64), provider: row_str(row, 4u64), model: row_str(row, 5u64),
+        input_tokens: row_i64(row, 6u64), cached_tokens: row_i64(row, 7u64),
+        output_tokens: row_i64(row, 8u64), duration_ms: row_i64(row, 9u64),
+        turns: row_i64(row, 10u64), status: row_str(row, 11u64), created_ms: row_i64(row, 12u64),
+    }
+}
+
+priv fn store_decode_trace(row: bsqlite.OutRow) -> TraceSpan {
+    TraceSpan {
+        id: row_str(row, 0u64), trace_id: row_str(row, 1u64), parent_span_id: row_str(row, 2u64),
+        agent_id: row_str(row, 3u64), thread_id: row_str(row, 4u64), kind: row_str(row, 5u64),
+        name: row_str(row, 6u64), status: row_str(row, 7u64), input_preview: row_str(row, 8u64),
+        output_preview: row_str(row, 9u64), error_msg: row_str(row, 10u64),
+        started_ms: row_i64(row, 11u64), ended_ms: row_i64(row, 12u64),
+        duration_ms: row_i64(row, 13u64),
+    }
+}
+
+priv fn store_decode_approval(row: bsqlite.OutRow) -> ApprovalItem {
+    ApprovalItem {
+        id: row_str(row, 0u64), agent_id: row_str(row, 1u64), thread_id: row_str(row, 2u64),
+        task_id: row_str(row, 3u64), kind: row_str(row, 4u64), title: row_str(row, 5u64),
+        detail: row_str(row, 6u64), risk: row_str(row, 7u64), status: row_str(row, 8u64),
+        decision_note: row_str(row, 9u64), blocked_count: row_i64(row, 10u64),
+        created_ms: row_i64(row, 11u64), decided_ms: row_i64(row, 12u64),
+    }
+}
+
+priv fn store_decode_routine(row: bsqlite.OutRow) -> Routine {
+    Routine {
+        id: row_str(row, 0u64), agent_id: row_str(row, 1u64), name: row_str(row, 2u64),
+        schedule: row_str(row, 3u64), prompt: row_str(row, 4u64), gate_cmd: row_str(row, 5u64),
+        enabled: row_bool(row, 6u64), last_run_ms: row_i64(row, 7u64),
+        last_status: row_str(row, 8u64), run_count: row_i64(row, 9u64),
+        created_ms: row_i64(row, 10u64),
+    }
+}
+
+priv fn store_decode_mailbox(row: bsqlite.OutRow) -> MailboxMessage {
+    MailboxMessage {
+        id: row_str(row, 0u64), from_agent: row_str(row, 1u64), to_agent: row_str(row, 2u64),
+        subject: row_str(row, 3u64), body: row_str(row, 4u64),
+        expects_reply: row_bool(row, 5u64), status: row_str(row, 6u64),
+        reply_to_id: row_str(row, 7u64), created_ms: row_i64(row, 8u64),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Agents CRUD
+// ---------------------------------------------------------------------------
+
+priv const STORE_AGENT_COLS: str = "id, name, title, description, provider, model, workspace, instructions, section, paused, skills_csv, browser_enabled, created_ms, updated_ms"
+
+pub fn upsert_agent(mut db: bsqlite.Database, a: Agent) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sql = "INSERT OR REPLACE INTO bb_agents (${STORE_AGENT_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(a.id), sql_text(a.name), sql_text(a.title), sql_text(a.description),
+        sql_text(a.provider), sql_text(a.model), sql_text(a.workspace), sql_text(a.instructions),
+        sql_text(a.section), sql_bool(a.paused), sql_text(a.skills_csv),
+        sql_bool(a.browser_enabled), sql_int(a.created_ms), sql_int(a.updated_ms),
+    ]
+    let _ = db.exec_params(sql, params)?
+}
+
+pub fn get_agent(mut db: bsqlite.Database, id: str) -> Option<Agent> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(id)]
+    let rs = db.query_params("SELECT ${STORE_AGENT_COLS} FROM bb_agents WHERE id = ? LIMIT 1", params)?
+    if rs.rows.is_empty() { return .None }
+    .Some(store_decode_agent(rs.rows[0u64]))
+}
+
+pub fn find_agent_by_name(mut db: bsqlite.Database, name: str) -> Option<Agent> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(name)]
+    let rs = db.query_params("SELECT ${STORE_AGENT_COLS} FROM bb_agents WHERE lower(name) = lower(?) ORDER BY updated_ms DESC LIMIT 1", params)?
+    if rs.rows.is_empty() { return .None }
+    .Some(store_decode_agent(rs.rows[0u64]))
+}
+
+pub fn list_agents(mut db: bsqlite.Database) -> Vec<Agent> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query("SELECT ${STORE_AGENT_COLS} FROM bb_agents ORDER BY section ASC, name ASC")?
+    let out: Vec<Agent> = []
+    for row in rs.rows { out.push(store_decode_agent(row)) }
+    out
+}
+
+pub fn delete_agent(mut db: bsqlite.Database, id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(id)]
+    let n = db.exec_params("DELETE FROM bb_agents WHERE id = ?", params)?
+    n > 0i64
+}
+
+// ---------------------------------------------------------------------------
+// Threads & Messages
+// ---------------------------------------------------------------------------
+
+priv const STORE_THREAD_COLS: str = "id, agent_id, title, provider_session_id, status, pinned, archived, created_ms, updated_ms"
+priv const STORE_MESSAGE_COLS: str = "id, thread_id, agent_id, role, content, tool_calls_json, trace_id, created_ms"
+
+pub fn create_thread(mut db: bsqlite.Database, t: Thread) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sql = "INSERT OR REPLACE INTO bb_threads (${STORE_THREAD_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(t.id), sql_text(t.agent_id), sql_text(t.title),
+        sql_text(t.provider_session_id), sql_text(t.status), sql_bool(t.pinned),
+        sql_bool(t.archived), sql_int(t.created_ms), sql_int(t.updated_ms),
+    ]
+    let _ = db.exec_params(sql, params)?
+}
+
+pub fn update_thread_session(mut db: bsqlite.Database, thread_id: str, session_id: str, status: str, updated_ms: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(session_id), sql_text(status), sql_int(updated_ms), sql_text(thread_id),
+    ]
+    let _ = db.exec_params("UPDATE bb_threads SET provider_session_id = ?, status = ?, updated_ms = ? WHERE id = ?", params)?
+}
+
+pub fn get_thread(mut db: bsqlite.Database, id: str) -> Option<Thread> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(id)]
+    let rs = db.query_params("SELECT ${STORE_THREAD_COLS} FROM bb_threads WHERE id = ? LIMIT 1", params)?
+    if rs.rows.is_empty() { return .None }
+    .Some(store_decode_thread(rs.rows[0u64]))
+}
+
+pub fn list_threads(mut db: bsqlite.Database, agent_id: str) -> Vec<Thread> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = if agent_id.is_empty() {
+        db.query("SELECT ${STORE_THREAD_COLS} FROM bb_threads ORDER BY pinned DESC, updated_ms DESC")?
+    } else {
+        let params: Vec<bsqlite.OwnedVal> = [sql_text(agent_id)]
+        db.query_params("SELECT ${STORE_THREAD_COLS} FROM bb_threads WHERE agent_id = ? ORDER BY pinned DESC, updated_ms DESC", params)?
+    }
+    let out: Vec<Thread> = []
+    for row in rs.rows { out.push(store_decode_thread(row)) }
+    out
+}
+
+pub fn add_message(mut db: bsqlite.Database, m: Message) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sql = "INSERT OR REPLACE INTO bb_messages (${STORE_MESSAGE_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(m.id), sql_text(m.thread_id), sql_text(m.agent_id), sql_text(m.role),
+        sql_text(m.content), sql_text(m.tool_calls_json), sql_text(m.trace_id),
+        sql_int(m.created_ms),
+    ]
+    let _ = db.exec_params(sql, params)?
+}
+
+pub fn list_messages(mut db: bsqlite.Database, thread_id: str) -> Vec<Message> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(thread_id)]
+    let rs = db.query_params("SELECT ${STORE_MESSAGE_COLS} FROM bb_messages WHERE thread_id = ? ORDER BY created_ms ASC, id ASC", params)?
+    let out: Vec<Message> = []
+    for row in rs.rows { out.push(store_decode_message(row)) }
+    out
+}
+
+pub fn search_messages(mut db: bsqlite.Database, query: str, limit: i64) -> Vec<Message> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let lim = if limit <= 0i64 { 50i64 } else { limit }
+    let pat = "%${query}%"
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(pat), sql_int(lim)]
+    let rs = db.query_params("SELECT ${STORE_MESSAGE_COLS} FROM bb_messages WHERE content LIKE ? ORDER BY created_ms DESC LIMIT ?", params)?
+    let out: Vec<Message> = []
+    for row in rs.rows { out.push(store_decode_message(row)) }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Memories
+// ---------------------------------------------------------------------------
+
+priv const STORE_MEMORY_COLS: str = "id, agent_id, scope, inclusion, label, content, created_ms, updated_ms"
+
+pub fn add_memory(mut db: bsqlite.Database, m: Memory) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sql = "INSERT OR REPLACE INTO bb_memories (${STORE_MEMORY_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(m.id), sql_text(m.agent_id), sql_text(m.scope), sql_text(m.inclusion),
+        sql_text(m.label), sql_text(m.content), sql_int(m.created_ms), sql_int(m.updated_ms),
+    ]
+    let _ = db.exec_params(sql, params)?
+}
+
+pub fn list_memories(mut db: bsqlite.Database, agent_id: str) -> Vec<Memory> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = if agent_id.is_empty() {
+        db.query("SELECT ${STORE_MEMORY_COLS} FROM bb_memories ORDER BY updated_ms DESC")?
+    } else {
+        let params: Vec<bsqlite.OwnedVal> = [sql_text(agent_id)]
+        db.query_params("SELECT ${STORE_MEMORY_COLS} FROM bb_memories WHERE agent_id = ? OR scope = 'shared' ORDER BY updated_ms DESC", params)?
+    }
+    let out: Vec<Memory> = []
+    for row in rs.rows { out.push(store_decode_memory(row)) }
+    out
+}
+
+pub fn search_memories(mut db: bsqlite.Database, agent_id: str, query: str, limit: i64) -> Vec<Memory> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let lim = if limit <= 0i64 { 50i64 } else { limit }
+    let pat = "%${query}%"
+    let rs = if agent_id.is_empty() {
+        let params: Vec<bsqlite.OwnedVal> = [sql_text(pat), sql_text(pat), sql_int(lim)]
+        db.query_params("SELECT ${STORE_MEMORY_COLS} FROM bb_memories WHERE label LIKE ? OR content LIKE ? ORDER BY updated_ms DESC LIMIT ?", params)?
+    } else {
+        let params: Vec<bsqlite.OwnedVal> = [sql_text(agent_id), sql_text(pat), sql_text(pat), sql_int(lim)]
+        db.query_params("SELECT ${STORE_MEMORY_COLS} FROM bb_memories WHERE (agent_id = ? OR scope = 'shared') AND (label LIKE ? OR content LIKE ?) ORDER BY updated_ms DESC LIMIT ?", params)?
+    }
+    let out: Vec<Memory> = []
+    for row in rs.rows { out.push(store_decode_memory(row)) }
+    out
+}
+
+pub fn delete_memory(mut db: bsqlite.Database, id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(id)]
+    let n = db.exec_params("DELETE FROM bb_memories WHERE id = ?", params)?
+    n > 0i64
+}
+
+// ---------------------------------------------------------------------------
+// Usage Telemetry & Trace Spans
+// ---------------------------------------------------------------------------
+
+priv const STORE_USAGE_COLS: str = "id, agent_id, thread_id, trace_id, provider, model, input_tokens, cached_tokens, output_tokens, duration_ms, turns, status, created_ms"
+priv const STORE_TRACE_COLS: str = "id, trace_id, parent_span_id, agent_id, thread_id, kind, name, status, input_preview, output_preview, error_msg, started_ms, ended_ms, duration_ms"
+
+pub fn record_usage(mut db: bsqlite.Database, u: UsageEvent) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sql = "INSERT OR REPLACE INTO bb_usage_events (${STORE_USAGE_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(u.id), sql_text(u.agent_id), sql_text(u.thread_id), sql_text(u.trace_id),
+        sql_text(u.provider), sql_text(u.model), sql_int(u.input_tokens),
+        sql_int(u.cached_tokens), sql_int(u.output_tokens), sql_int(u.duration_ms),
+        sql_int(u.turns), sql_text(u.status), sql_int(u.created_ms),
+    ]
+    let _ = db.exec_params(sql, params)?
+}
+
+pub fn list_usage(mut db: bsqlite.Database, limit: i64) -> Vec<UsageEvent> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let lim = if limit <= 0i64 { 100i64 } else { limit }
+    let params: Vec<bsqlite.OwnedVal> = [sql_int(lim)]
+    let rs = db.query_params("SELECT ${STORE_USAGE_COLS} FROM bb_usage_events ORDER BY created_ms DESC LIMIT ?", params)?
+    let out: Vec<UsageEvent> = []
+    for row in rs.rows { out.push(store_decode_usage(row)) }
+    out
+}
+
+pub fn summarize_usage(mut db: bsqlite.Database) -> UsageSummary needs { std.sys.Fs } fails { bsqlite.Error } {
+    let totals = db.query("SELECT COALESCE(SUM(turns), 0), COALESCE(SUM(input_tokens), 0), COALESCE(SUM(cached_tokens), 0), COALESCE(SUM(output_tokens), 0), COALESCE(SUM(duration_ms), 0) FROM bb_usage_events")?
+    let total_turns: i64 = 0i64
+    let total_in: i64 = 0i64
+    let total_cached: i64 = 0i64
+    let total_out: i64 = 0i64
+    let total_dur: i64 = 0i64
+    if !totals.rows.is_empty() {
+        total_turns = row_i64(totals.rows[0u64], 0u64)
+        total_in = row_i64(totals.rows[0u64], 1u64)
+        total_cached = row_i64(totals.rows[0u64], 2u64)
+        total_out = row_i64(totals.rows[0u64], 3u64)
+        total_dur = row_i64(totals.rows[0u64], 4u64)
+    }
+
+    let p_rs = db.query("SELECT provider, COALESCE(SUM(turns), 0), COALESCE(SUM(input_tokens), 0), COALESCE(SUM(cached_tokens), 0), COALESCE(SUM(output_tokens), 0), COALESCE(SUM(duration_ms), 0) FROM bb_usage_events GROUP BY provider ORDER BY provider ASC")?
+    let by_provider: Vec<ProviderUsage> = []
+    for row in p_rs.rows {
+        by_provider.push(ProviderUsage {
+            provider: row_str(row, 0u64), turns: row_i64(row, 1u64),
+            input_tokens: row_i64(row, 2u64), cached_tokens: row_i64(row, 3u64),
+            output_tokens: row_i64(row, 4u64), duration_ms: row_i64(row, 5u64),
+        })
+    }
+
+    let a_rs = db.query("SELECT u.agent_id, COALESCE(MAX(a.name), ''), COALESCE(SUM(u.turns), 0), COALESCE(SUM(u.input_tokens), 0), COALESCE(SUM(u.output_tokens), 0), COALESCE(SUM(u.duration_ms), 0) FROM bb_usage_events u LEFT JOIN bb_agents a ON a.id = u.agent_id GROUP BY u.agent_id ORDER BY u.agent_id ASC")?
+    let by_agent: Vec<AgentUsage> = []
+    for row in a_rs.rows {
+        by_agent.push(AgentUsage {
+            agent_id: row_str(row, 0u64), agent_name: row_str(row, 1u64),
+            turns: row_i64(row, 2u64), input_tokens: row_i64(row, 3u64),
+            output_tokens: row_i64(row, 4u64), duration_ms: row_i64(row, 5u64),
+        })
+    }
+
+    UsageSummary {
+        total_turns: total_turns, total_input_tokens: total_in,
+        total_cached_tokens: total_cached, total_output_tokens: total_out,
+        total_duration_ms: total_dur, by_provider: by_provider, by_agent: by_agent,
+    }
+}
+
+pub fn record_trace_span(mut db: bsqlite.Database, s: TraceSpan) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sql = "INSERT OR REPLACE INTO bb_trace_spans (${STORE_TRACE_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(s.id), sql_text(s.trace_id), sql_text(s.parent_span_id), sql_text(s.agent_id),
+        sql_text(s.thread_id), sql_text(s.kind), sql_text(s.name), sql_text(s.status),
+        sql_text(s.input_preview), sql_text(s.output_preview), sql_text(s.error_msg),
+        sql_int(s.started_ms), sql_int(s.ended_ms), sql_int(s.duration_ms),
+    ]
+    let _ = db.exec_params(sql, params)?
+}
+
+pub fn list_traces(mut db: bsqlite.Database, trace_id: str, agent_id: str, limit: i64) -> Vec<TraceSpan> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let lim = if limit <= 0i64 { 100i64 } else { limit }
+    let rs = if !trace_id.is_empty() && !agent_id.is_empty() {
+        let params: Vec<bsqlite.OwnedVal> = [sql_text(trace_id), sql_text(agent_id), sql_int(lim)]
+        db.query_params("SELECT ${STORE_TRACE_COLS} FROM bb_trace_spans WHERE trace_id = ? AND agent_id = ? ORDER BY started_ms DESC, id DESC LIMIT ?", params)?
+    } else if !trace_id.is_empty() {
+        let params: Vec<bsqlite.OwnedVal> = [sql_text(trace_id), sql_int(lim)]
+        db.query_params("SELECT ${STORE_TRACE_COLS} FROM bb_trace_spans WHERE trace_id = ? ORDER BY started_ms DESC, id DESC LIMIT ?", params)?
+    } else if !agent_id.is_empty() {
+        let params: Vec<bsqlite.OwnedVal> = [sql_text(agent_id), sql_int(lim)]
+        db.query_params("SELECT ${STORE_TRACE_COLS} FROM bb_trace_spans WHERE agent_id = ? ORDER BY started_ms DESC, id DESC LIMIT ?", params)?
+    } else {
+        let params: Vec<bsqlite.OwnedVal> = [sql_int(lim)]
+        db.query_params("SELECT ${STORE_TRACE_COLS} FROM bb_trace_spans ORDER BY started_ms DESC, id DESC LIMIT ?", params)?
+    }
+    let out: Vec<TraceSpan> = []
+    for row in rs.rows { out.push(store_decode_trace(row)) }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Approvals, Routines & Mailbox
+// ---------------------------------------------------------------------------
+
+priv const STORE_APPROVAL_COLS: str = "id, agent_id, thread_id, task_id, kind, title, detail, risk, status, decision_note, blocked_count, created_ms, decided_ms"
+priv const STORE_ROUTINE_COLS: str = "id, agent_id, name, schedule, prompt, gate_cmd, enabled, last_run_ms, last_status, run_count, created_ms"
+priv const STORE_MAILBOX_COLS: str = "id, from_agent, to_agent, subject, body, expects_reply, status, reply_to_id, created_ms"
+
+pub fn create_approval(mut db: bsqlite.Database, a: ApprovalItem) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sql = "INSERT OR REPLACE INTO bb_approvals (${STORE_APPROVAL_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(a.id), sql_text(a.agent_id), sql_text(a.thread_id), sql_text(a.task_id),
+        sql_text(a.kind), sql_text(a.title), sql_text(a.detail), sql_text(a.risk),
+        sql_text(a.status), sql_text(a.decision_note), sql_int(a.blocked_count),
+        sql_int(a.created_ms), sql_int(a.decided_ms),
+    ]
+    let _ = db.exec_params(sql, params)?
+}
+
+pub fn list_approvals(mut db: bsqlite.Database, status: str) -> Vec<ApprovalItem> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = if status.is_empty() || status == "all" {
+        db.query("SELECT ${STORE_APPROVAL_COLS} FROM bb_approvals ORDER BY created_ms DESC")?
+    } else {
+        let params: Vec<bsqlite.OwnedVal> = [sql_text(status)]
+        db.query_params("SELECT ${STORE_APPROVAL_COLS} FROM bb_approvals WHERE status = ? ORDER BY created_ms DESC", params)?
+    }
+    let out: Vec<ApprovalItem> = []
+    for row in rs.rows { out.push(store_decode_approval(row)) }
+    out
+}
+
+pub fn decide_approval(mut db: bsqlite.Database, id: str, status: str, note: str, decided_ms: i64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(status), sql_text(note), sql_int(decided_ms), sql_text(id),
+    ]
+    let n = db.exec_params("UPDATE bb_approvals SET status = ?, decision_note = ?, decided_ms = ? WHERE id = ?", params)?
+    n > 0i64
+}
+
+pub fn upsert_routine(mut db: bsqlite.Database, r: Routine) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sql = "INSERT OR REPLACE INTO bb_routines (${STORE_ROUTINE_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(r.id), sql_text(r.agent_id), sql_text(r.name), sql_text(r.schedule),
+        sql_text(r.prompt), sql_text(r.gate_cmd), sql_bool(r.enabled),
+        sql_int(r.last_run_ms), sql_text(r.last_status), sql_int(r.run_count),
+        sql_int(r.created_ms),
+    ]
+    let _ = db.exec_params(sql, params)?
+}
+
+pub fn list_routines(mut db: bsqlite.Database) -> Vec<Routine> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query("SELECT ${STORE_ROUTINE_COLS} FROM bb_routines ORDER BY name ASC")?
+    let out: Vec<Routine> = []
+    for row in rs.rows { out.push(store_decode_routine(row)) }
+    out
+}
+
+pub fn update_routine_run(mut db: bsqlite.Database, id: str, status: str, run_ms: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(status), sql_int(run_ms), sql_text(id)]
+    let _ = db.exec_params("UPDATE bb_routines SET last_status = ?, last_run_ms = ?, run_count = run_count + 1 WHERE id = ?", params)?
+}
+
+pub fn send_mailbox(mut db: bsqlite.Database, m: MailboxMessage) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sql = "INSERT OR REPLACE INTO bb_mailbox (${STORE_MAILBOX_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(m.id), sql_text(m.from_agent), sql_text(m.to_agent), sql_text(m.subject),
+        sql_text(m.body), sql_bool(m.expects_reply), sql_text(m.status),
+        sql_text(m.reply_to_id), sql_int(m.created_ms),
+    ]
+    let _ = db.exec_params(sql, params)?
+}
+
+pub fn list_mailbox(mut db: bsqlite.Database, to_agent: str, only_unread: bool) -> Vec<MailboxMessage> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = if !to_agent.is_empty() && only_unread {
+        let params: Vec<bsqlite.OwnedVal> = [sql_text(to_agent)]
+        db.query_params("SELECT ${STORE_MAILBOX_COLS} FROM bb_mailbox WHERE to_agent = ? AND status = 'unread' ORDER BY created_ms DESC", params)?
+    } else if !to_agent.is_empty() {
+        let params: Vec<bsqlite.OwnedVal> = [sql_text(to_agent)]
+        db.query_params("SELECT ${STORE_MAILBOX_COLS} FROM bb_mailbox WHERE to_agent = ? ORDER BY created_ms DESC", params)?
+    } else if only_unread {
+        db.query("SELECT ${STORE_MAILBOX_COLS} FROM bb_mailbox WHERE status = 'unread' ORDER BY created_ms DESC")?
+    } else {
+        db.query("SELECT ${STORE_MAILBOX_COLS} FROM bb_mailbox ORDER BY created_ms DESC")?
+    }
+    let out: Vec<MailboxMessage> = []
+    for row in rs.rows { out.push(store_decode_mailbox(row)) }
+    out
+}
+
+pub fn mark_mailbox_read(mut db: bsqlite.Database, id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(id)]
+    let n = db.exec_params("UPDATE bb_mailbox SET status = 'read' WHERE id = ?", params)?
+    n > 0i64
+}

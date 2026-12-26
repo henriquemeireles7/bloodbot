@@ -1,0 +1,735 @@
+namespace bloodbot
+
+// Subscription Provider Drivers (Claude, Codex, Gemini/Antigravity ACP, Mock).
+// Zero API keys: relies strictly on locally authenticated subscription CLIs.
+
+const DEFAULT_TURN_TIMEOUT_NS: u64 = 600_000_000_000u64
+const VERSION_PROBE_TIMEOUT_NS: u64 = 2_000_000_000u64
+const ACP_INIT_TIMEOUT_MS: i64 = 15_000
+const ACP_PROMPT_TIMEOUT_MS: i64 = 300_000
+
+@derive(std.Json, Eq, Show)
+pub struct ToolCallRecord {
+    pub id: str = ""
+    pub name: str
+    pub input_preview: str = ""
+    pub output_preview: str = ""
+    pub status: str = "ok"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ProviderTurnResult {
+    pub ok: bool = true
+    pub provider: str = ""
+    pub model: str = ""
+    pub session_id: str = ""
+    pub reply: str = ""
+    pub input_tokens: i64 = 0
+    pub cached_tokens: i64 = 0
+    pub output_tokens: i64 = 0
+    pub duration_ms: i64 = 0
+    pub tool_calls: Vec<ToolCallRecord> = []
+    pub error: str = ""
+}
+
+// ---------------------------------------------------------------------------
+// Process, Filesystem & Detection Helpers
+// ---------------------------------------------------------------------------
+
+priv fn path_exists(p: str) -> bool needs { std.sys.Fs } {
+    if p.is_empty() { return false }
+    try { std.sys.Fs.exists(p)? } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn exit_ok(status: std.sys.Exit) -> bool {
+    match status { .Code(c) => c == 0u8, .Signal(_) | .Unknown => false }
+}
+
+priv fn exit_code_i64(status: std.sys.Exit) -> i64 {
+    match status { .Code(c) => c.to_i64(), .Signal(s) => 128 + s.to_i64(), .Unknown => -1 }
+}
+
+priv fn env_non_empty(key: str) -> str needs { std.sys.Env } {
+    if std.sys.Env.var(key) is .Some(v) {
+        let t = v.trim()
+        if !t.is_empty() { return t }
+    }
+    ""
+}
+
+priv fn first_non_empty_line(s: str) -> str {
+    for line in s.lines() {
+        let t = line.trim()
+        if !t.is_empty() { return t }
+    }
+    ""
+}
+
+priv fn find_in_path(bin_name: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var("PATH") is .Some(path_env) {
+        for dir in path_env.split(":") {
+            let d = dir.trim()
+            if !d.is_empty() && path_exists("${d}/${bin_name}") { return "${d}/${bin_name}" }
+        }
+    }
+    ""
+}
+
+priv fn find_in_openbot_runtimes(runtime_name: str, bin_name: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let base = "${default_home_dir()}/.config/OpenBot/provider-runtimes/${runtime_name}/linux-x64"
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(base)? } catch { std.sys.IoError { .. } => [] }
+    let i = entries.len()
+    while i > 0u64 {
+        i -= 1u64
+        let cand = "${base}/${entries[i].name}/bin/${bin_name}"
+        if path_exists(cand) { return cand }
+    }
+    ""
+}
+
+priv fn extract_runtime_version(bin: str) -> str {
+    let parts = bin.split("/")
+    let n = parts.len()
+    if n >= 3u64 && parts[n - 2u64] == "bin" {
+        let ver = parts[n - 3u64]
+        if !ver.is_empty() && ver.byte(0u64) >= '0' && ver.byte(0u64) <= '9' {
+            return ver.clone()
+        }
+    }
+    ""
+}
+
+priv fn probe_version(bin: str) -> str needs { std.sys.Process } {
+    if bin.is_empty() { return "" }
+    let fast = extract_runtime_version(bin)
+    if !fast.is_empty() { return fast }
+    let cmd = std.sys.command(bin)
+    std.sys.arg(mut cmd, "--version")
+    std.sys.timeout(mut cmd, VERSION_PROBE_TIMEOUT_NS)
+    try {
+        let out = std.sys.Process.run_status(cmd)?
+        if out.timed_out { "" } else {
+            let line = first_non_empty_line(out.stdout)
+            if !line.is_empty() { truncate_preview(line, 120u64) }
+            else { truncate_preview(first_non_empty_line(out.stderr), 120u64) }
+        }
+    } catch { std.sys.IoError { .. } => "" }
+}
+
+priv fn find_claude_bin() -> str needs { std.sys.Fs, std.sys.Env } {
+    let ov = env_non_empty("BLOODBOT_CLAUDE_BIN")
+    if !ov.is_empty() && path_exists(ov) { return ov }
+    let p = find_in_path("claude")
+    if !p.is_empty() { return p }
+    let loc = "${default_home_dir()}/.local/bin/claude"
+    if path_exists(loc) { return loc }
+    find_in_openbot_runtimes("claude", "claude")
+}
+
+priv fn find_codex_bin() -> str needs { std.sys.Fs, std.sys.Env } {
+    let ov = env_non_empty("BLOODBOT_CODEX_BIN")
+    if !ov.is_empty() && path_exists(ov) { return ov }
+    let p = find_in_path("codex")
+    if !p.is_empty() { return p }
+    find_in_openbot_runtimes("codex", "codex")
+}
+
+priv fn find_gemini_bin() -> str needs { std.sys.Fs, std.sys.Env } {
+    let ov = env_non_empty("BLOODBOT_GEMINI_BIN")
+    if !ov.is_empty() && path_exists(ov) { return ov }
+    let g = find_in_path("gemini")
+    if !g.is_empty() { return g }
+    let ag = find_in_path("antigravity")
+    if !ag.is_empty() { return ag }
+    find_in_openbot_runtimes("antigravity", "antigravity")
+}
+
+pub fn detect_providers() -> Vec<ProviderStatus> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let home = default_home_dir()
+    let out: Vec<ProviderStatus> = []
+
+    let cb = find_claude_bin()
+    let ca = !cb.is_empty()
+    let cauth = path_exists("${home}/.claude/.credentials.json") || path_exists("${home}/.claude")
+    let cnote = if ca && cauth { "claude subscription cli ready" }
+        else if ca { "cli found; sign in via `claude login`" } else { "claude cli not found" }
+    out.push(ProviderStatus { name: "claude", available: ca, binary_path: cb.clone(), version: if ca { probe_version(cb) } else { "" }, auth_detected: cauth, note: cnote })
+
+    let xb = find_codex_bin()
+    let xa = !xb.is_empty()
+    let xauth = path_exists("${home}/.codex/auth.json")
+    let xnote = if xa && xauth { "codex subscription cli ready" }
+        else if xa { "cli found; sign in via `codex login`" } else { "codex cli not found" }
+    out.push(ProviderStatus { name: "codex", available: xa, binary_path: xb.clone(), version: if xa { probe_version(xb) } else { "" }, auth_detected: xauth, note: xnote })
+
+    let gb = find_gemini_bin()
+    let ga = !gb.is_empty()
+    let gauth = path_exists("${home}/.gemini")
+    let acp = gb.ends_with("antigravity") || gb.contains("antigravity")
+    let gnote = if ga && gauth { if acp { "antigravity acp subscription ready" } else { "gemini subscription cli ready" } }
+        else if ga { if acp { "antigravity found; sign in to populate ~/.gemini" } else { "gemini cli found; sign in to populate ~/.gemini" } }
+        else { "gemini/antigravity cli not found" }
+    out.push(ProviderStatus { name: "gemini", available: ga, binary_path: gb.clone(), version: if ga { probe_version(gb) } else { "" }, auth_detected: gauth, note: gnote })
+
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Shared JSON & Turn Result Helpers
+// ---------------------------------------------------------------------------
+
+priv fn err_turn(provider: str, model: str, dur_ms: i64, error: str) -> ProviderTurnResult {
+    ProviderTurnResult { ok: false, provider: provider.clone(), model: model.clone(), duration_ms: dur_ms, error: error.clone() }
+}
+
+priv fn json_quote(s: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(s.len() + 2u64)
+    std.json.push_str(mut buf, s)
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+priv fn cursor_preview(c: std.json.Cursor, max_bytes: u64, force_raw: bool) -> str {
+    if !force_raw {
+        let k = try { c.kind()? } catch { std.json.Bad { .. } => std.json.Kind.Null }
+        if k is .Null { return "" }
+        if k is .Str {
+            let s = try { c.as_str()? } catch { std.json.Bad { .. } => "" }
+            return truncate_preview(s, max_bytes)
+        }
+    }
+    let raw_s = try { std.text.from_utf8_lossy(c.raw()?) } catch { std.json.Bad { .. } => "" }
+    truncate_preview(raw_s, max_bytes)
+}
+
+priv fn opt_field_preview(c: std.json.Cursor, key: str, force_raw: bool) -> str fails { std.json.Bad } {
+    if c.opt_field(key)? is .Some(v) { cursor_preview(v, 240u64, force_raw) } else { "" }
+}
+
+priv fn combine_system_and_prompt(system_prompt: str, prompt: str) -> str {
+    let sys = system_prompt.trim()
+    if sys.is_empty() { prompt.clone() } else { "${sys}\n\n---\n\n${prompt}" }
+}
+
+priv fn upsert_tool_call(mut calls: Vec<ToolCallRecord>, id: str, name: str, inp: str, outp: str, status: str) {
+    if !id.is_empty() {
+        let found = false
+        for tc in mut calls {
+            if tc.id == id {
+                if !name.is_empty() && tc.name.is_empty() { tc.name = name.clone() }
+                if !inp.is_empty() { tc.input_preview = inp.clone() }
+                if !outp.is_empty() { tc.output_preview = outp.clone() }
+                if !status.is_empty() { tc.status = status.clone() }
+                found = true
+            }
+        }
+        if found { return }
+    }
+    calls.push(ToolCallRecord {
+        id: id.clone(),
+        name: if name.is_empty() { "tool" } else { name.clone() },
+        input_preview: inp.clone(),
+        output_preview: outp.clone(),
+        status: if status.is_empty() { "ok" } else { status.clone() },
+    })
+}
+
+priv fn finalize_cli_turn(provider: str, model: str, start_ms: i64, out: std.sys.Output, mut res: ProviderTurnResult) needs { std.sys.Clock } {
+    res.provider = provider.clone()
+    if res.model.is_empty() && !model.is_empty() { res.model = model.clone() }
+    if res.duration_ms == 0 {
+        res.duration_ms = if out.elapsed_ms > 0u64 { out.elapsed_ms.to_i64() } else { now_ms() - start_ms }
+    }
+    if out.timed_out {
+        res.ok = false
+        res.error = "${provider} turn timed out"
+    } else if !exit_ok(out.status) && res.ok && res.reply.is_empty() {
+        res.ok = false
+        let err_txt = out.stderr.trim()
+        res.error = if !err_txt.is_empty() { truncate_preview(err_txt, 300u64) }
+            else { "${provider} exited with status ${exit_code_i64(out.status)}" }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wire Protocol Parser 1: Claude Code stream-json (NDJSON)
+// ---------------------------------------------------------------------------
+
+pub fn parse_claude_stream_json(raw: str) -> ProviderTurnResult {
+    let res = ProviderTurnResult { provider: "claude" }
+    let assistant_texts: Vec<str> = []
+    let result_text = ""
+    let parsed_any = false
+
+    for line in raw.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() || !trimmed.starts_with("{") { continue }
+        let _ok: bool = try {
+            let c = std.json.Cursor.new(trimmed)
+            let ev_type = c.str_or("type", "")?
+            if ev_type.is_empty() { false } else {
+                parsed_any = true
+                let sid = c.str_or("session_id", "")?
+                if !sid.is_empty() { res.session_id = sid }
+                if ev_type == "system" {
+                    let m = c.str_or("model", "")?
+                    if !m.is_empty() { res.model = m }
+                } else if ev_type == "assistant" {
+                    if c.opt_field("message")? is .Some(msg) {
+                        let m = msg.str_or("model", "")?
+                        if !m.is_empty() { res.model = m }
+                        if msg.opt_field("usage")? is .Some(u) {
+                            let inp = u.i64_or("input_tokens", 0)?
+                            let cached = u.i64_or("cache_read_input_tokens", 0)?
+                            let outp = u.i64_or("output_tokens", 0)?
+                            if inp > res.input_tokens { res.input_tokens = inp }
+                            if cached > res.cached_tokens { res.cached_tokens = cached }
+                            if outp > res.output_tokens { res.output_tokens = outp }
+                        }
+                        if msg.opt_field("content")? is .Some(content_cur) {
+                            let arr = content_cur
+                            while arr.next_elem()? is .Some(blk) {
+                                let bt = blk.str_or("type", "")?
+                                if bt == "text" {
+                                    let txt = blk.str_or("text", "")?
+                                    if !txt.is_empty() { assistant_texts.push(txt) }
+                                } else if bt == "tool_use" {
+                                    let tid = blk.str_or("id", "")?
+                                    let tname = blk.str_or("name", "tool")?
+                                    let tin = opt_field_preview(blk, "input", true)?
+                                    upsert_tool_call(mut res.tool_calls, tid, tname, tin, "", "ok")
+                                }
+                            }
+                        }
+                    }
+                } else if ev_type == "user" {
+                    if c.opt_field("message")? is .Some(msg) {
+                        if msg.opt_field("content")? is .Some(content_cur) {
+                            let arr = content_cur
+                            while arr.next_elem()? is .Some(blk) {
+                                if blk.str_or("type", "")? == "tool_result" {
+                                    let tid = blk.str_or("tool_use_id", "")?
+                                    let st = if blk.bool_or("is_error", false)? { "error" } else { "ok" }
+                                    let tout = opt_field_preview(blk, "content", false)?
+                                    upsert_tool_call(mut res.tool_calls, tid, "", "", tout, st)
+                                }
+                            }
+                        }
+                    }
+                } else if ev_type == "result" {
+                    let is_err = c.bool_or("is_error", false)?
+                    let rtxt = c.str_or("result", "")?
+                    if !rtxt.is_empty() { result_text = rtxt.clone() }
+                    let dur = c.i64_or("duration_ms", 0)?
+                    if dur > 0 { res.duration_ms = dur }
+                    if c.opt_field("usage")? is .Some(u) {
+                        res.input_tokens = u.i64_or("input_tokens", res.input_tokens)?
+                        res.cached_tokens = u.i64_or("cache_read_input_tokens", res.cached_tokens)?
+                        res.output_tokens = u.i64_or("output_tokens", res.output_tokens)?
+                    }
+                    if is_err {
+                        res.ok = false
+                        res.error = if !rtxt.is_empty() { rtxt } else { "claude returned is_error=true" }
+                    }
+                }
+                true
+            }
+        } catch { std.json.Bad { .. } => false }
+    }
+
+    if !result_text.is_empty() { res.reply = result_text }
+    else if !assistant_texts.is_empty() { res.reply = std.text.join(assistant_texts, "\n") }
+    else if !parsed_any { res.reply = raw.trim() }
+    res
+}
+
+// ---------------------------------------------------------------------------
+// Wire Protocol Parser 2: OpenAI Codex JSONL (`codex exec --json`)
+// ---------------------------------------------------------------------------
+
+pub fn parse_codex_jsonl(raw: str) -> ProviderTurnResult {
+    let res = ProviderTurnResult { provider: "codex" }
+    let reply_parts: Vec<str> = []
+    let parsed_any = false
+
+    for line in raw.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() || !trimmed.starts_with("{") { continue }
+        let _ok: bool = try {
+            let c = std.json.Cursor.new(trimmed)
+            let ev_type = c.str_or("type", "")?
+            if ev_type.is_empty() { false } else {
+                parsed_any = true
+                if ev_type == "thread.started" {
+                    let tid = c.str_or("thread_id", "")?
+                    if !tid.is_empty() { res.session_id = tid }
+                } else if ev_type == "item.completed" {
+                    if c.opt_field("item")? is .Some(item) {
+                        let itype = item.str_or("type", "")?
+                        if itype == "agent_message" || itype == "message" {
+                            let txt = item.str_or("text", "")?
+                            if !txt.is_empty() { reply_parts.push(txt) }
+                            else if item.opt_field("content")? is .Some(cc) {
+                                let arr = cc
+                                while arr.next_elem()? is .Some(part) {
+                                    let ptxt = part.str_or("text", "")?
+                                    if !ptxt.is_empty() { reply_parts.push(ptxt) }
+                                }
+                            }
+                        } else if itype == "command_execution" {
+                            let cid = item.str_or("id", "")?
+                            let cmd_s = truncate_preview(item.str_or("command", "")?, 240u64)
+                            let agg = truncate_preview(item.str_or("aggregated_output", "")?, 240u64)
+                            let st = if item.str_or("status", "completed")? == "failed" || item.i64_or("exit_code", 0)? != 0 { "error" } else { "ok" }
+                            upsert_tool_call(mut res.tool_calls, cid, "command_execution", cmd_s, agg, st)
+                        } else if itype == "mcp_tool_call" || itype == "function_call" || itype == "tool_call" {
+                            let cid = item.str_or("id", "")?
+                            let tn = item.str_or("tool", "")?
+                            let eff = if !tn.is_empty() { tn } else { item.str_or("name", itype)? }
+                            let tin = opt_field_preview(item, "arguments", false)?
+                            let tout_r = opt_field_preview(item, "result", false)?
+                            let tout = if !tout_r.is_empty() { tout_r } else { opt_field_preview(item, "output", false)? }
+                            let raw_st = item.str_or("status", "ok")?
+                            let st = if raw_st == "failed" || raw_st == "error" { "error" } else { "ok" }
+                            upsert_tool_call(mut res.tool_calls, cid, eff, tin, tout, st)
+                        }
+                    }
+                } else if ev_type == "turn.completed" {
+                    if c.opt_field("usage")? is .Some(u) {
+                        res.input_tokens = u.i64_or("input_tokens", res.input_tokens)?
+                        res.cached_tokens = u.i64_or("cached_input_tokens", res.cached_tokens)?
+                        res.output_tokens = u.i64_or("output_tokens", res.output_tokens)?
+                    }
+                } else if ev_type == "turn.failed" || ev_type == "error" {
+                    res.ok = false
+                    let msg = c.str_or("message", "")?
+                    if !msg.is_empty() { res.error = msg }
+                    else if c.opt_field("error")? is .Some(eo) { res.error = eo.str_or("message", "codex turn failed")? }
+                    else { res.error = "codex turn failed" }
+                }
+                true
+            }
+        } catch { std.json.Bad { .. } => false }
+    }
+
+    if !reply_parts.is_empty() { res.reply = std.text.join(reply_parts, "\n") }
+    else if !parsed_any { res.reply = raw.trim() }
+    res
+}
+
+// ---------------------------------------------------------------------------
+// Wire Protocol Parser 3: ACP JSON-RPC 2.0 & Gemini CLI JSON
+// ---------------------------------------------------------------------------
+
+pub fn parse_acp_lines(raw: str) -> ProviderTurnResult {
+    let res = ProviderTurnResult { provider: "gemini" }
+    let chunks = std.bytes.Bytes.new()
+    let fallback_reply = ""
+    let parsed_any = false
+
+    for line in raw.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() || !trimmed.starts_with("{") { continue }
+        let _ok: bool = try {
+            let c = std.json.Cursor.new(trimmed)
+            let method = c.str_or("method", "")?
+            if method == "session/update" {
+                parsed_any = true
+                if c.opt_field("params")? is .Some(params) {
+                    let sid = params.str_or("sessionId", "")?
+                    if !sid.is_empty() { res.session_id = sid }
+                    if params.opt_field("update")? is .Some(upd) {
+                        let kind = upd.str_or("sessionUpdate", "")?
+                        if kind == "agent_message_chunk" || kind == "agent_message" {
+                            let txt = if upd.opt_field("content")? is .Some(ct) { ct.str_or("text", "")? }
+                                else { upd.str_or("text", "")? }
+                            if !txt.is_empty() { chunks.push_str(txt) }
+                        } else if kind == "tool_call" || kind == "tool_call_update" {
+                            let tid = upd.str_or("toolCallId", "")?
+                            let eid = if !tid.is_empty() { tid } else { upd.str_or("id", "")? }
+                            let tn = upd.str_or("title", "")?
+                            let ename = if !tn.is_empty() { tn } else { upd.str_or("name", "tool")? }
+                            let rs = upd.str_or("status", "ok")?
+                            let st = if rs == "failed" || rs == "error" { "error" } else { "ok" }
+                            let tin = opt_field_preview(upd, "rawInput", false)?
+                            let tout = opt_field_preview(upd, "rawOutput", false)?
+                            upsert_tool_call(mut res.tool_calls, eid, ename, tin, tout, st)
+                        }
+                    }
+                }
+                true
+            } else if c.opt_field("error")? is .Some(err_obj) {
+                parsed_any = true
+                res.ok = false
+                res.error = err_obj.str_or("message", "acp json-rpc error")?
+                true
+            } else if c.opt_field("result")? is .Some(r) {
+                parsed_any = true
+                let sid = r.str_or("sessionId", "")?
+                if !sid.is_empty() { res.session_id = sid }
+                let m = r.str_or("model", "")?
+                if !m.is_empty() { res.model = m }
+                let txt = r.str_or("text", "")?
+                if !txt.is_empty() { fallback_reply = txt }
+                if r.opt_field("usage")? is .Some(u) {
+                    let inp = u.i64_or("inputTokens", u.i64_or("input_tokens", 0)?)?
+                    let cached = u.i64_or("cachedInputTokens", u.i64_or("cached_tokens", 0)?)?
+                    let outp = u.i64_or("outputTokens", u.i64_or("output_tokens", 0)?)?
+                    if inp > 0 { res.input_tokens = inp }
+                    if cached > 0 { res.cached_tokens = cached }
+                    if outp > 0 { res.output_tokens = outp }
+                }
+                true
+            } else { false }
+        } catch { std.json.Bad { .. } => false }
+    }
+
+    if !chunks.is_empty() { res.reply = std.text.from_utf8_lossy(chunks.view_of()) }
+    else if !fallback_reply.is_empty() { res.reply = fallback_reply }
+    else if !parsed_any { res.reply = raw.trim() }
+    res
+}
+
+priv fn parse_gemini_cli_json(raw: str) -> ProviderTurnResult {
+    let res = ProviderTurnResult { provider: "gemini" }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return res }
+    let ok: bool = try {
+        let c = std.json.Cursor.new(trimmed)
+        let r1 = c.str_or("response", "")?
+        let r2 = if !r1.is_empty() { r1 } else { c.str_or("text", "")? }
+        res.reply = if !r2.is_empty() { r2 } else { c.str_or("result", "")? }
+        let sid = c.str_or("session_id", "")?
+        if !sid.is_empty() { res.session_id = sid }
+        if c.opt_field("usage")? is .Some(u) {
+            res.input_tokens = u.i64_or("input_tokens", u.i64_or("promptTokenCount", 0)?)?
+            res.cached_tokens = u.i64_or("cached_tokens", u.i64_or("cachedContentTokenCount", 0)?)?
+            res.output_tokens = u.i64_or("output_tokens", u.i64_or("candidatesTokenCount", 0)?)?
+        }
+        if c.opt_field("error")? is .Some(eo) {
+            res.ok = false
+            res.error = cursor_preview(eo, 240u64, false)
+        }
+        true
+    } catch { std.json.Bad { .. } => false }
+    if !ok { res.reply = trimmed }
+    res
+}
+
+// ---------------------------------------------------------------------------
+// Execution Adapters: Claude, Codex, Gemini/Antigravity ACP, Mock
+// ---------------------------------------------------------------------------
+
+priv fn arg2(mut cmd: std.sys.Command, a: str, b: str) {
+    std.sys.arg(mut cmd, a)
+    std.sys.arg(mut cmd, b)
+}
+
+priv fn run_cli_status(cmd: std.sys.Command, provider: str) -> Result<std.sys.Output, str> needs { std.sys.Process } {
+    try { .Ok(std.sys.Process.run_status(cmd)?) }
+    catch { std.sys.IoError { path, .. } => .Err("failed to spawn ${provider} (${path})") }
+}
+
+pub fn run_claude_turn(prompt: str, system_prompt: str, cwd: str, model: str, session_id: str, mcp_config_path: str) -> ProviderTurnResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let bin = find_claude_bin()
+    if bin.is_empty() { return err_turn("claude", model, 0, "claude subscription cli not found") }
+    let start_ms = now_ms()
+    let cmd = std.sys.command(bin)
+    arg2(mut cmd, "-p", "--verbose")
+    arg2(mut cmd, "--output-format", "stream-json")
+    if !mcp_config_path.is_empty() && path_exists(mcp_config_path) { arg2(mut cmd, "--mcp-config", mcp_config_path) }
+    if !session_id.is_empty() { arg2(mut cmd, "--resume", session_id) }
+    if !model.is_empty() { arg2(mut cmd, "--model", model) }
+    if !system_prompt.is_empty() { arg2(mut cmd, "--append-system-prompt", system_prompt) }
+    std.sys.arg(mut cmd, prompt)
+    if !cwd.is_empty() && path_exists(cwd) { std.sys.in_dir(mut cmd, cwd) }
+    std.sys.timeout(mut cmd, DEFAULT_TURN_TIMEOUT_NS)
+    match run_cli_status(cmd, "claude") {
+        .Err(msg) => err_turn("claude", model, now_ms() - start_ms, msg)
+        .Ok(out) => {
+            let parsed = parse_claude_stream_json(out.stdout)
+            finalize_cli_turn("claude", model, start_ms, out, mut parsed)
+            parsed
+        }
+    }
+}
+
+pub fn run_codex_turn(prompt: str, system_prompt: str, cwd: str, model: str, session_id: str, _mcp_config_path: str) -> ProviderTurnResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let bin = find_codex_bin()
+    if bin.is_empty() { return err_turn("codex", model, 0, "codex subscription cli not found") }
+    let start_ms = now_ms()
+    let cmd = std.sys.command(bin)
+    arg2(mut cmd, "exec", "--json")
+    std.sys.arg(mut cmd, "--skip-git-repo-check")
+    if !cwd.is_empty() && path_exists(cwd) { arg2(mut cmd, "-C", cwd) }
+    if !model.is_empty() { arg2(mut cmd, "-m", model) }
+    if !session_id.is_empty() { arg2(mut cmd, "resume", session_id) }
+    std.sys.arg(mut cmd, combine_system_and_prompt(system_prompt, prompt))
+    std.sys.timeout(mut cmd, DEFAULT_TURN_TIMEOUT_NS)
+    match run_cli_status(cmd, "codex") {
+        .Err(msg) => err_turn("codex", model, now_ms() - start_ms, msg)
+        .Ok(out) => {
+            let parsed = parse_codex_jsonl(out.stdout)
+            finalize_cli_turn("codex", model, start_ms, out, mut parsed)
+            parsed
+        }
+    }
+}
+
+priv fn line_matches_rpc_id(line_bytes: [u8], target_id: i64) -> bool {
+    if line_bytes.len() == 0u64 { return false }
+    try {
+        let c = std.json.Cursor.new(line_bytes)
+        if c.opt_field("method")? is .Some(_) { false }
+        else if c.opt_i64("id")? is .Some(rid) { rid == target_id }
+        else { false }
+    } catch { std.json.Bad { .. } => false }
+}
+
+priv fn scan_buffered_for_id(buf: std.bytes.Bytes, mut pos: u64, target_id: i64) -> Option<str> {
+    let view = buf.view_of()
+    let line_start = pos
+    let i = pos
+    while i < view.len() {
+        if view[i] == '\n' {
+            let slice = view[line_start..i]
+            pos = i + 1u64
+            if line_matches_rpc_id(slice, target_id) { return .Some(std.text.from_utf8_lossy(slice)) }
+            line_start = i + 1u64
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn read_acp_until_id(mut child: std.sys.IoChild, mut buf: std.bytes.Bytes, mut pos: u64, target_id: i64, deadline_ms: i64) -> Result<str, str> needs { std.sys.Clock } {
+    loop {
+        if scan_buffered_for_id(buf, mut pos, target_id) is .Some(matched) { return .Ok(matched) }
+        let now = now_ms()
+        if now >= deadline_ms { return .Err("acp timed out waiting for response id ${target_id}") }
+        let rem = deadline_ms - now
+        let step_ns = ((if rem > 2_000 { 2_000 } else { rem }) * 1_000_000).to_u64()
+        let step_res: Result<u64, str> = try { .Ok(child.read_stdout_within(mut buf, step_ns)?) }
+            catch { std.sys.IoError { kind, .. } => if kind is std.sys.IoKind.TimedOut { .Ok(1u64) } else { .Err("acp stdout io error") } }
+        match step_res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    let view = buf.view_of()
+                    if pos < view.len() && line_matches_rpc_id(view[pos..view.len()], target_id) {
+                        return .Ok(std.text.from_utf8_lossy(view[pos..view.len()]))
+                    }
+                    return .Err("acp process ended before response id ${target_id}")
+                }
+            }
+            .Err(msg) => return .Err(msg)
+        }
+    }
+}
+
+priv fn acp_send_and_wait(mut child: std.sys.IoChild, mut buf: std.bytes.Bytes, mut pos: u64, payload: str, id: i64, timeout_ms: i64) -> Result<str, str> needs { std.sys.Clock } {
+    let raw = std.bytes.of_str("${payload}\n")
+    let wrote: Result<bool, str> = try {
+        child.write_all(raw)?
+        .Ok(true)
+    } catch { std.sys.IoError { .. } => .Err("failed writing acp json-rpc request id ${id}") }
+    match wrote {
+        .Err(e) => .Err(e)
+        .Ok(_) => read_acp_until_id(mut child, mut buf, mut pos, id, now_ms() + timeout_ms)
+    }
+}
+
+priv fn run_acp_exchange(mut child: std.sys.IoChild, mut buf: std.bytes.Bytes, prompt: str, cwd: str, existing_sid: str) -> Result<str, str> needs { std.sys.Clock } {
+    let pos: u64 = 0u64
+    let init_req = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientInfo":{"name":"bloodbot","version":"0.1.0"}}}"#
+    match acp_send_and_wait(mut child, mut buf, mut pos, init_req, 1, ACP_INIT_TIMEOUT_MS) { .Err(e) => return .Err(e), .Ok(_) => () }
+
+    let b2 = std.bytes.Bytes.with_capacity(160u64)
+    b2.push_str(r#"{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"#)
+    b2.push_str(json_quote(cwd))
+    b2.push_str(r#","mcpServers":[]}}"#)
+    let sid = existing_sid.clone()
+    match acp_send_and_wait(mut child, mut buf, mut pos, std.text.from_utf8_lossy(b2.view_of()), 2, ACP_INIT_TIMEOUT_MS) {
+        .Err(e) => return .Err(e)
+        .Ok(resp) => {
+            let new_sid = try {
+                let c = std.json.Cursor.new(resp)
+                if c.opt_field("result")? is .Some(r) { r.str_or("sessionId", "")? } else { "" }
+            } catch { std.json.Bad { .. } => "" }
+            if !new_sid.is_empty() { sid = new_sid }
+        }
+    }
+
+    let b3 = std.bytes.Bytes.with_capacity(prompt.len() + 160u64)
+    b3.push_str(r#"{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"#)
+    b3.push_str(json_quote(sid))
+    b3.push_str(r#","prompt":[{"type":"text","text":"#)
+    b3.push_str(json_quote(prompt))
+    b3.push_str(r#"}]}}"#)
+    match acp_send_and_wait(mut child, mut buf, mut pos, std.text.from_utf8_lossy(b3.view_of()), 3, ACP_PROMPT_TIMEOUT_MS) { .Err(e) => return .Err(e), .Ok(_) => () }
+    .Ok(std.text.from_utf8_lossy(buf.view_of()))
+}
+
+priv fn run_antigravity_acp_inner(bin: str, prompt: str, system_prompt: str, cwd: str, model: str, session_id: str, start_ms: i64) -> ProviderTurnResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let eff_cwd = if !cwd.is_empty() && path_exists(cwd) { cwd.clone() } else { "." }
+    let home = default_home_dir()
+    let cmd = std.sys.command(bin)
+    std.sys.arg(mut cmd, "acp")
+    std.sys.arg(mut cmd, "--gemini-dir=${home}/.gemini")
+    std.sys.arg(mut cmd, "--app-data-dir=antigravity-acp")
+    std.sys.arg(mut cmd, "--stdio")
+    if path_exists(eff_cwd) { std.sys.in_dir(mut cmd, eff_cwd) }
+    std.sys.timeout(mut cmd, DEFAULT_TURN_TIMEOUT_NS)
+
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    let ex = run_acp_exchange(mut child, mut buf, combine_system_and_prompt(system_prompt, prompt), eff_cwd, session_id)
+    child.close_stdin()
+    std.sys.IoChild.abort(move child)
+
+    let res = parse_acp_lines(std.text.from_utf8_lossy(buf.view_of()))
+    res.provider = "gemini"
+    if res.model.is_empty() && !model.is_empty() { res.model = model.clone() }
+    res.duration_ms = now_ms() - start_ms
+    if ex is .Err(msg) {
+        res.ok = false
+        res.error = msg.clone()
+    }
+    res
+}
+
+pub fn run_gemini_turn(prompt: str, system_prompt: str, cwd: str, model: str, session_id: str, _mcp_config_path: str) -> ProviderTurnResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let bin = find_gemini_bin()
+    if bin.is_empty() { return err_turn("gemini", model, 0, "gemini/antigravity subscription cli not found") }
+    let start_ms = now_ms()
+    if bin.ends_with("antigravity") || bin.contains("antigravity") {
+        return try { run_antigravity_acp_inner(bin, prompt, system_prompt, cwd, model, session_id, start_ms)? }
+            catch { std.sys.IoError { path, .. } => err_turn("gemini", model, now_ms() - start_ms, "failed to spawn antigravity acp (${path})") }
+    }
+    let cmd = std.sys.command(bin)
+    arg2(mut cmd, "-p", combine_system_and_prompt(system_prompt, prompt))
+    arg2(mut cmd, "--output-format", "json")
+    if !model.is_empty() { arg2(mut cmd, "-m", model) }
+    if !cwd.is_empty() && path_exists(cwd) { std.sys.in_dir(mut cmd, cwd) }
+    std.sys.timeout(mut cmd, DEFAULT_TURN_TIMEOUT_NS)
+    match run_cli_status(cmd, "gemini") {
+        .Err(msg) => err_turn("gemini", model, now_ms() - start_ms, msg)
+        .Ok(out) => {
+            let parsed = parse_gemini_cli_json(out.stdout)
+            finalize_cli_turn("gemini", model, start_ms, out, mut parsed)
+            parsed
+        }
+    }
+}
+
+pub fn run_mock_turn(prompt: str, system_prompt: str, model: str, session_id: str) -> ProviderTurnResult {
+    let eff_model = if model.is_empty() { "mock-v1" } else { model.clone() }
+    let eff_sid = if session_id.is_empty() { "mock_sess_1" } else { session_id.clone() }
+    let reply = "[mock:${eff_model}] ${prompt}"
+    let calls: Vec<ToolCallRecord> = [ToolCallRecord { id: "tc_mock_1", name: "mock.echo", input_preview: truncate_preview(prompt, 120u64), output_preview: "ok", status: "ok" }]
+    ProviderTurnResult {
+        ok: true, provider: "mock", model: eff_model, session_id: eff_sid, reply: reply.clone(),
+        input_tokens: ((prompt.len() + system_prompt.len()) / 4u64 + 12u64).to_i64(),
+        cached_tokens: (system_prompt.len() / 8u64).to_i64(),
+        output_tokens: (reply.len() / 4u64 + 8u64).to_i64(),
+        duration_ms: 5, tool_calls: calls, error: "",
+    }
+}

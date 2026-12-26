@@ -1,0 +1,648 @@
+namespace bloodbot
+
+priv struct CliOpts {
+    db_path: str
+    json: bool
+    dry_run: bool
+    host: str
+    port: u16
+    repo_dir: str
+    rest: Vec<str>
+}
+
+priv fn parse_u16_or(raw: str, fallback: u16) -> u16 {
+    let n = try {
+        std.num.parse_u64(raw.trim())?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => return fallback
+    }
+    if n > 65535u64 { return fallback }
+    n.to_u16()
+}
+
+priv fn parse_i64_or(raw: str, fallback: i64) -> i64 {
+    try {
+        std.num.parse_i64(raw.trim())?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => fallback
+    }
+}
+
+priv fn parse_f64_or(raw: str, fallback: f64) -> f64 {
+    try {
+        std.num.parse_f64(raw.trim())?
+    } catch {
+        std.Malformed { .. } => fallback
+    }
+}
+
+priv fn parse_cli_opts(args: [str]) -> CliOpts needs { std.sys.Env } {
+    let db_path = default_db_path()
+    let json = false
+    let dry_run = false
+    let host: str = "127.0.0.1"
+    let port: u16 = DEFAULT_PORT
+    let repo_dir: str = "."
+    let rest: Vec<str> = []
+
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--json" {
+            json = true
+            i += 1u64
+        } else if a == "--dry-run" {
+            dry_run = true
+            i += 1u64
+        } else if a == "--db" && i + 1u64 < args.len() {
+            db_path = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--host" && i + 1u64 < args.len() {
+            host = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--port" && i + 1u64 < args.len() {
+            port = parse_u16_or(args[i + 1u64], DEFAULT_PORT)
+            i += 2u64
+        } else if a == "--repo" && i + 1u64 < args.len() {
+            repo_dir = args[i + 1u64].clone()
+            i += 2u64
+        } else {
+            rest.push(a.clone())
+            i += 1u64
+        }
+    }
+
+    CliOpts {
+        db_path: db_path,
+        json: json,
+        dry_run: dry_run,
+        host: host,
+        port: port,
+        repo_dir: repo_dir,
+        rest: rest,
+    }
+}
+
+priv fn flag_str(args: [str], name: str, fallback: str) -> str {
+    let i: u64 = 0u64
+    while i + 1u64 < args.len() {
+        if args[i] == name {
+            return args[i + 1u64].clone()
+        }
+        i += 1u64
+    }
+    fallback.clone()
+}
+
+priv fn flag_bool(args: [str], name: str) -> bool {
+    for a in args {
+        if a == name { return true }
+    }
+    false
+}
+
+priv fn positional_args(args: [str], start: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = start
+    while i < args.len() {
+        let a = args[i]
+        if a.starts_with("--") {
+            if a == "--apply" || a == "--all" || a == "--unread" || a == "--system" || a == "--no-browser" || a == "--expects-reply" {
+                i += 1u64
+            } else {
+                i += 2u64
+            }
+        } else {
+            out.push(a.clone())
+            i += 1u64
+        }
+    }
+    out
+}
+
+priv fn resolve_self_bin() -> str needs { std.sys.Process } {
+    try {
+        std.sys.Process.self_path()?
+    } catch {
+        std.sys.IoError { .. } => "bloodbot"
+    }
+}
+
+priv fn open_ready_db(db_path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    let parent = try {
+        std.path.parent(db_path)?
+    } catch {
+        NotFound {} => ""
+    }
+    if !parent.is_empty() && parent != "." {
+        try {
+            std.sys.Fs.make_dir_all(parent)?
+        } catch {
+            std.sys.IoError { .. } => ()
+        }
+    }
+    let db = open_store(db_path)?
+    try {
+        init_schema(mut db)?
+    } catch {
+        e => {
+            bsqlite.Database.close(move db)
+            fail e
+        }
+    }
+    db
+}
+
+priv fn find_agent_any(
+    mut db: bsqlite.Database,
+    key: str,
+) -> Option<Agent> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if get_agent(mut db, key)? is .Some(a) {
+        return .Some(a)
+    }
+    find_agent_by_name(mut db, key)?
+}
+
+pub fn build_doctor_report(
+    mut db: bsqlite.Database,
+    db_path: str,
+    repo_dir: str,
+) -> DoctorReport needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let providers = detect_providers()
+    let browser = detect_blood_browser()
+    let gate = detect_bloodgate()
+    let skills = discover_skills(repo_dir)
+    let agents_res: Result<Vec<Agent>, bsqlite.Error> = try {
+        .Ok(list_agents(mut db)?)
+    } catch {
+        e => .Err(e)
+    }
+    let db_ok = agents_res.is_ok()
+    let agents_count: i64 = match agents_res {
+        .Ok(xs) => xs.len().to_i64()
+        .Err(_) => 0
+    }
+    DoctorReport {
+        ok: db_ok,
+        version: VERSION,
+        db_path: db_path.clone(),
+        providers: providers,
+        blood_browser_path: browser.1,
+        blood_browser_ok: browser.0,
+        bloodgate_path: gate.1,
+        bloodgate_ok: gate.0,
+        skills_count: skills.len().to_i64(),
+        agents_count: agents_count,
+    }
+}
+
+priv fn print_help() needs { std.sys.Stdio } {
+    let msg = """
+bloodbot (bb) v${VERSION} - Native Blood multi-agent runtime & Mission Control
+
+GLOBAL FLAGS:
+  --db <path>        SQLite database path (default: ~/.bloodbot/bloodbot.db)
+  --json             Emit machine-readable JSON output
+  --dry-run          Preview mutating actions without writing changes
+  --host <addr>      Bind address for serve (default: 127.0.0.1)
+  --port <port>      Port for serve (default: 7777)
+  --repo <dir>       Repository directory for skills/hooks/bloodgate (default: .)
+
+COMMANDS:
+  version                               Show version
+  help                                  Show this help
+  init                                  Initialize DB, default agent, and mcp-config.json
+  doctor                                Inspect Claude/Codex/Gemini, blood-browser, bloodgate, skills, DB
+  serve [--host H] [--port P]           Start Mission Control HTTP/SSE server
+  agent list|add|show|pause|resume|delete
+  thread list|new|show|search
+  chat <agent> <prompt> [--thread ID]   Run a live agent turn with skills + MCP tools
+  board|jobs open|claim|next|done|list|show|search|tree|pulse|outcome|gate
+  usage [--limit N]                     Show token/turn usage summary & recent events
+  traces [--trace ID] [--agent ID] [--limit N]
+  tables list|query|exec|delete         Inspect or run SQL on user data tables
+  memories list|add|search|delete       Manage persistent agent memories
+  skills list|show                      Discover and inspect SKILL.md files
+  routines list|add|run-due             Manage scheduled routines
+  approvals list|approve|deny           Review human-in-the-loop approvals
+  mailbox list|send|read                Inter-agent mailbox messages
+  browser status|fetch <url>            Check blood-browser or fetch markdown
+  mcp-bridge                            Run stdio JSON-RPC 2.0 MCP server
+  migrate-openbot [--openbot-dir D] [--openbot-config C] [--apply]
+  hooks install                         Install opt-in git commit-msg Task trailer hook
+"""
+    write_stdout(msg)
+}
+
+priv fn cmd_init(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let data_dir = default_data_dir()
+    if opts.dry_run {
+        let preview = "{\"dry_run\":true,\"db_path\":\"${opts.db_path}\",\"data_dir\":\"${data_dir}\"}"
+        write_stdout("${preview}\n")
+        return 0u8
+    }
+    let db = try {
+        open_ready_db(opts.db_path)?
+    } catch {
+        e => {
+            write_stderr("init failed: could not open db ${opts.db_path}: ${e}")
+            return 1u8
+        }
+    }
+    defer bsqlite.Database.close(move db)
+
+    let agents = try {
+        list_agents(mut db)?
+    } catch {
+        e => {
+            write_stderr("init failed: ${e}")
+            return 1u8
+        }
+    }
+    let seeded = false
+    if agents.is_empty() {
+        let ts = now_ms()
+        let builder = Agent {
+            id: "builder",
+            name: "builder",
+            title: "Builder",
+            description: "Default general-purpose software engineering agent",
+            provider: "claude",
+            model: "",
+            workspace: ".",
+            instructions: "You are Builder, a practical engineering agent. Check the work board before acting and verify every change.",
+            section: "general",
+            paused: false,
+            skills_csv: "",
+            browser_enabled: true,
+            created_ms: ts,
+            updated_ms: ts,
+        }
+        try {
+            upsert_agent(mut db, builder)?
+            seeded = true
+        } catch {
+            e => {
+                write_stderr("init failed seeding builder agent: ${e}")
+                return 1u8
+            }
+        }
+    }
+
+    let self_bin = resolve_self_bin()
+    let mcp_path = write_mcp_config_file(data_dir, self_bin, opts.db_path, true)
+
+    if opts.json {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("db_path", opts.db_path)
+        w.field_str("mcp_config", mcp_path)
+        w.field_bool("seeded_builder", seeded)
+        w.end_object()
+        write_stdout("${w.finish()}\n")
+    } else {
+        write_stdout("Initialized bloodbot\n")
+        write_stdout("  db:         ${opts.db_path}\n")
+        write_stdout("  mcp-config: ${mcp_path}\n")
+        if seeded {
+            write_stdout("  agent:      seeded default 'builder' agent\n")
+        }
+    }
+    0u8
+}
+
+priv fn cmd_doctor(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
+    let db = try {
+        open_ready_db(opts.db_path)?
+    } catch {
+        e => {
+            write_stderr("doctor: failed to open db ${opts.db_path}: ${e}")
+            return 1u8
+        }
+    }
+    defer bsqlite.Database.close(move db)
+
+    let rep = build_doctor_report(mut db, opts.db_path, opts.repo_dir)
+    if opts.json {
+        write_stdout("${std.json.encode(rep)}\n")
+    } else {
+        write_stdout("BloodBot Doctor v${rep.version}\n")
+        write_stdout("  DB:            ${rep.db_path} (agents=${std.text.show(rep.agents_count)})\n")
+        write_stdout("  Skills:        ${std.text.show(rep.skills_count)} discovered\n")
+        let bb_state = if rep.blood_browser_ok { "ok (${rep.blood_browser_path})" } else { "not found" }
+        let bg_state = if rep.bloodgate_ok { "ok (${rep.bloodgate_path})" } else { "not found" }
+        write_stdout("  blood-browser: ${bb_state}\n")
+        write_stdout("  bloodgate:     ${bg_state}\n")
+        write_stdout("  Providers:\n")
+        for p in rep.providers {
+            let st = if p.available { "installed" } else { "missing" }
+            let auth = if p.auth_detected { "auth=yes" } else { "auth=no" }
+            write_stdout("    - ${p.name}: ${st} (${auth}) ${p.binary_path} ${p.note}\n")
+        }
+    }
+    if rep.ok { 0u8 } else { 1u8 }
+}
+
+priv fn cmd_agent(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    if opts.rest.len() < 2u64 {
+        write_stderr("usage: bloodbot agent <list|add|show|pause|resume|delete> ...")
+        return 2u8
+    }
+    let sub = opts.rest[1u64]
+    let db = try {
+        open_ready_db(opts.db_path)?
+    } catch {
+        e => {
+            write_stderr("db error: ${e}")
+            return 1u8
+        }
+    }
+    defer bsqlite.Database.close(move db)
+
+    if sub == "list" {
+        let rows = try { list_agents(mut db)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+        if opts.json {
+            write_stdout("${std.json.encode(rows)}\n")
+        } else if rows.is_empty() {
+            write_stdout("No agents configured. Run `bloodbot init` or `bloodbot agent add <name>`.\n")
+        } else {
+            for a in rows {
+                let st = if a.paused { "paused" } else { "active" }
+                write_stdout("${a.id}\t${a.name}\t${a.provider}\t${st}\t${a.workspace}\n")
+            }
+        }
+        return 0u8
+    }
+
+    if sub == "add" {
+        let pos = positional_args(opts.rest, 2u64)
+        let name = if !pos.is_empty() { pos[0u64].clone() } else { flag_str(opts.rest, "--name", "") }
+        if name.trim().is_empty() {
+            write_stderr("usage: bloodbot agent add <name> [--id ID] [--provider claude|codex|gemini] [--model M] [--workspace DIR] [--title T] [--description D] [--instructions I] [--skills CSV] [--no-browser]")
+            return 2u8
+        }
+        let ts = now_ms()
+        let id = flag_str(opts.rest, "--id", std.text.ascii_lower_str(name))
+        let a = Agent {
+            id: id,
+            name: name,
+            title: flag_str(opts.rest, "--title", name),
+            description: flag_str(opts.rest, "--description", ""),
+            provider: flag_str(opts.rest, "--provider", "claude"),
+            model: flag_str(opts.rest, "--model", ""),
+            workspace: flag_str(opts.rest, "--workspace", "."),
+            instructions: flag_str(opts.rest, "--instructions", ""),
+            section: flag_str(opts.rest, "--section", "general"),
+            paused: false,
+            skills_csv: flag_str(opts.rest, "--skills", ""),
+            browser_enabled: !flag_bool(opts.rest, "--no-browser"),
+            created_ms: ts,
+            updated_ms: ts,
+        }
+        if opts.dry_run {
+            write_stdout("${std.json.encode(a)}\n")
+            return 0u8
+        }
+        let encoded = std.json.encode(a)
+        let aid = a.id.clone()
+        try { upsert_agent(mut db, a)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+        if opts.json { write_stdout("${encoded}\n") } else { write_stdout("Saved agent ${aid}\n") }
+        return 0u8
+    }
+
+    if sub == "show" || sub == "pause" || sub == "resume" || sub == "delete" {
+        let pos = positional_args(opts.rest, 2u64)
+        if pos.is_empty() {
+            write_stderr("usage: bloodbot agent ${sub} <agent_id_or_name>")
+            return 2u8
+        }
+        let key = pos[0u64]
+        let found = try { find_agent_any(mut db, key)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+        let .Some(ag) = found else {
+            write_stderr("agent not found: ${key}")
+            return 1u8
+        }
+        if sub == "show" {
+            if opts.json {
+                write_stdout("${std.json.encode(ag)}\n")
+            } else {
+                write_stdout("id:           ${ag.id}\nname:         ${ag.name}\nprovider:     ${ag.provider}\nmodel:        ${ag.model}\nworkspace:    ${ag.workspace}\npaused:       ${std.text.show(ag.paused)}\nskills_csv:   ${ag.skills_csv}\nbrowser:      ${std.text.show(ag.browser_enabled)}\n")
+            }
+            return 0u8
+        }
+        if sub == "delete" {
+            if opts.dry_run {
+                write_stdout("{\"dry_run\":true,\"delete_agent\":\"${ag.id}\"}\n")
+                return 0u8
+            }
+            let ok = try { delete_agent(mut db, ag.id)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+            if opts.json {
+                write_stdout("{\"deleted\":${std.text.show(ok)},\"id\":\"${ag.id}\"}\n")
+            } else {
+                write_stdout("Deleted agent ${ag.id}\n")
+            }
+            return 0u8
+        }
+        let next_paused = sub == "pause"
+        let updated = Agent { paused: next_paused, updated_ms: now_ms(), ..ag }
+        if opts.dry_run {
+            write_stdout("${std.json.encode(updated)}\n")
+            return 0u8
+        }
+        let encoded = std.json.encode(updated)
+        let uid = updated.id.clone()
+        try { upsert_agent(mut db, updated)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+        if opts.json { write_stdout("${encoded}\n") } else { write_stdout("Agent ${uid} paused=${std.text.show(next_paused)}\n") }
+        return 0u8
+    }
+
+    write_stderr("unknown agent subcommand: ${sub}")
+    2u8
+}
+
+priv fn cmd_thread(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    if opts.rest.len() < 2u64 {
+        write_stderr("usage: bloodbot thread <list|new|show|search> ...")
+        return 2u8
+    }
+    let sub = opts.rest[1u64]
+    let db = try {
+        open_ready_db(opts.db_path)?
+    } catch {
+        e => { write_stderr("db error: ${e}"); return 1u8 }
+    }
+    defer bsqlite.Database.close(move db)
+
+    if sub == "list" {
+        let agent_id = flag_str(opts.rest, "--agent", "")
+        let rows = try { list_threads(mut db, agent_id)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+        if opts.json {
+            write_stdout("${std.json.encode(rows)}\n")
+        } else {
+            for t in rows {
+                write_stdout("${t.id}\t${t.agent_id}\t${t.status}\t${t.title}\n")
+            }
+        }
+        return 0u8
+    }
+    if sub == "new" {
+        let pos = positional_args(opts.rest, 2u64)
+        let agent_id = if !pos.is_empty() { pos[0u64].clone() } else { flag_str(opts.rest, "--agent", "builder") }
+        let title = flag_str(opts.rest, "--title", "New thread")
+        let ts = now_ms()
+        let th = Thread {
+            id: make_id("th"),
+            agent_id: agent_id,
+            title: title,
+            status: "idle",
+            created_ms: ts,
+            updated_ms: ts,
+        }
+        if opts.dry_run {
+            write_stdout("${std.json.encode(th)}\n")
+            return 0u8
+        }
+        let encoded = std.json.encode(th)
+        let tid = th.id.clone()
+        try { create_thread(mut db, th)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+        if opts.json { write_stdout("${encoded}\n") } else { write_stdout("${tid}\n") }
+        return 0u8
+    }
+    if sub == "show" {
+        let pos = positional_args(opts.rest, 2u64)
+        if pos.is_empty() {
+            write_stderr("usage: bloodbot thread show <thread_id>")
+            return 2u8
+        }
+        let tid = pos[0u64]
+        let msgs = try { list_messages(mut db, tid)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+        if opts.json {
+            write_stdout("${std.json.encode(msgs)}\n")
+        } else {
+            for m in msgs {
+                write_stdout("[${m.role}] ${m.content}\n")
+            }
+        }
+        return 0u8
+    }
+    if sub == "search" {
+        let pos = positional_args(opts.rest, 2u64)
+        let q = if !pos.is_empty() { pos[0u64].clone() } else { flag_str(opts.rest, "--query", "") }
+        let limit = parse_i64_or(flag_str(opts.rest, "--limit", "20"), 20)
+        let msgs = try { search_messages(mut db, q, limit)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+        if opts.json {
+            write_stdout("${std.json.encode(msgs)}\n")
+        } else {
+            for m in msgs {
+                write_stdout("${m.thread_id}\t[${m.role}]\t${truncate_preview(m.content, 120u64)}\n")
+            }
+        }
+        return 0u8
+    }
+    write_stderr("unknown thread subcommand: ${sub}")
+    2u8
+}
+
+priv fn cmd_chat(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    let pos = positional_args(opts.rest, 1u64)
+    if pos.len() < 2u64 {
+        write_stderr("usage: bloodbot chat <agent> <prompt> [--thread <id>]")
+        return 2u8
+    }
+    let agent_key = pos[0u64]
+    let prompt_parts: Vec<str> = []
+    for i in 1u64..pos.len() {
+        prompt_parts.push(pos[i].clone())
+    }
+    let prompt = std.text.join(prompt_parts, " ")
+    let thread_id = flag_str(opts.rest, "--thread", "")
+
+    let db = try {
+        open_ready_db(opts.db_path)?
+    } catch {
+        e => { write_stderr("db error: ${e}"); return 1u8 }
+    }
+    defer bsqlite.Database.close(move db)
+
+    let found = try { find_agent_any(mut db, agent_key)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+    let .Some(ag) = found else {
+        write_stderr("agent not found: ${agent_key}")
+        return 1u8
+    }
+
+    let skills = discover_skills(opts.repo_dir)
+    let skills_prompt = render_skills_prompt(skills, ag.skills_csv)
+    let self_bin = resolve_self_bin()
+    let mcp_cfg = write_mcp_config_file(default_data_dir(), self_bin, opts.db_path, ag.browser_enabled)
+
+    if opts.dry_run {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("dry_run", true)
+        w.field_str("agent_id", ag.id)
+        w.field_str("thread_id", thread_id)
+        w.field_str("mcp_config", mcp_cfg)
+        w.field_str("prompt", prompt)
+        w.end_object()
+        write_stdout("${w.finish()}\n")
+        return 0u8
+    }
+
+    let outcome = run_agent_turn(mut db, ag.id, thread_id, prompt, mcp_cfg, skills_prompt)
+    if opts.json {
+        write_stdout("${std.json.encode(outcome)}\n")
+    } else if outcome.ok {
+        write_stdout("${outcome.reply}\n")
+    } else {
+        write_stderr("turn failed (${outcome.provider}): ${outcome.error}")
+    }
+    if outcome.ok { 0u8 } else { 1u8 }
+}
+
+pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.tasks.Tasks } {
+    let opts = parse_cli_opts(args)
+    if opts.rest.is_empty() {
+        print_help()
+        return 0u8
+    }
+    let cmd = opts.rest[0u64]
+    if cmd == "help" || cmd == "--help" || cmd == "-h" {
+        print_help()
+        return 0u8
+    }
+    if cmd == "version" || cmd == "--version" || cmd == "-V" {
+        if opts.json {
+            write_stdout("{\"name\":\"bloodbot\",\"version\":\"${VERSION}\"}\n")
+        } else {
+            write_stdout("bloodbot ${VERSION}\n")
+        }
+        return 0u8
+    }
+    if cmd == "init" { return cmd_init(opts) }
+    if cmd == "doctor" { return cmd_doctor(opts) }
+    if cmd == "serve" {
+        return start_http_server(opts.host, opts.port, opts.db_path, opts.repo_dir)
+    }
+    if cmd == "agent" { return cmd_agent(opts) }
+    if cmd == "thread" { return cmd_thread(opts) }
+    if cmd == "chat" { return cmd_chat(opts) }
+    if cmd == "board" || cmd == "jobs" { return cmd_board(opts) }
+    if cmd == "usage" { return cmd_usage(opts) }
+    if cmd == "traces" { return cmd_traces(opts) }
+    if cmd == "tables" { return cmd_tables(opts) }
+    if cmd == "memories" { return cmd_memories(opts) }
+    if cmd == "skills" { return cmd_skills(opts) }
+    if cmd == "routines" { return cmd_routines(opts) }
+    if cmd == "approvals" { return cmd_approvals(opts) }
+    if cmd == "mailbox" { return cmd_mailbox(opts) }
+    if cmd == "browser" { return cmd_browser(opts) }
+    if cmd == "gate" { return cmd_gate(opts) }
+    if cmd == "policy" { return cmd_policy(opts) }
+    if cmd == "mcp-bridge" { return run_mcp_bridge(opts.db_path) }
+    if cmd == "migrate-openbot" { return cmd_migrate_openbot(opts) }
+    if cmd == "hooks" { return cmd_hooks(opts) }
+
+    write_stderr("unknown command: ${cmd} (run `bloodbot help`)")
+    2u8
+}

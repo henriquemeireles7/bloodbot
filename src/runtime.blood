@@ -1,0 +1,454 @@
+namespace bloodbot
+
+// ---------------------------------------------------------------------------
+// Agent Turn Supervisor & Inter-Agent Mailbox Dispatcher
+// Orchestrates thread lifecycle, memory injection, provider dispatch,
+// trace spans, usage accounting, and persistent message storage.
+// ---------------------------------------------------------------------------
+
+const MAX_RECENT_MEMORIES: u64 = 12u64
+
+priv fn build_effective_system_prompt(
+    instructions: str,
+    memories: Vec<Memory>,
+    extra_system_prompt: str,
+) -> str {
+    let out = std.bytes.Bytes.new()
+    let inst = instructions.trim()
+    if !inst.is_empty() {
+        out.push_str(inst)
+    }
+
+    // Prioritize essential/always memories first, then recent searchable ones.
+    let essential: Vec<str> = []
+    let recent: Vec<str> = []
+    for m in memories {
+        let line = if m.label.is_empty() {
+            "- ${m.content}"
+        } else {
+            "- [${m.label}] ${m.content}"
+        }
+        if m.inclusion == "always" || m.inclusion == "essential" {
+            essential.push(line)
+        } else if recent.len() < MAX_RECENT_MEMORIES {
+            recent.push(line)
+        }
+    }
+
+    if !essential.is_empty() || !recent.is_empty() {
+        if !out.is_empty() {
+            out.push_str("\n\n")
+        }
+        out.push_str("## Agent Memory\n")
+        for line in essential {
+            out.push_str(line)
+            out.push_byte('\n')
+        }
+        for line in recent {
+            out.push_str(line)
+            out.push_byte('\n')
+        }
+    }
+
+    let extra = extra_system_prompt.trim()
+    if !extra.is_empty() {
+        if !out.is_empty() {
+            out.push_str("\n\n")
+        }
+        out.push_str(extra)
+    }
+
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn dispatch_provider(
+    agent: Agent,
+    user_prompt: str,
+    system_prompt: str,
+    existing_session_id: str,
+    mcp_config_path: str,
+) -> ProviderTurnResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    match agent.provider {
+        "claude" => run_claude_turn(
+            user_prompt,
+            system_prompt,
+            agent.workspace,
+            agent.model,
+            existing_session_id,
+            mcp_config_path,
+        )
+        "codex" => run_codex_turn(
+            user_prompt,
+            system_prompt,
+            agent.workspace,
+            agent.model,
+            existing_session_id,
+            mcp_config_path,
+        )
+        "gemini" | "antigravity" => run_gemini_turn(
+            user_prompt,
+            system_prompt,
+            agent.workspace,
+            agent.model,
+            existing_session_id,
+            mcp_config_path,
+        )
+        "mock" => run_mock_turn(
+            user_prompt,
+            system_prompt,
+            agent.model,
+            existing_session_id,
+        )
+        _ => ProviderTurnResult {
+            ok: false,
+            provider: agent.provider.clone(),
+            model: agent.model.clone(),
+            error: "unsupported provider: ${agent.provider}",
+        }
+    }
+}
+
+pub fn run_agent_turn(
+    mut db: bsqlite.Database,
+    agent_id: str,
+    thread_id: str,
+    user_prompt: str,
+    mcp_config_path: str,
+    extra_system_prompt: str,
+) -> TurnOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let start_ms = now_ms()
+    let trace_id = make_id("tr")
+
+    // 1. Load Agent
+    let agent_res: Result<Option<Agent>, str> = try {
+        .Ok(get_agent(mut db, agent_id)?)
+    } catch {
+        _ => .Err("database error loading agent: ${agent_id}")
+    }
+    let agent_opt = match agent_res {
+        .Ok(opt) => opt
+        .Err(msg) => {
+            return TurnOutcome {
+                ok: false,
+                thread_id: thread_id.clone(),
+                trace_id,
+                error: msg,
+            }
+        }
+    }
+    let .Some(agent) = agent_opt else {
+        return TurnOutcome {
+            ok: false,
+            thread_id: thread_id.clone(),
+            trace_id,
+            error: "agent not found: ${agent_id}",
+        }
+    }
+    if agent.paused {
+        return TurnOutcome {
+            ok: false,
+            thread_id: thread_id.clone(),
+            trace_id,
+            provider: agent.provider.clone(),
+            model: agent.model.clone(),
+            error: "agent is paused: ${agent.id}",
+        }
+    }
+
+    // 2. Ensure Thread exists and mark running
+    let eff_tid = if thread_id.is_empty() { make_id("th") } else { thread_id.clone() }
+    let existing_thread_opt: Option<Thread> = if !thread_id.is_empty() {
+        try { get_thread(mut db, thread_id)? } catch { _ => .None }
+    } else {
+        .None
+    }
+
+    let existing_sid = ""
+    match existing_thread_opt {
+        .Some(t) => {
+            existing_sid = t.provider_session_id.clone()
+            let _upd: bool = try {
+                update_thread_session(mut db, eff_tid, existing_sid, "running", start_ms)?
+                true
+            } catch {
+                _ => false
+            }
+        }
+        .None => {
+            let new_thread = Thread {
+                id: eff_tid.clone(),
+                agent_id: agent.id.clone(),
+                title: truncate_preview(user_prompt, 64u64),
+                provider_session_id: "",
+                status: "running",
+                pinned: false,
+                archived: false,
+                created_ms: start_ms,
+                updated_ms: start_ms,
+            }
+            let created: bool = try {
+                create_thread(mut db, new_thread)?
+                true
+            } catch {
+                _ => false
+            }
+            if !created {
+                return TurnOutcome {
+                    ok: false,
+                    thread_id: eff_tid,
+                    trace_id,
+                    provider: agent.provider.clone(),
+                    model: agent.model.clone(),
+                    error: "database error creating thread",
+                }
+            }
+        }
+    }
+
+    // 3. Persist user Message
+    let user_msg = Message {
+        id: make_id("msg"),
+        thread_id: eff_tid.clone(),
+        agent_id: agent.id.clone(),
+        role: "user",
+        content: user_prompt.clone(),
+        tool_calls_json: "[]",
+        trace_id: trace_id.clone(),
+        created_ms: start_ms,
+    }
+    let _saved_user: bool = try {
+        add_message(mut db, user_msg)?
+        true
+    } catch {
+        _ => false
+    }
+
+    // 4. Load memories and build effective system prompt
+    let memories: Vec<Memory> = try {
+        list_memories(mut db, agent.id)?
+    } catch {
+        _ => []
+    }
+    let sys_prompt = build_effective_system_prompt(agent.instructions, memories, extra_system_prompt)
+
+    // 5. Start root & provider trace spans and invoke subscription driver
+    let root_span_id = make_id("sp")
+    let provider_span_id = make_id("sp")
+    let provider_start_ms = now_ms()
+    let prov_res = dispatch_provider(agent, user_prompt, sys_prompt, existing_sid, mcp_config_path)
+    let end_ms = now_ms()
+
+    let elapsed_ms = if prov_res.duration_ms > 0 {
+        prov_res.duration_ms
+    } else if end_ms >= start_ms {
+        end_ms - start_ms
+    } else {
+        0
+    }
+    let status_str = if prov_res.ok { "ok" } else { "error" }
+    let eff_provider = if prov_res.provider.is_empty() { agent.provider.clone() } else { prov_res.provider.clone() }
+    let eff_model = if prov_res.model.is_empty() { agent.model.clone() } else { prov_res.model.clone() }
+    let next_sid = if !prov_res.session_id.is_empty() { prov_res.session_id.clone() } else { existing_sid.clone() }
+
+    // 6. Persist tool trace spans
+    for tc in prov_res.tool_calls {
+        let tc_err = if tc.status == "error" { truncate_preview(tc.output_preview, 200u64) } else { "" }
+        let tool_span = TraceSpan {
+            id: make_id("sp"),
+            trace_id: trace_id.clone(),
+            parent_span_id: provider_span_id.clone(),
+            agent_id: agent.id.clone(),
+            thread_id: eff_tid.clone(),
+            kind: "tool",
+            name: tc.name.clone(),
+            status: tc.status.clone(),
+            input_preview: truncate_preview(tc.input_preview, 240u64),
+            output_preview: truncate_preview(tc.output_preview, 240u64),
+            error_msg: tc_err,
+            started_ms: provider_start_ms,
+            ended_ms: end_ms,
+            duration_ms: 0,
+        }
+        let _ts_ok: bool = try {
+            record_trace_span(mut db, tool_span)?
+            true
+        } catch {
+            _ => false
+        }
+    }
+
+    // 7. Persist provider & root trace spans
+    let provider_span = TraceSpan {
+        id: provider_span_id,
+        trace_id: trace_id.clone(),
+        parent_span_id: root_span_id.clone(),
+        agent_id: agent.id.clone(),
+        thread_id: eff_tid.clone(),
+        kind: "provider",
+        name: eff_provider.clone(),
+        status: status_str.clone(),
+        input_preview: truncate_preview(user_prompt, 240u64),
+        output_preview: truncate_preview(prov_res.reply, 240u64),
+        error_msg: prov_res.error.clone(),
+        started_ms: provider_start_ms,
+        ended_ms: end_ms,
+        duration_ms: elapsed_ms,
+    }
+    let _ps_ok: bool = try {
+        record_trace_span(mut db, provider_span)?
+        true
+    } catch {
+        _ => false
+    }
+
+    let root_span = TraceSpan {
+        id: root_span_id,
+        trace_id: trace_id.clone(),
+        parent_span_id: "",
+        agent_id: agent.id.clone(),
+        thread_id: eff_tid.clone(),
+        kind: "turn",
+        name: "agent.turn",
+        status: status_str.clone(),
+        input_preview: truncate_preview(user_prompt, 240u64),
+        output_preview: truncate_preview(prov_res.reply, 240u64),
+        error_msg: prov_res.error.clone(),
+        started_ms: start_ms,
+        ended_ms: end_ms,
+        duration_ms: elapsed_ms,
+    }
+    let _rs_ok: bool = try {
+        record_trace_span(mut db, root_span)?
+        true
+    } catch {
+        _ => false
+    }
+
+    // 8. Persist UsageEvent
+    let usage = UsageEvent {
+        id: make_id("usg"),
+        agent_id: agent.id.clone(),
+        thread_id: eff_tid.clone(),
+        trace_id: trace_id.clone(),
+        provider: eff_provider.clone(),
+        model: eff_model.clone(),
+        input_tokens: prov_res.input_tokens,
+        cached_tokens: prov_res.cached_tokens,
+        output_tokens: prov_res.output_tokens,
+        duration_ms: elapsed_ms,
+        turns: 1,
+        status: status_str,
+        created_ms: end_ms,
+    }
+    let _u_ok: bool = try {
+        record_usage(mut db, usage)?
+        true
+    } catch {
+        _ => false
+    }
+
+    // 9. Update thread session + status
+    let thread_status = if prov_res.ok { "idle" } else { "error" }
+    let _th_ok: bool = try {
+        update_thread_session(mut db, eff_tid, next_sid, thread_status, end_ms)?
+        true
+    } catch {
+        _ => false
+    }
+
+    // 10. Persist assistant Message
+    let tool_calls_json = std.json.encode(prov_res.tool_calls)
+    let assistant_content = if prov_res.ok {
+        prov_res.reply.clone()
+    } else if !prov_res.reply.is_empty() {
+        prov_res.reply.clone()
+    } else {
+        "Error: ${prov_res.error}"
+    }
+    let assistant_msg = Message {
+        id: make_id("msg"),
+        thread_id: eff_tid.clone(),
+        agent_id: agent.id.clone(),
+        role: "assistant",
+        content: assistant_content,
+        tool_calls_json,
+        trace_id: trace_id.clone(),
+        created_ms: end_ms,
+    }
+    let _am_ok: bool = try {
+        add_message(mut db, assistant_msg)?
+        true
+    } catch {
+        _ => false
+    }
+
+    TurnOutcome {
+        ok: prov_res.ok,
+        thread_id: eff_tid,
+        trace_id,
+        provider: eff_provider,
+        model: eff_model,
+        session_id: next_sid,
+        reply: prov_res.reply,
+        input_tokens: prov_res.input_tokens,
+        cached_tokens: prov_res.cached_tokens,
+        output_tokens: prov_res.output_tokens,
+        duration_ms: elapsed_ms,
+        error: prov_res.error,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Mailbox Dispatcher
+// Delivers unread inter-agent mailbox items to an agent and routes replies.
+// ---------------------------------------------------------------------------
+
+pub fn dispatch_agent_mailbox(
+    mut db: bsqlite.Database,
+    agent_id: str,
+    mcp_config_path: str,
+) -> Vec<TurnOutcome> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let unread: Vec<MailboxMessage> = try {
+        list_mailbox(mut db, agent_id, true)?
+    } catch {
+        _ => []
+    }
+    let outcomes: Vec<TurnOutcome> = []
+    for msg in unread {
+        let _marked: bool = try {
+            mark_mailbox_read(mut db, msg.id)?
+        } catch {
+            _ => false
+        }
+        let header = if msg.subject.is_empty() {
+            "Mailbox message from ${msg.from_agent}"
+        } else {
+            "Mailbox message from ${msg.from_agent} — ${msg.subject}"
+        }
+        let prompt = "${header}\n\n${msg.body}"
+        let extra = "You are handling an inter-agent mailbox message. Reply concisely with the result."
+        let outcome = run_agent_turn(mut db, agent_id, "", prompt, mcp_config_path, extra)
+        if msg.expects_reply && outcome.ok && !msg.from_agent.is_empty() {
+            let reply_subj = if msg.subject.is_empty() { "Re: mailbox" } else { "Re: ${msg.subject}" }
+            let reply_msg = MailboxMessage {
+                id: make_id("mb"),
+                from_agent: agent_id.clone(),
+                to_agent: msg.from_agent.clone(),
+                subject: reply_subj,
+                body: outcome.reply.clone(),
+                expects_reply: false,
+                status: "unread",
+                reply_to_id: msg.id.clone(),
+                created_ms: now_ms(),
+            }
+            let _sent: bool = try {
+                send_mailbox(mut db, reply_msg)?
+                true
+            } catch {
+                _ => false
+            }
+        }
+        outcomes.push(outcome)
+    }
+    outcomes
+}

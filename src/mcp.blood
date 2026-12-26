@@ -1,0 +1,598 @@
+namespace bloodbot
+
+const FALLBACK_BROWSER_BIN: str = "/home/user/.gemini/antigravity-acp/brain/93c7fb7e-414e-4387-a1ec-73a3de1271a4/scratch/blood-browser-root/bin/blood-browser"
+
+pub fn detect_blood_browser() -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if std.sys.Env.var("BLOODBOT_BROWSER_BIN") is .Some(env_bin) {
+        let p = env_bin.trim()
+        if file_exists_quiet(p) {
+            return (true, p)
+        }
+    }
+    if which_binary("blood-browser") is .Some(found) {
+        if file_exists_quiet(found) {
+            return (true, found)
+        }
+    }
+    let home = default_home_dir()
+    let local_bin = "${home}/.local/bin/blood-browser"
+    if file_exists_quiet(local_bin) {
+        return (true, local_bin)
+    }
+    if file_exists_quiet(FALLBACK_BROWSER_BIN) {
+        return (true, FALLBACK_BROWSER_BIN.clone())
+    }
+    (false, "")
+}
+
+pub fn write_mcp_config_file(
+    data_dir: str,
+    self_bin: str,
+    db_path: str,
+    browser_enabled: bool,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let dir = if data_dir.is_empty() { default_data_dir() } else { data_dir.clone() }
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+    } catch {
+        std.sys.IoError { .. } => ()
+    }
+    let bin = if self_bin.is_empty() { "bloodbot" } else { self_bin }
+    let db = if db_path.is_empty() { default_db_path() } else { db_path.clone() }
+    let browser = if browser_enabled { detect_blood_browser() } else { (false, "") }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("mcpServers")
+    w.begin_object()
+
+    w.key("bloodbot")
+    w.begin_object()
+    w.field_str("command", bin)
+    w.key("args")
+    w.begin_array()
+    w.str("mcp-bridge")
+    w.str("--db")
+    w.str(db)
+    w.end_array()
+    w.end_object()
+
+    if browser.0 && !browser.1.is_empty() {
+        w.key("blood-browser")
+        w.begin_object()
+        w.field_str("command", browser.1)
+        w.key("args")
+        w.begin_array()
+        w.str("mcp")
+        w.end_array()
+        w.end_object()
+    }
+
+    w.end_object()
+    w.end_object()
+    let raw = w.finish()
+    let pretty = try {
+        std.json.format_pretty(raw)?
+    } catch {
+        std.json.Bad { .. } => raw
+    }
+    let out_path = std.path.join(dir, "mcp-config.json")
+    try {
+        std.sys.write_text(out_path, "${pretty}\n")?
+    } catch {
+        std.sys.IoError { .. } => ()
+    }
+    out_path
+}
+
+priv fn mcp_jsonrpc_ok(id_raw: str, result_raw: str) -> str {
+    let id_part = if id_raw.is_empty() { "null" } else { id_raw }
+    "{\"jsonrpc\":\"2.0\",\"id\":${id_part},\"result\":${result_raw}}"
+}
+
+priv fn mcp_jsonrpc_err(id_raw: str, code: i64, msg: str) -> str {
+    let id_part = if id_raw.is_empty() { "null" } else { id_raw }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_i64("code", code)
+    w.field_str("message", msg)
+    w.end_object()
+    let err_obj = w.finish()
+    "{\"jsonrpc\":\"2.0\",\"id\":${id_part},\"error\":${err_obj}}"
+}
+
+priv fn mcp_tool_result_json(ok: bool, text: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("content")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("type", "text")
+    w.field_str("text", text)
+    w.end_object()
+    w.end_array()
+    w.field_bool("isError", !ok)
+    w.end_object()
+    w.finish()
+}
+
+priv fn push_tool_spec(
+    mut w: std.json.Writer,
+    name: str,
+    desc: str,
+    schema_raw: str,
+) {
+    w.begin_object()
+    w.field_str("name", name)
+    w.field_str("description", desc)
+    try {
+        w.field_raw("inputSchema", schema_raw)?
+    } catch {
+        std.json.Bad { .. } => {
+            w.key("inputSchema")
+            w.begin_object()
+            w.field_str("type", "object")
+            w.end_object()
+        }
+    }
+    w.end_object()
+}
+
+priv fn mcp_tools_list_result() -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("tools")
+    w.begin_array()
+    push_tool_spec(mut w, "board_open", "Open a new task on the BloodBot work board", r#"{"type":"object","properties":{"title":{"type":"string"},"project":{"type":"string"},"owner":{"type":"string"},"kind":{"type":"string"},"tags":{"type":"string"},"priority":{"type":"integer"},"parent_id":{"type":"string"},"why":{"type":"string"},"proof_plan":{"type":"string"}},"required":["title"]}"#)
+    push_tool_spec(mut w, "board_claim", "Claim an open board task for an agent", r#"{"type":"object","properties":{"task_id":{"type":"string"},"owner":{"type":"string"}},"required":["task_id","owner"]}"#)
+    push_tool_spec(mut w, "board_done", "Close a board task with structured proof and lesson", r#"{"type":"object","properties":{"task_id":{"type":"string"},"result":{"type":"string"},"proof_ref":{"type":"string"},"what_changed":{"type":"string"},"unchecked":{"type":"string"},"lesson":{"type":"string"},"speed_note":{"type":"string"}},"required":["task_id","result"]}"#)
+    push_tool_spec(mut w, "board_pulse", "Return the live BloodBot board and fleet pulse summary", r#"{"type":"object","properties":{}}"#)
+    push_tool_spec(mut w, "board_search", "Search board tasks by keyword", r#"{"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"integer"}},"required":["query"]}"#)
+    push_tool_spec(mut w, "list_agents", "List all configured BloodBot agents", r#"{"type":"object","properties":{}}"#)
+    push_tool_spec(mut w, "send_message", "Send an inter-agent mailbox message", r#"{"type":"object","properties":{"from_agent":{"type":"string"},"to_agent":{"type":"string"},"subject":{"type":"string"},"body":{"type":"string"},"expects_reply":{"type":"boolean"},"reply_to_id":{"type":"string"}},"required":["to_agent","body"]}"#)
+    push_tool_spec(mut w, "remember", "Store a persistent memory entry", r#"{"type":"object","properties":{"agent_id":{"type":"string"},"content":{"type":"string"},"label":{"type":"string"},"scope":{"type":"string"},"inclusion":{"type":"string"}},"required":["content"]}"#)
+    push_tool_spec(mut w, "search_memories", "Search persistent memories", r#"{"type":"object","properties":{"agent_id":{"type":"string"},"query":{"type":"string"},"limit":{"type":"integer"}}}"#)
+    push_tool_spec(mut w, "list_tables", "List SQLite user data tables", r#"{"type":"object","properties":{"include_system":{"type":"boolean"}}}"#)
+    push_tool_spec(mut w, "query_data", "Run a read-only SQL SELECT query on user data tables", r#"{"type":"object","properties":{"sql":{"type":"string"}},"required":["sql"]}"#)
+    push_tool_spec(mut w, "execute_data", "Execute a SQL DDL/DML statement on user data tables", r#"{"type":"object","properties":{"sql":{"type":"string"}},"required":["sql"]}"#)
+    push_tool_spec(mut w, "delete_table", "Drop a user data table by name", r#"{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}"#)
+    push_tool_spec(mut w, "ask_approval", "Create a pending approval request for human review", r#"{"type":"object","properties":{"agent_id":{"type":"string"},"title":{"type":"string"},"detail":{"type":"string"},"kind":{"type":"string"},"risk":{"type":"string"},"thread_id":{"type":"string"},"task_id":{"type":"string"}},"required":["title"]}"#)
+    push_tool_spec(mut w, "usage_summary", "Return aggregated token and turn usage across providers and agents", r#"{"type":"object","properties":{}}"#)
+    push_tool_spec(mut w, "list_traces", "List recent execution trace spans", r#"{"type":"object","properties":{"trace_id":{"type":"string"},"agent_id":{"type":"string"},"limit":{"type":"integer"}}}"#)
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn arg_str(args: Option<std.json.Cursor>, key: str, fallback: str) -> str {
+    match args {
+        .Some(c) => try {
+            c.str_or(key, fallback)?
+        } catch {
+            std.json.Bad { .. } => fallback.clone()
+        }
+        .None => fallback.clone()
+    }
+}
+
+priv fn arg_i64(args: Option<std.json.Cursor>, key: str, fallback: i64) -> i64 {
+    match args {
+        .Some(c) => try {
+            c.i64_or(key, fallback)?
+        } catch {
+            std.json.Bad { .. } => fallback
+        }
+        .None => fallback
+    }
+}
+
+priv fn arg_bool(args: Option<std.json.Cursor>, key: str, fallback: bool) -> bool {
+    match args {
+        .Some(c) => try {
+            c.bool_or(key, fallback)?
+        } catch {
+            std.json.Bad { .. } => fallback
+        }
+        .None => fallback
+    }
+}
+
+priv fn call_mcp_tool(
+    mut db: bsqlite.Database,
+    tool_name: str,
+    args: Option<std.json.Cursor>,
+) -> (bool, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let ts = now_ms()
+    if tool_name == "board_open" {
+        let title = arg_str(args, "title", "")
+        if title.trim().is_empty() {
+            return (false, "missing required argument: title")
+        }
+        let task = BoardTask {
+            id: make_id("t"),
+            parent_id: arg_str(args, "parent_id", ""),
+            title: title,
+            project: arg_str(args, "project", "default"),
+            owner: arg_str(args, "owner", ""),
+            kind: arg_str(args, "kind", "task"),
+            status: "open",
+            tags_csv: arg_str(args, "tags", "always"),
+            priority: arg_i64(args, "priority", 50),
+            why: arg_str(args, "why", ""),
+            proof_plan: arg_str(args, "proof_plan", ""),
+            created_ms: ts,
+            updated_ms: ts,
+        }
+        return try {
+            let opened = board_open(mut db, task)?
+            (true, std.json.encode(opened))
+        } catch {
+            e => (false, "db error: ${e}")
+        }
+    }
+
+    if tool_name == "board_claim" {
+        let task_id = arg_str(args, "task_id", "")
+        let owner = arg_str(args, "owner", "agent")
+        if task_id.is_empty() {
+            return (false, "missing required argument: task_id")
+        }
+        return try {
+            let ok = board_claim(mut db, task_id, owner, ts)?
+            (ok, "{\"claimed\":${std.text.show(ok)},\"task_id\":\"${task_id}\"}")
+        } catch {
+            e => (false, "db error: ${e}")
+        }
+    }
+
+    if tool_name == "board_done" {
+        let task_id = arg_str(args, "task_id", "")
+        if task_id.is_empty() {
+            return (false, "missing required argument: task_id")
+        }
+        let res = try {
+            board_done(
+                mut db,
+                task_id,
+                arg_str(args, "result", ""),
+                arg_str(args, "proof_ref", ""),
+                arg_str(args, "what_changed", ""),
+                arg_str(args, "unchecked", ""),
+                arg_str(args, "lesson", ""),
+                arg_str(args, "speed_note", ""),
+                ts,
+            )?
+        } catch {
+            e => return (false, "db error: ${e}")
+        }
+        return match res {
+            .Ok(ok) => (ok, "{\"done\":${std.text.show(ok)},\"task_id\":\"${task_id}\"}")
+            .Err(msg) => (false, msg)
+        }
+    }
+
+    if tool_name == "board_pulse" {
+        return try {
+            let p = build_pulse(mut db, ts)?
+            (true, std.json.encode(p))
+        } catch {
+            e => (false, "db error: ${e}")
+        }
+    }
+
+    if tool_name == "board_search" {
+        let query = arg_str(args, "query", "")
+        let limit = arg_i64(args, "limit", 20)
+        return try {
+            let rows = board_search(mut db, query, limit)?
+            (true, std.json.encode(rows))
+        } catch {
+            e => (false, "db error: ${e}")
+        }
+    }
+
+    if tool_name == "list_agents" {
+        return try {
+            let rows = list_agents(mut db)?
+            (true, std.json.encode(rows))
+        } catch {
+            e => (false, "db error: ${e}")
+        }
+    }
+
+    if tool_name == "send_message" {
+        let to_agent = arg_str(args, "to_agent", "")
+        let body = arg_str(args, "body", "")
+        if to_agent.is_empty() || body.is_empty() {
+            return (false, "missing required arguments: to_agent and body")
+        }
+        let m = MailboxMessage {
+            id: make_id("mb"),
+            from_agent: arg_str(args, "from_agent", "agent"),
+            to_agent: to_agent,
+            subject: arg_str(args, "subject", ""),
+            body: body,
+            expects_reply: arg_bool(args, "expects_reply", false),
+            status: "unread",
+            reply_to_id: arg_str(args, "reply_to_id", ""),
+            created_ms: ts,
+        }
+        let encoded = std.json.encode(m)
+        return try {
+            send_mailbox(mut db, m)?
+            (true, encoded)
+        } catch {
+            e => (false, "db error: ${e}")
+        }
+    }
+
+    if tool_name == "remember" {
+        let content = arg_str(args, "content", "")
+        if content.trim().is_empty() {
+            return (false, "missing required argument: content")
+        }
+        let mem = Memory {
+            id: make_id("mem"),
+            agent_id: arg_str(args, "agent_id", "global"),
+            scope: arg_str(args, "scope", "agent"),
+            inclusion: arg_str(args, "inclusion", "searchable"),
+            label: arg_str(args, "label", ""),
+            content: content,
+            created_ms: ts,
+            updated_ms: ts,
+        }
+        let encoded = std.json.encode(mem)
+        return try {
+            add_memory(mut db, mem)?
+            (true, encoded)
+        } catch {
+            e => (false, "db error: ${e}")
+        }
+    }
+
+    if tool_name == "search_memories" {
+        let agent_id = arg_str(args, "agent_id", "")
+        let query = arg_str(args, "query", "")
+        let limit = arg_i64(args, "limit", 20)
+        return try {
+            let rows = search_memories(mut db, agent_id, query, limit)?
+            (true, std.json.encode(rows))
+        } catch {
+            e => (false, "db error: ${e}")
+        }
+    }
+
+    if tool_name == "list_tables" {
+        let inc = arg_bool(args, "include_system", false)
+        return try {
+            let rows = list_user_tables(mut db, inc)?
+            (true, std.json.encode(rows))
+        } catch {
+            e => (false, "db error: ${e}")
+        }
+    }
+
+    if tool_name == "query_data" {
+        let sql = arg_str(args, "sql", "")
+        if sql.trim().is_empty() {
+            return (false, "missing required argument: sql")
+        }
+        let res = query_table_sql(mut db, sql)
+        return (res.ok, std.json.encode(res))
+    }
+
+    if tool_name == "execute_data" {
+        let sql = arg_str(args, "sql", "")
+        if sql.trim().is_empty() {
+            return (false, "missing required argument: sql")
+        }
+        let res = execute_table_sql(mut db, sql)
+        return (res.ok, std.json.encode(res))
+    }
+
+    if tool_name == "delete_table" {
+        let name = arg_str(args, "name", "")
+        if name.trim().is_empty() {
+            return (false, "missing required argument: name")
+        }
+        let res = delete_user_table(mut db, name)
+        return (res.ok, std.json.encode(res))
+    }
+
+    if tool_name == "ask_approval" {
+        let title = arg_str(args, "title", "")
+        if title.trim().is_empty() {
+            return (false, "missing required argument: title")
+        }
+        let item = ApprovalItem {
+            id: make_id("apr"),
+            agent_id: arg_str(args, "agent_id", "agent"),
+            thread_id: arg_str(args, "thread_id", ""),
+            task_id: arg_str(args, "task_id", ""),
+            kind: arg_str(args, "kind", "action"),
+            title: title,
+            detail: arg_str(args, "detail", ""),
+            risk: arg_str(args, "risk", "medium"),
+            status: "pending",
+            created_ms: ts,
+        }
+        let encoded = std.json.encode(item)
+        return try {
+            create_approval(mut db, item)?
+            (true, encoded)
+        } catch {
+            e => (false, "db error: ${e}")
+        }
+    }
+
+    if tool_name == "usage_summary" {
+        return try {
+            let s = summarize_usage(mut db)?
+            (true, std.json.encode(s))
+        } catch {
+            e => (false, "db error: ${e}")
+        }
+    }
+
+    if tool_name == "list_traces" {
+        let trace_id = arg_str(args, "trace_id", "")
+        let agent_id = arg_str(args, "agent_id", "")
+        let limit = arg_i64(args, "limit", 50)
+        return try {
+            let rows = list_traces(mut db, trace_id, agent_id, limit)?
+            (true, std.json.encode(rows))
+        } catch {
+            e => (false, "db error: ${e}")
+        }
+    }
+
+    (false, "unknown tool: ${tool_name}")
+}
+
+pub fn handle_mcp_request(
+    mut db: bsqlite.Database,
+    raw_line: str,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let trimmed = raw_line.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+
+    let bytes = std.bytes.of_str(trimmed)
+    let root = std.json.Cursor.new(bytes)
+
+    let has_id = false
+    let id_raw: str = "null"
+    let method: str = ""
+
+    let parsed = try {
+        let k = root.kind()?
+        if !(k is .Object) {
+            return .Some(mcp_jsonrpc_err("null", -32600, "JSON-RPC request must be an object"))
+        }
+        if root.get_field("id")? is .Some(id_c) {
+            has_id = true
+            id_raw = std.text.from_utf8_lossy(id_c.raw()?)
+        }
+        method = root.str_or("method", "")?
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+
+    if !parsed {
+        return .Some(mcp_jsonrpc_err("null", -32700, "Parse error: invalid JSON"))
+    }
+
+    if method == "notifications/initialized" || method.starts_with("notifications/") {
+        return .None
+    }
+    if !has_id {
+        return .None
+    }
+
+    if method == "initialize" {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("protocolVersion", "2024-11-05")
+        w.key("capabilities")
+        w.begin_object()
+        w.key("tools")
+        w.begin_object()
+        w.end_object()
+        w.end_object()
+        w.key("serverInfo")
+        w.begin_object()
+        w.field_str("name", "bloodbot")
+        w.field_str("version", VERSION)
+        w.end_object()
+        w.end_object()
+        return .Some(mcp_jsonrpc_ok(id_raw, w.finish()))
+    }
+
+    if method == "ping" {
+        return .Some(mcp_jsonrpc_ok(id_raw, "{}"))
+    }
+
+    if method == "tools/list" {
+        return .Some(mcp_jsonrpc_ok(id_raw, mcp_tools_list_result()))
+    }
+
+    if method == "tools/call" {
+        let params_opt = try {
+            root.get_field("params")?
+        } catch {
+            std.json.Bad { .. } => .None
+        }
+        let tool_name = arg_str(params_opt, "name", "")
+        if tool_name.is_empty() {
+            return .Some(mcp_jsonrpc_err(id_raw, -32602, "tools/call requires params.name"))
+        }
+        let tool_args: Option<std.json.Cursor> = match params_opt {
+            .Some(pc) => try {
+                pc.get_field("arguments")?
+            } catch {
+                std.json.Bad { .. } => .None
+            }
+            .None => .None
+        }
+        let res = call_mcp_tool(mut db, tool_name, tool_args)
+        let payload = mcp_tool_result_json(res.0, res.1)
+        return .Some(mcp_jsonrpc_ok(id_raw, payload))
+    }
+
+    .Some(mcp_jsonrpc_err(id_raw, -32601, "Method not found: ${method}"))
+}
+
+pub fn run_mcp_bridge(db_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Env } {
+    let target_db = if db_path.is_empty() { default_db_path() } else { db_path.clone() }
+    let db = try {
+        open_store(target_db)?
+    } catch {
+        e => {
+            write_stderr("bloodbot mcp-bridge: failed to open db ${target_db}: ${e}")
+            return 1u8
+        }
+    }
+    defer bsqlite.Database.close(move db)
+
+    try {
+        init_schema(mut db)?
+    } catch {
+        e => {
+            write_stderr("bloodbot mcp-bridge: failed to init schema: ${e}")
+            return 1u8
+        }
+    }
+
+    let reader = std.io.StdinLineReader.new(std.io.Options {})
+    loop {
+        let next = try {
+            reader.next_line()?
+        } catch {
+            std.sys.IoError { .. } => {
+                write_stderr("bloodbot mcp-bridge: stdin read error")
+                break
+            }
+            std.Malformed { .. } => {
+                let err = mcp_jsonrpc_err("null", -32700, "Invalid UTF-8 in JSON-RPC frame")
+                write_stdout("${err}\n")
+                continue
+            }
+            std.io.TooLong { .. } => {
+                let err = mcp_jsonrpc_err("null", -32700, "JSON-RPC line exceeds max_line_bytes")
+                write_stdout("${err}\n")
+                break
+            }
+        }
+        match next {
+            .None => break
+            .Some(line) => {
+                if handle_mcp_request(mut db, line) is .Some(resp) {
+                    write_stdout("${resp}\n")
+                }
+            }
+        }
+    }
+    0u8
+}

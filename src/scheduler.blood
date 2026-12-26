@@ -1,0 +1,258 @@
+namespace bloodbot
+
+// ---------------------------------------------------------------------------
+// Cron Routine Scheduler with $0 Pre-Wake Gates
+// Evaluates 5-field UTC cron expressions and gates AI wakes via board_gate
+// or shell commands before spending any turn.
+// ---------------------------------------------------------------------------
+
+const GATE_CMD_TIMEOUT_NS: u64 = 15_000_000_000u64
+
+priv fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if r < 0 { q - 1 } else { q }
+}
+
+priv fn floor_mod(a: i64, b: i64) -> i64 {
+    let r = a % b
+    if r < 0 { r + b } else { r }
+}
+
+priv struct UtcFields {
+    minute: i64
+    hour: i64
+    dom: i64
+    month: i64
+    dow: i64
+}
+
+priv fn unix_secs_to_utc(unix_secs: i64) -> UtcFields {
+    let secs_per_day: i64 = 86_400
+    let days = floor_div(unix_secs, secs_per_day)
+    let rem = unix_secs - days * secs_per_day
+    let hour = rem / 3_600
+    let minute = (rem % 3_600) / 60
+    // 1970-01-01 was Thursday (4); Sunday = 0 .. Saturday = 6.
+    let dow = floor_mod(days + 4, 7)
+
+    // Howard Hinnant civil-from-days algorithm (proleptic Gregorian UTC).
+    let z = days + 719_468
+    let era = floor_div(z, 146_097)
+    let doe = z - era * 146_097
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let dom = doy - (153 * mp + 2) / 5 + 1
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+
+    UtcFields { minute, hour, dom, month, dow }
+}
+
+priv fn split_cron_fields(expr: str) -> Vec<str> {
+    let fields: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let raw = std.bytes.of_str(expr)
+    for b in raw {
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            if !cur.is_empty() {
+                fields.push(std.text.from_utf8_lossy(cur.view_of()))
+                cur.clear()
+            }
+        } else {
+            cur.push_byte(b)
+        }
+    }
+    if !cur.is_empty() {
+        fields.push(std.text.from_utf8_lossy(cur.view_of()))
+    }
+    fields
+}
+
+priv fn parse_cron_int(s: str) -> Option<i64> {
+    let t = s.trim()
+    if t.is_empty() { return .None }
+    try {
+        .Some(std.num.parse_i64(t)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None
+    }
+}
+
+priv fn normalize_dow(v: i64, is_dow: bool) -> i64 {
+    if is_dow && v == 7 { 0 } else { v }
+}
+
+priv fn cron_part_matches(part: str, value: i64, min_v: i64, max_v: i64, is_dow: bool) -> bool {
+    let trimmed = part.trim()
+    if trimmed.is_empty() { return false }
+
+    let slash_parts = trimmed.split("/")
+    if slash_parts.len() > 2u64 { return false }
+
+    let base = slash_parts[0].trim()
+    let has_step = slash_parts.len() == 2u64
+    let step: i64 = 1
+    if has_step {
+        let .Some(parsed_step) = parse_cron_int(slash_parts[1]) else { return false }
+        if parsed_step <= 0 { return false }
+        step = parsed_step
+    }
+
+    if base == "*" {
+        if value < min_v || value > max_v { return false }
+        return (value - min_v) % step == 0
+    }
+
+    let range_parts = base.split("-")
+    if range_parts.len() > 2u64 { return false }
+
+    if range_parts.len() == 2u64 {
+        let .Some(lo_raw) = parse_cron_int(range_parts[0]) else { return false }
+        let .Some(hi_raw) = parse_cron_int(range_parts[1]) else { return false }
+        let eff_max = if is_dow { 7 } else { max_v }
+        if lo_raw < min_v || hi_raw > eff_max || lo_raw > hi_raw { return false }
+        if value >= lo_raw && value <= hi_raw && (value - lo_raw) % step == 0 {
+            return true
+        }
+        if is_dow && value == 0 && 7 >= lo_raw && 7 <= hi_raw && (7 - lo_raw) % step == 0 {
+            return true
+        }
+        return false
+    }
+
+    let .Some(single_raw) = parse_cron_int(base) else { return false }
+    let eff_max = if is_dow { 7 } else { max_v }
+    if single_raw < min_v || single_raw > eff_max { return false }
+    let single = normalize_dow(single_raw, is_dow)
+    if has_step {
+        if value < single || value > max_v { return false }
+        return (value - single) % step == 0
+    }
+    value == single
+}
+
+priv fn cron_field_matches(field: str, value: i64, min_v: i64, max_v: i64, is_dow: bool) -> bool {
+    let parts = field.split(",")
+    for p in parts {
+        if cron_part_matches(p, value, min_v, max_v, is_dow) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn expand_cron_shorthand(expr: str) -> str {
+    let t = expr.trim()
+    if t == "@hourly" { return "0 * * * *" }
+    if t == "@daily" || t == "@midnight" { return "0 0 * * *" }
+    if t == "@weekly" { return "0 0 * * 0" }
+    if t == "@monthly" { return "0 0 1 * *" }
+    if t == "@yearly" || t == "@annually" { return "0 0 1 1 *" }
+    t
+}
+
+pub fn cron_matches(expr: str, unix_secs: i64) -> bool {
+    let expanded = expand_cron_shorthand(expr)
+    let fields = split_cron_fields(expanded)
+    if fields.len() != 5u64 { return false }
+    let utc = unix_secs_to_utc(unix_secs)
+    if !cron_field_matches(fields[0], utc.minute, 0, 59, false) { return false }
+    if !cron_field_matches(fields[1], utc.hour, 0, 23, false) { return false }
+    if !cron_field_matches(fields[2], utc.dom, 1, 31, false) { return false }
+    if !cron_field_matches(fields[3], utc.month, 1, 12, false) { return false }
+    cron_field_matches(fields[4], utc.dow, 0, 6, true)
+}
+
+priv fn run_shell_gate(gate_cmd: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, gate_cmd)
+    std.sys.timeout(mut cmd, GATE_CMD_TIMEOUT_NS)
+    try {
+        let out = std.sys.Process.run_status(cmd)?
+        if out.timed_out { return false }
+        match out.status {
+            .Code(c) => c == 0u8
+            .Signal(_) | .Unknown => false
+        }
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn run_due_routines(
+    mut db: bsqlite.Database,
+    mcp_config_path: str,
+) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let now = now_ms()
+    let now_secs = now / 1_000
+    let cur_minute = now_secs / 60
+    let routines: Vec<Routine> = try {
+        list_routines(mut db)?
+    } catch {
+        _ => []
+    }
+
+    let report: Vec<str> = []
+    for r in routines {
+        if !r.enabled {
+            continue
+        }
+        // Prevent double-firing within the same UTC minute.
+        if r.last_run_ms > 0 && (r.last_run_ms / 60_000) >= cur_minute {
+            continue
+        }
+        if !cron_matches(r.schedule, now_secs) {
+            continue
+        }
+
+        // $0 Gate check before waking any AI provider.
+        let gate = r.gate_cmd.trim()
+        if gate == "board" {
+            let gate_res: (bool, str) = try {
+                board_gate(mut db, r.agent_id)?
+            } catch {
+                _ => (false, "board_gate db error")
+            }
+            if !gate_res.0 {
+                let _u: bool = try {
+                    update_routine_run(mut db, r.id, "skipped:board_gate", now)?
+                    true
+                } catch {
+                    _ => false
+                }
+                report.push("skipped:${r.id}:board_gate:${gate_res.1}")
+                continue
+            }
+        } else if !gate.is_empty() {
+            if !run_shell_gate(gate) {
+                let _u: bool = try {
+                    update_routine_run(mut db, r.id, "skipped:gate_cmd", now)?
+                    true
+                } catch {
+                    _ => false
+                }
+                report.push("skipped:${r.id}:gate_cmd")
+                continue
+            }
+        }
+
+        let extra = "Scheduled routine '${r.name}' (${r.schedule})."
+        let outcome = run_agent_turn(mut db, r.agent_id, "", r.prompt, mcp_config_path, extra)
+        let run_status = if outcome.ok { "ok" } else { "error" }
+        let _u: bool = try {
+            update_routine_run(mut db, r.id, run_status, now)?
+            true
+        } catch {
+            _ => false
+        }
+        if outcome.ok {
+            report.push("ran:${r.id}:ok:${outcome.trace_id}")
+        } else {
+            report.push("ran:${r.id}:error:${outcome.error}")
+        }
+    }
+
+    report
+}

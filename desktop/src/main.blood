@@ -1,0 +1,164 @@
+namespace bloodbot_desktop
+
+// Native Blood Desktop Shell for BloodBot Mission Control.
+// Connects to local bloodbotd (127.0.0.1:7777) over std.sys.Net and renders
+// a GPU-accelerated desktop window via pkg/ui (`ui.app.run`) and `ui.WindowHost`.
+//
+// Native desktop integrations (macOS Dock badge, OS notifications, window menus)
+// plug in through `pkg/ui.desktop` (`ui.desktop.Host.Live` / `.Memory`).
+
+const DAEMON_PORT: u16 = 7777u16
+
+@derive(Copy, Eq)
+pub enum Msg {
+    Refresh
+    ToggleAuto
+    Quit
+}
+
+pub struct PulseSnapshot {
+    pub connected: bool = false
+    pub agents_active: i64 = 0
+    pub agents_total: i64 = 0
+    pub open_tasks: i64 = 0
+    pub in_progress_tasks: i64 = 0
+    pub pending_approvals: i64 = 0
+    pub total_turns: i64 = 0
+    pub total_tokens: i64 = 0
+    pub status_line: str = "Waiting for local bloodbotd on 127.0.0.1:7777"
+}
+
+pub struct AppState {
+    pub pulse: PulseSnapshot = PulseSnapshot {}
+    pub auto_refresh: bool = true
+    pub poll_count: i64 = 0
+}
+
+priv fn fetch_pulse_json(port: u16) -> Option<str> needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.V4 {
+        ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 },
+        port: port,
+    }
+    let fd = try {
+        std.sys.Net.connect(addr, .None)?
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    defer std.sys.Net.close_quiet(move fd)
+
+    let req_bytes = std.bytes.of_str("GET /api/pulse HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+    try {
+        std.sys.Net.send(fd, req_bytes.view_of())?
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+
+    let raw = std.bytes.Bytes.with_capacity(4096)
+    loop {
+        if raw.len() >= 262_144u64 { break }
+        let n = try {
+            std.sys.Net.recv_upto(fd, mut raw, 8192u64)?
+        } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        if n == 0u64 { break }
+    }
+    let text = std.text.from_utf8_lossy(raw.view_of())
+    let sep = try {
+        text.find("\r\n\r\n")?
+    } catch {
+        NotFound { .. } => return .None
+    }
+    let body_start = sep + 4u64
+    if body_start > text.len() { return .None }
+    .Some(text[body_start..text.len()].clone())
+}
+
+priv fn parse_pulse(body: str) -> PulseSnapshot {
+    let raw = std.bytes.of_str(body)
+    let cur = std.json.Cursor.new(raw.view_of())
+    let agents_active = try { cur.i64_or("agents_active", 0)? } catch { std.json.Bad { .. } => 0 }
+    let agents_total = try { cur.i64_or("agents_total", 0)? } catch { std.json.Bad { .. } => 0 }
+    let open_tasks = try { cur.i64_or("open_tasks", 0)? } catch { std.json.Bad { .. } => 0 }
+    let in_progress_tasks = try { cur.i64_or("in_progress_tasks", 0)? } catch { std.json.Bad { .. } => 0 }
+    let pending_approvals = try { cur.i64_or("pending_approvals", 0)? } catch { std.json.Bad { .. } => 0 }
+    let total_turns = try { cur.i64_or("total_turns", 0)? } catch { std.json.Bad { .. } => 0 }
+    let total_tokens = try { cur.i64_or("total_tokens", 0)? } catch { std.json.Bad { .. } => 0 }
+    PulseSnapshot {
+        connected: true,
+        agents_active: agents_active,
+        agents_total: agents_total,
+        open_tasks: open_tasks,
+        in_progress_tasks: in_progress_tasks,
+        pending_approvals: pending_approvals,
+        total_turns: total_turns,
+        total_tokens: total_tokens,
+        status_line: "Connected to local bloodbotd (http://127.0.0.1:7777)",
+    }
+}
+
+priv fn load_pulse() -> PulseSnapshot needs { std.sys.Net } {
+    if fetch_pulse_json(DAEMON_PORT) is .Some(body) {
+        return parse_pulse(body)
+    }
+    PulseSnapshot {
+        connected: false,
+        status_line: "bloodbotd offline — start with: bloodbot serve",
+    }
+}
+
+priv fn stat_card(mut v: ui.View<Msg>, key: str, label: str, value: str) {
+    v.col(key, ui.Box { gap: 4.0 }) { mut v =>
+        v.label("${key}_lbl", label)
+        v.text("${key}_val", value)
+    }
+}
+
+priv fn draw(s: AppState, mut v: ui.View<Msg>) {
+    let p = s.pulse
+    let agents_txt = "${p.agents_active} / ${p.agents_total}"
+    let tasks_txt = "${p.open_tasks} open · ${p.in_progress_tasks} active"
+    let apr_txt = std.text.show(p.pending_approvals)
+    let turns_txt = "${p.total_turns} turns · ${p.total_tokens} tok"
+
+    v.col("root", ui.Box { gap: 16.0 }) { mut v =>
+        v.row("hdr", ui.Box { gap: 12.0 }) { mut v =>
+            v.text("brand", "BloodBot Mission Control")
+            v.label("status", p.status_line)
+            v.button("refresh", "Refresh", Msg.Refresh)
+            v.button("quit", "Quit", Msg.Quit)
+        }
+        v.row("kpis", ui.Box { gap: 16.0 }) { mut v =>
+            stat_card(mut v, "kpi_agents", "Agents Active", agents_txt)
+            stat_card(mut v, "kpi_tasks", "Work Board", tasks_txt)
+            stat_card(mut v, "kpi_approvals", "Needs You (Dock Badge)", apr_txt)
+            stat_card(mut v, "kpi_usage", "Usage", turns_txt)
+        }
+        v.row("controls", ui.Box { gap: 12.0 }) { mut v =>
+            ui.kit.switch(mut v, "auto_sw", "Live Sync", s.auto_refresh, Msg.ToggleAuto, .Dark)
+            v.label("web_hint", "Full Web UI: http://127.0.0.1:7777  |  Native dock badge & alerts via pkg/ui.desktop")
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Net } {
+    let initial = AppState {
+        pulse: load_pulse(),
+        auto_refresh: true,
+        poll_count: 1,
+    }
+    provide { ui.WindowHost } {
+        ui.app.run("BloodBot Mission Control", 960.0, 620.0, move initial, draw, { mut s, move msg, mut cmds =>
+            match move msg {
+                Msg.Refresh => {
+                    s.pulse = load_pulse()
+                    s.poll_count += 1
+                }
+                Msg.ToggleAuto => {
+                    s.auto_refresh = !s.auto_refresh
+                }
+                Msg.Quit => cmds.quit()
+            }
+        })
+    }
+}

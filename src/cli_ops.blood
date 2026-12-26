@@ -1,0 +1,428 @@
+namespace bloodbot
+
+priv fn cmd_skills(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    if opts.rest.len() < 2u64 {
+        write_stderr("usage: bloodbot skills <list|show> ...")
+        return 2u8
+    }
+    let sub = opts.rest[1u64]
+    let skills = discover_skills(opts.repo_dir)
+
+    if sub == "list" {
+        if opts.json {
+            write_stdout("${std.json.encode(skills)}\n")
+        } else if skills.is_empty() {
+            write_stdout("No skills discovered.\n")
+        } else {
+            for sk in skills {
+                write_stdout("${sk.name}\t[${sk.scope}]\t${sk.source_path}\t${sk.description}\n")
+            }
+        }
+        return 0u8
+    }
+    if sub == "show" {
+        let pos = positional_args(opts.rest, 2u64)
+        if pos.is_empty() {
+            write_stderr("usage: bloodbot skills show <name>")
+            return 2u8
+        }
+        let want = std.text.ascii_lower_str(pos[0u64])
+        for sk in skills {
+            if std.text.ascii_lower_str(sk.name) == want || std.text.ascii_lower_str(sk.id) == want {
+                if opts.json {
+                    write_stdout("${std.json.encode(sk)}\n")
+                } else {
+                    write_stdout("# ${sk.name} (${sk.scope})\nPath: ${sk.source_path}\nDescription: ${sk.description}\n\n${sk.body}\n")
+                }
+                return 0u8
+            }
+        }
+        write_stderr("skill not found: ${pos[0u64]}")
+        return 1u8
+    }
+    write_stderr("unknown skills subcommand: ${sub}")
+    2u8
+}
+
+priv fn cmd_routines(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    if opts.rest.len() < 2u64 {
+        write_stderr("usage: bloodbot routines <list|add|run-due> ...")
+        return 2u8
+    }
+    let sub = opts.rest[1u64]
+    let db = try { open_ready_db(opts.db_path)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+    defer bsqlite.Database.close(move db)
+
+    if sub == "list" {
+        let rows = try { list_routines(mut db)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+        if opts.json {
+            write_stdout("${std.json.encode(rows)}\n")
+        } else {
+            for r in rows {
+                let st = if r.enabled { "enabled" } else { "disabled" }
+                write_stdout("${r.id}\t${r.agent_id}\t${r.schedule}\t${st}\t${r.name}\tlast=${r.last_status}\n")
+            }
+        }
+        return 0u8
+    }
+    if sub == "add" {
+        let pos = positional_args(opts.rest, 2u64)
+        let name = flag_str(opts.rest, "--name", if !pos.is_empty() { pos[0u64].clone() } else { "" })
+        let schedule = flag_str(opts.rest, "--schedule", "*/15 * * * *")
+        let prompt = flag_str(opts.rest, "--prompt", "")
+        if name.is_empty() || prompt.is_empty() {
+            write_stderr("usage: bloodbot routines add --name <N> --schedule <CRON> --prompt <P> [--agent ID] [--gate CMD]")
+            return 2u8
+        }
+        let r = Routine {
+            id: make_id("rtn"),
+            agent_id: flag_str(opts.rest, "--agent", "builder"),
+            name: name,
+            schedule: schedule,
+            prompt: prompt,
+            gate_cmd: flag_str(opts.rest, "--gate", ""),
+            enabled: true,
+            created_ms: now_ms(),
+        }
+        if opts.dry_run {
+            write_stdout("${std.json.encode(r)}\n")
+            return 0u8
+        }
+        let encoded = std.json.encode(r)
+        let rid = r.id.clone()
+        try { upsert_routine(mut db, r)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+        if opts.json { write_stdout("${encoded}\n") } else { write_stdout("Saved routine ${rid}\n") }
+        return 0u8
+    }
+    if sub == "run-due" {
+        let self_bin = resolve_self_bin()
+        let mcp_cfg = write_mcp_config_file(default_data_dir(), self_bin, opts.db_path, true)
+        if opts.dry_run {
+            write_stdout("{\"dry_run\":true,\"mcp_config\":\"${mcp_cfg}\"}\n")
+            return 0u8
+        }
+        let ran = run_due_routines(mut db, mcp_cfg)
+        if opts.json {
+            write_stdout("${std.json.encode(ran)}\n")
+        } else if ran.is_empty() {
+            write_stdout("No routines due.\n")
+        } else {
+            for line in ran {
+                write_stdout("${line}\n")
+            }
+        }
+        return 0u8
+    }
+    write_stderr("unknown routines subcommand: ${sub}")
+    2u8
+}
+
+priv fn cmd_approvals(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    if opts.rest.len() < 2u64 {
+        write_stderr("usage: bloodbot approvals <list|approve|deny> ...")
+        return 2u8
+    }
+    let sub = opts.rest[1u64]
+    let db = try { open_ready_db(opts.db_path)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+    defer bsqlite.Database.close(move db)
+
+    if sub == "list" {
+        let status = flag_str(opts.rest, "--status", "pending")
+        let rows = try { list_approvals(mut db, status)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+        if opts.json {
+            write_stdout("${std.json.encode(rows)}\n")
+        } else {
+            for a in rows {
+                write_stdout("${a.id}\t${a.status}\t[${a.risk}]\t${a.agent_id}\t${a.title}\n")
+            }
+        }
+        return 0u8
+    }
+    if sub == "approve" || sub == "deny" {
+        let pos = positional_args(opts.rest, 2u64)
+        if pos.is_empty() {
+            write_stderr("usage: bloodbot approvals ${sub} <approval_id> [--note <text>]")
+            return 2u8
+        }
+        let aid = pos[0u64]
+        let note = flag_str(opts.rest, "--note", "")
+        let status = if sub == "approve" { "approved" } else { "denied" }
+        if opts.dry_run {
+            write_stdout("{\"dry_run\":true,\"id\":\"${aid}\",\"status\":\"${status}\"}\n")
+            return 0u8
+        }
+        let ok = try { decide_approval(mut db, aid, status, note, now_ms())? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+        if opts.json {
+            write_stdout("{\"ok\":${std.text.show(ok)},\"id\":\"${aid}\",\"status\":\"${status}\"}\n")
+        } else {
+            write_stdout("${status} ${aid} (ok=${std.text.show(ok)})\n")
+        }
+        return if ok { 0u8 } else { 1u8 }
+    }
+    write_stderr("unknown approvals subcommand: ${sub}")
+    2u8
+}
+
+priv fn cmd_mailbox(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    if opts.rest.len() < 2u64 {
+        write_stderr("usage: bloodbot mailbox <list|send|read> ...")
+        return 2u8
+    }
+    let sub = opts.rest[1u64]
+    let db = try { open_ready_db(opts.db_path)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+    defer bsqlite.Database.close(move db)
+
+    if sub == "list" {
+        let to_agent = flag_str(opts.rest, "--to", "")
+        let only_unread = flag_bool(opts.rest, "--unread")
+        let rows = try { list_mailbox(mut db, to_agent, only_unread)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+        if opts.json {
+            write_stdout("${std.json.encode(rows)}\n")
+        } else {
+            for m in rows {
+                write_stdout("${m.id}\t${m.status}\t${m.from_agent} -> ${m.to_agent}\t${m.subject}\t${truncate_preview(m.body, 80u64)}\n")
+            }
+        }
+        return 0u8
+    }
+    if sub == "send" {
+        let to_agent = flag_str(opts.rest, "--to", "")
+        let pos = positional_args(opts.rest, 2u64)
+        let body = flag_str(opts.rest, "--body", std.text.join(pos, " "))
+        if to_agent.is_empty() || body.trim().is_empty() {
+            write_stderr("usage: bloodbot mailbox send --to <agent> --body <text> [--from <agent>] [--subject <S>] [--expects-reply]")
+            return 2u8
+        }
+        let m = MailboxMessage {
+            id: make_id("mb"),
+            from_agent: flag_str(opts.rest, "--from", "user"),
+            to_agent: to_agent,
+            subject: flag_str(opts.rest, "--subject", ""),
+            body: body,
+            expects_reply: flag_bool(opts.rest, "--expects-reply"),
+            status: "unread",
+            reply_to_id: flag_str(opts.rest, "--reply-to", ""),
+            created_ms: now_ms(),
+        }
+        if opts.dry_run {
+            write_stdout("${std.json.encode(m)}\n")
+            return 0u8
+        }
+        let encoded = std.json.encode(m)
+        let mid = m.id.clone()
+        try { send_mailbox(mut db, m)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+        if opts.json { write_stdout("${encoded}\n") } else { write_stdout("Sent mailbox message ${mid}\n") }
+        return 0u8
+    }
+    if sub == "read" {
+        let pos = positional_args(opts.rest, 2u64)
+        if pos.is_empty() {
+            write_stderr("usage: bloodbot mailbox read <message_id>")
+            return 2u8
+        }
+        let mid = pos[0u64]
+        let ok = try { mark_mailbox_read(mut db, mid)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+        if opts.json {
+            write_stdout("{\"ok\":${std.text.show(ok)},\"id\":\"${mid}\"}\n")
+        } else {
+            write_stdout("Marked ${mid} read (ok=${std.text.show(ok)})\n")
+        }
+        return if ok { 0u8 } else { 1u8 }
+    }
+    if sub == "dispatch" {
+        let pos = positional_args(opts.rest, 2u64)
+        if pos.is_empty() {
+            write_stderr("usage: bloodbot mailbox dispatch <agent_id>")
+            return 2u8
+        }
+        let self_bin = resolve_self_bin()
+        let mcp_cfg = write_mcp_config_file(default_data_dir(), self_bin, opts.db_path, true)
+        let outcomes = dispatch_agent_mailbox(mut db, pos[0u64], mcp_cfg)
+        if opts.json {
+            write_stdout("${std.json.encode(outcomes)}\n")
+        } else {
+            write_stdout("Dispatched ${std.text.show(outcomes.len())} mailbox message(s)\n")
+        }
+        return 0u8
+    }
+    write_stderr("unknown mailbox subcommand: ${sub}")
+    2u8
+}
+
+priv fn cmd_gate(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
+    let res = run_bloodgate_check(opts.repo_dir)
+    if opts.json {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("ok", res.0)
+        w.field_str("output", res.1)
+        w.end_object()
+        write_stdout("${w.finish()}\n")
+    } else {
+        write_stdout("${res.1}\n")
+    }
+    if res.0 { 0u8 } else { 1u8 }
+}
+
+priv fn cmd_policy(opts: CliOpts) -> u8 needs { std.sys.Stdio } {
+    if opts.rest.len() < 2u64 {
+        write_stderr("usage: bloodbot policy <command <cmd>|path <workspace> <target>>")
+        return 2u8
+    }
+    let sub = opts.rest[1u64]
+    let pos = positional_args(opts.rest, 2u64)
+    if sub == "command" {
+        if pos.is_empty() {
+            write_stderr("usage: bloodbot policy command <shell_cmd>")
+            return 2u8
+        }
+        let risk = classify_command_risk(pos[0u64])
+        if opts.json {
+            write_stdout("{\"command\":${std.json.encode(pos[0u64])},\"risk\":\"${risk}\"}\n")
+        } else {
+            write_stdout("risk=${risk}\n")
+        }
+        return if risk == "high" { 1u8 } else { 0u8 }
+    }
+    if sub == "path" {
+        if pos.len() < 2u64 {
+            write_stderr("usage: bloodbot policy path <workspace> <target>")
+            return 2u8
+        }
+        let inside = is_path_within_workspace(pos[0u64], pos[1u64])
+        if opts.json {
+            write_stdout("{\"within_workspace\":${std.text.show(inside)}}\n")
+        } else {
+            write_stdout("within_workspace=${std.text.show(inside)}\n")
+        }
+        return if inside { 0u8 } else { 1u8 }
+    }
+    write_stderr("unknown policy subcommand: ${sub}")
+    2u8
+}
+
+priv fn cmd_browser(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
+    if opts.rest.len() < 2u64 {
+        write_stderr("usage: bloodbot browser <status|fetch <url>>")
+        return 2u8
+    }
+    let sub = opts.rest[1u64]
+    let det = detect_blood_browser()
+
+    if sub == "status" {
+        if opts.json {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_bool("available", det.0)
+            w.field_str("binary_path", det.1)
+            w.end_object()
+            write_stdout("${w.finish()}\n")
+        } else if det.0 {
+            write_stdout("blood-browser: installed (${det.1})\n")
+        } else {
+            write_stdout("blood-browser: not installed\n")
+        }
+        return if det.0 { 0u8 } else { 1u8 }
+    }
+    if sub == "fetch" {
+        let pos = positional_args(opts.rest, 2u64)
+        if pos.is_empty() {
+            write_stderr("usage: bloodbot browser fetch <url>")
+            return 2u8
+        }
+        if !det.0 {
+            write_stderr("blood-browser not installed; set BLOODBOT_BROWSER_BIN or install blood-browser on PATH")
+            return 1u8
+        }
+        let cmd = std.sys.command(det.1)
+        cmd.args.push("markdown")
+        cmd.args.push(pos[0u64].clone())
+        let out = try {
+            std.sys.Process.run_status(cmd)?
+        } catch {
+            std.sys.IoError { .. } => {
+                write_stderr("failed to execute blood-browser: ${det.1}")
+                return 1u8
+            }
+        }
+        let ok = match out.status {
+            .Code { code } => code == 0u8
+            .Signal { .. } | .Unknown => false
+        }
+        if opts.json {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_bool("ok", ok)
+            w.field_str("url", pos[0u64])
+            w.field_str("markdown", out.stdout)
+            w.field_str("stderr", out.stderr)
+            w.end_object()
+            write_stdout("${w.finish()}\n")
+        } else if ok {
+            write_stdout(out.stdout)
+        } else {
+            write_stderr(out.stderr)
+        }
+        return if ok { 0u8 } else { 1u8 }
+    }
+    write_stderr("unknown browser subcommand: ${sub}")
+    2u8
+}
+
+priv fn cmd_migrate_openbot(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    let home = default_home_dir()
+    let openbot_dir = flag_str(opts.rest, "--openbot-dir", "${home}/OpenBot")
+    let openbot_cfg = flag_str(opts.rest, "--openbot-config", "${home}/.config/OpenBot")
+    let apply = flag_bool(opts.rest, "--apply") && !opts.dry_run
+    let dry_run = !apply
+
+    let db = try { open_ready_db(opts.db_path)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+    defer bsqlite.Database.close(move db)
+
+    let rep = migrate_from_openbot(mut db, openbot_dir, openbot_cfg, dry_run)
+    if opts.json {
+        write_stdout("${std.json.encode(rep)}\n")
+    } else {
+        let mode = if rep.dry_run { "DRY-RUN (pass --apply to write)" } else { "APPLIED" }
+        write_stdout("OpenBot Migration [${mode}]\n")
+        write_stdout("  openbot_dir:    ${rep.openbot_dir}\n")
+        write_stdout("  openbot_config: ${rep.openbot_config_dir}\n")
+        write_stdout("  agents:         ${std.text.show(rep.agents_imported)}/${std.text.show(rep.agents_found)}\n")
+        write_stdout("  skills:         ${std.text.show(rep.skills_imported)}/${std.text.show(rep.skills_found)}\n")
+        write_stdout("  tables:         ${std.text.show(rep.tables_imported)}/${std.text.show(rep.tables_found)}\n")
+        for note in rep.notes {
+            write_stdout("  note: ${note}\n")
+        }
+    }
+    0u8
+}
+
+priv fn cmd_hooks(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if opts.rest.len() < 2u64 || opts.rest[1u64] != "install" {
+        write_stderr("usage: bloodbot hooks install [--repo <dir>]")
+        return 2u8
+    }
+    if opts.dry_run {
+        let target = std.path.join(opts.repo_dir, ".git/hooks/commit-msg")
+        write_stdout("{\"dry_run\":true,\"hook_path\":\"${target}\"}\n")
+        return 0u8
+    }
+    match install_git_hooks(opts.repo_dir) {
+        .Ok(path) => {
+            if opts.json {
+                write_stdout("{\"ok\":true,\"hook_path\":\"${path}\"}\n")
+            } else {
+                write_stdout("Installed commit-msg hook at ${path}\n")
+            }
+            0u8
+        }
+        .Err(msg) => {
+            if opts.json {
+                write_stdout("{\"ok\":false,\"error\":${std.json.encode(msg)}}\n")
+            } else {
+                write_stderr("hooks install failed: ${msg}")
+            }
+            1u8
+        }
+    }
+}

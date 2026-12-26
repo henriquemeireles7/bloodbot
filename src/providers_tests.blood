@@ -1,0 +1,261 @@
+namespace bloodbot
+
+// ---------------------------------------------------------------------------
+// Deterministic Unit Tests for Subscription Wire Parsers, Cron, Mock Turn,
+// Zero-Cost Board-Gated Routines, and Mailbox Dispatch
+// ---------------------------------------------------------------------------
+
+test "claude stream-json parses reply, session_id, usage, and tool_use" {
+    let lines: Vec<str> = [
+        r#"{"type":"system","session_id":"sess_claude_42","model":"claude-sonnet-4-6"}"#,
+        r#"{"type":"assistant","session_id":"sess_claude_42","message":{"model":"claude-sonnet-4-6","content":[{"type":"text","text":"Checking workspace files."},{"type":"tool_use","id":"tu_1","name":"Bash","input":{"command":"ls -la"}}]}}"#,
+        r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tu_1","content":"src/providers.blood\nsrc/runtime.blood","is_error":false}]}}"#,
+        r#"{"type":"result","subtype":"success","is_error":false,"session_id":"sess_claude_42","result":"Workspace verified.","duration_ms":1420,"usage":{"input_tokens":320,"cache_read_input_tokens":180,"output_tokens":75}}"#,
+    ]
+    let raw = std.text.join(lines, "\n")
+    let res = parse_claude_stream_json(raw)
+    assert res.ok
+    assert res.provider == "claude"
+    assert res.model == "claude-sonnet-4-6"
+    assert res.session_id == "sess_claude_42"
+    assert res.reply == "Workspace verified."
+    assert res.input_tokens == 320
+    assert res.cached_tokens == 180
+    assert res.output_tokens == 75
+    assert res.duration_ms == 1420
+    assert res.tool_calls.len() == 1u64
+    assert res.tool_calls[0].name == "Bash"
+    assert res.tool_calls[0].status == "ok"
+    assert res.tool_calls[0].input_preview.contains("ls -la")
+    assert res.tool_calls[0].output_preview.contains("providers.blood")
+}
+
+test "claude stream-json parses error result" {
+    let lines: Vec<str> = [
+        r#"{"type":"result","subtype":"error","is_error":true,"session_id":"sess_err","result":"rate limit reached","duration_ms":210,"usage":{"input_tokens":10,"cache_read_input_tokens":0,"output_tokens":0}}"#,
+    ]
+    let res = parse_claude_stream_json(std.text.join(lines, "\n"))
+    assert !res.ok
+    assert res.session_id == "sess_err"
+    assert res.error == "rate limit reached"
+    assert res.input_tokens == 10
+}
+
+test "codex jsonl parses thread_id, agent_message, command_execution, and usage" {
+    let lines: Vec<str> = [
+        r#"{"type":"thread.started","thread_id":"thr_codex_99"}"#,
+        r#"{"type":"item.completed","item":{"id":"cmd_1","type":"command_execution","command":"git status","aggregated_output":"On branch main","exit_code":0,"status":"completed"}}"#,
+        r#"{"type":"item.completed","item":{"id":"msg_1","type":"agent_message","text":"Repository is clean."}}"#,
+        r#"{"type":"turn.completed","usage":{"input_tokens":512,"cached_input_tokens":256,"output_tokens":44}}"#,
+    ]
+    let res = parse_codex_jsonl(std.text.join(lines, "\n"))
+    assert res.ok
+    assert res.provider == "codex"
+    assert res.session_id == "thr_codex_99"
+    assert res.reply == "Repository is clean."
+    assert res.input_tokens == 512
+    assert res.cached_tokens == 256
+    assert res.output_tokens == 44
+    assert res.tool_calls.len() == 1u64
+    assert res.tool_calls[0].name == "command_execution"
+    assert res.tool_calls[0].input_preview == "git status"
+    assert res.tool_calls[0].output_preview == "On branch main"
+    assert res.tool_calls[0].status == "ok"
+}
+
+test "acp lines parses sessionId, agent_message_chunk, tool_call, and usage" {
+    let lines: Vec<str> = [
+        r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"acp_sess_77"}}"#,
+        r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp_sess_77","update":{"sessionUpdate":"tool_call","toolCallId":"tc_1","title":"read_file","status":"in_progress","rawInput":{"path":"README.md"}}}}"#,
+        r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp_sess_77","update":{"sessionUpdate":"tool_call_update","toolCallId":"tc_1","status":"completed","rawOutput":"BloodBot docs"}}}"#,
+        r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp_sess_77","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Hello "}}}}"#,
+        r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp_sess_77","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"from ACP!"}}}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn","usage":{"inputTokens":200,"cachedInputTokens":50,"outputTokens":30}}}"#,
+    ]
+    let res = parse_acp_lines(std.text.join(lines, "\n"))
+    assert res.ok
+    assert res.provider == "gemini"
+    assert res.session_id == "acp_sess_77"
+    assert res.reply == "Hello from ACP!"
+    assert res.input_tokens == 200
+    assert res.cached_tokens == 50
+    assert res.output_tokens == 30
+    assert res.tool_calls.len() == 1u64
+    assert res.tool_calls[0].name == "read_file"
+    assert res.tool_calls[0].output_preview == "BloodBot docs"
+    assert res.tool_calls[0].status == "ok"
+}
+
+test "cron_matches handles wildcards, steps, ranges, comma lists, and shorthands" {
+    // 2024-02-29 12:15:00 UTC (leap day, Thursday => dow = 4)
+    let ts_1215: i64 = 1_709_208_900
+    let ts_1216: i64 = 1_709_208_960
+    // 2024-02-29 00:00:00 UTC
+    let ts_0000: i64 = 1_709_164_800
+
+    assert cron_matches("* * * * *", ts_1215)
+    assert cron_matches("*/5 * * * *", ts_1215)
+    assert !cron_matches("*/5 * * * *", ts_1216)
+    assert cron_matches("15 9-17 * * 1-5", ts_1215)
+    assert !cron_matches("15 9-17 * * 0,6", ts_1215)
+    assert cron_matches("0,15,30,45 12 29 2 4", ts_1215)
+    assert !cron_matches("0,15,30,45 12 28 2 4", ts_1215)
+    assert !cron_matches("*/10 12 * * *", ts_1215)
+    assert cron_matches("@daily", ts_0000)
+    assert !cron_matches("@daily", ts_1215)
+    assert !cron_matches("invalid cron", ts_1215)
+}
+
+test "mock provider runs end-to-end agent turn with memories, usage, and traces" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        init_schema(mut db)?
+
+        let ag = Agent {
+            id: "ag_mock",
+            name: "Mock Agent",
+            provider: "mock",
+            model: "mock-test",
+            workspace: ".",
+            instructions: "Be concise.",
+            created_ms: 1000,
+            updated_ms: 1000,
+        }
+        upsert_agent(mut db, ag)?
+        add_memory(mut db, Memory {
+            id: "mem_1",
+            agent_id: "ag_mock",
+            inclusion: "always",
+            label: "pref",
+            content: "Use Blood 0.0.23.",
+            created_ms: 1000,
+            updated_ms: 1000,
+        })?
+
+        let outcome = run_agent_turn(mut db, "ag_mock", "", "ping mock", "", "extra ctx")
+        assert outcome.ok
+        assert outcome.provider == "mock"
+        assert outcome.model == "mock-test"
+        assert outcome.session_id == "mock_sess_1"
+        assert outcome.reply == "[mock:mock-test] ping mock"
+        assert outcome.input_tokens > 0
+        assert outcome.output_tokens > 0
+        assert !outcome.thread_id.is_empty()
+        assert !outcome.trace_id.is_empty()
+
+        let msgs = list_messages(mut db, outcome.thread_id)?
+        assert msgs.len() == 2u64
+        assert msgs[0].role == "user"
+        assert msgs[1].role == "assistant"
+        assert msgs[1].tool_calls_json.contains("mock.echo")
+
+        let spans = list_traces(mut db, outcome.trace_id, "", 50)?
+        assert spans.len() == 3u64
+
+        let usage = list_usage(mut db, 10)?
+        assert usage.len() == 1u64
+        assert usage[0].provider == "mock"
+    }
+}
+
+test "run_due_routines enforces zero-cost board gate before waking agent" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        init_schema(mut db)?
+
+        upsert_agent(mut db, Agent {
+            id: "ag_sched",
+            name: "Scheduler Agent",
+            provider: "mock",
+            model: "mock-v1",
+            created_ms: 1000,
+            updated_ms: 1000,
+        })?
+
+        upsert_routine(mut db, Routine {
+            id: "rt_1",
+            agent_id: "ag_sched",
+            name: "Board Watch",
+            schedule: "* * * * *",
+            prompt: "Process open board work",
+            gate_cmd: "board",
+            enabled: true,
+            last_run_ms: 0,
+            last_status: "never",
+            run_count: 0,
+            created_ms: 1000,
+        })?
+
+        // First run: no open board task -> skipped at $0 cost!
+        let r1 = run_due_routines(mut db, "")
+        assert r1.len() == 1u64
+        assert r1[0].starts_with("skipped:rt_1:board_gate")
+        assert list_usage(mut db, 10)?.len() == 0u64
+
+        // Reset last_run_ms to allow immediate re-check in same minute and open a board task
+        upsert_routine(mut db, Routine {
+            id: "rt_1",
+            agent_id: "ag_sched",
+            name: "Board Watch",
+            schedule: "* * * * *",
+            prompt: "Process open board work",
+            gate_cmd: "board",
+            enabled: true,
+            last_run_ms: 0,
+            last_status: "never",
+            run_count: 1,
+            created_ms: 1000,
+        })?
+        let _task = board_open(mut db, BoardTask {
+            id: "j_gate_1",
+            title: "Ship feature",
+            owner: "ag_sched",
+            status: "open",
+            created_ms: 1000,
+            updated_ms: 1000,
+        })?
+
+        let r2 = run_due_routines(mut db, "")
+        assert r2.len() == 1u64
+        assert r2[0].starts_with("ran:rt_1:ok")
+        assert list_usage(mut db, 10)?.len() == 1u64
+    }
+}
+
+test "dispatch_agent_mailbox processes unread messages and sends replies" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        init_schema(mut db)?
+
+        upsert_agent(mut db, Agent {
+            id: "ag_worker",
+            name: "Worker Agent",
+            provider: "mock",
+            model: "mock-v1",
+            created_ms: 1000,
+            updated_ms: 1000,
+        })?
+        send_mailbox(mut db, MailboxMessage {
+            id: "mb_in_1",
+            from_agent: "ag_lead",
+            to_agent: "ag_worker",
+            subject: "Status check",
+            body: "Report current progress",
+            expects_reply: true,
+            status: "unread",
+            created_ms: 1000,
+        })?
+
+        let outcomes = dispatch_agent_mailbox(mut db, "ag_worker", "")
+        assert outcomes.len() == 1u64
+        assert outcomes[0].ok
+        assert list_mailbox(mut db, "ag_worker", true)?.len() == 0u64
+        let replies = list_mailbox(mut db, "ag_lead", true)?
+        assert replies.len() == 1u64
+        assert replies[0].reply_to_id == "mb_in_1"
+    }
+}
