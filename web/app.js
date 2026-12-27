@@ -15,6 +15,7 @@ const ja = (v) => esc(JSON.stringify(String(v ?? '')));
 const fmtT = (ms) => (ms ? new Date(ms).toLocaleTimeString() : '—');
 const fmtN = (n) => Number(n || 0).toLocaleString();
 function toast(m) { const t = el('toast'); t.textContent = m; t.classList.add('on'); clearTimeout(t._t); t._t = setTimeout(() => t.classList.remove('on'), 3200); }
+let bootVersion = ''; // server version this page loaded with (see checkVersion)
 async function api(p, opt) {
   const r = await fetch(p, opt ? { headers: { 'Content-Type': 'application/json' }, ...opt } : undefined);
   const txt = await r.text();
@@ -167,7 +168,8 @@ async function loadMission() {
   const [p, doc, ags] = await Promise.all([api('/api/pulse'), api('/api/doctor'), api('/api/agents')]);
   S.agents = Array.isArray(ags) ? ags : [];
   await loadRuns(); renderPulse(p);
-  if (doc.version) el('ver').textContent = 'pure blood · v' + doc.version;
+  if (doc.version && !bootVersion) bootVersion = doc.version;
+  if (doc.version && doc.version === bootVersion) el('ver').textContent = 'pure blood · v' + doc.version;
   el('m-db').textContent = doc.db_path || '';
   const provs = doc.providers || [];
   let html = provs.map((pr) => `<div class="item" style="min-width:165px;flex:1;overflow:hidden"><div class="row sp"><strong>${esc(pr.name)}</strong><span class="badge ${pr.available ? 'ok' : 'red'}">${pr.available ? (pr.auth_detected ? 'ready' : 'cli only') : 'missing'}</span></div><div class="muted mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(pr.binary_path || pr.note || '')}">${esc(pr.version || pr.binary_path || pr.note || 'not found')}</div></div>`).join('');
@@ -656,4 +658,22 @@ function startSSE() {
 loadChatTab();
 wireComposerFiles();
 startSSE();
-api('/api/health').then((h) => { if (h && h.version) el('ver').textContent = 'pure blood · v' + h.version; }).catch(() => {});
+// After `bloodbot update` or a rebuild, an open window would keep showing
+// the old UI. Watch the server version and reload when it changes; if the
+// user has a draft typed, ask with the version label instead of reloading.
+function hasDraft() { return [...document.querySelectorAll('textarea,input:not([type]),input[type=text],input[type=search]')].some((t) => t.value.trim() && t.value !== t.defaultValue); }
+function checkVersion() {
+  api('/api/health').then((h) => {
+    if (!h || !h.version) { if (!bootVersion) setTimeout(checkVersion, 3000); return; }
+    if (!bootVersion) { bootVersion = h.version; el('ver').textContent = 'pure blood · v' + h.version; return; }
+    if (h.version === bootVersion) return;
+    if (!hasDraft()) { location.reload(); return; }
+    const v = el('ver');
+    v.textContent = 'v' + h.version + ' ready · click to reload';
+    v.style.cursor = 'pointer';
+    v.onclick = () => location.reload();
+  }).catch(() => { if (!bootVersion) setTimeout(checkVersion, 3000); });
+}
+checkVersion();
+setInterval(checkVersion, 60000);
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') checkVersion(); });
