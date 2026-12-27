@@ -11,3 +11,34 @@ test "list and plain-value tool results get an object structuredContent" {
     assert mcp_structured_for("[1,") == ""
     assert mcp_structured_for("") == ""
 }
+
+test "mcp_tool_result keeps text, flags errors and adds an object for list results" {
+    let list = mcp_tool_result(true, "[{\"id\":\"mem_1\"}]")
+    assert !list.is_error()
+    assert list.content[0u64] is .Text { text: "[{\"id\":\"mem_1\"}]" }
+    let .Some(obj) = list.structured else { assert false; return }
+    assert obj.as_str() == "{\"items\":[{\"id\":\"mem_1\"}]}"
+    let plain = mcp_tool_result(true, "{\"ok\":true}")
+    assert plain.structured is .None
+    let bad = mcp_tool_result(false, "db error: locked")
+    assert bad.is_error()
+    assert bad.structured is .None
+}
+
+test "the MCP bridge answers only after initialize and refuses unknown tools" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        init_schema(mut db)?
+        let br = mcp_bridge_new(default_db_path())?
+        let early = handle_mcp_request(mut br, mut db, r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
+        let .Some(e) = early else { assert false; return }
+        assert e.contains("\"error\"") && !e.contains("board_open")
+        let _ = handle_mcp_request(mut br, mut db, r#"{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#)
+        let _ = handle_mcp_request(mut br, mut db, r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+        let .Some(u) = handle_mcp_request(mut br, mut db, r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"nope","arguments":{}}}"#) else { assert false; return }
+        assert u.contains("-32602") && u.contains("unknown tool: nope")
+        let .Some(m) = handle_mcp_request(mut br, mut db, r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"search_memories","arguments":{"query":"x"}}}"#) else { assert false; return }
+        assert m.contains("\"structuredContent\":{\"items\":[]}")
+    }
+}

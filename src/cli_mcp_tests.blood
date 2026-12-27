@@ -113,19 +113,23 @@ test "handle_mcp_request handles initialize notifications ping tools/list and to
         let db = open_memory_store()?
         defer bsqlite.Database.close(move db)
         init_schema(mut db)?
+        let br = mcp_bridge_new(default_db_path())?
 
         // 1. initialize
         let init_resp = handle_mcp_request(
+            mut br,
             mut db,
-            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#,
         )
         let .Some(init_json) = init_resp else { assert false; return }
-        assert init_json.contains("\"protocolVersion\":\"2024-11-05\"")
+        // A 2024-11-05 client negotiates up to the newest handshake version.
+        assert init_json.contains("\"protocolVersion\":\"2025-11-25\"")
         assert init_json.contains("\"name\":\"bloodbot\"")
         assert init_json.contains("\"id\":1")
 
         // 2. notification returns None
         let notif_resp = handle_mcp_request(
+            mut br,
             mut db,
             r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
         )
@@ -133,6 +137,7 @@ test "handle_mcp_request handles initialize notifications ping tools/list and to
 
         // 3. ping
         let ping_resp = handle_mcp_request(
+            mut br,
             mut db,
             r#"{"jsonrpc":"2.0","id":"p1","method":"ping"}"#,
         )
@@ -142,6 +147,7 @@ test "handle_mcp_request handles initialize notifications ping tools/list and to
 
         // 4. tools/list includes all core tools
         let list_resp = handle_mcp_request(
+            mut br,
             mut db,
             r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
         )
@@ -155,29 +161,32 @@ test "handle_mcp_request handles initialize notifications ping tools/list and to
 
         // 5. tools/call -> board_open
         let open_resp = handle_mcp_request(
+            mut br,
             mut db,
             r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"board_open","arguments":{"title":"Test MCP task","project":"bloodbot","tags":"code,mcp"}}}"#,
         )
         let .Some(open_json) = open_resp else { assert false; return }
-        assert open_json.contains("\"isError\":false")
+        assert open_json.contains("\"result\":{\"content\":") && !open_json.contains("\"isError\":true")
         assert open_json.contains("Test MCP task")
 
         // 6. tools/call -> remember
         let rem_resp = handle_mcp_request(
+            mut br,
             mut db,
             r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"remember","arguments":{"agent_id":"builder","label":"note","content":"BloodBot MCP works"}}}"#,
         )
         let .Some(rem_json) = rem_resp else { assert false; return }
-        assert rem_json.contains("\"isError\":false")
+        assert rem_json.contains("\"result\":{\"content\":") && !rem_json.contains("\"isError\":true")
         assert rem_json.contains("BloodBot MCP works")
 
         // 7. tools/call -> list_tables
         let tbl_resp = handle_mcp_request(
+            mut br,
             mut db,
             r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"list_tables","arguments":{"include_system":true}}}"#,
         )
         let .Some(tbl_json) = tbl_resp else { assert false; return }
-        assert tbl_json.contains("\"isError\":false")
+        assert tbl_json.contains("\"result\":{\"content\":") && !tbl_json.contains("\"isError\":true")
     }
 }
 
@@ -186,9 +195,13 @@ test "handle_mcp_request v0.4 tools cover subagents steer questions takeover vau
         let db = open_memory_store()?
         defer bsqlite.Database.close(move db)
         init_schema(mut db)?
+        let br = mcp_bridge_new(default_db_path())?
+        let _ = handle_mcp_request(mut br, mut db, r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#)
+        let _ = handle_mcp_request(mut br, mut db, r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
 
         // 1. tools/list exposes all v0.4 tools
         let list_resp = handle_mcp_request(
+            mut br,
             mut db,
             r#"{"jsonrpc":"2.0","id":10,"method":"tools/list"}"#,
         )
@@ -205,67 +218,74 @@ test "handle_mcp_request v0.4 tools cover subagents steer questions takeover vau
 
         // 2. ask_question creates a question approval
         let q_resp = handle_mcp_request(
+            mut br,
             mut db,
             r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"ask_question","arguments":{"agent_id":"builder","thread_id":"th_1","title":"Pick deploy target?","detail":"Staging or Prod","options_json":"[\"staging\",\"prod\"]"}}}"#,
         )
         let .Some(q_json) = q_resp else { assert false; return }
-        assert q_json.contains("\"isError\":false")
+        assert q_json.contains("\"result\":{\"content\":") && !q_json.contains("\"isError\":true")
         assert q_json.contains("question")
         assert q_json.contains("Pick deploy target?")
 
         // 3. request_takeover creates a takeover approval
         let tk_resp = handle_mcp_request(
+            mut br,
             mut db,
             r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"request_takeover","arguments":{"agent_id":"builder","thread_id":"th_1","title":"2FA login required","detail":"Please approve sign-in"}}}"#,
         )
         let .Some(tk_json) = tk_resp else { assert false; return }
-        assert tk_json.contains("\"isError\":false")
+        assert tk_json.contains("\"result\":{\"content\":") && !tk_json.contains("\"isError\":true")
         assert tk_json.contains("takeover")
 
         // 4. steer_run enqueues a steer message
         let st_resp = handle_mcp_request(
+            mut br,
             mut db,
             r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"steer_run","arguments":{"run_id":"run_demo","thread_id":"th_1","content":"Focus on tests first"}}}"#,
         )
         let .Some(st_json) = st_resp else { assert false; return }
-        assert st_json.contains("\"isError\":false")
+        assert st_json.contains("\"result\":{\"content\":") && !st_json.contains("\"isError\":true")
         assert st_json.contains("Focus on tests first")
 
         // 5. list_subagents succeeds
         let ls_resp = handle_mcp_request(
+            mut br,
             mut db,
             r#"{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"list_subagents","arguments":{"status":""}}}"#,
         )
         let .Some(ls_json) = ls_resp else { assert false; return }
-        assert ls_json.contains("\"isError\":false")
+        assert ls_json.contains("\"result\":{\"content\":") && !ls_json.contains("\"isError\":true")
 
         // 6. vault_list returns metadata and NEVER leaks raw secret values
         let _meta = save_vault_secret(mut db, "vlt_t1", "OPENAI_API_KEY", "api_key", "global", "sk-super-secret-value-999", now_ms())?
         let vl_resp = handle_mcp_request(
+            mut br,
             mut db,
             r#"{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"vault_list","arguments":{"kind":"api_key"}}}"#,
         )
         let .Some(vl_json) = vl_resp else { assert false; return }
-        assert vl_json.contains("\"isError\":false")
+        assert vl_json.contains("\"result\":{\"content\":") && !vl_json.contains("\"isError\":true")
         assert vl_json.contains("OPENAI_API_KEY")
         assert !vl_json.contains("sk-super-secret-value-999")
 
         // 7. channel_post & channel_history round-trip
         upsert_channel(mut db, Channel { id: "ch_eng", name: "engineering", members_csv: "builder,qa", created_ms: now_ms() })?
         let cp_resp = handle_mcp_request(
+            mut br,
             mut db,
             r#"{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"channel_post","arguments":{"channel_id":"ch_eng","author":"builder","body":"Build is green"}}}"#,
         )
         let .Some(cp_json) = cp_resp else { assert false; return }
-        assert cp_json.contains("\"isError\":false")
+        assert cp_json.contains("\"result\":{\"content\":") && !cp_json.contains("\"isError\":true")
         assert cp_json.contains("Build is green")
 
         let ch_resp = handle_mcp_request(
+            mut br,
             mut db,
             r#"{"jsonrpc":"2.0","id":17,"method":"tools/call","params":{"name":"channel_history","arguments":{"channel_id":"ch_eng","limit":10}}}"#,
         )
         let .Some(ch_json) = ch_resp else { assert false; return }
-        assert ch_json.contains("\"isError\":false")
+        assert ch_json.contains("\"result\":{\"content\":") && !ch_json.contains("\"isError\":true")
         assert ch_json.contains("Build is green")
     }
 }

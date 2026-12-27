@@ -143,27 +143,15 @@ pub fn lib_t_read_document(mut db: bsqlite.Database, args: Option<std.json.Curso
 }
 
 /// MCP image content for a read_image result (see MCP_IMAGE_MARK).
-pub fn lib_image_result_json(text: str) -> str {
+/// A read_image text (mark, mime, base64, caption lines) as an MCP image
+/// block followed by its caption.
+pub fn lib_image_result(text: str) -> mcp.Tool.Result {
     let body = text[MCP_IMAGE_MARK.len()..text.len()].clone()
     let parts: Vec<str> = []
     for p in body.splitn("\n", 3u64) { parts.push(p.clone()) }
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.key("content")
-    w.begin_array()
-    w.begin_object()
-    w.field_str("type", "image")
-    w.field_str("data", if parts.len() > 1u64 { parts[1u64].clone() } else { "" })
-    w.field_str("mimeType", parts[0u64].clone())
-    w.end_object()
-    w.begin_object()
-    w.field_str("type", "text")
-    w.field_str("text", if parts.len() > 2u64 { parts[2u64].clone() } else { "" })
-    w.end_object()
-    w.end_array()
-    w.field_bool("isError", false)
-    w.end_object()
-    w.finish()
+    let data = if parts.len() > 1u64 { parts[1u64].clone() } else { "" }
+    let caption = if parts.len() > 2u64 { parts[2u64].clone() } else { "" }
+    mcp.Tool.Result { content: [mcp.Content.Image { data_base64: data, mime_type: parts[0u64].clone() }, mcp.Content.Text { text: caption }] }
 }
 
 pub fn lib_push_tools(mut w: std.json.Writer) {

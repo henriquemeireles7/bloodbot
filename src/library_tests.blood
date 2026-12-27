@@ -100,8 +100,9 @@ test "agents list, organize and read library files" {
         assert pdf.0 && pdf.1.contains("${base}/f.pdf")
         let img = ltest_call(mut db, "read_image", r#"{"attachment_id":"att_p"}"#)
         assert img.0 && img.1.starts_with(MCP_IMAGE_MARK)
-        let js = lib_image_result_json(img.1)
-        assert js.contains("\"type\":\"image\"") && js.contains("\"mimeType\":\"image/png\"") && js.contains("UE5HIQ==")
+        let r = lib_image_result(img.1)
+        assert !r.is_error() && r.content.len() == 2u64
+        assert r.content[0u64] is .Image { data_base64: "UE5HIQ==", mime_type: "image/png" }
         assert !ltest_call(mut db, "read_image", r#"{"attachment_id":"att_n"}"#).0
         assert !ltest_call(mut db, "read_image", r#"{"attachment_id":"att_404"}"#).0
     }

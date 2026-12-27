@@ -72,22 +72,6 @@ pub fn write_mcp_config_with_db(
     mcp04_write_config_servers(servers.view_of(), data_dir, self_bin, db_path, browser_enabled)
 }
 
-priv fn mcp_jsonrpc_ok(id_raw: str, result_raw: str) -> str {
-    let id_part = if id_raw.is_empty() { "null" } else { id_raw }
-    "{\"jsonrpc\":\"2.0\",\"id\":${id_part},\"result\":${result_raw}}"
-}
-
-priv fn mcp_jsonrpc_err(id_raw: str, code: i64, msg: str) -> str {
-    let id_part = if id_raw.is_empty() { "null" } else { id_raw }
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_i64("code", code)
-    w.field_str("message", msg)
-    w.end_object()
-    let err_obj = w.finish()
-    "{\"jsonrpc\":\"2.0\",\"id\":${id_part},\"error\":${err_obj}}"
-}
-
 // Gemini CLI copies a result text that is JSON into structuredContent, which
 // MCP requires to be an object, so a list result (search_memories,
 // list_tables, ...) failed the call there. A list or plain value gets its own
@@ -103,23 +87,6 @@ pub fn mcp_structured_for(text: str) -> str {
         let body = std.text.from_utf8_lossy(raw)
         if k == std.json.Kind.Array { "{\"items\":${body}}" } else { "{\"result\":${body}}" }
     } catch { std.json.Bad { .. } => "" }
-}
-
-priv fn mcp_tool_result_json(ok: bool, text: str) -> str {
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.key("content")
-    w.begin_array()
-    w.begin_object()
-    w.field_str("type", "text")
-    w.field_str("text", text)
-    w.end_object()
-    w.end_array()
-    w.field_bool("isError", !ok)
-    let sc = if ok { mcp_structured_for(text) } else { "" }
-    if !sc.is_empty() { try { w.field_raw("structuredContent", sc)? } catch { std.json.Bad { .. } => () } }
-    w.end_object()
-    w.finish()
 }
 
 priv fn push_tool_spec(
@@ -495,150 +462,143 @@ priv fn call_mcp_tool(
     (false, "unknown tool: ${tool_name}")
 }
 
-priv fn mcp04_handle_request_with_db(
-    mut db: bsqlite.Database,
-    raw_line: str,
-    db_path: str,
-) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
-    let trimmed = raw_line.trim()
-    if trimmed.is_empty() {
-        return .None
-    }
+/// The MCP stdio bridge. Blood's `mcp` package speaks the protocol
+/// (initialize and version negotiation, ping, a cached tools/list, request
+/// and error framing); bloodbot only runs the tools.
+pub struct McpBridge {
+    session: mcp.Session
+    db_path: str
+}
 
-    let bytes = std.bytes.of_str(trimmed)
-    let root = std.json.Cursor.new(bytes)
-
-    let has_id = false
-    let id_raw: str = "null"
-    let method: str = ""
-
+// Every tool in `mcp_tools_list_result`, as catalog entries.
+priv fn mcp_catalog_tools() -> Vec<mcp.Tool> fails { mcp.Error } {
+    let out: Vec<mcp.Tool> = []
+    let raw = mcp_tools_list_result()
+    let bytes: [u8] = raw
     let parsed = try {
-        let k = root.kind()?
-        if !(k is .Object) {
-            return .Some(mcp_jsonrpc_err("null", -32600, "JSON-RPC request must be an object"))
+        let tools = std.json.Cursor.new(bytes).field("tools")?
+        while tools.next_elem()? is .Some(t) {
+            let schema = std.text.from_utf8_lossy(t.field("inputSchema")?.raw()?)
+            out.push(mcp.Tool.new(t.str_or("name", "")?, t.str_or("description", "")?, mcp.Schema.parse(schema)?))
         }
-        if root.get_field("id")? is .Some(id_c) {
-            has_id = true
-            id_raw = std.text.from_utf8_lossy(id_c.raw()?)
-        }
-        method = root.str_or("method", "")?
         true
     } catch {
         std.json.Bad { .. } => false
+        mcp.Error { kind, message } => fail mcp.Error { kind, message }
     }
+    if !parsed { fail mcp.Error { kind: .InvalidSchema, message: "tools list is not valid JSON" } }
+    out
+}
 
-    if !parsed {
-        return .Some(mcp_jsonrpc_err("null", -32700, "Parse error: invalid JSON"))
-    }
+pub fn mcp_bridge_new(db_path: str) -> McpBridge fails { mcp.Error } {
+    let catalog = mcp.Catalog.new(tools: mcp_catalog_tools()?)?
+    McpBridge { session: mcp.Session.new(mcp.Session.Config.new("bloodbot", VERSION.clone()), move catalog)?, db_path: db_path.clone() }
+}
 
-    if method == "notifications/initialized" || method.starts_with("notifications/") {
-        return .None
+// A tool's (ok, text) as an MCP result: an image block for read_image, the
+// error flag on failure, and an object copy of list or scalar JSON text.
+priv fn mcp_tool_result(ok: bool, text: str) -> mcp.Tool.Result {
+    if !ok { return mcp.Tool.Result.error(text.clone()) }
+    if text.starts_with(MCP_IMAGE_MARK) { return lib_image_result(text) }
+    let sc = mcp_structured_for(text)
+    let structured: Option<mcp.JsonObject> = if sc.is_empty() { .None } else {
+        try { .Some(mcp.JsonObject.parse(sc)?) } catch { mcp.Error { .. } => .None }
     }
-    if !has_id {
-        return .None
-    }
+    mcp.Tool.Result { content: [mcp.Content.Text { text: text.clone() }], structured }
+}
 
-    if method == "initialize" {
-        let w = std.json.Writer.new()
-        w.begin_object()
-        w.field_str("protocolVersion", "2024-11-05")
-        w.key("capabilities")
-        w.begin_object()
-        w.key("tools")
-        w.begin_object()
-        w.end_object()
-        w.end_object()
-        w.key("serverInfo")
-        w.begin_object()
-        w.field_str("name", "bloodbot")
-        w.field_str("version", VERSION)
-        w.end_object()
-        w.end_object()
-        return .Some(mcp_jsonrpc_ok(id_raw, w.finish()))
-    }
+pub fn mcp_bridge_on_call(
+    mut br: McpBridge,
+    mut db: bsqlite.Database,
+    move call: mcp.Tool.Call,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let raw: [u8] = call.arguments_raw
+    let args: Option<std.json.Cursor> = if raw.is_empty() { .None } else { .Some(std.json.Cursor.new(raw)) }
+    let res = call_mcp_tool(mut db, br.db_path, call.name, args)
+    let _ = br.session.reply_tool(call.id, mcp_tool_result(res.0, res.1))
+}
 
-    if method == "ping" {
-        return .Some(mcp_jsonrpc_ok(id_raw, "{}"))
+// Every frame the session queued, in one write.
+priv fn mcp_stdio_flush(mut br: McpBridge) needs { std.sys.Stdio } {
+    if !br.session.has_outbound() { return }
+    let buf = std.bytes.Bytes.new()
+    for o in br.session.take_outbound() {
+        buf.push_bytes(o.bytes.view_of())
+        buf.push_byte('\n')
     }
+    try { std.sys.Stdio.write_out(buf.view_of())? } catch { std.sys.IoError { .. } => () }
+}
 
-    if method == "tools/list" {
-        return .Some(mcp_jsonrpc_ok(id_raw, mcp_tools_list_result()))
-    }
-
-    if method == "tools/call" {
-        let params_opt = try {
-            root.get_field("params")?
-        } catch {
-            std.json.Bad { .. } => .None
-        }
-        let tool_name = arg_str(params_opt, "name", "")
-        if tool_name.is_empty() {
-            return .Some(mcp_jsonrpc_err(id_raw, -32602, "tools/call requires params.name"))
-        }
-        let tool_args: Option<std.json.Cursor> = match params_opt {
-            .Some(pc) => try {
-                pc.get_field("arguments")?
-            } catch {
-                std.json.Bad { .. } => .None
+// Newline-delimited JSON-RPC from stdin: answers the session's own
+// requests (initialize, ping, tools/list, errors) and returns the next tool
+// call. .None at end of input or after an oversized line.
+priv fn mcp_stdio_next(mut reader: std.io.StdinLineReader, mut br: McpBridge) -> Option<mcp.Tool.Call> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    loop {
+        mcp_stdio_flush(mut br)
+        let next = try { reader.next_line_bytes()? } catch {
+            std.io.TooLong { .. } => {
+                br.session.reject_oversized()
+                mcp_stdio_flush(mut br)
+                return .None
             }
-            .None => .None
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
         }
-        let res = call_mcp_tool(mut db, db_path, tool_name, tool_args)
-        let payload = if res.0 && res.1.starts_with(MCP_IMAGE_MARK) { lib_image_result_json(res.1) } else { mcp_tool_result_json(res.0, res.1) }
-        return .Some(mcp_jsonrpc_ok(id_raw, payload))
+        let .Some(line) = next else { return .None }
+        let bytes: [u8] = line
+        if std.text.from_utf8_lossy(bytes).trim().is_empty() { continue }
+        if br.session.feed(bytes) is .Some(event) {
+            if move event is .CallTool(call) { return .Some(call) }
+        }
     }
+}
 
-    .Some(mcp_jsonrpc_err(id_raw, -32601, "Method not found: ${method}"))
+priv fn mcp_bridge_open_db(target_db: str) -> Result<bsqlite.Database, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let db = try { open_store(target_db)? } catch { e => return .Err("failed to open db ${target_db}: ${e}") }
+    let err = try { init_schema(mut db)?; "" } catch { e => "failed to init schema: ${e}" }
+    if !err.is_empty() {
+        bsqlite.Database.close(move db)
+        return .Err(err)
+    }
+    .Ok(db)
 }
 
 pub fn run_mcp_bridge(db_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process } {
     let target_db = if db_path.is_empty() { default_db_path() } else { db_path.clone() }
-    let db = try {
-        open_store(target_db)?
-    } catch {
-        e => {
-            write_stderr("bloodbot mcp-bridge: failed to open db ${target_db}: ${e}")
+    let br = try { mcp_bridge_new(target_db)? } catch {
+        mcp.Error { message, .. } => {
+            write_stderr("bloodbot mcp-bridge: ${message}")
+            return 1u8
+        }
+    }
+    let reader = std.io.StdinLineReader.new(std.io.Options { max_line_bytes: br.session.max_message_bytes() })
+    // The database opens at the first tool call: a session that only lists
+    // tools (many never call one) starts without it.
+    let first = try { mcp_stdio_next(mut reader, mut br)? } catch {
+        std.sys.IoError { .. } => {
+            write_stderr("bloodbot mcp-bridge: stdin read error")
+            return 1u8
+        }
+    }
+    let .Some(call) = move first else { return 0u8 }
+    let db = match mcp_bridge_open_db(target_db) {
+        .Ok(d) => d
+        .Err(msg) => {
+            write_stderr("bloodbot mcp-bridge: ${msg}")
+            let _ = br.session.reply_tool(call.id, mcp.Tool.Result.error("bloodbot mcp-bridge: ${msg}"))
+            mcp_stdio_flush(mut br)
             return 1u8
         }
     }
     defer bsqlite.Database.close(move db)
-
+    mcp_bridge_on_call(mut br, mut db, move call)
     try {
-        init_schema(mut db)?
+        while mcp_stdio_next(mut reader, mut br)? is .Some(next_call) {
+            mcp_bridge_on_call(mut br, mut db, move next_call)
+        }
     } catch {
-        e => {
-            write_stderr("bloodbot mcp-bridge: failed to init schema: ${e}")
+        std.sys.IoError { .. } => {
+            write_stderr("bloodbot mcp-bridge: stdin read error")
             return 1u8
-        }
-    }
-
-    let reader = std.io.StdinLineReader.new(std.io.Options {})
-    loop {
-        let next = try {
-            reader.next_line()?
-        } catch {
-            std.sys.IoError { .. } => {
-                write_stderr("bloodbot mcp-bridge: stdin read error")
-                break
-            }
-            std.Malformed { .. } => {
-                let err = mcp_jsonrpc_err("null", -32700, "Invalid UTF-8 in JSON-RPC frame")
-                write_stdout("${err}\n")
-                continue
-            }
-            std.io.TooLong { .. } => {
-                let err = mcp_jsonrpc_err("null", -32700, "JSON-RPC line exceeds max_line_bytes")
-                write_stdout("${err}\n")
-                break
-            }
-        }
-        match next {
-            .None => break
-            .Some(line) => {
-                if mcp04_handle_request_with_db(mut db, line, target_db) is .Some(resp) {
-                    write_stdout("${resp}\n")
-                }
-            }
         }
     }
     0u8

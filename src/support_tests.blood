@@ -2,11 +2,21 @@ namespace bloodbot
 
 // Helpers only tests use (kept out of the shipped binary's surface).
 
+// One MCP frame through the bridge session: every reply it queued, joined.
 pub fn handle_mcp_request(
+    mut br: McpBridge,
     mut db: bsqlite.Database,
     raw_line: str,
 ) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
-    mcp04_handle_request_with_db(mut db, raw_line, default_db_path())
+    let b: [u8] = raw_line
+    if br.session.feed(b) is .Some(ev) {
+        if move ev is .CallTool(call) { mcp_bridge_on_call(mut br, mut db, move call) }
+    }
+    let outs = br.session.take_outbound()
+    if outs.is_empty() { return .None }
+    let s = std.text.Builder.new()
+    for o in outs { s.push_str(std.text.from_utf8_lossy(o.bytes.view_of())) }
+    .Some(s.finish())
 }
 
 pub fn list_steers(mut db: bsqlite.Database, thread_id: str) -> Vec<SteerMessage> needs { std.sys.Fs } fails { bsqlite.Error } {
