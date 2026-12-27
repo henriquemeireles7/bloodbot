@@ -77,3 +77,31 @@ test "opencode 2.x tool events carry the call id in id" {
     assert res.tool_calls[0].id == "297c0072"
     assert res.tool_calls[0].name == "shell"
 }
+
+test "bloodbot's MCP file becomes opencode config with command, env and no empty servers" {
+    let src = r#"{"mcpServers":{"bloodbot":{"command":"/bin/bb","args":["mcp-bridge","--db","/x/bb.db"],"env":{"BLOODBOT_RUN_ID":"run_1","BLOODBOT_THREAD_ID":"th_1"}},"blank":{"command":""},"browser":{"command":"/bin/bro","args":[]}}}"#
+    let out = opencode_mcp_config(src)?
+    let c = std.json.Cursor.new(out)
+    let bb = c.field("mcp")?.field("bloodbot")?
+    assert bb.str_or("type", "")? == "local"
+    assert bb.field("command")?.index(0u64)?.as_str()? == "/bin/bb"
+    assert bb.field("command")?.index(3u64)?.as_str()? == "/x/bb.db"
+    assert bb.field("environment")?.str_or("BLOODBOT_THREAD_ID", "")? == "th_1"
+    assert bb.bool_or("enabled", false)?
+    assert c.field("mcp")?.opt_field("blank")? is .None
+    assert c.field("mcp")?.field("browser")?.field("command")?.index(0u64)?.as_str()? == "/bin/bro"
+    assert opencode_mcp_config(r#"{"mcpServers":{}}"#)? == ""
+    assert opencode_mcp_config("{}")? == ""
+}
+
+test "opencode versions: major number from any format, standalone only for 2.x with MCP" {
+    assert version_major("2.5.1") == 2u64
+    assert version_major("v2.5.1") == 2u64
+    assert version_major("opencode 1.19.6") == 1u64
+    assert version_major("") == 0u64
+    assert version_major("10.0") == 10u64
+    assert standalone_for_version("v2.5.1", "{}")
+    assert !standalone_for_version("2.5.1", "")
+    assert !standalone_for_version("1.19.6", "{}")
+    assert !standalone_for_version("", "{}")
+}

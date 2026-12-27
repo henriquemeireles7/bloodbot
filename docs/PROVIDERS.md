@@ -38,7 +38,7 @@ does not start every tool. Only when that fails does BloodBot run
 | Live reply text | ✓ | ✓ | ✓ | ✓ |
 | Live tool cards | ✓ | ✓ | ✓ | ✓ |
 | Chat keeps its memory (session resume) | ✓ | ✓ | ✓ | ✓ |
-| BloodBot tools (MCP: board, memory, tables, browser) | ✓ | — | — | — |
+| BloodBot tools (MCP: board, memory, tables, browser) | ✓ | — | — | ✓ |
 | Model picker | built-in list | built-in list | built-in list | live list from `opencode models` |
 
 What runs under the hood, for each turn:
@@ -56,7 +56,9 @@ What runs under the hood, for each turn:
   Works with OpenCode 1.x and 2.x. OpenCode sends each tool and each block of text once it is
   finished, so a tool card can appear already done. Like Gemini, the
   instructions go with the first message only, and a lost session is
-  replaced by a new one. The model
+  replaced by a new one. BloodBot's tools go in through `OPENCODE_CONFIG_CONTENT`
+  (nothing is written to your OpenCode folders); on 2.x the turn also uses
+  `--standalone`, because its background service ignores that setting. The model
   list is kept for 10 minutes; if `opencode models` fails, the last good
   list is kept for one more minute instead of asking again on every open.
 

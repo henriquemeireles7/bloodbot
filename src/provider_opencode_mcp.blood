@@ -1,0 +1,90 @@
+namespace bloodbot
+
+// BloodBot writes its MCP servers in Claude's shape:
+//   {"mcpServers":{"name":{"command":"...","args":[...],"env":{...}}}}
+// OpenCode wants {"mcp":{"name":{"type":"local","command":[...],"environment":{...}}}}
+// and reads extra config from OPENCODE_CONFIG_CONTENT, so no file is written
+// into the user's OpenCode folders. "" when there is nothing to pass.
+pub fn opencode_mcp_config(claude_json: str) -> str fails { std.json.Bad } {
+    let c = std.json.Cursor.new(claude_json)
+    let .Some(servers) = c.opt_field("mcpServers")? else { return "" }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("mcp")
+    w.begin_object()
+    let n: u64 = 0u64
+    while servers.next_field()? is .Some(f) {
+        let cmd = f.value.str_or("command", "")?
+        if cmd.is_empty() { continue }
+        w.key(std.text.from_utf8_lossy(f.key_raw))
+        w.begin_object()
+        w.field_str("type", "local")
+        w.key("command")
+        w.begin_array()
+        w.str(cmd)
+        if f.value.opt_field("args")? is .Some(found) {
+            let args = found
+            while args.next_elem()? is .Some(a) { w.str(a.as_str()?) }
+        }
+        w.end_array()
+        if f.value.opt_field("env")? is .Some(env) {
+            w.field_raw("environment", std.text.from_utf8_lossy(env.raw()?))?
+        }
+        w.field_bool("enabled", true)
+        w.end_object()
+        n += 1u64
+    }
+    w.end_object()
+    w.end_object()
+    if n == 0u64 { return "" }
+    w.finish()
+}
+
+// The MCP file for this turn turned into OpenCode config, or "" if unreadable.
+pub fn opencode_mcp_from_file(path: str) -> str needs { std.sys.Fs } {
+    if path.is_empty() || !path_exists(path) { return "" }
+    let body = try { std.sys.Fs.read_text(path)? } catch { _ => return "" }
+    try { opencode_mcp_config(body)? } catch { std.json.Bad { .. } => "" }
+}
+
+// The scrubbed environment (see scrub_child_env) with PWD set to the agent's
+// folder and BloodBot's MCP servers, when there are any.
+pub fn opencode_child_env(cwd: str, mcp: str) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for kv in std.sys.Env.vars() {
+        let (k, v) = kv
+        if is_scrubbed_child_env(k) { continue }
+        if (k == "PWD" && !cwd.is_empty()) || (k == "OPENCODE_CONFIG_CONTENT" && !mcp.is_empty()) { continue }
+        out.push("${k}=${v}")
+    }
+    if !cwd.is_empty() { out.push("PWD=${cwd}") }
+    if !mcp.is_empty() { out.push("OPENCODE_CONFIG_CONTENT=${mcp}") }
+    out
+}
+
+// The major number of a version like "2.5.1", "v2.5.1" or "opencode 1.19.6"; 0 when unknown.
+pub fn version_major(v: str) -> u64 {
+    let i: u64 = 0u64
+    while i < v.len() && (v.byte(i) < '0' || v.byte(i) > '9') { i += 1u64 }
+    let n: u64 = 0u64
+    while i < v.len() && v.byte(i) >= '0' && v.byte(i) <= '9' && n < 1000u64 {
+        n = n * 10u64 + (v.byte(i) - '0').to_u64()
+        i += 1u64
+    }
+    n
+}
+
+// OpenCode 2.x runs turns through a background service that ignores
+// OPENCODE_CONFIG_CONTENT unless `run --standalone` is used; 1.x rejects that
+// flag (prints its usage and exits 0). The version comes from the cache or the
+// install path, so no extra process starts on a normal turn.
+pub fn opencode_wants_standalone(bin: str, mcp: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if mcp.is_empty() { return false }
+    let v = match cached_cli_version("opencode", bin) {
+        .Some(c) => c
+        .None => cli_version_from_install(bin)
+    }
+    standalone_for_version(v, mcp)
+}
+
+pub fn standalone_for_version(v: str, mcp: str) -> bool { !mcp.is_empty() && version_major(v) >= 2u64 }

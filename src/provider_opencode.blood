@@ -222,19 +222,6 @@ pub fn opencode_call_id(part: std.json.Cursor) -> str fails { std.json.Bad } {
     part.str_or("id", "")?
 }
 
-// The scrubbed environment (see scrub_child_env) with PWD set to the
-// agent's folder.
-pub fn opencode_child_env(cwd: str) -> Vec<str> needs { std.sys.Env } {
-    let out: Vec<str> = []
-    for kv in std.sys.Env.vars() {
-        let (k, v) = kv
-        if k == "PWD" || is_scrubbed_child_env(k) { continue }
-        out.push("${k}=${v}")
-    }
-    out.push("PWD=${cwd}")
-    out
-}
-
 const OPENCODE_LOST_SESSION: str = "opencode session not found"
 
 // A resume of a session OpenCode no longer has: it prints "Session not
@@ -243,19 +230,29 @@ pub fn opencode_resume_failed(parsed: ProviderTurnResult, err_txt: str, stdout: 
     parsed.reply.is_empty() && stdout.trim().is_empty() && err_txt.contains("Session not found")
 }
 
-priv fn opencode_once(bin: str, prompt: str, cwd: str, model: str, session_id: str, mut sink: LiveSink, start_ms: i64) -> ProviderTurnResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
-    let cmd = std.sys.command(bin)
-    scrub_child_env(mut cmd)
+// What stays the same between a resume and its fresh retry.
+struct OpencodeCall {
+    bin: str = ""
+    cwd: str = ""
+    model: str = ""
+    env: Vec<str> = []
+    standalone: bool = false
+    start_ms: i64 = 0
+}
+
+priv fn opencode_once(call: OpencodeCall, prompt: str, session_id: str, mut sink: LiveSink) -> ProviderTurnResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let model = call.model
+    let start_ms = call.start_ms
+    let cmd = std.sys.command(call.bin)
+    // OpenCode 1.x takes its project folder from $$PWD, which the child would
+    // inherit from the server, and 2.x has no --dir flag, so PWD is set.
+    cmd.env = .Some(call.env.clone())
     arg2(mut cmd, "run", "--format")
     std.sys.arg(mut cmd, "json")
+    if call.standalone { std.sys.arg(mut cmd, "--standalone") }
     if !model.is_empty() { arg2(mut cmd, "-m", model) }
     if !session_id.is_empty() { arg2(mut cmd, "-s", session_id) }
-    if !cwd.is_empty() && path_exists(cwd) {
-        std.sys.in_dir(mut cmd, cwd)
-        // OpenCode 1.x takes its project folder from $$PWD, which the child
-        // would inherit from the server. 2.x has no --dir flag, so PWD it is.
-        cmd.env = .Some(opencode_child_env(cwd))
-    }
+    if !call.cwd.is_empty() { std.sys.in_dir(mut cmd, call.cwd) }
     std.sys.arg(mut cmd, "--")
     std.sys.arg(mut cmd, prompt)
     std.sys.timeout(mut cmd, DEFAULT_TURN_TIMEOUT_NS)
@@ -272,17 +269,22 @@ priv fn opencode_once(bin: str, prompt: str, cwd: str, model: str, session_id: s
     }
 }
 
-pub fn run_opencode_turn(prompt: str, system_prompt: str, cwd: str, model: str, session_id: str, _mcp_config_path: str, mut sink: LiveSink) -> ProviderTurnResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+pub fn run_opencode_turn(prompt: str, system_prompt: str, cwd: str, model: str, session_id: str, mcp_config_path: str, mut sink: LiveSink) -> ProviderTurnResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let bin = find_opencode_bin()
     if bin.is_empty() { return err_turn("opencode", model, 0, "opencode cli not found") }
     if !model.is_empty() && !is_safe_cli_token(model) { return err_turn("opencode", model, 0, "invalid model name") }
     if !session_id.is_empty() && !is_safe_cli_token(session_id) { return err_turn("opencode", model, 0, "invalid session_id") }
-    let start_ms = now_ms()
+    let dir = if !cwd.is_empty() && path_exists(cwd) { cwd.clone() } else { "" }
+    let mcp = opencode_mcp_from_file(mcp_config_path)
+    let call = OpencodeCall {
+        bin: bin.clone(), cwd: dir.clone(), model: model.clone(),
+        env: opencode_child_env(dir, mcp), standalone: opencode_wants_standalone(bin, mcp), start_ms: now_ms(),
+    }
     // opencode run has no system-prompt flag, so the first turn carries it
     // inline like codex. A resumed session already holds it.
     let full = combine_system_and_prompt(system_prompt, prompt)
-    if session_id.is_empty() { return opencode_once(bin, full, cwd, model, "", mut sink, start_ms) }
-    let first = opencode_once(bin, prompt, cwd, model, session_id, mut sink, start_ms)
+    if session_id.is_empty() { return opencode_once(call, full, "", mut sink) }
+    let first = opencode_once(call, prompt, session_id, mut sink)
     if first.error != OPENCODE_LOST_SESSION { return first }
-    opencode_once(bin, full, cwd, model, "", mut sink, start_ms)
+    opencode_once(call, full, "", mut sink)
 }
