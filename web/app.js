@@ -15,7 +15,7 @@ const ja = (v) => esc(JSON.stringify(String(v ?? '')));
 const fmtT = (ms) => (ms ? new Date(ms).toLocaleTimeString() : '—');
 const fmtN = (n) => Number(n || 0).toLocaleString();
 function toast(m) { const t = el('toast'); t.textContent = m; t.classList.add('on'); clearTimeout(t._t); t._t = setTimeout(() => t.classList.remove('on'), 3200); }
-let bootVersion = ''; // server version this page loaded with (see checkVersion)
+let bootVersion = '', bootUi = ''; // server version this page loaded with (see checkVersion)
 async function api(p, opt) {
   const r = await fetch(p, opt ? { headers: { 'Content-Type': 'application/json' }, ...opt } : undefined);
   const txt = await r.text();
@@ -771,10 +771,13 @@ startSSE();
 // user has a draft typed, ask with the version label instead of reloading.
 function hasDraft() { return [...document.querySelectorAll('textarea,input:not([type]),input[type=text],input[type=search]')].some((t) => t.value.trim() && t.value !== t.defaultValue); }
 function checkVersion() {
-  api('/api/health').then((h) => {
+  Promise.all([api('/api/health'), api('/api/ui-tag').catch(() => null)]).then(([h, u]) => {
     if (!h || !h.version) { if (!bootVersion) setTimeout(checkVersion, 3000); return; }
-    if (!bootVersion) { bootVersion = h.version; el('ver').textContent = 'pure blood · v' + h.version; return; }
-    if (h.version === bootVersion) return;
+    const ui = (u && u.ui) || '';
+    if (!bootVersion) { bootVersion = h.version; bootUi = ui; el('ver').textContent = 'pure blood · v' + h.version; return; }
+    if (!bootUi) bootUi = ui;
+    // Same version but new UI files (a rebuild) also counts as an update.
+    if (h.version === bootVersion && (!ui || ui === bootUi)) return;
     if (!hasDraft()) { location.reload(); return; }
     const v = el('ver');
     v.textContent = 'v' + h.version + ' ready · click to reload';

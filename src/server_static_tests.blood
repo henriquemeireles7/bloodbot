@@ -37,3 +37,18 @@ test "requests carry If-None-Match through the parser" {
     let req = parse_http_request(raw) ?? HttpRequest { method: "", path: "", query: "" }
     assert req.if_none_match == "\"bbX-1\""
 }
+
+test "the UI tag changes when any asset changes, so open windows reload after a rebuild" {
+    let a: Vec<StaticAsset> = [
+        StaticAsset { path: "/app.js", ctype: "x", body: "1", etag: asset_etag("1") },
+        StaticAsset { path: "/notify.js", ctype: "x", body: "2", etag: asset_etag("2") },
+    ]
+    let b: Vec<StaticAsset> = [
+        StaticAsset { path: "/app.js", ctype: "x", body: "1", etag: asset_etag("1") },
+        StaticAsset { path: "/notify.js", ctype: "x", body: "3", etag: asset_etag("3") },
+    ]
+    assert ui_tag(a.view_of()) == ui_tag(a.view_of())
+    assert ui_tag(a.view_of()) != ui_tag(b.view_of())
+    let r = find_static(a, "GET", "/api/ui-tag", "") ?? HttpResponse {}
+    assert r.status == 200u16 && r.body.contains(ui_tag(a.view_of()))
+}
