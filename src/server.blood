@@ -367,7 +367,7 @@ priv fn handle_agents_chat_route(
         }
         let self_bin = std.sys.Env.arg(0u64) ?? "bloodbot"
         let mcp_path = write_mcp_config_file(default_data_dir(), self_bin, db_path, browser_on)
-        let skills = discover_skills(repo_dir)
+        let skills = discover_skill_headers(repo_dir)
         let extra_sys = render_skills_prompt(skills.view_of(), skills_csv)
         return .Some(ok_json(run_agent_turn(mut db, resolved_id, tid, prompt, mcp_path, extra_sys)))
     }

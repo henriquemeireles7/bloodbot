@@ -1,0 +1,167 @@
+namespace bloodbot
+
+// ---------------------------------------------------------------------------
+// Speed-round regression tests: turn write batching, WAL store, header-only
+// skill discovery, and the per-browser-mode MCP config file.
+// ---------------------------------------------------------------------------
+
+priv fn perf_mock_agent(id: str) -> Agent {
+    Agent {
+        id: id.clone(),
+        name: id.clone(),
+        provider: "mock",
+        model: "mock-test",
+        workspace: ".",
+        created_ms: 1000,
+        updated_ms: 1000,
+    }
+}
+
+test "agent turn leaves no open transaction and persists every row" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        upsert_agent(mut db, perf_mock_agent("ag_batch"))?
+
+        let first = run_agent_turn(mut db, "ag_batch", "", "one", "", "")
+        assert first.ok
+        assert !db.is_in_transaction()
+        // Resume path: existing thread, update in the pre-provider batch.
+        let second = run_agent_turn(mut db, "ag_batch", first.thread_id, "two", "", "")
+        assert second.ok
+        assert second.thread_id == first.thread_id
+        assert !db.is_in_transaction()
+
+        assert list_messages(mut db, first.thread_id)?.len() == 4u64
+        assert list_usage(mut db, 10)?.len() == 2u64
+        assert list_traces(mut db, second.trace_id, "", 50)?.len() == 3u64
+        let th = get_thread(mut db, first.thread_id)?
+        assert th is .Some(t) && t.status == "idle"
+    }
+}
+
+test "failed provider turn still commits its error bookkeeping" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        let ag = perf_mock_agent("ag_bad")
+        ag.provider = "no-such-provider"
+        upsert_agent(mut db, ag)?
+
+        let out = run_agent_turn(mut db, "ag_bad", "", "hello", "", "")
+        assert !out.ok
+        assert !db.is_in_transaction()
+        let msgs = list_messages(mut db, out.thread_id)?
+        assert msgs.len() == 2u64
+        assert msgs[1].content.contains("unsupported provider")
+        let th = get_thread(mut db, out.thread_id)?
+        assert th is .Some(t) && t.status == "error"
+    }
+}
+
+test "file store opens in WAL mode and survives reopen" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bb-wal")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = std.path.join(root, "bb.db")
+        let thread_id = perf_wal_turn(path)?
+        assert !thread_id.is_empty()
+        let again = open_store(path)?
+        defer bsqlite.Database.close(move again)
+        assert list_messages(mut again, thread_id)?.len() == 2u64
+    }
+}
+
+priv fn perf_wal_turn(path: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, std.sys.IoError } {
+    let db = open_store(path)?
+    defer bsqlite.Database.close(move db)
+    upsert_agent(mut db, perf_mock_agent("ag_wal"))?
+    let out = run_agent_turn(mut db, "ag_wal", "", "persist me", "", "")
+    assert out.ok
+    // The -wal sidecar exists while a writer holds the WAL database open.
+    assert std.sys.Fs.exists("${path}-wal")?
+    out.thread_id
+}
+
+test "header-only skill discovery matches full discovery without bodies" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bb-skills")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+        let skills_dir = std.path.join(root, "skills")
+        std.sys.Fs.make_dir_all(std.path.join(skills_dir, "alpha"))?
+        std.sys.Fs.make_dir_all(std.path.join(skills_dir, "gamma"))?
+        std.sys.write_text(std.path.join(skills_dir, "alpha/SKILL.md"), "---\nname: alpha-skill\ndescription: \"Does alpha\"\n---\n\n# Alpha\nlong body line\n---\nnot frontmatter\n")?
+        std.sys.write_text(std.path.join(skills_dir, "beta.md"), "# Beta without frontmatter\nbody\n")?
+        std.sys.write_text(std.path.join(skills_dir, "gamma/SKILL.md"), "---\nname: gamma\ndescription: unterminated fence\nstill header\n")?
+        // Lowercase skill.md is the fallback; a folder with neither is skipped.
+        std.sys.Fs.make_dir_all(std.path.join(skills_dir, "delta"))?
+        std.sys.Fs.make_dir_all(std.path.join(skills_dir, "empty"))?
+        std.sys.write_text(std.path.join(skills_dir, "delta/skill.md"), "---\nname: delta-lower\ndescription: lowercase file\n---\nbody\n")?
+
+        let full = discover_skills(root)
+        let heads = discover_skill_headers(root)
+        assert full.len() == heads.len()
+        let i: u64 = 0u64
+        while i < full.len() {
+            assert full[i].name == heads[i].name
+            assert full[i].description == heads[i].description
+            assert full[i].source_path == heads[i].source_path
+            assert full[i].scope == heads[i].scope
+            assert !heads[i].body.contains("long body line")
+            i += 1u64
+        }
+        let alpha_found = false
+        let delta_found = false
+        for s in heads {
+            if s.name == "alpha-skill" {
+                alpha_found = true
+                assert s.description == "Does alpha"
+            }
+            if s.name == "delta-lower" {
+                delta_found = true
+                assert s.source_path.ends_with("delta/skill.md")
+            }
+            assert !s.source_path.contains("/empty/")
+        }
+        assert alpha_found
+        assert delta_found
+        assert render_skills_prompt(full.view_of(), "") == render_skills_prompt(heads.view_of(), "")
+
+    }
+}
+
+test "browser-off agents get their own MCP config file" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bb-mcp")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+        let on = write_mcp_config_file(root, "bloodbot", "/tmp/x.db", true)
+        let off = write_mcp_config_file(root, "bloodbot", "/tmp/x.db", false)
+        assert on != off
+        let off_text = std.sys.Fs.read_text(off)?
+        assert !off_text.contains("blood-browser")
+        // Unchanged content is not rewritten, and stays valid.
+        let again = write_mcp_config_file(root, "bloodbot", "/tmp/x.db", false)
+        assert again == off
+        assert std.sys.Fs.read_text(again)? == off_text
+
+    }
+}
+
+test "messages saved in the same millisecond list in insertion order" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        // Ids sort opposite to insertion, so an id tie-break would reverse them.
+        add_message(mut db, Message { id: "msg_z", thread_id: "th_tie", agent_id: "a", role: "user", content: "first", created_ms: 42i64 })?
+        add_message(mut db, Message { id: "msg_m", thread_id: "th_tie", agent_id: "a", role: "assistant", content: "second", created_ms: 42i64 })?
+        add_message(mut db, Message { id: "msg_a", thread_id: "th_tie", agent_id: "a", role: "user", content: "third", created_ms: 42i64 })?
+        let msgs = list_messages(mut db, "th_tie")?
+        assert msgs.len() == 3u64
+        assert msgs[0].content == "first"
+        assert msgs[1].content == "second"
+        assert msgs[2].content == "third"
+    }
+}

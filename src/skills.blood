@@ -120,29 +120,80 @@ pub fn parse_skill_md(path: str, scope: str, content: str) -> SkillInfo {
     }
 }
 
+/// How much of each SKILL.md discovery reads. A turn's skills prompt needs
+/// only name + description, so `.Header` stops at the closing `---` instead
+/// of reading and re-joining every skill body on every turn.
+pub enum SkillRead { Full, Header }
+
+// Reads lines through the closing frontmatter fence (or just line 1 when
+// there is no frontmatter). An unterminated fence reads to EOF, exactly what
+// parse_skill_md sees in a full read, so name/description stay identical.
+priv fn read_skill_header(path: str) -> Option<str> needs { std.sys.Fs } {
+    let fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    let reader = std.io.FdLineReader.new(move fd, path, std.io.Options {})
+    let b = std.text.Builder.new()
+    let count: u64 = 0u64
+    let reading = true
+    while reading {
+        let next: Option<str> = try {
+            reader.next_line()?
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } | std.io.TooLong { .. } => .None
+        }
+        match next {
+            .Some(line) => {
+                if count > 0u64 { b.push_str("\n") }
+                b.push_str(line)
+                let fence = line.trim() == "---"
+                reading = if count == 0u64 { fence } else { !fence }
+                count += 1u64
+            }
+            .None => { reading = false }
+        }
+    }
+    std.io.FdLineReader.close_quiet(move reader)
+    .Some(b.finish())
+}
+
+priv fn read_skill_text(path: str, mode: SkillRead) -> Option<str> needs { std.sys.Fs } {
+    match mode {
+        .Header => read_skill_header(path)
+        .Full => try {
+            .Some(std.sys.Fs.read_text(path)?)
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => .None
+        }
+    }
+}
+
 priv fn try_add_skill_file(
     path: str,
     scope: str,
+    mode: SkillRead,
     mut seen: Set<str>,
     mut out: Vec<SkillInfo>,
-) needs { std.sys.Fs } {
-    let text = try {
-        std.sys.Fs.read_text(path)?
-    } catch {
-        std.sys.IoError { .. } | std.Malformed { .. } => return
+) -> bool needs { std.sys.Fs } {
+    let .Some(text) = read_skill_text(path, mode) else {
+        return false
     }
     let info = parse_skill_md(path, scope, text)
     let key = std.text.ascii_lower_str(info.name)
     if key.is_empty() || seen.contains(key) {
-        return
+        return true
     }
     let _ = seen.insert(move key)
     out.push(move info)
+    true
 }
 
 priv fn scan_skills_dir(
     dir: str,
     scope: str,
+    mode: SkillRead,
     mut seen: Set<str>,
     mut out: Vec<SkillInfo>,
 ) needs { std.sys.Fs } {
@@ -154,30 +205,16 @@ priv fn scan_skills_dir(
     for entry in entries {
         let full = std.path.join(dir, entry.name)
         if entry.kind is .Dir {
-            let upper = std.path.join(full, "SKILL.md")
-            let has_upper = try {
-                std.sys.Fs.exists(upper)?
-            } catch {
-                std.sys.IoError { .. } => false
-            }
-            if has_upper {
-                try_add_skill_file(upper, scope, mut seen, mut out)
-            } else {
-                let lower = std.path.join(full, "skill.md")
-                let has_lower = try {
-                    std.sys.Fs.exists(lower)?
-                } catch {
-                    std.sys.IoError { .. } => false
-                }
-                if has_lower {
-                    try_add_skill_file(lower, scope, mut seen, mut out)
-                }
+            // Open directly instead of stat-then-open: one syscall less per
+            // skill folder; a missing SKILL.md falls back to skill.md.
+            if !try_add_skill_file(std.path.join(full, "SKILL.md"), scope, mode, mut seen, mut out) {
+                let _ = try_add_skill_file(std.path.join(full, "skill.md"), scope, mode, mut seen, mut out)
             }
         } else if entry.kind is .File {
             if entry.name.len() > 3u64 && !std.text.eq_ignore_ascii_case(entry.name, "README.md") {
                 let tail: view str = entry.name[(entry.name.len() - 3u64)..]
                 if std.text.eq_ignore_ascii_case(tail, ".md") {
-                    try_add_skill_file(full, scope, mut seen, mut out)
+                    let _ = try_add_skill_file(full, scope, mode, mut seen, mut out)
                 }
             }
         }
@@ -185,20 +222,30 @@ priv fn scan_skills_dir(
 }
 
 pub fn discover_skills(repo_dir: str) -> Vec<SkillInfo> needs { std.sys.Fs, std.sys.Env } {
+    discover_skills_with(repo_dir, .Full)
+}
+
+/// Name, description and path only (`body` stays empty): all that a turn's
+/// skills prompt needs, without reading skill bodies.
+pub fn discover_skill_headers(repo_dir: str) -> Vec<SkillInfo> needs { std.sys.Fs, std.sys.Env } {
+    discover_skills_with(repo_dir, .Header)
+}
+
+priv fn discover_skills_with(repo_dir: str, mode: SkillRead) -> Vec<SkillInfo> needs { std.sys.Fs, std.sys.Env } {
     let seen: Set<str> = Set.new()
     let out: Vec<SkillInfo> = []
     let base = if repo_dir.is_empty() { "." } else { repo_dir }
 
-    scan_skills_dir(std.path.join(base, "skills"), "repo", mut seen, mut out)
-    scan_skills_dir(std.path.join(base, ".bloodbot/skills"), "project", mut seen, mut out)
-    scan_skills_dir(std.path.join(base, ".agents/skills"), "project", mut seen, mut out)
+    scan_skills_dir(std.path.join(base, "skills"), "repo", mode, mut seen, mut out)
+    scan_skills_dir(std.path.join(base, ".bloodbot/skills"), "project", mode, mut seen, mut out)
+    scan_skills_dir(std.path.join(base, ".agents/skills"), "project", mode, mut seen, mut out)
 
     let data_skills = std.path.join(default_data_dir(), "skills")
-    scan_skills_dir(data_skills, "global", mut seen, mut out)
+    scan_skills_dir(data_skills, "global", mode, mut seen, mut out)
 
     let home_skills = std.path.join(default_home_dir(), ".bloodbot/skills")
     if home_skills != data_skills {
-        scan_skills_dir(home_skills, "global", mut seen, mut out)
+        scan_skills_dir(home_skills, "global", mode, mut seen, mut out)
     }
 
     out

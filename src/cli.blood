@@ -571,7 +571,7 @@ priv fn cmd_chat(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.S
         return 1u8
     }
 
-    let skills = discover_skills(opts.repo_dir)
+    let skills = discover_skill_headers(opts.repo_dir)
     let skills_prompt = render_skills_prompt(skills, ag.skills_csv)
     let self_bin = resolve_self_bin()
     let mcp_cfg = write_mcp_config_file(default_data_dir(), self_bin, opts.db_path, ag.browser_enabled)

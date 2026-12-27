@@ -9,16 +9,11 @@ priv fn file_exists_quiet(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-priv fn which_binary(name: str) -> Option<str> needs { std.sys.Process } {
-    let cmd = std.sys.command("which")
-    cmd.args.push(name.clone())
-    let out = try {
-        std.sys.Process.run(cmd)?
-    } catch {
-        std.sys.IoError { .. } | std.sys.Nonzero { .. } => return .None
-    }
-    let trimmed = out.stdout.trim()
-    if trimmed.is_empty() { .None } else { .Some(trimmed) }
+// In-process PATH lookup: spawning `which` cost a fork + exec chain
+// (~35 ms) on every agent turn that builds its MCP config.
+priv fn which_binary(name: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let found = find_in_path(name)
+    if found.is_empty() { .None } else { .Some(found) }
 }
 
 pub fn detect_bloodgate() -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {

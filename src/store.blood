@@ -15,12 +15,24 @@ pub fn open_store(db_path: str) -> bsqlite.Database needs { std.sys.Fs } fails {
         std.NotFound { .. } | std.sys.IoError { .. } => false
     }
     let db = bsqlite.Database.open_rw(db_path)?
-    let res = try init_schema(mut db)
+    // Wait for a busy writer instead of failing the turn (server + CLI + MCP).
+    db.set_busy_timeout(std.time.millis(5000i64))
+    // WAL: one flush per commit (rollback journals cost six), and the server,
+    // CLI and MCP bridge can share the file instead of locking each other out.
+    // Durability is unchanged: synchronous stays at its FULL default.
+    let res = try enable_wal(mut db)
+    if res is .Ok(_) {
+        res = try init_schema(mut db)
+    }
     if res is .Err(e) {
         bsqlite.Database.close(move db)
         fail e
     }
     db
+}
+
+priv fn enable_wal(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("PRAGMA journal_mode=WAL")?
 }
 
 pub fn open_memory_store() -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -337,7 +349,7 @@ pub fn add_message(mut db: bsqlite.Database, m: Message) needs { std.sys.Fs } fa
 
 pub fn list_messages(mut db: bsqlite.Database, thread_id: str) -> Vec<Message> needs { std.sys.Fs } fails { bsqlite.Error } {
     let params: Vec<bsqlite.OwnedVal> = [sql_text(thread_id)]
-    let rs = db.query_params("SELECT ${STORE_MESSAGE_COLS} FROM bb_messages WHERE thread_id = ? ORDER BY created_ms ASC, id ASC", params)?
+    let rs = db.query_params("SELECT ${STORE_MESSAGE_COLS} FROM bb_messages WHERE thread_id = ? ORDER BY created_ms ASC, rowid ASC", params)?
     let out: Vec<Message> = []
     for row in rs.rows { out.push(store_decode_message(row)) }
     out
@@ -347,7 +359,7 @@ pub fn search_messages(mut db: bsqlite.Database, query: str, limit: i64) -> Vec<
     let lim = if limit <= 0i64 { 50i64 } else { limit }
     let pat = "%${query}%"
     let params: Vec<bsqlite.OwnedVal> = [sql_text(pat), sql_int(lim)]
-    let rs = db.query_params("SELECT ${STORE_MESSAGE_COLS} FROM bb_messages WHERE content LIKE ? ORDER BY created_ms DESC LIMIT ?", params)?
+    let rs = db.query_params("SELECT ${STORE_MESSAGE_COLS} FROM bb_messages WHERE content LIKE ? ORDER BY created_ms DESC, rowid DESC LIMIT ?", params)?
     let out: Vec<Message> = []
     for row in rs.rows { out.push(store_decode_message(row)) }
     out
