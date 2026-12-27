@@ -1,0 +1,609 @@
+namespace bloodbot
+
+// Pure-Blood HTTP/1.1 + isolated cookie-jar browser fallback driver.
+// Used when neither blood-browser nor headless Chromium/Playwright is
+// available, or when BLOODBOT_BROWSER_DRIVER=http is selected.
+// Cookies and session state live strictly inside <profile_dir> (0600).
+
+priv const BRH_MAX_REDIRECTS: i64 = 5i64
+
+@derive(std.Json, Eq, Show)
+pub struct BrCookie {
+    pub name: str = ""
+    pub value: str = ""
+    pub domain: str = ""
+    pub path: str = "/"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BrFormField {
+    pub selector: str = ""
+    pub name: str = ""
+    pub value: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BrHttpSession {
+    pub url: str = ""
+    pub title: str = ""
+    pub html: str = ""
+    pub inputs: Vec<BrFormField> = []
+    pub updated_ms: i64 = 0
+}
+
+priv struct BrParsedUrl {
+    host: str = ""
+    port: u16 = 80u16
+    path: str = "/"
+    scheme: str = "http"
+}
+
+priv struct BrHttpReply {
+    status: u16 = 0u16
+    location: str = ""
+    set_cookies: Vec<str> = []
+    body: str = ""
+}
+
+// ---------------------------------------------------------------------------
+// Owner-only (0600) state persistence inside <profile_dir>
+// ---------------------------------------------------------------------------
+
+pub fn br_write_private_file(path: str, body: str) -> bool needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.ReadWriteCreateTrunc, 0o600u32)?
+        let _m = try std.sys.set_file_mode(fd, 0o600u32)
+        let bytes = std.bytes.of_str(body)
+        let w = try std.sys.Fs.write_all(fd, bytes.view_of())
+        std.sys.Fs.close_quiet(move fd)
+        w.is_ok()
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn brh_read_file(path: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+}
+
+priv fn brh_cookies_path(profile_dir: str) -> str {
+    std.path.join(profile_dir, ".bloodbot_cookies.json")
+}
+
+pub fn br_session_path(profile_dir: str) -> str {
+    std.path.join(profile_dir, ".bloodbot_session.json")
+}
+
+pub fn br_read_session_url(profile_dir: str) -> str needs { std.sys.Fs } {
+    let raw = brh_read_file(br_session_path(profile_dir))
+    if raw.is_empty() { return "" }
+    s04_json_str(raw, "url", "")
+}
+
+priv fn brh_load_cookies(profile_dir: str) -> Vec<BrCookie> needs { std.sys.Fs } {
+    let raw = brh_read_file(brh_cookies_path(profile_dir))
+    if raw.is_empty() { return [] }
+    match try std.json.decode<Vec<BrCookie>>(raw) {
+        .Ok(cs) => cs
+        .Err(_) => []
+    }
+}
+
+priv fn brh_save_cookies(profile_dir: str, cookies: Vec<BrCookie>) needs { std.sys.Fs } {
+    let _ = br_write_private_file(brh_cookies_path(profile_dir), std.json.encode(cookies))
+}
+
+priv fn brh_load_session(profile_dir: str) -> BrHttpSession needs { std.sys.Fs } {
+    let raw = brh_read_file(br_session_path(profile_dir))
+    if raw.is_empty() { return BrHttpSession {} }
+    match try std.json.decode<BrHttpSession>(raw) {
+        .Ok(s) => s
+        .Err(_) => BrHttpSession {}
+    }
+}
+
+priv fn brh_save_session(profile_dir: str, s: BrHttpSession) needs { std.sys.Fs } {
+    let _ = br_write_private_file(br_session_path(profile_dir), std.json.encode(s))
+}
+
+// ---------------------------------------------------------------------------
+// URL Parsing & Cookie Jar
+// ---------------------------------------------------------------------------
+
+priv fn brh_parse_url(raw: str) -> Result<BrParsedUrl, str> {
+    let u = raw.trim()
+    let low = std.text.ascii_lower_str(u)
+    let is_https = low.starts_with("https://")
+    let scheme = if is_https { "https" } else { "http" }
+    let rest = if is_https {
+        u[8u64..u.len()].clone()
+    } else if low.starts_with("http://") {
+        u[7u64..u.len()].clone()
+    } else {
+        return .Err("URL must begin with http:// or https://")
+    }
+    let slash_pos: Option<u64> = try { .Some(rest.find("/")?) } catch { NotFound { .. } => .None }
+    let authority = if slash_pos is .Some(i) { rest[0u64..i].clone() } else { rest.clone() }
+    let path = if slash_pos is .Some(i) { rest[i..rest.len()].clone() } else { "/" }
+    let at_pos: Option<u64> = try { .Some(authority.find("@")?) } catch { NotFound { .. } => .None }
+    if at_pos is .Some(ai) { authority = authority[(ai + 1u64)..authority.len()].clone() }
+    let colon_pos: Option<u64> = try { .Some(authority.find(":")?) } catch { NotFound { .. } => .None }
+    let host = if colon_pos is .Some(ci) { authority[0u64..ci].clone() } else { authority.clone() }
+    let port: u16 = if is_https { 443u16 } else { 80u16 }
+    if colon_pos is .Some(ci) {
+        let p_str = authority[(ci + 1u64)..authority.len()].clone()
+        let p_val = s04_parse_i64_or(p_str, -1i64)
+        if p_val <= 0i64 || p_val > 65535i64 { return .Err("Invalid URL port") }
+        port = p_val.to_u16()
+    }
+    .Ok(BrParsedUrl { host: std.text.ascii_lower_str(host), port: port, path: path, scheme: scheme })
+}
+
+priv fn brh_resolve_rel_url(base_url: str, href: str) -> str {
+    let h = href.trim()
+    if h.is_empty() { return base_url.clone() }
+    let low = std.text.ascii_lower_str(h)
+    if low.starts_with("http://") || low.starts_with("https://") { return h }
+    let parsed = match brh_parse_url(base_url) { .Ok(p) => p, .Err(_) => return h }
+    let port_part = if parsed.port == 80u16 { "" } else { ":${parsed.port}" }
+    let p = if h.starts_with("/") { h } else { "/${h}" }
+    "${parsed.scheme}://${parsed.host}${port_part}${p}"
+}
+
+priv fn brh_cookie_matches(c: BrCookie, host: str, path: str) -> bool {
+    let h = std.text.ascii_lower_str(host)
+    let d = std.text.ascii_lower_str(c.domain)
+    let host_ok = h == d || h.ends_with(".${d}")
+    let path_ok = c.path.is_empty() || path.starts_with(c.path)
+    host_ok && path_ok
+}
+
+priv fn brh_cookie_header(cookies: [BrCookie], host: str, path: str) -> str {
+    let b = std.text.Builder.new()
+    let first = true
+    for c in cookies {
+        if !brh_cookie_matches(c, host, path) { continue }
+        if !first { b.push_str("; ") }
+        b.push_str(c.name)
+        b.push_str("=")
+        b.push_str(c.value)
+        first = false
+    }
+    b.finish()
+}
+
+priv fn brh_upsert_cookie(mut cookies: Vec<BrCookie>, raw_hdr: str, host: str) {
+    let parts: Vec<str> = []
+    for seg in raw_hdr.split(";") { parts.push(seg.trim()) }
+    if parts.is_empty() { return }
+    let eq_pos: Option<u64> = try { .Some(parts[0u64].find("=")?) } catch { NotFound { .. } => .None }
+    let .Some(ei) = eq_pos else { return }
+    let name = parts[0u64][0u64..ei].trim()
+    let val = parts[0u64][(ei + 1u64)..parts[0u64].len()].trim()
+    if name.is_empty() { return }
+    let cpath = "/"
+    let cdom = std.text.ascii_lower_str(host)
+    for i in 1u64..parts.len() {
+        let low = std.text.ascii_lower_str(parts[i])
+        if low.starts_with("path=") { cpath = parts[i][5u64..parts[i].len()].trim() }
+        if low.starts_with("domain=") {
+            let d = std.text.ascii_lower_str(parts[i][7u64..parts[i].len()].trim())
+            if d.starts_with(".") && d.len() > 1u64 { d = d[1u64..d.len()].clone() }
+            if !d.is_empty() && login_domain_matches(host, d) { cdom = d }
+        }
+    }
+    let next: Vec<BrCookie> = []
+    for c in cookies {
+        if c.name == name && c.domain == cdom && c.path == cpath { continue }
+        next.push(c.clone())
+    }
+    next.push(BrCookie { name: name, value: val, domain: cdom, path: cpath })
+    cookies = next
+}
+
+// ---------------------------------------------------------------------------
+// Single-Hop HTTP/HTTPS Transport (stdin-piped, zero argv secret exposure)
+// ---------------------------------------------------------------------------
+
+@derive(std.Json, Eq, Show)
+priv struct BrhWireReq {
+    scheme: str = "http"
+    host: str = ""
+    port: i64 = 80
+    path: str = "/"
+    method: str = "GET"
+    cookie: str = ""
+    body: str = ""
+    ctype: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+priv struct BrhWireResp {
+    ok: bool = false
+    status: i64 = 0
+    location: str = ""
+    set_cookies: Vec<str> = []
+    body: str = ""
+    error: str = ""
+}
+
+priv const BRH_FETCH_PY: str = """
+import http.client, json, sys
+req = json.loads(sys.stdin.read())
+cls = http.client.HTTPSConnection if req.get("scheme") == "https" else http.client.HTTPConnection
+conn = cls(req["host"], int(req["port"]), timeout=10)
+hdrs = {"User-Agent": "BloodBot/0.5", "Connection": "close"}
+if req.get("cookie"): hdrs["Cookie"] = req["cookie"]
+body = (req.get("body") or "").encode("utf-8")
+if body and req.get("ctype"): hdrs["Content-Type"] = req["ctype"]
+try:
+    conn.request(req.get("method") or "GET", req.get("path") or "/", body=body if body else None, headers=hdrs)
+    r = conn.getresponse()
+    raw = r.read(524288).decode("utf-8", errors="replace")
+    scs = [v for (k, v) in r.getheaders() if k.lower() == "set-cookie"]
+    loc = r.getheader("Location") or ""
+    print(json.dumps({"ok": True, "status": r.status, "location": loc, "set_cookies": scs, "body": raw}))
+except Exception as e:
+    print(json.dumps({"ok": False, "error": str(e)}))
+finally:
+    conn.close()
+"""
+
+priv fn brh_send_once(u: BrParsedUrl, method: str, cookie_hdr: str, body: str, ctype: str, secret: str) -> Result<BrHttpReply, str> needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let wreq = BrhWireReq {
+        scheme: u.scheme.clone(),
+        host: u.host.clone(),
+        port: u.port.to_i64(),
+        path: u.path.clone(),
+        method: method.clone(),
+        cookie: cookie_hdr.clone(),
+        body: body.clone(),
+        ctype: ctype.clone(),
+    }
+    let cmd = std.sys.command("python3")
+    scrub_child_env(mut cmd)
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, BRH_FETCH_PY)
+    let raw = match br_run_piped_child(cmd, std.json.encode(wreq), secret) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    let dec = match try std.json.decode<BrhWireResp>(last_json_line(raw)) {
+        .Ok(r) => r
+        .Err(_) => return .Err("Malformed HTTP helper response")
+    }
+    if !dec.ok { return .Err(if dec.error.is_empty() { "HTTP request failed" } else { dec.error }) }
+    let st: u16 = if dec.status >= 0i64 && dec.status <= 999i64 { dec.status.to_u16() } else { 0u16 }
+    .Ok(BrHttpReply { status: st, location: dec.location, set_cookies: dec.set_cookies, body: dec.body })
+}
+
+priv fn brh_fetch(profile_dir: str, start_url: str, method: str, body: str, ctype: str, secret: str) -> Result<(str, str), str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let cur_url = start_url.clone()
+    let cur_method = method.clone()
+    let cur_body = body.clone()
+    let cookies = brh_load_cookies(profile_dir)
+    let hops: i64 = 0i64
+    while hops <= BRH_MAX_REDIRECTS {
+        match validate_browser_url(cur_url) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+        let parsed = match brh_parse_url(cur_url) { .Ok(p) => p, .Err(e) => return .Err(e) }
+        let ck = brh_cookie_header(cookies.view_of(), parsed.host, parsed.path)
+        let rep = match brh_send_once(parsed, cur_method, ck, cur_body, ctype, secret) { .Ok(r) => r, .Err(e) => return .Err(e) }
+        for sc in rep.set_cookies { brh_upsert_cookie(mut cookies, sc, parsed.host) }
+        brh_save_cookies(profile_dir, cookies.clone())
+        let is_redir = (rep.status == 301u16 || rep.status == 302u16 || rep.status == 303u16 || rep.status == 307u16 || rep.status == 308u16) && !rep.location.is_empty()
+        if !is_redir { return .Ok((cur_url, rep.body)) }
+        cur_url = brh_resolve_rel_url(cur_url, rep.location)
+        cur_method = "GET"
+        cur_body = ""
+        hops += 1i64
+    }
+    .Err("Too many HTTP redirects")
+}
+
+// ---------------------------------------------------------------------------
+// Lightweight HTML Parser (Title, Text, Interactive Elements, Forms)
+// ---------------------------------------------------------------------------
+
+priv fn brh_find_ci(haystack: str, needle: str, from: u64) -> Option<u64> {
+    if from >= haystack.len() { return .None }
+    let sub = std.text.ascii_lower_str(haystack[from..haystack.len()].clone())
+    let n = std.text.ascii_lower_str(needle)
+    try { .Some(from + sub.find(n)?) } catch { NotFound { .. } => .None }
+}
+
+priv fn brh_extract_title(html: str) -> str {
+    let .Some(s) = brh_find_ci(html, "<title", 0u64) else { return "" }
+    let gt: Option<u64> = try { .Some(s + html[s..html.len()].find(">")?) } catch { NotFound { .. } => .None }
+    let .Some(start) = gt else { return "" }
+    let .Some(end) = brh_find_ci(html, "</title>", start + 1u64) else { return "" }
+    html[(start + 1u64)..end].trim()
+}
+
+priv fn brh_attr(tag: str, attr_name: str) -> str {
+    let low = std.text.ascii_lower_str(tag)
+    let key = "${std.text.ascii_lower_str(attr_name)}="
+    let pos_opt: Option<u64> = try { .Some(low.find(key)?) } catch { NotFound { .. } => .None }
+    let .Some(pos) = pos_opt else { return "" }
+    let i = pos + key.len()
+    if i >= tag.len() { return "" }
+    let q = tag.byte(i)
+    if q == '"' || q == '\'' {
+        let j = i + 1u64
+        while j < tag.len() && tag.byte(j) != q { j += 1u64 }
+        return tag[(i + 1u64)..j].clone()
+    }
+    let j = i
+    while j < tag.len() && tag.byte(j) != ' ' && tag.byte(j) != '>' && tag.byte(j) != '/' { j += 1u64 }
+    tag[i..j].clone()
+}
+
+priv fn brh_strip_tags(html: str) -> str {
+    let out = std.text.Builder.new()
+    let in_tag = false
+    let prev_sp = true
+    for i in 0u64..html.len() {
+        let b = html.byte(i)
+        if b == '<' { in_tag = true; continue }
+        if b == '>' { in_tag = false; if !prev_sp { out.push_str(" "); prev_sp = true }; continue }
+        if in_tag { continue }
+        if b == '\n' || b == '\r' || b == '\t' || b == ' ' {
+            if !prev_sp { out.push_str(" "); prev_sp = true }
+            continue
+        }
+        out.push_str(html[i..(i + 1u64)].clone())
+        prev_sp = false
+        if out.len() >= 16_384u64 { break }
+    }
+    out.finish().trim()
+}
+
+priv fn brh_tag_name(tag: str) -> str {
+    let i = 1u64
+    while i < tag.len() && tag.byte(i) == ' ' { i += 1u64 }
+    let j = i
+    while j < tag.len() {
+        let b = tag.byte(j)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if !ok { break }
+        j += 1u64
+    }
+    std.text.ascii_lower_str(tag[i..j].clone())
+}
+
+priv fn brh_elem_selector(tag_name: str, id: str, name: str) -> str {
+    if !id.is_empty() { return "#${id}" }
+    if !name.is_empty() { return "${tag_name}[name=\"${name}\"]" }
+    tag_name.clone()
+}
+
+priv fn brh_extract_elements(html: str) -> Vec<BrowserElement> {
+    let out: Vec<BrowserElement> = []
+    let i = 0u64
+    while i < html.len() && out.len() < 120u64 {
+        let lt_opt: Option<u64> = try { .Some(i + html[i..html.len()].find("<")?) } catch { NotFound { .. } => .None }
+        let .Some(lt) = lt_opt else { break }
+        let gt_opt: Option<u64> = try { .Some(lt + html[lt..html.len()].find(">")?) } catch { NotFound { .. } => .None }
+        let .Some(gt) = gt_opt else { break }
+        let tag = html[lt..(gt + 1u64)].clone()
+        let tname = brh_tag_name(tag)
+        if tname == "a" || tname == "button" || tname == "input" || tname == "textarea" || tname == "select" {
+            let id = brh_attr(tag, "id")
+            let name = brh_attr(tag, "name")
+            let etype = brh_attr(tag, "type")
+            let href = brh_attr(tag, "href")
+            let inner = ""
+            if tname == "a" || tname == "button" {
+                if brh_find_ci(html, "</${tname}>", gt + 1u64) is .Some(end) {
+                    inner = brh_strip_tags(html[(gt + 1u64)..end].clone())
+                }
+            }
+            out.push(BrowserElement { tag: tname.clone(), selector: brh_elem_selector(tname, id, name), text: inner, input_type: etype, name: name, href: href })
+        }
+        i = gt + 1u64
+    }
+    out
+}
+
+priv fn brh_form_info(html: str) -> (str, str) {
+    let .Some(fpos) = brh_find_ci(html, "<form", 0u64) else { return ("", "POST") }
+    let gt_opt: Option<u64> = try { .Some(fpos + html[fpos..html.len()].find(">")?) } catch { NotFound { .. } => .None }
+    let .Some(gt) = gt_opt else { return ("", "POST") }
+    let tag = html[fpos..(gt + 1u64)].clone()
+    let act = brh_attr(tag, "action")
+    let meth = std.text.ascii_upper_str(brh_attr(tag, "method"))
+    (act, if meth == "GET" { "GET" } else { "POST" })
+}
+
+priv fn brh_url_encode(s: str) -> str {
+    let b = std.text.Builder.new()
+    for i in 0u64..s.len() {
+        let ch = s.byte(i)
+        let safe = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' || ch == '.'
+        if safe {
+            b.push_str(s[i..(i + 1u64)].clone())
+        } else if ch == ' ' {
+            b.push_str("+")
+        } else {
+            let bvec: Vec<u8> = [ch]
+            let hx = std.enc.hex_str(bvec.view_of())
+            b.push_str("%${hx}")
+        }
+    }
+    b.finish()
+}
+
+priv fn brh_encode_form(fields: [BrFormField]) -> str {
+    let b = std.text.Builder.new()
+    let first = true
+    for f in fields {
+        let k = if !f.name.is_empty() { f.name.clone() } else { f.selector.clone() }
+        if k.is_empty() { continue }
+        if !first { b.push_str("&") }
+        b.push_str(brh_url_encode(k))
+        b.push_str("=")
+        b.push_str(brh_url_encode(f.value))
+        first = false
+    }
+    b.finish()
+}
+
+priv fn brh_field_name_for_selector(elems: [BrowserElement], selector: str) -> str {
+    let sel = selector.trim()
+    for e in elems {
+        if e.selector == sel || "#${e.name}" == sel || e.name == sel {
+            return if !e.name.is_empty() { e.name.clone() } else { sel }
+        }
+    }
+    if sel.starts_with("#") && sel.len() > 1u64 { return sel[1u64..sel.len()].clone() }
+    sel
+}
+
+priv fn brh_set_field(mut fields: Vec<BrFormField>, selector: str, name: str, val: str) {
+    let next: Vec<BrFormField> = []
+    for f in fields {
+        if f.selector == selector || (!name.is_empty() && f.name == name) { continue }
+        next.push(f.clone())
+    }
+    next.push(BrFormField { selector: selector.clone(), name: name.clone(), value: val.clone() })
+    fields = next
+}
+
+priv fn brh_submit_form(profile_dir: str, sess: BrHttpSession, fields: [BrFormField], ts: i64, secret: str) -> Result<BrHttpSession, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let info = brh_form_info(sess.html)
+    let target = if info.0.is_empty() { sess.url.clone() } else { brh_resolve_rel_url(sess.url, info.0) }
+    let encoded = brh_encode_form(fields)
+    let fetched = if info.1 == "GET" {
+        let sep = if target.contains("?") { "&" } else { "?" }
+        brh_fetch(profile_dir, "${target}${sep}${encoded}", "GET", "", "", secret)
+    } else {
+        brh_fetch(profile_dir, target, "POST", encoded, "application/x-www-form-urlencoded", secret)
+    }
+    match fetched {
+        .Ok(pair) => {
+            let next = BrHttpSession { url: pair.0, title: brh_extract_title(pair.1), html: pair.1, inputs: [], updated_ms: ts }
+            brh_save_session(profile_dir, next.clone())
+            .Ok(next)
+        }
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn brh_make_res(profile: str, profile_dir: str, s: BrHttpSession, result: str) -> BrowserActionResult {
+    BrowserActionResult {
+        ok: true,
+        backend: "blood-http",
+        profile: profile.clone(),
+        profile_dir: profile_dir.clone(),
+        url: s.url.clone(),
+        title: s.title.clone(),
+        text: br_cap_str(brh_strip_tags(s.html), BR_MAX_OUTPUT_BYTES),
+        elements: brh_extract_elements(s.html),
+        result: br_cap_str(result, BR_MAX_OUTPUT_BYTES),
+    }
+}
+
+priv fn brh_eval_script(profile_dir: str, s: BrHttpSession, script: str) -> str needs { std.sys.Fs } {
+    let sc = script.trim()
+    if sc.contains("document.title") { return s.title.clone() }
+    if sc.contains("location.href") || sc.contains("window.location") { return s.url.clone() }
+    if sc.contains("document.cookie") {
+        let parsed = match brh_parse_url(s.url) { .Ok(p) => p, .Err(_) => return "" }
+        return brh_cookie_header(brh_load_cookies(profile_dir).view_of(), parsed.host, parsed.path)
+    }
+    if sc.contains("innerText") || sc.contains("textContent") { return brh_strip_tags(s.html) }
+    ""
+}
+
+priv fn brh_exec_click(profile: str, profile_dir: str, sess: BrHttpSession, selector: str, text: str, ts: i64) -> BrowserActionResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let elems = brh_extract_elements(sess.html)
+    let want_sel = selector.trim()
+    let want_txt = std.text.ascii_lower_str(text.trim())
+    for e in elems {
+        let matched = (!want_sel.is_empty() && e.selector == want_sel) || (!want_txt.is_empty() && std.text.ascii_lower_str(e.text).contains(want_txt))
+        if !matched { continue }
+        if e.tag == "a" && !e.href.is_empty() {
+            let next_url = brh_resolve_rel_url(sess.url, e.href)
+            return match brh_fetch(profile_dir, next_url, "GET", "", "", "") {
+                .Ok(pair) => {
+                    let ns = BrHttpSession { url: pair.0, title: brh_extract_title(pair.1), html: pair.1, inputs: [], updated_ms: ts }
+                    brh_save_session(profile_dir, ns.clone())
+                    brh_make_res(profile, profile_dir, ns, "clicked:${e.selector}")
+                }
+                .Err(msg) => BrowserActionResult { ok: false, backend: "blood-http", profile: profile.clone(), profile_dir: profile_dir.clone(), error: msg }
+            }
+        }
+        return match brh_submit_form(profile_dir, sess, sess.inputs.view_of(), ts, "") {
+            .Ok(ns) => brh_make_res(profile, profile_dir, ns, "submitted:${e.selector}")
+            .Err(msg) => BrowserActionResult { ok: false, backend: "blood-http", profile: profile.clone(), profile_dir: profile_dir.clone(), error: msg }
+        }
+    }
+    BrowserActionResult { ok: false, backend: "blood-http", profile: profile.clone(), profile_dir: profile_dir.clone(), url: sess.url.clone(), error: "Element not found for click" }
+}
+
+pub fn br_http_exec(profile: str, profile_dir: str, req: BrDriverReq, ts: i64) -> BrowserActionResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if req.action == "open" {
+        return match brh_fetch(profile_dir, req.url, "GET", "", "", "") {
+            .Ok(pair) => {
+                let s = BrHttpSession { url: pair.0, title: brh_extract_title(pair.1), html: pair.1, inputs: [], updated_ms: ts }
+                brh_save_session(profile_dir, s.clone())
+                brh_make_res(profile, profile_dir, s, "opened")
+            }
+            .Err(msg) => BrowserActionResult { ok: false, backend: "blood-http", profile: profile.clone(), profile_dir: profile_dir.clone(), error: msg }
+        }
+    }
+    let sess = brh_load_session(profile_dir)
+    if sess.url.is_empty() {
+        return BrowserActionResult { ok: false, backend: "blood-http", profile: profile.clone(), profile_dir: profile_dir.clone(), error: "No active page in profile; call browser_open first" }
+    }
+    if req.action == "snapshot" { return brh_make_res(profile, profile_dir, sess, "snapshot") }
+    if req.action == "click" { return brh_exec_click(profile, profile_dir, sess, req.selector, req.text, ts) }
+    if req.action == "run_script" { return brh_make_res(profile, profile_dir, sess, brh_eval_script(profile_dir, sess, req.script)) }
+    if req.action == "type" {
+        let elems = brh_extract_elements(sess.html)
+        let fname = brh_field_name_for_selector(elems.view_of(), req.selector)
+        brh_set_field(mut sess.inputs, req.selector, fname, req.text)
+        brh_save_session(profile_dir, sess.clone())
+        if !req.submit { return brh_make_res(profile, profile_dir, sess, "typed:${req.selector}") }
+        return match brh_submit_form(profile_dir, sess, sess.inputs.view_of(), ts, "") {
+            .Ok(ns) => brh_make_res(profile, profile_dir, ns, "typed_and_submitted")
+            .Err(msg) => BrowserActionResult { ok: false, backend: "blood-http", profile: profile.clone(), profile_dir: profile_dir.clone(), error: msg }
+        }
+    }
+    if req.action == "fill_secret" {
+        return brh_exec_fill_secret(profile, profile_dir, sess, req, ts)
+    }
+    BrowserActionResult { ok: false, backend: "blood-http", profile: profile.clone(), profile_dir: profile_dir.clone(), error: "Unknown browser action: ${req.action}" }
+}
+
+// Fill secret fields in memory ONLY: never persist the password into session.json.
+priv fn brh_exec_fill_secret(profile: str, profile_dir: str, sess: BrHttpSession, req: BrDriverReq, ts: i64) -> BrowserActionResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let page_host = extract_url_host(sess.url)
+    if !req.expected_domain.is_empty() && !login_domain_matches(page_host, req.expected_domain) {
+        return BrowserActionResult { ok: false, backend: "blood-http", profile: profile.clone(), profile_dir: profile_dir.clone(), url: sess.url.clone(), error: "Domain mismatch: refusing to fill secret on ${page_host}" }
+    }
+    let elems = brh_extract_elements(sess.html)
+    let fields = sess.inputs.clone()
+    let filled = false
+    if req.field == "username" || req.field == "both" {
+        let usel = if !req.username_selector.is_empty() { req.username_selector.clone() } else if req.field == "username" && !req.selector.is_empty() { req.selector.clone() } else { "#user" }
+        let uname = brh_field_name_for_selector(elems.view_of(), usel)
+        brh_set_field(mut fields, usel, uname, req.username)
+        filled = true
+    }
+    if req.field == "password" || req.field == "both" {
+        let psel = if !req.password_selector.is_empty() { req.password_selector.clone() } else if !req.selector.is_empty() { req.selector.clone() } else { "#pass" }
+        let pname = brh_field_name_for_selector(elems.view_of(), psel)
+        brh_set_field(mut fields, psel, pname, req.password)
+        filled = true
+    }
+    if !filled {
+        return BrowserActionResult { ok: false, backend: "blood-http", profile: profile.clone(), profile_dir: profile_dir.clone(), error: "No secret field selected" }
+    }
+    if !req.submit {
+        return BrowserActionResult { ok: true, backend: "blood-http", profile: profile.clone(), profile_dir: profile_dir.clone(), url: sess.url.clone(), title: sess.title.clone(), result: "filled" }
+    }
+    match brh_submit_form(profile_dir, sess, fields.view_of(), ts, req.password) {
+        .Ok(ns) => BrowserActionResult { ok: true, backend: "blood-http", profile: profile.clone(), profile_dir: profile_dir.clone(), url: ns.url, title: ns.title, result: "filled_and_submitted" }
+        .Err(msg) => BrowserActionResult { ok: false, backend: "blood-http", profile: profile.clone(), profile_dir: profile_dir.clone(), error: scrub_secret_text(msg, req.password) }
+    }
+}

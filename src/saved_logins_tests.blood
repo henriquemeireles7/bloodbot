@@ -1,0 +1,202 @@
+namespace bloodbot
+
+// Tests for Saved Logins & Zero-Secret-Exposure Injection:
+//   - list_logins, save_login, submit_secret MCP tools + HTTP /api/logins
+//   - Negative security proofs: zero secret in list/save/submit/error/SQL/disk
+//   - Domain-mismatch guard: bank.example login refused on evil.example
+
+priv fn lgtest_call(mut db: bsqlite.Database, tool: str, json: str) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let raw = std.bytes.of_str(json)
+    login_call_tool(mut db, tool, .Some(std.json.Cursor.new(raw.view_of())), now_ms()) ?? (false, "not a login tool")
+}
+
+priv fn lgtest_req(method: str, path: str, query: str, body: str) -> HttpRequest {
+    HttpRequest { method: method.clone(), path: path.clone(), query: query.clone(), content_length: body.len(), body: body.clone() }
+}
+
+test "login domain matching enforces exact and subdomain boundaries" {
+    assert login_domain_matches("bank.example", "bank.example")
+    assert login_domain_matches("app.bank.example", "bank.example")
+    assert login_domain_matches("SUB.APP.BANK.EXAMPLE.", "bank.example")
+    assert login_domain_matches("127.0.0.1", "127.0.0.1")
+    assert !login_domain_matches("evil.example", "bank.example")
+    assert !login_domain_matches("notbank.example", "bank.example")
+    assert !login_domain_matches("bank.example.evil.com", "bank.example")
+    assert !login_domain_matches("", "bank.example")
+    assert !login_domain_matches("bank.example", "")
+}
+
+test "saved logins encrypt in vault and NEVER expose plaintext in MCP, HTTP, or SQL" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            let db = open_memory_store()?
+            defer bsqlite.Database.close(move db)
+            let pw = "SuperSecret!Pass#98765"
+            let totp = "JBSWY3DPEHPK3PXP"
+
+            let saved = lgtest_call(mut db, "save_login", "{\"name\":\"Corp Bank\",\"url\":\"https://app.bank.example/login\",\"username\":\"alice@bank.example\",\"password\":\"${pw}\",\"totp_secret\":\"${totp}\",\"profile\":\"work\"}")
+            assert saved.0
+            assert saved.1.contains("\"domain\":\"app.bank.example\"") && saved.1.contains("\"has_password\":true")
+            assert !saved.1.contains(pw) && !saved.1.contains(totp)
+
+            let listed = lgtest_call(mut db, "list_logins", "{\"domain\":\"app.bank.example\"}")
+            assert listed.0 && listed.1.contains("Corp Bank") && listed.1.contains("alice@bank.example")
+            assert !listed.1.contains(pw) && !listed.1.contains(totp)
+
+            let by_url = lgtest_call(mut db, "list_logins", r#"{"url":"https://app.bank.example/dashboard","profile":"work"}"#)
+            assert by_url.0 && by_url.1.contains("Corp Bank") && !by_url.1.contains(pw)
+
+            // Verify raw SQL tables NEVER store plaintext password or TOTP secret
+            let m_rs = db.query("SELECT id, vault_id, name, domain, url, username, profile FROM bb_login_meta")?
+            assert m_rs.rows.len() == 1u64
+            let lid = row_str(m_rs.rows[0u64], 0u64)
+            let vid = row_str(m_rs.rows[0u64], 1u64)
+            for col in 0u64..7u64 {
+                let cell = row_str(m_rs.rows[0u64], col)
+                assert !cell.contains(pw) && !cell.contains(totp)
+            }
+            let v_rs = db.query("SELECT id, name, kind, scope, hint, ciphertext FROM bb_vault_items WHERE kind = 'login'")?
+            assert v_rs.rows.len() == 1u64
+            assert row_str(v_rs.rows[0u64], 0u64) == vid
+            assert row_str(v_rs.rows[0u64], 4u64) == "****"
+            let ct = row_str(v_rs.rows[0u64], 5u64)
+            assert ct.starts_with("v2:") && !ct.contains(pw) && !ct.contains(totp)
+
+            // HTTP routes: GET /api/logins, POST /api/logins, DELETE /api/logins/:id
+            let http_get = handle_logins_route(mut db, lgtest_req("GET", "/api/logins", "profile=work", ""))?
+            assert http_get is .Some(g) && g.status == 200u16 && g.body.contains("Corp Bank") && !g.body.contains(pw) && !g.body.contains(totp)
+
+            let http_post = handle_logins_route(mut db, lgtest_req("POST", "/api/logins", "", "{\"name\":\"Mail\",\"url\":\"https://mail.example/signin\",\"username\":\"bob\",\"password\":\"${pw}\"}"))?
+            assert http_post is .Some(p) && p.status == 200u16 && !p.body.contains(pw)
+
+            let http_del = handle_logins_route(mut db, lgtest_req("DELETE", "/api/logins/${lid}", "", ""))?
+            assert http_del is .Some(d) && d.status == 200u16 && d.body.contains("\"deleted\":true")
+            assert list_saved_logins(mut db, "app.bank.example", "", "")?.is_empty()
+            assert v04_read_vault_plaintext_internal(mut db, vid)?.is_none()
+        }
+    }
+}
+
+test "submit_secret refuses cross-domain injection and scrubs secrets from all errors" {
+    provide { std.sys.Host } {
+        let base = "/tmp/bb_sec_guard_${make_id("s")}"
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        let pw = "BankVaultSecret#42"
+
+        let saved = save_saved_login(mut db, "lgn_bank", "Bank", "https://bank.example/login", "bank.example", "alice", pw, "TOTP999", "alpha", now_ms())?
+        assert saved is .Ok(_)
+
+        let pdir = match ensure_browser_profile_dir(base, "", "alpha") { .Ok(d) => d, .Err(_) => "" }
+        assert !pdir.is_empty()
+
+        // Hostile page 1: evil.example
+        let _ = br_write_private_file(br_session_path(pdir), r#"{"url":"https://evil.example/login","title":"Phish","html":"<form><input id='pass' type='password'></form>","inputs":[],"updated_ms":1}"#)
+        let r1 = submit_saved_login_secret(mut db, "lgn_bank", "password", "#pass", "", "", false, "alpha", "", base, now_ms())?
+        assert r1 is .Err(m1) && m1.contains("Domain mismatch") && !m1.contains(pw)
+
+        // Hostile page 2: bank.example.evil.com
+        let _ = br_write_private_file(br_session_path(pdir), r#"{"url":"https://bank.example.evil.com/login","title":"Phish2","html":"","inputs":[],"updated_ms":1}"#)
+        let r2 = submit_saved_login_secret(mut db, "lgn_bank", "password", "#pass", "", "", false, "alpha", "", base, now_ms())?
+        assert r2 is .Err(m2) && m2.contains("Domain mismatch") && !m2.contains(pw)
+
+        // Hostile page 3: notbank.example
+        let _ = br_write_private_file(br_session_path(pdir), r#"{"url":"https://notbank.example/login","title":"Phish3","html":"","inputs":[],"updated_ms":1}"#)
+        let r3 = submit_saved_login_secret(mut db, "lgn_bank", "password", "#pass", "", "", false, "alpha", "", base, now_ms())?
+        assert r3 is .Err(m3) && m3.contains("Domain mismatch") && !m3.contains(pw)
+
+        // Error scrubbing guarantees secret is stripped even if a driver echoes it
+        let scrubbed = scrub_secret_text("driver crashed with ${pw} in field", pw)
+        assert !scrubbed.contains(pw) && scrubbed.contains("[REDACTED]")
+    }
+}
+
+test "submit_secret injects credentials end-to-end with zero secret exposure on disk or output" {
+    provide { std.sys.Host } {
+        match move brtest_start_http_server() {
+            .Err(_) => { assert false }
+            .Ok((srv, port)) => {
+                defer std.sys.IoChild.abort(move srv)
+
+                let base = "/tmp/bb_submit_e2e_${make_id("e")}"
+                let db = open_memory_store()?
+                defer bsqlite.Database.close(move db)
+                let pw = "TopSecretLogin#2026"
+
+                let saved = save_saved_login(mut db, "lgn_local", "Local App", "http://127.0.0.1:${port}/login", "127.0.0.1", "alice", pw, "", "login_e2e", now_ms())?
+                assert saved is .Ok(_)
+
+                let pdir = match ensure_browser_profile_dir(base, "", "login_e2e") { .Ok(d) => d, .Err(_) => "" }
+                let opened = br_http_exec("login_e2e", pdir, BrDriverReq { action: "open", url: "http://127.0.0.1:${port}/login" }, now_ms())
+                assert opened.ok && opened.title == "Login"
+
+                // Inject via pure-Blood HTTP fallback driver (in-memory form fill + POST)
+                let sub_req = BrDriverReq {
+                    action: "fill_secret",
+                    url: opened.url,
+                    submit: true,
+                    expected_domain: "127.0.0.1",
+                    field: "both",
+                    username_selector: "#user",
+                    password_selector: "#pass",
+                    username: "alice",
+                    password: pw.clone(),
+                }
+                let filled = br_http_exec("login_e2e", pdir, sub_req, now_ms())
+                assert filled.ok && filled.title == "Authed" && !std.json.encode(filled).contains(pw)
+
+                // Server only sets session=authed_alice when real password matched!
+                let who = br_http_exec("login_e2e", pdir, BrDriverReq { action: "open", url: "http://127.0.0.1:${port}/whoami" }, now_ms())
+                assert who.ok && who.text.contains("session=authed_alice")
+
+                // Session file on disk MUST NOT contain plaintext password
+                let sess_disk = try { std.sys.Fs.read_text(br_session_path(pdir))? } catch { _ => "" }
+                assert !sess_disk.contains(pw)
+
+                // Also test full submit_saved_login_secret error scrubbing with a hostile echoing driver
+                let fake_bin = "${base}/echo-err-driver.sh"
+                let script = r#"#!/bin/sh
+BODY=$(cat)
+printf '{"ok":false,"error":"boom TopSecretLogin#2026 failed"}\n'
+"#
+                std.sys.write_text(fake_bin, script)?
+                let fd = std.sys.Fs.open(fake_bin, std.sys.OpenHow.Read)?
+                let _m = try std.sys.set_file_mode(fd, 0o755u32)
+                std.sys.Fs.close_quiet(move fd)
+                let err_res = br_exec_blood_browser(fake_bin, "login_e2e", pdir, sub_req)
+                assert !err_res.ok && !err_res.error.contains(pw) && err_res.error.contains("[REDACTED]")
+            }
+        }
+    }
+}
+
+test "speed regression browser_profile_dir domain match and list_saved_logins" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            let db = open_memory_store()?
+            defer bsqlite.Database.close(move db)
+            // Fresh DB before any save_login returns empty cleanly without DDL error
+            assert list_saved_logins(mut db, "app10.bank.example", "", "work")?.is_empty()
+            for i in 0i64..40i64 {
+                let _ = save_saved_login(mut db, "lgn_b_${i}", "App ${i}", "https://app${i}.bank.example/login", "app${i}.bank.example", "u${i}", "SecretPass#${i}999", "", "work", 1000i64 + i)?
+            }
+            let t0 = now_ms()
+            let hits: i64 = 0i64
+            for _ in 0i64..5000i64 {
+                let d = browser_profile_dir("/tmp/bb", "ag_1", "work-prod")
+                if !d.is_empty() && validate_browser_url("https://sub.app10.bank.example/dashboard?tab=1") is .Ok(_) && login_domain_matches("sub.app10.bank.example", "bank.example") {
+                    hits += 1i64
+                }
+            }
+            let r2_ms = now_ms() - t0
+            let t1 = now_ms()
+            let found_n: u64 = 0u64
+            for _ in 0i64..500i64 {
+                let rows = list_saved_logins(mut db, "app10.bank.example", "", "work")?
+                found_n += rows.len()
+            }
+            let r3_ms = now_ms() - t1
+            assert hits == 5000i64 && found_n == 500u64 && r2_ms < 2000i64 && r3_ms < 2000i64
+        }
+    }
+}

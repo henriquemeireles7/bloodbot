@@ -1,0 +1,407 @@
+namespace bloodbot
+
+// Saved Logins with Zero-Secret-Exposure Injection:
+//   - Encrypted payload ({url, username, password, totp_secret}) lives inside
+//     bb_vault_items with kind = "login" and hint = "****" (AES-256-GCM).
+//   - Non-secret metadata lives in bb_login_meta (never stores password!).
+//   - list_logins & GET /api/logins return ONLY SavedLoginMeta (no secret field!).
+//   - submit_secret enforces strict hostname match, decrypts in memory ONLY via
+//     v04_read_vault_plaintext_internal, injects via private stdin pipe, and
+//     scrubs any secret from error messages.
+
+priv const LOGIN_NAME_MAX: u64 = 120u64
+priv const LOGIN_FIELD_MAX: u64 = 4096u64
+
+@derive(std.Json, Eq, Show)
+pub struct SavedLoginMeta {
+    pub login_id: str
+    pub name: str
+    pub domain: str
+    pub url: str = ""
+    pub username: str = ""
+    pub profile: str = "shared"
+    pub has_password: bool = true
+    pub created_ms: i64 = 0
+    pub updated_ms: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SubmitSecretResult {
+    pub ok: bool = true
+    pub login_id: str = ""
+    pub field: str = "password"
+    pub filled: bool = true
+    pub domain: str = ""
+}
+
+// Private in-memory secret envelope: NEVER returned to MCP or HTTP callers.
+@derive(std.Json, Eq, Show)
+priv struct LoginSecretEnvelope {
+    url: str = ""
+    username: str = ""
+    password: str = ""
+    totp_secret: str = ""
+}
+
+priv struct LoginMetaRow {
+    meta: SavedLoginMeta
+    vault_id: str
+}
+
+// ---------------------------------------------------------------------------
+// Schema & Domain Matching
+// ---------------------------------------------------------------------------
+
+pub fn ensure_logins_table(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec(
+        "CREATE TABLE IF NOT EXISTS bb_login_meta (id TEXT PRIMARY KEY, vault_id TEXT NOT NULL, name TEXT NOT NULL, domain TEXT NOT NULL, url TEXT NOT NULL DEFAULT '', username TEXT NOT NULL DEFAULT '', profile TEXT NOT NULL DEFAULT 'shared', created_ms INTEGER NOT NULL DEFAULT 0, updated_ms INTEGER NOT NULL DEFAULT 0); CREATE INDEX IF NOT EXISTS idx_bb_login_meta_domain ON bb_login_meta(domain); CREATE INDEX IF NOT EXISTS idx_bb_login_meta_dom_prof ON bb_login_meta(domain, profile)"
+    )?
+}
+
+pub fn normalize_login_domain(raw_domain: str, raw_url: str) -> str {
+    let d = raw_domain.trim()
+    if d.is_empty() && !raw_url.trim().is_empty() {
+        d = extract_url_host(raw_url)
+    }
+    if d.contains("://") {
+        d = extract_url_host(d)
+    }
+    let low = std.text.ascii_lower_str(d.trim())
+    while low.starts_with(".") && low.len() > 1u64 { low = low[1u64..low.len()].clone() }
+    while low.ends_with(".") && low.len() > 1u64 { low = low[0u64..(low.len() - 1u64)].clone() }
+    if low.contains("/") {
+        let p: Option<u64> = try { .Some(low.find("/")?) } catch { NotFound { .. } => .None }
+        if p is .Some(idx) { low = low[0u64..idx].clone() }
+    }
+    if low.contains(":") && !low.starts_with("[") {
+        let p: Option<u64> = try { .Some(low.find(":")?) } catch { NotFound { .. } => .None }
+        if p is .Some(idx) { low = low[0u64..idx].clone() }
+    }
+    low
+}
+
+// Strict domain match: exact host or subdomain of login_domain only.
+// Rejects sibling/suffix tricks like notbank.example or bank.example.evil.com.
+// Zero-allocation suffix check on normalized lowercase strings.
+pub fn login_domain_matches(page_host: str, login_domain: str) -> bool {
+    let h = normalize_login_domain(page_host, "")
+    let d = normalize_login_domain(login_domain, "")
+    if h.is_empty() || d.is_empty() { return false }
+    if h == d { return true }
+    if h.len() <= d.len() + 1u64 { return false }
+    let cut = h.len() - d.len()
+    h.byte(cut - 1u64) == '.' && h[cut..h.len()] == d
+}
+
+priv fn login_decode_row(row: bsqlite.OutRow) -> LoginMetaRow {
+    LoginMetaRow {
+        vault_id: row_str(row, 1u64),
+        meta: SavedLoginMeta {
+            login_id: row_str(row, 0u64),
+            name: row_str(row, 2u64),
+            domain: row_str(row, 3u64),
+            url: row_str(row, 4u64),
+            username: row_str(row, 5u64),
+            profile: row_str(row, 6u64),
+            has_password: true,
+            created_ms: row_i64(row, 7u64),
+            updated_ms: row_i64(row, 8u64),
+        },
+    }
+}
+
+priv const LOGIN_META_COLS: str = "id, vault_id, name, domain, url, username, profile, created_ms, updated_ms"
+
+priv fn login_find_row(mut db: bsqlite.Database, login_id: str) -> Option<LoginMetaRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(login_id)]
+    let rs = try {
+        db.query_params("SELECT ${LOGIN_META_COLS} FROM bb_login_meta WHERE id = ? LIMIT 1", params)?
+    } catch { _ => return .None }
+    if rs.rows.is_empty() { .None } else { .Some(login_decode_row(rs.rows[0u64])) }
+}
+
+// ---------------------------------------------------------------------------
+// CRUD: Save, List (metadata only), Delete
+// ---------------------------------------------------------------------------
+
+priv fn login_validate_save(name: str, url: str, domain: str, password: str, profile: str) -> Result<(str, str, str), str> {
+    let clean_name = match agt_clean_name(name, LOGIN_NAME_MAX, "Login name") { .Ok(n) => n, .Err(e) => return .Err(e) }
+    if password.is_empty() { return .Err("password is required") }
+    if password.len() > LOGIN_FIELD_MAX { return .Err("password exceeds 4096 bytes") }
+    if !url.trim().is_empty() {
+        match validate_browser_url(url) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    }
+    let clean_dom = normalize_login_domain(domain, url)
+    if clean_dom.is_empty() { return .Err("domain or valid http/https url is required") }
+    let clean_prof = match validate_browser_profile(profile) { .Ok(p) => p, .Err(e) => return .Err(e) }
+    .Ok((clean_name, clean_dom, clean_prof))
+}
+
+pub fn save_saved_login(
+    mut db: bsqlite.Database,
+    id_arg: str,
+    name: str,
+    url: str,
+    domain: str,
+    username: str,
+    password: str,
+    totp_secret: str,
+    profile: str,
+    ts: i64,
+) -> Result<SavedLoginMeta, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    ensure_logins_table(mut db)?
+    let (clean_name, clean_dom, clean_prof) = match login_validate_save(name, url, domain, password, profile) {
+        .Ok(t) => t
+        .Err(e) => return .Err(e)
+    }
+    let clean_url = url.trim()
+    let clean_user = username.trim()
+    let login_id = if id_arg.trim().is_empty() { make_id("lgn") } else { id_arg.trim() }
+    let vault_id = "vlt_${login_id}"
+    let created = ts
+    if login_find_row(mut db, login_id)? is .Some(prev) {
+        vault_id = prev.vault_id
+        created = prev.meta.created_ms
+    }
+
+    let env = LoginSecretEnvelope {
+        url: clean_url.clone(),
+        username: clean_user.clone(),
+        password: password.clone(),
+        totp_secret: totp_secret.trim(),
+    }
+    let _vmeta = v04_save_vault_secret_masked(mut db, vault_id, "login:${clean_name}", "login", clean_prof, "****", std.json.encode(env), ts)?
+
+    let sql = "INSERT OR REPLACE INTO bb_login_meta (${LOGIN_META_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(login_id),
+        sql_text(vault_id),
+        sql_text(clean_name),
+        sql_text(clean_dom),
+        sql_text(clean_url),
+        sql_text(clean_user),
+        sql_text(clean_prof),
+        sql_int(created),
+        sql_int(ts),
+    ]
+    let _ = db.exec_params(sql, params)?
+    .Ok(SavedLoginMeta {
+        login_id: login_id,
+        name: clean_name,
+        domain: clean_dom,
+        url: clean_url,
+        username: clean_user,
+        profile: clean_prof,
+        has_password: true,
+        created_ms: created,
+        updated_ms: ts,
+    })
+}
+
+pub fn list_saved_logins(
+    mut db: bsqlite.Database,
+    domain_filter: str,
+    url_filter: str,
+    profile_filter: str,
+) -> Vec<SavedLoginMeta> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let dom = normalize_login_domain(domain_filter, url_filter)
+    let prof = profile_filter.trim()
+    let rs = try {
+        if !dom.is_empty() && !prof.is_empty() {
+            let p: Vec<bsqlite.OwnedVal> = [sql_text(dom), sql_text(prof)]
+            db.query_params("SELECT ${LOGIN_META_COLS} FROM bb_login_meta WHERE domain = ? AND profile = ? ORDER BY name ASC, id ASC", p)?
+        } else if !dom.is_empty() {
+            let p: Vec<bsqlite.OwnedVal> = [sql_text(dom)]
+            db.query_params("SELECT ${LOGIN_META_COLS} FROM bb_login_meta WHERE domain = ? ORDER BY name ASC, id ASC", p)?
+        } else if !prof.is_empty() {
+            let p: Vec<bsqlite.OwnedVal> = [sql_text(prof)]
+            db.query_params("SELECT ${LOGIN_META_COLS} FROM bb_login_meta WHERE profile = ? ORDER BY name ASC, id ASC", p)?
+        } else {
+            db.query("SELECT ${LOGIN_META_COLS} FROM bb_login_meta ORDER BY name ASC, id ASC")?
+        }
+    } catch { _ => return [] }
+    let out: Vec<SavedLoginMeta> = []
+    for row in rs.rows { out.push(login_decode_row(row).meta.clone()) }
+    out
+}
+
+pub fn delete_saved_login(mut db: bsqlite.Database, login_id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    ensure_logins_table(mut db)?
+    let found = login_find_row(mut db, login_id)?
+    let .Some(row) = found else { return false }
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(login_id)]
+    let n = db.exec_params("DELETE FROM bb_login_meta WHERE id = ?", p)?
+    let _ = delete_vault_secret(mut db, row.vault_id)?
+    n > 0i64
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Secret-Exposure submit_secret
+// ---------------------------------------------------------------------------
+
+priv fn login_scrub_both(text: str, env: LoginSecretEnvelope) -> str {
+    let s1 = scrub_secret_text(text, env.password)
+    scrub_secret_text(s1, env.totp_secret)
+}
+
+priv fn login_valid_field(raw: str) -> Result<str, str> {
+    let f = std.text.ascii_lower_str(raw.trim())
+    if f.is_empty() { return .Ok("password") }
+    if f == "password" || f == "username" || f == "both" { return .Ok(f) }
+    .Err("field must be password, username, or both")
+}
+
+pub fn submit_saved_login_secret(
+    mut db: bsqlite.Database,
+    login_id: str,
+    field_raw: str,
+    selector: str,
+    username_selector: str,
+    password_selector: str,
+    submit: bool,
+    profile_arg: str,
+    agent_id: str,
+    data_dir: str,
+    ts: i64,
+) -> Result<SubmitSecretResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let id = login_id.trim()
+    if id.is_empty() { return .Err("login_id is required") }
+    let field = match login_valid_field(field_raw) { .Ok(f) => f, .Err(e) => return .Err(e) }
+    let .Some(row) = login_find_row(mut db, id)? else { return .Err("Saved login not found: ${id}") }
+
+    let chosen_prof = if !profile_arg.trim().is_empty() { profile_arg.trim() } else { row.meta.profile.clone() }
+    let (_, eff_prof, profile_dir) = match resolve_browser_profile(mut db, agent_id, chosen_prof, data_dir)? {
+        .Ok(t) => t
+        .Err(e) => return .Err(e)
+    }
+
+    let page_url = br_read_session_url(profile_dir)
+    if page_url.is_empty() { return .Err("No active page in profile '${eff_prof}'; call browser_open first") }
+    match validate_browser_url(page_url) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+    let page_host = extract_url_host(page_url)
+    if !login_domain_matches(page_host, row.meta.domain) {
+        return .Err("Domain mismatch: login '${id}' is restricted to ${row.meta.domain}, refusing to inject on ${page_host}")
+    }
+
+    let .Some(plain_json) = v04_read_vault_plaintext_internal(mut db, row.vault_id)? else {
+        return .Err("Encrypted vault record for login '${id}' could not be decrypted")
+    }
+    let env = match try std.json.decode<LoginSecretEnvelope>(plain_json) {
+        .Ok(e) => e
+        .Err(_) => return .Err("Corrupted encrypted login payload for '${id}'")
+    }
+
+    let req = BrDriverReq {
+        action: "fill_secret",
+        url: page_url,
+        selector: selector.trim(),
+        submit: submit,
+        expected_domain: row.meta.domain.clone(),
+        field: field.clone(),
+        username_selector: username_selector.trim(),
+        password_selector: password_selector.trim(),
+        username: env.username.clone(),
+        password: env.password.clone(),
+    }
+    let res = br_dispatch(eff_prof, profile_dir, req, ts)
+    if !res.ok {
+        let safe_err = login_scrub_both(if res.error.is_empty() { "Secret submission failed" } else { res.error }, env)
+        return .Err(safe_err)
+    }
+    .Ok(SubmitSecretResult {
+        ok: true,
+        login_id: row.meta.login_id,
+        field: field,
+        filled: true,
+        domain: row.meta.domain,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// MCP Tools & HTTP /api/logins Routes
+// ---------------------------------------------------------------------------
+
+priv fn login_specs(mut w: std.json.Writer) {
+    push_tool_spec(mut w, "list_logins", "List saved login metadata (domain, url, username, profile). NEVER returns passwords or raw secrets.", r#"{"type":"object","properties":{"domain":{"type":"string"},"url":{"type":"string"},"profile":{"type":"string"}}}"#)
+    push_tool_spec(mut w, "save_login", "Save an encrypted login in the local vault (returns metadata only, never echoes secrets)", r#"{"type":"object","properties":{"id":{"type":"string"},"name":{"type":"string"},"url":{"type":"string"},"domain":{"type":"string"},"username":{"type":"string"},"password":{"type":"string"},"totp_secret":{"type":"string"},"profile":{"type":"string"}},"required":["name","password"]}"#)
+    push_tool_spec(mut w, "submit_secret", "Inject a saved login's username/password directly into the active browser page via private pipe after verifying domain match. Never reveals the secret.", r#"{"type":"object","properties":{"login_id":{"type":"string"},"selector":{"type":"string"},"field":{"type":"string","enum":["password","username","both"]},"username_selector":{"type":"string"},"password_selector":{"type":"string"},"submit":{"type":"boolean"},"profile":{"type":"string"},"agent_id":{"type":"string"}},"required":["login_id"]}"#)
+}
+
+priv fn login_t_list(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> (bool, str) needs { std.sys.Fs } {
+    let rows = try {
+        list_saved_logins(mut db, arg_str(args, "domain", ""), arg_str(args, "url", ""), arg_str(args, "profile", ""))?
+    } catch { e => return (false, "db error: ${e}") }
+    (true, std.json.encode(rows))
+}
+
+priv fn login_t_save(mut db: bsqlite.Database, args: Option<std.json.Cursor>, ts: i64) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let pw = arg_str(args, "password", "")
+    let totp = arg_str(args, "totp_secret", "")
+    let res = try {
+        save_saved_login(
+            mut db,
+            arg_str(args, "id", ""),
+            arg_str(args, "name", ""),
+            arg_str(args, "url", ""),
+            arg_str(args, "domain", ""),
+            arg_str(args, "username", ""),
+            pw,
+            totp,
+            arg_str(args, "profile", "shared"),
+            ts,
+        )?
+    } catch { e => return (false, scrub_secret_text(scrub_secret_text("db error: ${e}", pw), totp)) }
+    match res {
+        .Ok(meta) => (true, std.json.encode(meta))
+        .Err(m) => (false, scrub_secret_text(scrub_secret_text(m, pw), totp))
+    }
+}
+
+priv fn login_t_submit(mut db: bsqlite.Database, args: Option<std.json.Cursor>, ts: i64) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let aid = br_caller_key(mut db, args)
+    let res = try {
+        submit_saved_login_secret(
+            mut db,
+            arg_str(args, "login_id", ""),
+            arg_str(args, "field", "password"),
+            arg_str(args, "selector", ""),
+            arg_str(args, "username_selector", ""),
+            arg_str(args, "password_selector", ""),
+            arg_bool(args, "submit", false),
+            arg_str(args, "profile", ""),
+            aid,
+            default_data_dir(),
+            ts,
+        )?
+    } catch { e => return (false, "db error: ${e}") }
+    match res {
+        .Ok(out) => (true, std.json.encode(out))
+        .Err(m) => (false, m)
+    }
+}
+
+priv fn login_call_tool(mut db: bsqlite.Database, tool_name: str, args: Option<std.json.Cursor>, ts: i64) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if tool_name == "list_logins" { return .Some(login_t_list(mut db, args)) }
+    if tool_name == "save_login" { return .Some(login_t_save(mut db, args, ts)) }
+    if tool_name == "submit_secret" { return .Some(login_t_submit(mut db, args, ts)) }
+    .None
+}
+
+pub fn handle_logins_route(mut db: bsqlite.Database, req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    if req.method == "GET" && req.path == "/api/logins" {
+        let rows = list_saved_logins(mut db, query_param(req.query, "domain"), query_param(req.query, "url"), query_param(req.query, "profile"))?
+        return .Some(http_json(200u16, "OK", std.json.encode(rows)))
+    }
+    if req.method == "POST" && req.path == "/api/logins" {
+        let raw = std.bytes.of_str(req.body)
+        let args: Option<std.json.Cursor> = .Some(std.json.Cursor.new(raw.view_of()))
+        let res = login_t_save(mut db, args, now_ms())
+        return .Some(if res.0 { http_json(200u16, "OK", res.1) } else { http_error(400u16, res.1) })
+    }
+    if req.method == "DELETE" {
+        if seg_after(req.path, "/api/logins/") is .Some(lid) {
+            return .Some(http_json(200u16, "OK", std.json.encode(DeletePayload { ok: true, deleted: delete_saved_login(mut db, lid)? })))
+        }
+    }
+    .None
+}

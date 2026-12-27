@@ -277,20 +277,24 @@ pub fn delete_companion(mut db: bsqlite.Database, id: str) -> bool needs { std.s
 // ---------------------------------------------------------------------------
 
 pub fn save_vault_secret(mut db: bsqlite.Database, id: str, name: str, kind: str, scope: str, secret_value: str, ts: i64) -> VaultItemMeta needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { bsqlite.Error } {
+    v04_save_vault_secret_masked(mut db, id, name, kind, scope, v04_mask_hint(secret_value), secret_value, ts)?
+}
+
+pub fn v04_save_vault_secret_masked(mut db: bsqlite.Database, id: str, name: str, kind: str, scope: str, hint: str, secret_value: str, ts: i64) -> VaultItemMeta needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { bsqlite.Error } {
     let k = if kind.trim().is_empty() { "api_key" } else { kind }
     let sc = if scope.trim().is_empty() { "global" } else { scope }
     let ciphertext = match v04_seal_with_vault_key("bb_vault_items:${id}", secret_value) {
         .Some(enc) => enc
         .None => fail bsqlite.Error.Io
     }
-    let hint = v04_mask_hint(secret_value)
+    let safe_hint = if hint.is_empty() { "****" } else { hint.clone() }
     let sql = "INSERT OR REPLACE INTO bb_vault_items (id, name, kind, scope, hint, ciphertext, created_ms, updated_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
     let params: Vec<bsqlite.OwnedVal> = [
         sql_text(id),
         sql_text(name),
         sql_text(k),
         sql_text(sc),
-        sql_text(hint),
+        sql_text(safe_hint),
         sql_text(ciphertext),
         sql_int(ts),
         sql_int(ts),
@@ -301,10 +305,21 @@ pub fn save_vault_secret(mut db: bsqlite.Database, id: str, name: str, kind: str
         name: name.clone(),
         kind: k.clone(),
         scope: sc.clone(),
-        hint: hint,
+        hint: safe_hint,
         created_ms: ts,
         updated_ms: ts,
     }
+}
+
+// Internal-only vault decryption for server-side secret injection (e.g. saved logins).
+// NEVER expose the return value of this helper in any MCP or HTTP response.
+pub fn v04_read_vault_plaintext_internal(mut db: bsqlite.Database, vault_id: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(vault_id)]
+    let rs = db.query_params("SELECT ciphertext FROM bb_vault_items WHERE id = ? LIMIT 1", params)?
+    if rs.rows.is_empty() { return .None }
+    let enc = row_str(rs.rows[0u64], 0u64)
+    if enc.is_empty() { return .None }
+    v04_open_with_vault_key("bb_vault_items:${vault_id}", enc)
 }
 
 pub fn list_vault_meta(mut db: bsqlite.Database, kind: str) -> Vec<VaultItemMeta> needs { std.sys.Fs } fails { bsqlite.Error } {

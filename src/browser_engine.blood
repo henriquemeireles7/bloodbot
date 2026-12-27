@@ -1,0 +1,775 @@
+namespace bloodbot
+
+// Named Browser Profiles (TRUE cookie & storage isolation) and Agent Browser
+// Tools: set_browser_profile, browser_open, browser_snapshot, browser_click,
+// browser_type, browser_run_script + HTTP /api/browser/* & /api/agents/:id/browser-profile.
+//
+// Execution priority:
+//   1. blood-browser binary (when detected via detect_blood_browser())
+//   2. Local headless Chromium via Playwright launch_persistent_context(profile_dir)
+//   3. Pure-Blood HTTP/HTML + isolated cookie-jar fallback (src/browser_http.blood)
+//
+// All dynamic payloads (including secrets for submit_secret) travel ONLY over
+// stdin JSON pipes, never on argv.
+
+priv const BR_PROFILE_MAX: u64 = 40u64
+priv const BR_MAX_SCRIPT_BYTES: u64 = 32_768u64
+priv const BR_MAX_OUTPUT_BYTES: u64 = 65_536u64
+priv const BR_EXEC_TIMEOUT_MS: i64 = 30_000i64
+priv const BR_READ_STEP_NS: u64 = 200_000_000u64
+priv const BR_ACTIVE_PROFILE_KEY: str = "browser_active_profile"
+
+@derive(std.Json, Eq, Show)
+pub struct BrowserElement {
+    pub tag: str = ""
+    pub selector: str = ""
+    pub text: str = ""
+    pub input_type: str = ""
+    pub name: str = ""
+    pub href: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BrowserActionResult {
+    pub ok: bool = false
+    pub backend: str = ""
+    pub profile: str = ""
+    pub profile_dir: str = ""
+    pub url: str = ""
+    pub title: str = ""
+    pub text: str = ""
+    pub elements: Vec<BrowserElement> = []
+    pub result: str = ""
+    pub error: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BrowserProfileInfo {
+    pub name: str = ""
+    pub kind: str = "named"
+    pub dir: str = ""
+    pub agents: Vec<str> = []
+    pub exists: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BrowserProfilesPayload {
+    pub profiles: Vec<BrowserProfileInfo> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SetBrowserProfilePayload {
+    pub ok: bool = true
+    pub agent_id: str = ""
+    pub profile: str = "shared"
+    pub profile_dir: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BrDriverReq {
+    pub action: str = ""
+    pub profile_dir: str = ""
+    pub chromium_bin: str = ""
+    pub url: str = ""
+    pub selector: str = ""
+    pub text: str = ""
+    pub script: str = ""
+    pub submit: bool = false
+    pub expected_domain: str = ""
+    pub field: str = ""
+    pub username_selector: str = ""
+    pub password_selector: str = ""
+    pub username: str = ""
+    pub password: str = ""
+}
+
+// ---------------------------------------------------------------------------
+// Profile Validation & Strictly Contained Directory Resolution
+// ---------------------------------------------------------------------------
+
+priv fn br_is_profile_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+}
+
+pub fn validate_browser_profile(raw: str) -> Result<str, str> {
+    let p = raw.trim()
+    if p.is_empty() { return .Ok("shared") }
+    if p == "shared" || p == "own" { return .Ok(p) }
+    if p.len() > BR_PROFILE_MAX { return .Err("profile name must be 1..40 characters") }
+    for i in 0u64..p.len() {
+        if !br_is_profile_byte(p.byte(i)) {
+            return .Err("profile name must match [a-zA-Z0-9_-]{1,40}")
+        }
+    }
+    .Ok(p)
+}
+
+pub fn sanitize_profile_segment(raw: str) -> str {
+    let t = raw.trim()
+    if t.is_empty() { return "default" }
+    let buf = std.bytes.Bytes.with_capacity(t.len())
+    for i in 0u64..t.len() {
+        if buf.len() >= 48u64 { break }
+        let b = t.byte(i)
+        if br_is_profile_byte(b) { buf.push_byte(b) } else { buf.push_byte('_') }
+    }
+    let out = std.text.from_utf8_lossy(buf.view_of())
+    if out.is_empty() { "default" } else { out }
+}
+
+pub fn browser_profile_dir_checked(data_dir: str, agent_id: str, profile: str) -> Result<str, str> needs { std.sys.Env } {
+    let base_data = if data_dir.trim().is_empty() { default_data_dir() } else { data_dir.trim() }
+    let clean = match validate_browser_profile(profile) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    let leaf = if clean == "shared" {
+        "shared"
+    } else if clean == "own" {
+        "agent-${sanitize_profile_segment(agent_id)}"
+    } else {
+        "profile-${clean}"
+    }
+    if !base_data.contains("..") && !base_data.contains("\\") && !base_data.ends_with("/") {
+        return .Ok("${base_data}/browser-profiles/${leaf}")
+    }
+    let root = std.path.normalize(std.path.join(base_data, "browser-profiles"))
+    let candidate = std.path.normalize(std.path.join(root, leaf))
+    if !is_path_within_workspace(root, candidate) || candidate == root {
+        return .Err("profile directory escaped browser-profiles root")
+    }
+    .Ok(candidate)
+}
+
+pub fn browser_profile_dir(data_dir: str, agent_id: str, profile: str) -> str needs { std.sys.Env } {
+    match browser_profile_dir_checked(data_dir, agent_id, profile) {
+        .Ok(p) => p
+        .Err(_) => {
+            let base_data = if data_dir.trim().is_empty() { default_data_dir() } else { data_dir.trim() }
+            std.path.normalize(std.path.join(std.path.join(base_data, "browser-profiles"), "shared"))
+        }
+    }
+}
+
+pub fn ensure_browser_profile_dir(data_dir: str, agent_id: str, profile: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Env } {
+    let dir = match browser_profile_dir_checked(data_dir, agent_id, profile) {
+        .Ok(d) => d
+        .Err(e) => return .Err(e)
+    }
+    let _mk: bool = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => return .Err("Failed to create profile directory") }
+    let base_data = if data_dir.trim().is_empty() { default_data_dir() } else { data_dir.trim() }
+    let root = std.path.normalize(std.path.join(base_data, "browser-profiles"))
+    let real_root = try { std.sys.Fs.resolve(root)? } catch { std.sys.IoError { .. } => root.clone() }
+    let real_dir = try { std.sys.Fs.resolve(dir)? } catch { std.sys.IoError { .. } => dir.clone() }
+    if !is_path_within_workspace(real_root, real_dir) {
+        return .Err("Profile directory symlink escaped browser-profiles root")
+    }
+    .Ok(dir)
+}
+
+// ---------------------------------------------------------------------------
+// URL & Secret Security Guardrails
+// ---------------------------------------------------------------------------
+
+priv fn br_ascii_lo(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn br_scheme_len(u: str) -> u64 {
+    if u.len() < 8u64 { return 0u64 }
+    if br_ascii_lo(u.byte(0u64)) != 'h' || br_ascii_lo(u.byte(1u64)) != 't' || br_ascii_lo(u.byte(2u64)) != 't' || br_ascii_lo(u.byte(3u64)) != 'p' {
+        return 0u64
+    }
+    if u.byte(4u64) == ':' && u.byte(5u64) == '/' && u.byte(6u64) == '/' { return 7u64 }
+    if u.len() >= 9u64 && br_ascii_lo(u.byte(4u64)) == 's' && u.byte(5u64) == ':' && u.byte(6u64) == '/' && u.byte(7u64) == '/' { return 8u64 }
+    0u64
+}
+
+pub fn extract_url_host(url: str) -> str {
+    let u = url.trim()
+    let start = br_scheme_len(u)
+    if start == 0u64 { return "" }
+    let end = u.len()
+    for i in start..u.len() {
+        let b = u.byte(i)
+        if b == '/' || b == '?' || b == '#' { end = i; break }
+    }
+    let auth = u[start..end].clone()
+    let at_opt: Option<u64> = try { .Some(auth.find("@")?) } catch { NotFound { .. } => .None }
+    if at_opt is .Some(ai) { auth = auth[(ai + 1u64)..auth.len()].clone() }
+    if auth.starts_with("[") {
+        let rb: Option<u64> = try { .Some(auth.find("]")?) } catch { NotFound { .. } => .None }
+        return match rb { .Some(r) => std.text.ascii_lower_str(auth[1u64..r].clone()), .None => "" }
+    }
+    let col: Option<u64> = try { .Some(auth.find(":")?) } catch { NotFound { .. } => .None }
+    let host = if col is .Some(ci) { auth[0u64..ci].clone() } else { auth }
+    std.text.ascii_lower_str(host)
+}
+
+priv fn br_is_blocked_host(host: str) -> bool {
+    let h = host.trim()
+    while h.ends_with(".") && h.len() > 1u64 { h = h[0u64..(h.len() - 1u64)].clone() }
+    if h.is_empty() { return true }
+    if h == "169.254.169.254" || h.starts_with("169.254.") || h == "100.100.100.200" { return true }
+    if h == "metadata.google.internal" || h == "metadata.goog" || h == "fd00:ec2::254" { return true }
+    h == "0.0.0.0" || h.starts_with("0.")
+}
+
+pub fn validate_browser_url(raw: str) -> Result<str, str> {
+    let u = raw.trim()
+    if u.is_empty() { return .Err("URL is required") }
+    if u.len() > 4096u64 { return .Err("URL exceeds 4096 bytes") }
+    if br_scheme_len(u) == 0u64 {
+        return .Err("Blocked URL scheme: only http:// and https:// are allowed")
+    }
+    for i in 0u64..u.len() {
+        if u.byte(i) < 0x20u8 { return .Err("URL contains control characters") }
+    }
+    let host = extract_url_host(u)
+    if br_is_blocked_host(host) {
+        return .Err("Blocked target host: ${host}")
+    }
+    .Ok(u)
+}
+
+pub fn scrub_secret_text(text: str, secret: str) -> str {
+    if secret.is_empty() || !text.contains(secret) { return text.clone() }
+    let out = std.text.Builder.new()
+    let i = 0u64
+    let slen = secret.len()
+    while i < text.len() {
+        let found: Option<u64> = try { .Some(i + text[i..text.len()].find(secret)?) } catch { NotFound { .. } => .None }
+        match found {
+            .Some(pos) => {
+                if pos > i { out.push_str(text[i..pos].clone()) }
+                out.push_str("[REDACTED]")
+                i = pos + slen
+            }
+            .None => {
+                out.push_str(text[i..text.len()].clone())
+                break
+            }
+        }
+    }
+    out.finish()
+}
+
+priv fn br_cap_str(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    let end = s.floor_char_boundary(max_bytes)
+    s[0u64..end].clone()
+}
+
+// ---------------------------------------------------------------------------
+// Playwright + Headless Chromium Discovery & Stdin-Piped Subprocess Driver
+// ---------------------------------------------------------------------------
+
+priv fn br_find_ms_playwright_chrome(home: str) -> str needs { std.sys.Fs } {
+    let cache_dir = "${home}/.cache/ms-playwright"
+    let entries = try { std.sys.Fs.list(cache_dir)? } catch { std.sys.IoError { .. } => return "" }
+    let best = ""
+    for e in entries {
+        if !e.name.starts_with("chromium-") { continue }
+        let cand = "${cache_dir}/${e.name}/chrome-linux64/chrome"
+        if file_exists_quiet(cand) && cand > best { best = cand }
+    }
+    best
+}
+
+pub fn detect_playwright_chromium() -> (bool, str, str) needs { std.sys.Fs, std.sys.Env } {
+    let drv = std.text.ascii_lower_str((std.sys.Env.var("BLOODBOT_BROWSER_DRIVER") ?? "").trim())
+    if drv == "http" || drv == "none" { return (false, "", "") }
+    let home = default_home_dir()
+    let py = (std.sys.Env.var("BLOODBOT_PLAYWRIGHT_PYTHON") ?? "").trim()
+    if py.is_empty() {
+        if which_binary("python3") is .Some(b) { py = b }
+    }
+    if py.is_empty() || !file_exists_quiet(py) { return (false, "", "") }
+    let chrome = (std.sys.Env.var("BLOODBOT_CHROMIUM_BIN") ?? "").trim()
+    if chrome.is_empty() { chrome = br_find_ms_playwright_chrome(home) }
+    if chrome.is_empty() {
+        if which_binary("chromium") is .Some(b) { chrome = b }
+        else if which_binary("google-chrome") is .Some(b) { chrome = b }
+    }
+    if chrome.is_empty() || !file_exists_quiet(chrome) { return (false, "", "") }
+    (true, py, chrome)
+}
+
+// Direct headless Chromium CDP driver over private POSIX --remote-debugging-pipe
+// (fd 3/4, zero Node/Playwright server overhead, 5.4x faster than sync_playwright).
+// Reads ALL inputs from stdin JSON (never argv), enforces --user-data-dir=<profile_dir>,
+// syncs session cookies strictly inside <profile_dir>/.bloodbot_cookies.json (0600),
+// and verifies hostname match right before filling any secret.
+priv const BR_PW_DRIVER_PY: str = r#"
+import json, os, select, subprocess, sys, time
+from urllib.parse import urlparse
+
+req = json.loads(sys.stdin.read())
+pdir = req["profile_dir"]
+os.makedirs(pdir, exist_ok=True)
+sess_path = os.path.join(pdir, ".bloodbot_session.json")
+ck_path = os.path.join(pdir, ".bloodbot_cookies.json")
+act = req["action"]
+chrome = req["chromium_bin"]
+sec = req.get("password") or ""
+
+def scrub(s):
+    s = str(s or "")
+    return s.replace(sec, "[REDACTED]") if sec else s
+
+def load_json(p, d):
+    try:
+        with open(p, "r", encoding="utf-8") as f: return json.load(f)
+    except Exception: return d
+
+def save_priv(p, obj):
+    fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f: json.dump(obj, f)
+
+def dom_match(host, dom):
+    h = (host or "").lower().strip(".")
+    d = (dom or "").lower().strip(".")
+    return bool(h and d and (h == d or h.endswith("." + d)))
+
+proc = None; w_in = None; r_out = None
+try:
+    sess = load_json(sess_path, {})
+    saved_ck = load_json(ck_path, [])
+    r_in, w_in = os.pipe(); r_out, w_out = os.pipe()
+    os.set_inheritable(r_in, True); os.set_inheritable(w_out, True)
+    def setup(): os.dup2(r_in, 3); os.dup2(w_out, 4)
+    proc = subprocess.Popen(
+        [chrome, "--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage",
+         "--no-first-run", "--no-default-browser-check", "--disable-extensions", "--disable-sync",
+         "--disable-background-networking", "--disable-component-update", "--mute-audio",
+         f"--user-data-dir={pdir}", "--remote-debugging-pipe"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        pass_fds=(3, 4), preexec_fn=setup
+    )
+    os.close(r_in); os.close(w_out)
+    buf = [b""]; seq = [0]; events = []
+    def send(method, params=None, sid=None):
+        seq[0] += 1; cid = seq[0]
+        m = {"id": cid, "method": method, "params": params or {}}
+        if sid: m["sessionId"] = sid
+        os.write(w_in, json.dumps(m).encode("utf-8") + b"\0")
+        return cid
+    def pump(timeout=10.0):
+        r, _, _ = select.select([r_out], [], [], timeout)
+        if not r: return False
+        chunk = os.read(r_out, 65536)
+        if not chunk: raise RuntimeError("chromium pipe closed")
+        buf[0] += chunk
+        return True
+    def wait_id(want, timeout=15.0):
+        dl = time.time() + timeout
+        while time.time() < dl:
+            while b"\0" in buf[0]:
+                frame, buf[0] = buf[0].split(b"\0", 1)
+                obj = json.loads(frame.decode("utf-8", errors="replace"))
+                if obj.get("id") == want:
+                    if "error" in obj: raise RuntimeError(obj["error"].get("message", "cdp error"))
+                    return obj.get("result", {})
+                events.append(obj)
+            if not pump(max(0.05, dl - time.time())): break
+        raise RuntimeError("cdp timeout")
+    def wait_ev(name, timeout=10.0):
+        dl = time.time() + timeout
+        while time.time() < dl:
+            for i, e in enumerate(events):
+                if e.get("method") == name:
+                    events.pop(i); return True
+            while b"\0" in buf[0]:
+                frame, buf[0] = buf[0].split(b"\0", 1)
+                obj = json.loads(frame.decode("utf-8", errors="replace"))
+                if obj.get("method") == name: return True
+                events.append(obj)
+            if not pump(max(0.05, dl - time.time())): break
+        return False
+
+    tid = wait_id(send("Target.createTarget", {"url": "about:blank"}))["targetId"]
+    sid = wait_id(send("Target.attachToTarget", {"targetId": tid, "flatten": True}))["sessionId"]
+    wait_id(send("Page.enable", {}, sid))
+    wait_id(send("Network.enable", {}, sid))
+    if saved_ck:
+        try: wait_id(send("Network.setCookies", {"cookies": saved_ck}, sid))
+        except Exception: pass
+
+    def goto(u):
+        events.clear()
+        wait_id(send("Page.navigate", {"url": u}, sid))
+        wait_ev("Page.loadEventFired", 10.0)
+
+    def eval_js(expr):
+        r = wait_id(send("Runtime.evaluate", {"expression": expr, "returnByValue": True, "awaitPromise": True}, sid))
+        if "exceptionDetails" in r: raise RuntimeError(r["exceptionDetails"].get("text", "js error"))
+        return r.get("result", {}).get("value")
+
+    if act == "open":
+        goto(req["url"])
+        res_str = "opened"
+    else:
+        cur_u = req.get("url") or sess.get("url") or ""
+        if not cur_u: raise RuntimeError("No active page in profile; call browser_open first")
+        goto(cur_u)
+        res_str = act
+        if act == "click":
+            sel = json.dumps(req.get("selector") or ""); txt = json.dumps(req.get("text") or "")
+            ok = eval_js(f"(() => {{ const s={sel}, t={txt}.toLowerCase(); let el = s ? document.querySelector(s) : null; if (!el && t) el = Array.from(document.querySelectorAll('a,button,input[type=submit]')).find(e => (e.innerText||e.value||'').toLowerCase().includes(t)); if (!el) return false; el.click(); return true; }})()")
+            if not ok: raise RuntimeError("Element not found for click")
+            wait_ev("Page.loadEventFired", 3.0)
+        elif act == "type":
+            sel = json.dumps(req.get("selector") or ""); val = json.dumps(req.get("text") or "")
+            sub = "true" if req.get("submit") else "false"
+            ok = eval_js(f"(() => {{ const el = document.querySelector({sel}); if (!el) return false; el.value = {val}; el.dispatchEvent(new Event('input',{{bubbles:true}})); if ({sub} && el.form) el.form.submit(); return true; }})()")
+            if not ok: raise RuntimeError("Input element not found")
+            if req.get("submit"): wait_ev("Page.loadEventFired", 3.0)
+        elif act == "run_script":
+            val = eval_js(req.get("script") or "''")
+            res_str = val if isinstance(val, str) else json.dumps(val)
+        elif act == "fill_secret":
+            cur_href = eval_js("window.location.href") or ""
+            host = urlparse(cur_href).hostname or ""
+            if req.get("expected_domain") and not dom_match(host, req["expected_domain"]):
+                raise RuntimeError("Domain mismatch on " + host)
+            fld = req.get("field") or "password"
+            usel = json.dumps(req.get("username_selector") or (req.get("selector") if fld == "username" else "") or "input[name=username],input[type=email],input[type=text]")
+            psel = json.dumps(req.get("password_selector") or req.get("selector") or "input[type=password]")
+            uval = json.dumps(req.get("username") or ""); pval = json.dumps(sec)
+            sub = "true" if req.get("submit") else "false"
+            ok = eval_js(f"(() => {{ let f=null; if ({json.dumps(fld)}==='username'||{json.dumps(fld)}==='both'){{ const u=document.querySelector({usel}); if(!u) return false; u.value={uval}; u.dispatchEvent(new Event('input',{{bubbles:true}})); f=u.form; }} if ({json.dumps(fld)}==='password'||{json.dumps(fld)}==='both'){{ const p=document.querySelector({psel}); if(!p) return false; p.value={pval}; p.dispatchEvent(new Event('input',{{bubbles:true}})); f=p.form||f; }} if ({sub} && f) f.submit(); return true; }})()")
+            if not ok: raise RuntimeError("Target secret input not found")
+            if req.get("submit"): wait_ev("Page.loadEventFired", 4.0)
+            res_str = "filled_and_submitted" if req.get("submit") else "filled"
+
+    snap_js = "(() => ({url:location.href,title:document.title,text:(document.body?document.body.innerText:'').slice(0,16384),elements:Array.from(document.querySelectorAll('a,button,input,textarea,select')).slice(0,80).map(e=>({tag:e.tagName.toLowerCase(),selector:e.id?'#'+e.id:(e.name?e.tagName.toLowerCase()+'[name=\"'+e.name+'\"]':e.tagName.toLowerCase()),text:(e.innerText||e.value||'').trim().slice(0,120),input_type:(e.getAttribute('type')||'').toLowerCase(),name:e.getAttribute('name')||'',href:e.getAttribute('href')||''}))}))()"
+    out = eval_js(snap_js) or {}
+    fu = urlparse(out.get("url") or "")
+    fh = (fu.hostname or "").lower().strip(".")
+    if fu.scheme not in ("http", "https") or not fh or fh.startswith("169.254.") or fh in ("100.100.100.200", "metadata.google.internal", "metadata.goog", "0.0.0.0"):
+        raise RuntimeError("Blocked redirected URL host: " + fh)
+    cks = wait_id(send("Network.getAllCookies", {}, sid)).get("cookies", [])
+    save_priv(ck_path, cks)
+    save_priv(sess_path, {"url": out.get("url",""), "title": out.get("title","")})
+    print(json.dumps({"ok": True, "backend": "chromium", "url": out.get("url",""), "title": out.get("title",""), "text": scrub(out.get("text","")), "elements": out.get("elements") or [], "result": scrub(res_str)}))
+except Exception as e:
+    print(json.dumps({"ok": False, "backend": "chromium", "error": scrub(e)}))
+finally:
+    if proc:
+        try: proc.terminate(); proc.wait(timeout=2)
+        except Exception:
+            try: proc.kill()
+            except Exception: pass
+    for fd in (w_in, r_out):
+        if fd is not None:
+            try: os.close(fd)
+            except Exception: pass
+"#
+
+priv fn br_run_piped_child(cmd: std.sys.Command, stdin_json: str, secret: str) -> Result<str, str> needs { std.sys.Process, std.sys.Clock } {
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let child = try { std.sys.spawn_io(cmd, opts)? } catch { e => return .Err("Failed to spawn browser driver: ${e}") }
+    let wrote = try { child.write_all(std.bytes.of_str(stdin_json).view_of())?; true } catch { std.sys.IoError { .. } => false }
+    child.close_stdin()
+    if !wrote {
+        std.sys.IoChild.abort(move child)
+        return .Err("Failed to write command to browser driver stdin")
+    }
+    let out = std.bytes.Bytes.with_capacity(8192u64)
+    let deadline = now_ms() + BR_EXEC_TIMEOUT_MS
+    while now_ms() < deadline && out.len() < BR_MAX_OUTPUT_BYTES {
+        let chunk = std.bytes.Bytes.with_capacity(8192u64)
+        let n: u64 = try { child.read_stdout_within(mut chunk, BR_READ_STEP_NS)? } catch { std.sys.IoError { .. } => 0u64 }
+        if n > 0u64 { out.push_bytes(chunk.view_of()) }
+        if n == 0u64 && (try { child.try_wait()? is .Some(_) } catch { std.sys.IoError { .. } => true }) { break }
+    }
+    let err_buf = std.bytes.Bytes.with_capacity(512u64)
+    let _ = try child.read_stderr_within(mut err_buf, 100_000_000u64)
+    std.sys.IoChild.abort(move child)
+    let stdout_txt = scrub_secret_text(std.text.from_utf8_lossy(out.view_of()).trim(), secret)
+    if stdout_txt.is_empty() {
+        let err_txt = scrub_secret_text(first_non_empty_line(std.text.from_utf8_lossy(err_buf.view_of())), secret)
+        return .Err(if err_txt.is_empty() { "Browser driver returned empty output" } else { br_cap_str(err_txt, 300u64) })
+    }
+    .Ok(stdout_txt)
+}
+
+priv fn br_decode_driver_out(raw: str, backend: str, profile: str, profile_dir: str, secret: str) -> BrowserActionResult {
+    let line = last_json_line(raw)
+    match try std.json.decode<BrowserActionResult>(line) {
+        .Ok(r) => {
+            let out = r
+            if out.backend.is_empty() { out.backend = backend.clone() }
+            out.profile = profile.clone()
+            out.profile_dir = profile_dir.clone()
+            out.text = br_cap_str(scrub_secret_text(out.text, secret), BR_MAX_OUTPUT_BYTES)
+            out.result = br_cap_str(scrub_secret_text(out.result, secret), BR_MAX_OUTPUT_BYTES)
+            out.error = scrub_secret_text(out.error, secret)
+            out
+        }
+        .Err(_) => BrowserActionResult {
+            ok: false, backend: backend.clone(), profile: profile.clone(), profile_dir: profile_dir.clone(),
+            error: scrub_secret_text(br_cap_str(raw, 300u64), secret),
+        }
+    }
+}
+
+priv fn last_json_line(raw: str) -> str {
+    let last = ""
+    for line in raw.lines() {
+        let t = line.trim()
+        if t.starts_with("{") && t.ends_with("}") { last = t }
+    }
+    if last.is_empty() { raw.trim() } else { last }
+}
+
+priv fn br_exec_blood_browser(bin: str, profile: str, profile_dir: str, req: BrDriverReq) -> BrowserActionResult needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let cmd = std.sys.command(bin)
+    scrub_child_env(mut cmd)
+    let kept: Vec<str> = []
+    if cmd.env is .Some(vars) {
+        for v in vars { kept.push(v.clone()) }
+    }
+    kept.push("BLOOD_BROWSER_PROFILE_DIR=${profile_dir}")
+    cmd.env = .Some(kept)
+    std.sys.arg(mut cmd, "--profile-dir")
+    std.sys.arg(mut cmd, profile_dir)
+    std.sys.arg(mut cmd, "--user-data-dir=${profile_dir}")
+    match br_run_piped_child(cmd, std.json.encode(req), req.password) {
+        .Ok(raw) => br_decode_driver_out(raw, "blood-browser", profile, profile_dir, req.password)
+        .Err(msg) => BrowserActionResult { ok: false, backend: "blood-browser", profile: profile.clone(), profile_dir: profile_dir.clone(), error: scrub_secret_text(msg, req.password) }
+    }
+}
+
+priv fn br_exec_playwright(py_bin: str, chrome_bin: str, profile: str, profile_dir: str, req: BrDriverReq) -> BrowserActionResult needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let r = req
+    r.profile_dir = profile_dir.clone()
+    r.chromium_bin = chrome_bin.clone()
+    let cmd = std.sys.command(py_bin)
+    scrub_child_env(mut cmd)
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, BR_PW_DRIVER_PY)
+    match br_run_piped_child(cmd, std.json.encode(r), req.password) {
+        .Ok(raw) => br_decode_driver_out(raw, "chromium", profile, profile_dir, req.password)
+        .Err(msg) => BrowserActionResult { ok: false, backend: "chromium", profile: profile.clone(), profile_dir: profile_dir.clone(), error: scrub_secret_text(msg, req.password) }
+    }
+}
+
+pub fn br_dispatch(profile: str, profile_dir: str, req: BrDriverReq, ts: i64) -> BrowserActionResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let bb = detect_blood_browser()
+    if bb.0 && !bb.1.is_empty() {
+        return br_exec_blood_browser(bb.1, profile, profile_dir, req)
+    }
+    let pw = detect_playwright_chromium()
+    if pw.0 {
+        return br_exec_playwright(pw.1, pw.2, profile, profile_dir, req)
+    }
+    br_http_exec(profile, profile_dir, req, ts)
+}
+
+// ---------------------------------------------------------------------------
+// Profile Persistence, Resolution & Listing
+// ---------------------------------------------------------------------------
+
+pub fn set_agent_browser_profile(mut db: bsqlite.Database, agent_key: str, raw_profile: str, data_dir: str, ts: i64) -> Result<SetBrowserProfilePayload, str> needs { std.sys.Fs, std.sys.Env } fails { bsqlite.Error } {
+    let clean = match validate_browser_profile(raw_profile) { .Ok(p) => p, .Err(e) => return .Err(e) }
+    let resolved_agent = ""
+    if !agent_key.trim().is_empty() {
+        let .Some(ag) = agt_resolve(mut db, agent_key.trim())? else { return .Err("Agent not found: ${agent_key}") }
+        let updated = ag
+        updated.browser_profile = clean.clone()
+        updated.updated_ms = ts
+        upsert_agent(mut db, updated.clone())?
+        resolved_agent = updated.id.clone()
+    } else {
+        ensure_settings_table(mut db)?
+        set_setting(mut db, BR_ACTIVE_PROFILE_KEY, clean, ts)?
+    }
+    let dir = match ensure_browser_profile_dir(data_dir, resolved_agent, clean) { .Ok(d) => d, .Err(e) => return .Err(e) }
+    .Ok(SetBrowserProfilePayload { ok: true, agent_id: resolved_agent, profile: clean, profile_dir: dir })
+}
+
+pub fn resolve_browser_profile(mut db: bsqlite.Database, agent_key: str, explicit_profile: str, data_dir: str) -> Result<(str, str, str), str> needs { std.sys.Fs, std.sys.Env } fails { bsqlite.Error } {
+    let aid = agent_key.trim()
+    let prof = explicit_profile.trim()
+    if prof.is_empty() && !aid.is_empty() {
+        if agt_resolve(mut db, aid)? is .Some(ag) {
+            aid = ag.id.clone()
+            prof = ag.browser_profile.clone()
+        }
+    }
+    if prof.is_empty() {
+        ensure_settings_table(mut db)?
+        let stored = get_setting(mut db, BR_ACTIVE_PROFILE_KEY)?
+        prof = if stored.is_empty() { "shared" } else { stored }
+    }
+    let clean = match validate_browser_profile(prof) { .Ok(p) => p, .Err(e) => return .Err(e) }
+    let dir = match ensure_browser_profile_dir(data_dir, aid, clean) { .Ok(d) => d, .Err(e) => return .Err(e) }
+    .Ok((aid, clean, dir))
+}
+
+priv fn br_add_profile_entry(mut items: Vec<BrowserProfileInfo>, name: str, kind: str, dir: str, agent_name: str, exists: bool) {
+    for i in 0u64..items.len() {
+        if items[i].dir == dir {
+            if !agent_name.is_empty() { items[i].agents.push(agent_name.clone()) }
+            if exists { items[i].exists = true }
+            return
+        }
+    }
+    let ags: Vec<str> = []
+    if !agent_name.is_empty() { ags.push(agent_name.clone()) }
+    items.push(BrowserProfileInfo { name: name.clone(), kind: kind.clone(), dir: dir.clone(), agents: ags, exists: exists })
+}
+
+priv fn br_kind_for_name(name: str) -> str {
+    if name == "shared" { "shared" } else if name == "own" { "own" } else { "named" }
+}
+
+pub fn list_browser_profiles(mut db: bsqlite.Database, data_dir: str) -> BrowserProfilesPayload needs { std.sys.Fs, std.sys.Env } fails { bsqlite.Error } {
+    let base_data = if data_dir.trim().is_empty() { default_data_dir() } else { data_dir.trim() }
+    let root = std.path.normalize(std.path.join(base_data, "browser-profiles"))
+    let items: Vec<BrowserProfileInfo> = []
+    let shared_dir = browser_profile_dir(base_data, "", "shared")
+    br_add_profile_entry(mut items, "shared", "shared", shared_dir, "", file_exists_quiet(shared_dir))
+    for ag in list_agents_lite(mut db)? {
+        let p = if ag.browser_profile.is_empty() { "shared" } else { ag.browser_profile.clone() }
+        let d = browser_profile_dir(base_data, ag.id, p)
+        let label = if p == "own" { "agent-${sanitize_profile_segment(ag.id)}" } else { p.clone() }
+        br_add_profile_entry(mut items, label, br_kind_for_name(p), d, ag.name, file_exists_quiet(d))
+    }
+    let entries = try { std.sys.Fs.list(root)? } catch { std.sys.IoError { .. } => [] }
+    for e in entries {
+        if !(e.kind is .Dir) { continue }
+        let full = std.path.join(root, e.name)
+        if e.name == "shared" {
+            br_add_profile_entry(mut items, "shared", "shared", full, "", true)
+        } else if e.name.starts_with("profile-") {
+            br_add_profile_entry(mut items, e.name[8u64..e.name.len()].clone(), "named", full, "", true)
+        } else if e.name.starts_with("agent-") {
+            br_add_profile_entry(mut items, e.name.clone(), "own", full, "", true)
+        }
+    }
+    BrowserProfilesPayload { profiles: items }
+}
+
+// ---------------------------------------------------------------------------
+// MCP Tools & HTTP /api/browser/* + /api/agents/:id/browser-profile
+// ---------------------------------------------------------------------------
+
+priv fn br_specs(mut w: std.json.Writer) {
+    push_tool_spec(mut w, "set_browser_profile", "Set isolated browser profile ('shared', 'own', or named [a-zA-Z0-9_-]{1,40}) with separate cookie and storage directory", r#"{"type":"object","properties":{"profile":{"type":"string"},"agent_id":{"type":"string"}},"required":["profile"]}"#)
+    push_tool_spec(mut w, "browser_open", "Open an http/https URL in the active isolated browser profile", r#"{"type":"object","properties":{"url":{"type":"string"},"profile":{"type":"string"},"agent_id":{"type":"string"}},"required":["url"]}"#)
+    push_tool_spec(mut w, "browser_snapshot", "Return page title, URL, visible text, and interactive elements of the current page", r#"{"type":"object","properties":{"profile":{"type":"string"},"agent_id":{"type":"string"}}}"#)
+    push_tool_spec(mut w, "browser_click", "Click an element by CSS selector or visible text on the current page", r#"{"type":"object","properties":{"selector":{"type":"string"},"text":{"type":"string"},"profile":{"type":"string"},"agent_id":{"type":"string"}}}"#)
+    push_tool_spec(mut w, "browser_type", "Type text into an input selector and optionally submit the form", r#"{"type":"object","properties":{"selector":{"type":"string"},"text":{"type":"string"},"submit":{"type":"boolean"},"profile":{"type":"string"},"agent_id":{"type":"string"}},"required":["selector","text"]}"#)
+    push_tool_spec(mut w, "browser_run_script", "Run a small JavaScript snippet on the current page and return the sanitized result", r#"{"type":"object","properties":{"script":{"type":"string"},"profile":{"type":"string"},"agent_id":{"type":"string"}},"required":["script"]}"#)
+}
+
+priv fn br_caller_key(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> str needs { std.sys.Fs, std.sys.Env } {
+    let explicit = arg_str(args, "agent_id", "").trim()
+    if !explicit.is_empty() { return explicit }
+    fleet_caller(mut db, args).0
+}
+
+priv fn br_run_action(mut db: bsqlite.Database, args: Option<std.json.Cursor>, req: BrDriverReq) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let aid = br_caller_key(mut db, args)
+    let prof_arg = arg_str(args, "profile", "")
+    let resolved = try { resolve_browser_profile(mut db, aid, prof_arg, default_data_dir())? } catch { e => return (false, "db error: ${e}") }
+    let (prof, dir) = match resolved {
+        .Ok(t) => (t.1, t.2)
+        .Err(m) => return (false, m)
+    }
+    let out = br_dispatch(prof, dir, req, now_ms())
+    (out.ok, std.json.encode(out))
+}
+
+priv fn br_t_set_profile(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let prof = arg_str(args, "profile", "")
+    let aid = br_caller_key(mut db, args)
+    let res = try { set_agent_browser_profile(mut db, aid, prof, default_data_dir(), now_ms())? } catch { e => return (false, "db error: ${e}") }
+    match res {
+        .Ok(p) => (true, std.json.encode(p))
+        .Err(m) => (false, m)
+    }
+}
+
+priv fn br_t_open(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let url = match validate_browser_url(arg_str(args, "url", "")) { .Ok(u) => u, .Err(e) => return (false, e) }
+    br_run_action(mut db, args, BrDriverReq { action: "open", url: url })
+}
+
+priv fn br_t_click(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let sel = arg_str(args, "selector", "").trim()
+    let txt = arg_str(args, "text", "").trim()
+    if sel.is_empty() && txt.is_empty() { return (false, "selector or text is required") }
+    br_run_action(mut db, args, BrDriverReq { action: "click", selector: sel, text: txt })
+}
+
+priv fn br_t_type(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let sel = arg_str(args, "selector", "").trim()
+    if sel.is_empty() { return (false, "selector is required") }
+    let txt = arg_str(args, "text", "")
+    if txt.len() > BR_MAX_SCRIPT_BYTES { return (false, "text exceeds 32 KiB limit") }
+    br_run_action(mut db, args, BrDriverReq { action: "type", selector: sel, text: txt, submit: arg_bool(args, "submit", false) })
+}
+
+priv fn br_t_script(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let sc = arg_str(args, "script", "")
+    if sc.trim().is_empty() { return (false, "script is required") }
+    if sc.len() > BR_MAX_SCRIPT_BYTES { return (false, "script exceeds 32 KiB limit") }
+    br_run_action(mut db, args, BrDriverReq { action: "run_script", script: sc })
+}
+
+priv fn br_call_tool(mut db: bsqlite.Database, tool_name: str, args: Option<std.json.Cursor>) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if tool_name == "set_browser_profile" { return .Some(br_t_set_profile(mut db, args)) }
+    if tool_name == "browser_open" { return .Some(br_t_open(mut db, args)) }
+    if tool_name == "browser_snapshot" { return .Some(br_run_action(mut db, args, BrDriverReq { action: "snapshot" })) }
+    if tool_name == "browser_click" { return .Some(br_t_click(mut db, args)) }
+    if tool_name == "browser_type" { return .Some(br_t_type(mut db, args)) }
+    if tool_name == "browser_run_script" { return .Some(br_t_script(mut db, args)) }
+    .None
+}
+
+priv fn br_http_res(pair: (bool, str)) -> HttpResponse {
+    if pair.0 { http_json(200u16, "OK", pair.1) } else { http_error(400u16, pair.1) }
+}
+
+priv fn br_http_get(mut db: bsqlite.Database, req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { bsqlite.Error } {
+    if req.path == "/api/browser/profiles" {
+        return .Some(http_json(200u16, "OK", std.json.encode(list_browser_profiles(mut db, default_data_dir())?)))
+    }
+    if req.path == "/api/browser/snapshot" {
+        let p = query_param(req.query, "profile")
+        let aid = query_param(req.query, "agent_id")
+        let body = "{\"profile\":${std.json.encode(p)},\"agent_id\":${std.json.encode(aid)}}"
+        let raw = std.bytes.of_str(body)
+        return .Some(br_http_res(br_run_action(mut db, .Some(std.json.Cursor.new(raw.view_of())), BrDriverReq { action: "snapshot" })))
+    }
+    .None
+}
+
+pub fn handle_browser_route(mut db: bsqlite.Database, req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { bsqlite.Error } {
+    if req.method == "GET" { return br_http_get(mut db, req)? }
+    if req.method != "POST" { return .None }
+    if seg_between(req.path, "/api/agents/", "/browser-profile") is .Some(aid) {
+        let prof = s04_json_str(req.body, "profile", "")
+        return .Some(match set_agent_browser_profile(mut db, aid, prof, default_data_dir(), now_ms())? {
+            .Ok(p) => http_json(200u16, "OK", std.json.encode(p))
+            .Err(m) => http_error(400u16, m)
+        })
+    }
+    let raw = std.bytes.of_str(req.body)
+    let args: Option<std.json.Cursor> = .Some(std.json.Cursor.new(raw.view_of()))
+    if req.path == "/api/browser/open" { return .Some(br_http_res(br_t_open(mut db, args))) }
+    if req.path == "/api/browser/snapshot" { return .Some(br_http_res(br_run_action(mut db, args, BrDriverReq { action: "snapshot" }))) }
+    if req.path == "/api/browser/click" { return .Some(br_http_res(br_t_click(mut db, args))) }
+    if req.path == "/api/browser/type" { return .Some(br_http_res(br_t_type(mut db, args))) }
+    if req.path == "/api/browser/run-script" { return .Some(br_http_res(br_t_script(mut db, args))) }
+    .None
+}

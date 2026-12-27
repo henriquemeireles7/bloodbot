@@ -1,0 +1,262 @@
+namespace bloodbot
+
+// Tests for Named Browser Profiles, Cookie Isolation, URL Guardrails,
+// blood-browser Priority 1, Pure-Blood HTTP driver, and Real Headless Chromium.
+
+priv fn brtest_call(mut db: bsqlite.Database, tool: str, json: str) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let raw = std.bytes.of_str(json)
+    br_call_tool(mut db, tool, .Some(std.json.Cursor.new(raw.view_of()))) ?? (false, "not a browser tool")
+}
+
+priv fn brtest_req(method: str, path: str, query: str, body: str) -> HttpRequest {
+    HttpRequest { method: method.clone(), path: path.clone(), query: query.clone(), content_length: body.len(), body: body.clone() }
+}
+
+priv const BRTEST_HTTP_SRV_PY: str = """
+import http.server, sys
+from urllib.parse import urlparse, parse_qs
+
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def _send(self, code, body, extra=None):
+        b = body.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(b)))
+        for k, v in (extra or []): self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(b)
+    def do_GET(self):
+        u = urlparse(self.path)
+        qs = parse_qs(u.query)
+        ck = self.headers.get("Cookie", "")
+        if u.path == "/set-cookie":
+            val = (qs.get("val") or ["ok"])[0]
+            self._send(200, f"<title>Cookie Set</title><p>SET={val}</p>", [("Set-Cookie", f"session={val}; Path=/; Max-Age=3600")])
+        elif u.path == "/whoami":
+            self._send(200, f"<title>Whoami</title><div id='ck'>COOKIE={ck}</div>")
+        elif u.path == "/page":
+            self._send(200, "<title>Start Page</title><a id='next' href='/next'>Go Next</a><form action='/echo' method='POST'><input id='q' name='q' type='text'><button id='go' type='submit'>Submit</button></form>")
+        elif u.path == "/next":
+            self._send(200, "<title>Next Page</title><p>ARRIVED_NEXT</p>")
+        elif u.path == "/login":
+            self._send(200, "<title>Login</title><form action='/auth' method='POST'><input id='user' name='username' type='text'><input id='pass' name='password' type='password'><button id='go' type='submit'>Sign In</button></form>")
+        else:
+            self._send(404, "<title>Missing</title>")
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length") or "0")
+        raw = self.rfile.read(n).decode("utf-8", errors="replace")
+        qs = parse_qs(raw)
+        if self.path == "/echo":
+            q = (qs.get("q") or [""])[0]
+            self._send(200, f"<title>Echo</title><p>ECHO={q}</p>")
+        elif self.path == "/auth":
+            u = (qs.get("username") or [""])[0]
+            p = (qs.get("password") or [""])[0]
+            if u == "alice" and p == "TopSecretLogin#2026":
+                self._send(200, "<title>Authed</title><p>AUTH_OK</p>", [("Set-Cookie", "session=authed_alice; Path=/; Max-Age=3600")])
+            else:
+                self._send(403, "<title>Denied</title><p>AUTH_FAIL</p>")
+        else:
+            self._send(404, "<title>Missing</title>")
+
+srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+print(srv.server_address[1], flush=True)
+srv.serve_forever()
+"""
+
+pub fn brtest_start_http_server() -> Result<(std.sys.IoChild, str), str> needs { std.sys.Process, std.sys.Clock } {
+    let cmd = std.sys.command("python3")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, BRTEST_HTTP_SRV_PY)
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let child = try { std.sys.spawn_io(cmd, opts)? } catch { e => return .Err("spawn server failed: ${e}") }
+    let buf = std.bytes.Bytes.with_capacity(64u64)
+    let deadline = now_ms() + 5_000i64
+    while now_ms() < deadline {
+        let chunk = std.bytes.Bytes.with_capacity(64u64)
+        let n: u64 = try { child.read_stdout_within(mut chunk, 100_000_000u64)? } catch { std.sys.IoError { .. } => 0u64 }
+        if n > 0u64 {
+            buf.push_bytes(chunk.view_of())
+            let txt = std.text.from_utf8_lossy(buf.view_of())
+            if txt.contains("\n") {
+                let port = first_non_empty_line(txt).trim()
+                if !port.is_empty() { return .Ok((move child, port)) }
+            }
+        }
+    }
+    std.sys.IoChild.abort(move child)
+    .Err("test HTTP server did not print port")
+}
+
+test "browser profile validation and strict directory containment" {
+    provide { std.sys.Host } {
+        assert validate_browser_profile("") is .Ok(v) && v == "shared"
+        assert validate_browser_profile("shared") is .Ok(v) && v == "shared"
+        assert validate_browser_profile("own") is .Ok(v) && v == "own"
+        assert validate_browser_profile("alpha_1-prod") is .Ok(v) && v == "alpha_1-prod"
+        assert validate_browser_profile("../etc") is .Err(_)
+        assert validate_browser_profile("a/b") is .Err(_)
+        assert validate_browser_profile("bad space") is .Err(_)
+        assert validate_browser_profile("dot.name") is .Err(_)
+        assert validate_browser_profile("12345678901234567890123456789012345678901") is .Err(_)
+
+        assert browser_profile_dir("/tmp/bb", "ag_42", "shared") == "/tmp/bb/browser-profiles/shared"
+        assert browser_profile_dir("/tmp/bb", "ag_42", "own") == "/tmp/bb/browser-profiles/agent-ag_42"
+        assert browser_profile_dir("/tmp/bb", "ag_42", "work-1") == "/tmp/bb/browser-profiles/profile-work-1"
+        assert browser_profile_dir_checked("/tmp/bb", "ag_42", "../escape") is .Err(_)
+        let safe_own = browser_profile_dir("/tmp/bb", "../../etc/passwd", "own")
+        assert safe_own.starts_with("/tmp/bb/browser-profiles/agent-") && !safe_own.contains("..")
+    }
+}
+
+test "browser URL guardrails block unsafe schemes and cloud metadata" {
+    assert validate_browser_url("http://127.0.0.1:8080/login") is .Ok(_)
+    assert validate_browser_url("http://localhost:3000/") is .Ok(_)
+    assert validate_browser_url("https://example.com/app?x=1") is .Ok(_)
+    assert validate_browser_url("file:///etc/passwd") is .Err(_)
+    assert validate_browser_url("javascript:alert(1)") is .Err(_)
+    assert validate_browser_url("data:text/html,<h1>x</h1>") is .Err(_)
+    assert validate_browser_url("ftp://example.com/a") is .Err(_)
+    assert validate_browser_url("http://169.254.169.254/latest/meta-data/") is .Err(_)
+    assert validate_browser_url("http://169.254.170.2/v2/credentials") is .Err(_)
+    assert validate_browser_url("http://metadata.google.internal/computeMetadata/v1/") is .Err(_)
+    assert validate_browser_url("http://100.100.100.200/latest/meta-data/") is .Err(_)
+    assert validate_browser_url("http://0.0.0.0:80/") is .Err(_)
+}
+
+test "set_browser_profile MCP and HTTP routes persist and list isolated profiles" {
+    provide { std.sys.Host } {
+        let base = "/tmp/bb_prof_test_${make_id("p")}"
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        upsert_agent(mut db, Agent { id: "ag_1", name: "Alpha" })?
+        upsert_agent(mut db, Agent { id: "ag_2", name: "Beta" })?
+
+        let r1 = set_agent_browser_profile(mut db, "ag_1", "alpha", base, now_ms())?
+        assert r1 is .Ok(p1) && p1.profile == "alpha" && p1.profile_dir == "${base}/browser-profiles/profile-alpha"
+        assert get_agent(mut db, "ag_1")? is .Some(a1) && a1.browser_profile == "alpha"
+        assert file_exists_quiet("${base}/browser-profiles/profile-alpha")
+
+        let r2 = set_agent_browser_profile(mut db, "ag_2", "own", base, now_ms())?
+        assert r2 is .Ok(p2) && p2.profile == "own" && p2.profile_dir == "${base}/browser-profiles/agent-ag_2"
+        assert set_agent_browser_profile(mut db, "ag_1", "../bad", base, now_ms())? is .Err(_)
+
+        let listed = list_browser_profiles(mut db, base)?
+        let json = std.json.encode(listed)
+        assert json.contains("profile-alpha") && json.contains("agent-ag_2") && json.contains("Alpha") && json.contains("Beta")
+
+        let http_bad = handle_browser_route(mut db, brtest_req("POST", "/api/agents/ag_1/browser-profile", "", r#"{"profile":"../evil"}"#))?
+        assert http_bad is .Some(hb) && hb.status == 400u16
+        let http_ok = handle_browser_route(mut db, brtest_req("POST", "/api/agents/ag_1/browser-profile", "", r#"{"profile":"work_9"}"#))?
+        assert http_ok is .Some(ho) && ho.status == 200u16 && ho.body.contains("work_9")
+        let http_list = handle_browser_route(mut db, brtest_req("GET", "/api/browser/profiles", "", ""))?
+        assert http_list is .Some(hl) && hl.status == 200u16 && hl.body.contains("work_9")
+
+        let mcp_res = brtest_call(mut db, "set_browser_profile", r#"{"agent_id":"ag_2","profile":"team-qa"}"#)
+        assert mcp_res.0 && mcp_res.1.contains("team-qa")
+    }
+}
+
+test "Priority 1 blood-browser receives profile-dir and reads payload via stdin never argv" {
+    provide { std.sys.Host } {
+        let base = "/tmp/bb_p1_test_${make_id("b")}"
+        let _mk = try std.sys.Fs.make_dir_all(base)
+        let fake_bin = "${base}/fake-blood-browser.sh"
+        let script = r#"#!/bin/sh
+ARGS="$*"
+BODY=$(cat)
+if echo "$ARGS" | grep -q "NeverInArgv"; then echo '{"ok":false,"error":"secret leaked to argv"}'; exit 0; fi
+printf '{"ok":true,"backend":"blood-browser","url":"https://example.com","title":"MockBB","result":"env=%s args=%s"}\n' "$BLOOD_BROWSER_PROFILE_DIR" "$ARGS"
+"#
+        std.sys.write_text(fake_bin, script)?
+        let fd = std.sys.Fs.open(fake_bin, std.sys.OpenHow.Read)?
+        let _m = try std.sys.set_file_mode(fd, 0o755u32)
+        std.sys.Fs.close_quiet(move fd)
+
+        let pdir = "${base}/profile-alpha"
+        let req = BrDriverReq { action: "fill_secret", url: "https://example.com", password: "NeverInArgv#123" }
+        let res = br_exec_blood_browser(fake_bin, "alpha", pdir, req)
+        assert res.ok && res.backend == "blood-browser"
+        assert res.result.contains("env=${pdir}")
+        assert res.result.contains("--profile-dir ${pdir}")
+        assert res.result.contains("--user-data-dir=${pdir}")
+    }
+}
+
+test "end-to-end cookie isolation and browser actions on local HTTP server" {
+    provide { std.sys.Host } {
+        match move brtest_start_http_server() {
+            .Err(_) => { assert false }
+            .Ok((srv, port)) => {
+                defer std.sys.IoChild.abort(move srv)
+
+                let base = "/tmp/bb_cookie_iso_${make_id("c")}"
+                let alpha_dir = match ensure_browser_profile_dir(base, "ag_1", "alpha") { .Ok(d) => d, .Err(_) => "" }
+                let beta_dir = match ensure_browser_profile_dir(base, "ag_1", "beta") { .Ok(d) => d, .Err(_) => "" }
+                assert !alpha_dir.is_empty() && !beta_dir.is_empty() && alpha_dir != beta_dir
+
+                // 1. Profile alpha sets cookie session=alpha_secret
+                let r_set = br_http_exec("alpha", alpha_dir, BrDriverReq { action: "open", url: "http://127.0.0.1:${port}/set-cookie?val=alpha_secret" }, now_ms())
+                assert r_set.ok && r_set.text.contains("SET=alpha_secret")
+
+                // 2. Profile beta opens /whoami -> MUST NOT see alpha's cookie
+                let r_beta = br_http_exec("beta", beta_dir, BrDriverReq { action: "open", url: "http://127.0.0.1:${port}/whoami" }, now_ms())
+                assert r_beta.ok && r_beta.title == "Whoami" && !r_beta.text.contains("alpha_secret")
+
+                // 3. Profile alpha opens /whoami -> MUST see session=alpha_secret
+                let r_alpha = br_http_exec("alpha", alpha_dir, BrDriverReq { action: "open", url: "http://127.0.0.1:${port}/whoami" }, now_ms())
+                assert r_alpha.ok && r_alpha.text.contains("session=alpha_secret")
+
+                // 4. Snapshot, script, click, and type+submit
+                let r_sc = br_http_exec("alpha", alpha_dir, BrDriverReq { action: "run_script", script: "document.cookie" }, now_ms())
+                assert r_sc.ok && r_sc.result.contains("session=alpha_secret")
+
+                let r_page = br_http_exec("alpha", alpha_dir, BrDriverReq { action: "open", url: "http://127.0.0.1:${port}/page" }, now_ms())
+                assert r_page.ok && r_page.title == "Start Page" && !r_page.elements.is_empty()
+
+                let r_snap = br_http_exec("alpha", alpha_dir, BrDriverReq { action: "snapshot" }, now_ms())
+                assert r_snap.ok && r_snap.title == "Start Page"
+
+                let r_type = br_http_exec("alpha", alpha_dir, BrDriverReq { action: "type", selector: "#q", text: "bloodbot", submit: true }, now_ms())
+                assert r_type.ok && r_type.text.contains("ECHO=bloodbot")
+
+                let _ = br_http_exec("alpha", alpha_dir, BrDriverReq { action: "open", url: "http://127.0.0.1:${port}/page" }, now_ms())
+                let r_click = br_http_exec("alpha", alpha_dir, BrDriverReq { action: "click", selector: "#next" }, now_ms())
+                assert r_click.ok && r_click.title == "Next Page" && r_click.text.contains("ARRIVED_NEXT")
+            }
+        }
+    }
+}
+
+test "end-to-end real headless Chromium persistent-context cookie isolation" {
+    provide { std.sys.Host } {
+        let pw = detect_playwright_chromium()
+        if !pw.0 { return }
+        match move brtest_start_http_server() {
+            .Err(_) => { assert false }
+            .Ok((srv, port)) => {
+                defer std.sys.IoChild.abort(move srv)
+
+                let base = "/tmp/bb_chrome_iso_${make_id("cr")}"
+                let alpha_dir = match ensure_browser_profile_dir(base, "ag_1", "alpha") { .Ok(d) => d, .Err(_) => "" }
+                let beta_dir = match ensure_browser_profile_dir(base, "ag_1", "beta") { .Ok(d) => d, .Err(_) => "" }
+
+                let r1 = br_exec_playwright(pw.1, pw.2, "alpha", alpha_dir, BrDriverReq { action: "open", url: "http://127.0.0.1:${port}/set-cookie?val=alpha_secret" })
+                assert r1.ok && r1.backend == "chromium" && r1.text.contains("SET=alpha_secret")
+
+                let r2 = br_exec_playwright(pw.1, pw.2, "beta", beta_dir, BrDriverReq { action: "open", url: "http://127.0.0.1:${port}/whoami" })
+                assert r2.ok && r2.backend == "chromium" && !r2.text.contains("alpha_secret")
+
+                let r3 = br_exec_playwright(pw.1, pw.2, "alpha", alpha_dir, BrDriverReq { action: "open", url: "http://127.0.0.1:${port}/whoami" })
+                assert r3.ok && r3.backend == "chromium" && r3.text.contains("session=alpha_secret")
+            }
+        }
+    }
+}
