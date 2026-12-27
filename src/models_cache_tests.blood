@@ -1,0 +1,19 @@
+namespace bloodbot
+
+test "a models cache is used while fresh and ignored when old or broken" {
+    assert models_cache_fresh("1000\nopencode/big-pickle\n", 2000) == .Some("opencode/big-pickle\n")
+    assert models_cache_fresh("1000\nopencode/big-pickle\n", 1000 + 600_001) == .None
+    assert models_cache_fresh("not a number\nx\n", 2000) == .None
+    assert models_cache_fresh("", 2000) == .None
+}
+
+test "a failed models probe keeps the last good list for one more minute" {
+    let now: i64 = 5_000_000
+    let kept = models_cache_after_fail("1000\nopencode/big-pickle\n", now)
+    assert models_cache_fresh(kept, now) == .Some("opencode/big-pickle\n")
+    assert models_cache_fresh(kept, now + 59_000) == .Some("opencode/big-pickle\n")
+    assert models_cache_fresh(kept, now + 61_000) == .None
+    let none = models_cache_after_fail("", now)
+    assert models_cache_fresh(none, now) == .Some("")
+    assert models_cache_fresh(none, now + 61_000) == .None
+}

@@ -18,6 +18,7 @@ namespace bloodbot
 // model list, so they offer the CLI default plus a free-text model.
 
 const MODELS_CACHE_TTL_MS: i64 = 600_000
+const MODELS_FAIL_RETRY_MS: i64 = 60_000
 const MODELS_PROBE_TIMEOUT_NS: u64 = 20_000_000_000u64
 const PROVIDER_TEST_STALE_MS: i64 = 180_000
 
@@ -133,12 +134,37 @@ priv fn models_cache_path(id: str) -> str needs { std.sys.Env } {
 }
 
 // Cache file: first line is the write time in ms, the rest is CLI output.
-priv fn read_models_cache(path: str, now: i64) -> Option<str> needs { std.sys.Fs } {
-    let text = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return .None }
+// The write time and the list, or None for a missing or broken file.
+priv fn split_models_cache(text: str) -> Option<(i64, str)> {
     let nl = try { text.find("\n")? } catch { NotFound { .. } => return .None }
     let at = srv_parse_i64_or(text[0u64..nl].clone(), 0)
-    if at <= 0 || now - at > MODELS_CACHE_TTL_MS { return .None }
-    .Some(text[(nl + 1u64)..text.len()].clone())
+    if at <= 0 { return .None }
+    .Some((at, text[(nl + 1u64)..text.len()].clone()))
+}
+
+/// The cached list while it is fresh, else None.
+pub fn models_cache_fresh(text: str, now: i64) -> Option<str> {
+    match split_models_cache(text) {
+        .Some((at, body)) => if now - at > MODELS_CACHE_TTL_MS { .None } else { .Some(body) }
+        .None => .None
+    }
+}
+
+/// What to write after a failed probe: the last good list (or nothing),
+/// dated so it counts as fresh for one more minute. `opencode models` can fail
+/// after seconds of work, and the server answers one request at a time, so
+/// retrying on every open of the model picker froze the app each time.
+pub fn models_cache_after_fail(prev: str, now: i64) -> str {
+    let body = match split_models_cache(prev) { .Some((_, b)) => b, .None => "" }
+    "${now - MODELS_CACHE_TTL_MS + MODELS_FAIL_RETRY_MS}\n${body}"
+}
+
+priv fn read_cache_text(path: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+}
+
+priv fn read_models_cache(path: str, now: i64) -> Option<str> needs { std.sys.Fs } {
+    models_cache_fresh(read_cache_text(path), now)
 }
 
 priv fn probe_opencode_models() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
@@ -163,13 +189,13 @@ pub fn list_provider_models(id: str, refresh: bool) -> Vec<ModelInfo> needs { st
         .Some(r) => r
         .None => {
             let fresh = probe_opencode_models()
-            if !fresh.trim().is_empty() {
-                try {
-                    std.sys.Fs.make_dir_all(std.path.join(default_data_dir(), "cache"))?
-                    std.sys.write_text(path, "${now}\n${fresh}")?
-                } catch { std.sys.IoError { .. } => {} }
-            }
-            fresh
+            let ok = !fresh.trim().is_empty()
+            let text = if ok { "${now}\n${fresh}" } else { models_cache_after_fail(read_cache_text(path), now) }
+            try {
+                std.sys.Fs.make_dir_all(std.path.join(default_data_dir(), "cache"))?
+                std.sys.write_text(path, text)?
+            } catch { std.sys.IoError { .. } => {} }
+            if ok { fresh } else { models_cache_fresh(text, now) ?? "" }
         }
     }
     for m in parse_model_lines(raw) { out.push(m.clone()) }
