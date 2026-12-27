@@ -22,10 +22,7 @@ pub fn opencode_mcp_config(claude_json: str) -> str fails { std.json.Bad } {
         w.key("command")
         w.begin_array()
         w.str(cmd)
-        if f.value.opt_field("args")? is .Some(found) {
-            let args = found
-            while args.next_elem()? is .Some(a) { w.str(a.as_str()?) }
-        }
+        mcp_write_args(mut w, f.value)?
         w.end_array()
         if f.value.opt_field("env")? is .Some(env) {
             w.field_raw("environment", std.text.from_utf8_lossy(env.raw()?))?

@@ -1,0 +1,109 @@
+namespace bloodbot
+
+// ACP (Agent Client Protocol) takes MCP servers in session/new:
+//   "mcpServers":[{"name":"...","command":"...","args":[...],"env":[{"name":"K","value":"V"}]}]
+// They travel over the agent's stdin pipe, so env values (which may be
+// secrets) never reach a command line or a file. "[]" when there is nothing.
+pub fn acp_mcp_servers(claude_json: str) -> str fails { std.json.Bad } {
+    let c = std.json.Cursor.new(claude_json)
+    let .Some(servers) = c.opt_field("mcpServers")? else { return "[]" }
+    let w = std.json.Writer.new()
+    w.begin_array()
+    while servers.next_field()? is .Some(f) {
+        let name = std.text.from_utf8_lossy(f.key_raw)
+        let cmd = f.value.str_or("command", "")?
+        if cmd.is_empty() || !mcp_key_ok(name, false) { continue }
+        w.begin_object()
+        w.field_str("name", name)
+        w.field_str("command", cmd)
+        w.key("args")
+        w.begin_array()
+        mcp_write_args(mut w, f.value)?
+        w.end_array()
+        w.key("env")
+        w.begin_array()
+        if f.value.opt_field("env")? is .Some(found) {
+            let env = found
+            while env.next_field()? is .Some(e) {
+                let k = std.text.from_utf8_lossy(e.key_raw)
+                if !mcp_key_ok(k, true) { continue }
+                w.begin_object()
+                w.field_str("name", k)
+                w.field_str("value", e.value.as_str()?)
+                w.end_object()
+            }
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    w.finish()
+}
+
+pub fn acp_mcp_from_file(path: str) -> str needs { std.sys.Fs } {
+    if path.is_empty() || !path_exists(path) { return "[]" }
+    let body = try { std.sys.Fs.read_text(path)? } catch { _ => return "[]" }
+    try { acp_mcp_servers(body)? } catch { std.json.Bad { .. } => "[]" }
+}
+
+/// Server names in an acp_mcp_servers array.
+pub fn acp_server_names(servers_json: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let _ok = try {
+        let c = std.json.Cursor.new(servers_json)
+        while c.next_elem()? is .Some(s) { out.push(s.str_or("name", "")?) }
+        true
+    } catch { std.json.Bad { .. } => false }
+    out
+}
+
+priv fn acp_option_id(params: std.json.Cursor, kind: str) -> str fails { std.json.Bad } {
+    let .Some(found) = params.opt_field("options")? else { return "" }
+    let o = found
+    while o.next_elem()? is .Some(x) {
+        if x.str_or("kind", "")? == kind { return x.str_or("optionId", "")? }
+    }
+    ""
+}
+
+priv fn acp_is_our_tool(call: std.json.Cursor, servers: [str]) -> bool fails { std.json.Bad } {
+    let id = call.str_or("toolCallId", "")?
+    let server = if call.opt_field("_meta")? is .Some(m) {
+        if m.opt_field("gemini-cli")? is .Some(g) {
+            if g.opt_field("mcp")? is .Some(x) { x.str_or("server_name", "")? } else { "" }
+        } else { "" }
+    } else { "" }
+    for n in servers {
+        if n.is_empty() { continue }
+        if server == n || id.starts_with("mcp_${n}_") || id.starts_with("mcp__${n}__") { return true }
+    }
+    false
+}
+
+/// The answer to an ACP session/request_permission line, or "" for any other
+/// line. Tools of the MCP servers BloodBot passed in session/new (all turned on
+/// by the user) are allowed once; anything else (shell commands, file edits)
+/// is rejected, like the other providers' non-interactive modes. Before this,
+/// an unanswered request held the turn until its 5-minute timeout.
+pub fn acp_permission_reply(line: [u8], servers: [str]) -> str {
+    try {
+        let c = std.json.Cursor.new(line)
+        if c.str_or("method", "")? != "session/request_permission" { return "" }
+        let .Some(idc) = c.opt_field("id")? else { return "" }
+        let id = std.text.from_utf8_lossy(idc.raw()?)
+        let .Some(params) = c.opt_field("params")? else { return "" }
+        let ours = if params.opt_field("toolCall")? is .Some(call) { acp_is_our_tool(call, servers)? } else { false }
+        let first = acp_option_id(params, if ours { "allow_once" } else { "reject_once" })?
+        let opt = if first.is_empty() && !ours { acp_option_id(params, "reject_always")? } else { first }
+        let outcome = if opt.is_empty() { r#"{"outcome":"cancelled"}"# } else { "{\"outcome\":\"selected\",\"optionId\":${json_quote(opt)}}" }
+        "{\"jsonrpc\":\"2.0\",\"id\":${id},\"result\":{\"outcome\":${outcome}}}"
+    } catch { std.json.Bad { .. } => "" }
+}
+
+// Writes each string of server.args into the open JSON array (shared with OpenCode).
+priv fn mcp_write_args(mut w: std.json.Writer, server: std.json.Cursor) fails { std.json.Bad } {
+    if server.opt_field("args")? is .Some(found) {
+        let args = found
+        while args.next_elem()? is .Some(a) { w.str(a.as_str()?) }
+    }
+}

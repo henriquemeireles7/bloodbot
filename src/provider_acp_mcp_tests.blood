@@ -1,0 +1,32 @@
+namespace bloodbot
+
+test "acp session/new gets BloodBot's MCP servers with env as name/value pairs" {
+    let src = r#"{"mcpServers":{"bloodbot":{"command":"/bin/bb","args":["mcp-bridge","--db","/x/bb.db"],"env":{"BLOODBOT_RUN_ID":"run_1","bad key":"x"}},"blank":{"command":""},"bad.name":{"command":"/bin/x"},"web":{"command":"/bin/bro"}}}"#
+    let out = acp_mcp_servers(src)?
+    assert out == r#"[{"name":"bloodbot","command":"/bin/bb","args":["mcp-bridge","--db","/x/bb.db"],"env":[{"name":"BLOODBOT_RUN_ID","value":"run_1"}]},{"name":"web","command":"/bin/bro","args":[],"env":[]}]"#
+    assert acp_mcp_servers(r#"{}"#)? == "[]"
+    assert acp_mcp_servers(r#"{"mcpServers":{}}"#)? == "[]"
+}
+
+// Captured from Gemini CLI 0.74.1 `--acp`.
+test "acp permission: BloodBot's MCP tools allowed once, other tools rejected" {
+    let names: Vec<str> = ["bloodbot", "web"]
+    let ask = r#"{"jsonrpc":"2.0","id":0,"method":"session/request_permission","params":{"sessionId":"s1","options":[{"optionId":"proceed_always_server","name":"Allow all","kind":"allow_always"},{"optionId":"proceed_once","name":"Allow","kind":"allow_once"},{"optionId":"cancel","name":"Reject","kind":"reject_once"}],"toolCall":{"toolCallId":"mcp_bloodbot_remember__mcp_bloodbot_remember_1_0","status":"pending","title":"remember(...)","kind":"other","_meta":{"gemini-cli":{"mcp":{"server_name":"bloodbot","tool_name":"remember"}}}}}}"#
+    assert acp_permission_reply(std.bytes.of_str(ask).view_of(), names.view_of()) == r#"{"jsonrpc":"2.0","id":0,"result":{"outcome":{"outcome":"selected","optionId":"proceed_once"}}}"#
+    let shell = r#"{"jsonrpc":"2.0","id":"p7","method":"session/request_permission","params":{"sessionId":"s1","options":[{"optionId":"ok","kind":"allow_once"},{"optionId":"no","kind":"reject_always"}],"toolCall":{"toolCallId":"run_shell_command_1","kind":"execute"}}}"#
+    assert acp_permission_reply(std.bytes.of_str(shell).view_of(), names.view_of()) == r#"{"jsonrpc":"2.0","id":"p7","result":{"outcome":{"outcome":"selected","optionId":"no"}}}"#
+    let bare = r#"{"jsonrpc":"2.0","id":3,"method":"session/request_permission","params":{"sessionId":"s1","options":[],"toolCall":{"toolCallId":"mcp__web__open_1"}}}"#
+    assert acp_permission_reply(std.bytes.of_str(bare).view_of(), names.view_of()) == r#"{"jsonrpc":"2.0","id":3,"result":{"outcome":{"outcome":"cancelled"}}}"#
+    assert acp_permission_reply(std.bytes.of_str(r#"{"jsonrpc":"2.0","method":"session/update","params":{}}"#).view_of(), names.view_of()) == ""
+    assert acp_permission_reply(std.bytes.of_str("not json").view_of(), names.view_of()) == ""
+    let other = r#"{"jsonrpc":"2.0","id":1,"method":"session/request_permission","params":{"options":[{"optionId":"y","kind":"allow_once"},{"optionId":"n","kind":"reject_once"}],"toolCall":{"toolCallId":"mcp_evil_x_1"}}}"#
+    assert acp_permission_reply(std.bytes.of_str(other).view_of(), names.view_of()).contains(r#""optionId":"n""#)
+}
+
+test "acp server names come from the session/new array" {
+    let n = acp_server_names(r#"[{"name":"bloodbot","command":"/b"},{"name":"web","command":"/w"}]"#)
+    assert n.len() == 2u64
+    assert n[1u64] == "web"
+    assert acp_server_names("[]").is_empty()
+    assert acp_server_names("junk").is_empty()
+}
