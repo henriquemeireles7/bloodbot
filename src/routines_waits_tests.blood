@@ -1,0 +1,363 @@
+namespace bloodbot
+
+priv fn rwtest_call(mut db: bsqlite.Database, tool: str, json: str, ts: i64) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let raw = std.bytes.of_str(json)
+    mcp04_call_tool(mut db, "", tool, .Some(std.json.Cursor.new(raw.view_of())), ts) ?? (false, "unknown tool")
+}
+
+priv fn rwtest_req(method: str, path: str, query: str, body: str) -> HttpRequest {
+    HttpRequest { method: method.clone(), path: path.clone(), query: query.clone(), content_length: body.len(), body: body.clone() }
+}
+
+priv fn rwtest_mock_agent(id: str, name: str) -> Agent {
+    Agent { id: id.clone(), name: name.clone(), provider: "mock", model: "mock-test", workspace: ".", created_ms: 1000, updated_ms: 1000 }
+}
+
+priv fn rwtest_json_id(json: str) -> str {
+    let raw = std.bytes.of_str(json)
+    let cur = std.json.Cursor.new(raw.view_of())
+    try { cur.str_or("id", "")? } catch { std.json.Bad { .. } => "" }
+}
+
+test "cron_is_valid accepts valid 5-field crons, shorthands, and rejects malformed expressions" {
+    assert cron_is_valid("* * * * *")
+    assert cron_is_valid("*/15 9-17 1,15 * 1-5")
+    assert cron_is_valid("0 0 * * 7")
+    assert cron_is_valid("@hourly")
+    assert cron_is_valid("@daily")
+    assert cron_is_valid("@midnight")
+    assert cron_is_valid("@weekly")
+    assert cron_is_valid("@monthly")
+    assert cron_is_valid("@yearly")
+    assert cron_is_valid("@annually")
+
+    assert !cron_is_valid("")
+    assert !cron_is_valid("   ")
+    assert !cron_is_valid("* * *")
+    assert !cron_is_valid("* * * * * *")
+    assert !cron_is_valid("60 * * * *")
+    assert !cron_is_valid("* 24 * * *")
+    assert !cron_is_valid("* * 0 * *")
+    assert !cron_is_valid("* * 32 * *")
+    assert !cron_is_valid("* * * 13 *")
+    assert !cron_is_valid("* * * * 8")
+    assert !cron_is_valid("5-2 * * * *")
+    assert !cron_is_valid("*/0 * * * *")
+    assert !cron_is_valid("*/-1 * * * *")
+    assert !cron_is_valid("abc * * * *")
+}
+
+test "routines MCP CRUD lifecycle, validation, and agent name resolution" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        upsert_agent(mut db, rwtest_mock_agent("ag_ops", "OpsBot"))?
+        upsert_agent(mut db, rwtest_mock_agent("ag_qa", "QABot"))?
+
+        // Reject invalid inputs
+        assert !rwtest_call(mut db, "create_routine", r#"{"name":"","schedule":"* * * * *","prompt":"hi","agent_id":"OpsBot"}"#, 100).0
+        assert !rwtest_call(mut db, "create_routine", "{\"name\":\"bad\\nname\",\"schedule\":\"* * * * *\",\"prompt\":\"hi\",\"agent_id\":\"OpsBot\"}", 100).0
+        assert !rwtest_call(mut db, "create_routine", r#"{"name":"BadCron","schedule":"99 * * * *","prompt":"hi","agent_id":"OpsBot"}"#, 100).0
+        assert !rwtest_call(mut db, "create_routine", r#"{"name":"NoPrompt","schedule":"@hourly","prompt":"   ","agent_id":"OpsBot"}"#, 100).0
+        assert !rwtest_call(mut db, "create_routine", r#"{"name":"NoAgent","schedule":"@hourly","prompt":"check"}"#, 100).0
+
+        // Create routine resolving agent by name (case-insensitive)
+        let r1 = rwtest_call(mut db, "create_routine", r#"{"name":"Nightly Sync","schedule":"0 3 * * *","prompt":"Sync metrics","agent_id":"opsbot","gate_cmd":"board"}"#, 1000)
+        assert r1.0 && r1.1.contains("\"agent_id\":\"ag_ops\"") && r1.1.contains("\"enabled\":true")
+        let id1 = rwtest_json_id(r1.1)
+        assert !id1.is_empty()
+
+        // Webhook schedule is accepted
+        let r2 = rwtest_call(mut db, "create_routine", r#"{"name":"Deploy Hook","schedule":"webhook","prompt":"Run smoke","agent_id":"QABot","enabled":false}"#, 1001)
+        assert r2.0 && r2.1.contains("\"schedule\":\"webhook\"") && r2.1.contains("\"enabled\":false")
+        let id2 = rwtest_json_id(r2.1)
+
+        // list_routines all + filtered by agent_id or agent name
+        let all = rwtest_call(mut db, "list_routines", "{}", 1002)
+        assert all.0 && all.1.contains(id1) && all.1.contains(id2)
+        let only_ops = rwtest_call(mut db, "list_routines", r#"{"agent_id":"OpsBot"}"#, 1002)
+        assert only_ops.0 && only_ops.1.contains(id1) && !only_ops.1.contains(id2)
+
+        // update_routine patches only provided fields and rejects bad cron
+        let bad_up = rwtest_call(mut db, "update_routine", "{\"routine_id\":\"${id1}\",\"schedule\":\"* 99 * * *\"}", 1003)
+        assert !bad_up.0
+        let up = rwtest_call(mut db, "update_routine", "{\"routine_id\":\"${id1}\",\"schedule\":\"*/10 * * * *\",\"enabled\":false}", 1004)
+        assert up.0 && up.1.contains("\"schedule\":\"*/10 * * * *\"") && up.1.contains("\"enabled\":false") && up.1.contains("\"name\":\"Nightly Sync\"")
+        assert get_routine(mut db, id1)? is .Some(got) && got.prompt == "Sync metrics" && got.created_ms == 1000
+
+        // delete_routine works with routine_id or id, fails when already deleted
+        let del1 = rwtest_call(mut db, "delete_routine", "{\"routine_id\":\"${id1}\"}", 1005)
+        assert del1.0 && del1.1.contains("\"deleted\":true") && del1.1.contains(id1)
+        assert get_routine(mut db, id1)? is .None
+        assert !rwtest_call(mut db, "delete_routine", "{\"id\":\"${id1}\"}", 1006).0
+        assert rwtest_call(mut db, "delete_routine", "{\"id\":\"${id2}\"}", 1007).0
+    }
+}
+
+test "test_routine runs $0 shell and board gates, honors dry_run, and executes mock provider" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        upsert_agent(mut db, rwtest_mock_agent("ag_m", "MockCEO"))?
+
+        // 1. Shell gate passes + dry_run:true -> does not run agent or bump run_count
+        let mk_ok = rwtest_call(mut db, "create_routine", r#"{"name":"GatePass","schedule":"@hourly","prompt":"Run report","agent_id":"ag_m","gate_cmd":"echo gate_ok_42"}"#, 100)
+        assert mk_ok.0
+        let id_ok = rwtest_json_id(mk_ok.1)
+        let dry = rwtest_call(mut db, "test_routine", "{\"routine_id\":\"${id_ok}\",\"dry_run\":true}", 200)
+        assert dry.0 && dry.1.contains("\"gate_ran\":true") && dry.1.contains("\"gate_passed\":true") && dry.1.contains("gate_ok_42") && dry.1.contains("\"status\":\"dry_run\"")
+        assert get_routine(mut db, id_ok)? is .Some(r_before) && r_before.run_count == 0
+
+        // 2. Shell gate passes + dry_run:false -> executes mock turn and updates routine stats
+        let live = rwtest_call(mut db, "test_routine", "{\"routine_id\":\"${id_ok}\",\"dry_run\":false}", 201)
+        assert live.0 && live.1.contains("\"ok\":true") && live.1.contains("\"gate_passed\":true") && live.1.contains("\"status\":\"ok\"") && !live.1.contains("\"run_id\":\"\"")
+        assert get_routine(mut db, id_ok)? is .Some(r_after) && r_after.run_count == 1 && r_after.last_status == "ok" && r_after.last_run_ms > 0
+
+        // 3. Shell gate fails -> skipped, exit code captured, agent NOT run
+        let mk_fail = rwtest_call(mut db, "create_routine", r#"{"name":"GateFail","schedule":"@hourly","prompt":"Should skip","agent_id":"ag_m","gate_cmd":"echo nope_gate; exit 7"}"#, 100)
+        assert mk_fail.0
+        let id_fail = rwtest_json_id(mk_fail.1)
+        let failed = rwtest_call(mut db, "test_routine", "{\"id\":\"${id_fail}\"}", 202)
+        assert failed.0 && failed.1.contains("\"gate_ran\":true") && failed.1.contains("\"gate_exit_code\":7") && failed.1.contains("\"gate_passed\":false") && failed.1.contains("nope_gate") && failed.1.contains("\"status\":\"skipped:gate_cmd\"")
+        assert get_routine(mut db, id_fail)? is .Some(rf) && rf.run_count == 0
+
+        // 4. Board gate: fails with no tasks, passes once an open task is owned by agent
+        let mk_bd = rwtest_call(mut db, "create_routine", r#"{"name":"BoardGated","schedule":"@hourly","prompt":"Work board","agent_id":"ag_m","gate_cmd":"board"}"#, 100)
+        assert mk_bd.0
+        let id_bd = rwtest_json_id(mk_bd.1)
+        let bd_skip = rwtest_call(mut db, "test_routine", "{\"routine_id\":\"${id_bd}\",\"dry_run\":true}", 203)
+        assert bd_skip.0 && bd_skip.1.contains("\"gate_passed\":false") && bd_skip.1.contains("skipped:board_gate")
+        let _t = board_open(mut db, BoardTask { id: "t_gate1", title: "Ship it", owner: "ag_m", status: "open", created_ms: 150, updated_ms: 150 })?
+        let bd_pass = rwtest_call(mut db, "test_routine", "{\"routine_id\":\"${id_bd}\",\"dry_run\":false}", 204)
+        assert bd_pass.0 && bd_pass.1.contains("\"gate_passed\":true") && bd_pass.1.contains("\"status\":\"ok\"")
+    }
+}
+
+test "routines HTTP twins support GET, PUT, POST patch, DELETE, test, and block HTTP shell gates" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        upsert_agent(mut db, rwtest_mock_agent("ag_h", "HttpBot"))?
+        upsert_routine(mut db, Routine { id: "rtn_h1", agent_id: "ag_h", name: "Hourly", schedule: "@hourly", prompt: "Ping", gate_cmd: "", enabled: true, created_ms: 10 })?
+        upsert_routine(mut db, Routine { id: "rtn_sh1", agent_id: "ag_h", name: "ShellOne", schedule: "@hourly", prompt: "Ping", gate_cmd: "echo hi", enabled: true, created_ms: 10 })?
+
+        let g1 = handle_v04_route(mut db, rwtest_req("GET", "/api/routines/rtn_h1", "", ""), "", ".")?
+        assert g1 is .Some(a) && a.status == 200u16 && a.body.contains("\"name\":\"Hourly\"")
+        let g404 = handle_v04_route(mut db, rwtest_req("GET", "/api/routines/rtn_missing", "", ""), "", ".")?
+        assert g404 is .Some(b) && b.status == 404u16
+
+        // PATCH and PUT both work, and both reject shell gate_cmd over HTTP
+        let p_bad = handle_v04_route(mut db, rwtest_req("POST", "/api/routines/rtn_h1/patch", "", r#"{"gate_cmd":"echo pwn"}"#), "", ".")?
+        assert p_bad is .Some(c) && c.status == 400u16
+        let p_ok = handle_v04_route(mut db, rwtest_req("POST", "/api/routines/rtn_h1/patch", "", r#"{"name":"Every5","schedule":"*/5 * * * *"}"#), "", ".")?
+        assert p_ok is .Some(d) && d.status == 200u16 && d.body.contains("\"name\":\"Every5\"")
+        let put_ok = handle_v04_route(mut db, rwtest_req("PUT", "/api/routines/rtn_h1", "", r#"{"enabled":false}"#), "", ".")?
+        assert put_ok is .Some(e) && e.status == 200u16 && e.body.contains("\"enabled\":false")
+
+        // HTTP /test runs mock routine with empty gate, and safely blocks shell gate
+        let t_ok = handle_v04_route(mut db, rwtest_req("POST", "/api/routines/rtn_h1/test", "", r#"{"dry_run":false}"#), "", ".")?
+        assert t_ok is .Some(f) && f.status == 200u16 && f.body.contains("\"status\":\"ok\"")
+        let t_blk = handle_v04_route(mut db, rwtest_req("POST", "/api/routines/rtn_sh1/test", "", r#"{"dry_run":false}"#), "", ".")?
+        assert t_blk is .Some(g) && g.status == 200u16 && g.body.contains("\"gate_passed\":false") && g.body.contains("shell_gate_blocked")
+
+        let del = handle_v04_route(mut db, rwtest_req("DELETE", "/api/routines/rtn_h1", "", ""), "", ".")?
+        assert del is .Some(h) && h.status == 200u16 && h.body.contains("\"deleted\":true")
+        let del404 = handle_v04_route(mut db, rwtest_req("DELETE", "/api/routines/rtn_h1", "", ""), "", ".")?
+        assert del404 is .Some(k) && k.status == 404u16
+    }
+}
+
+test "event waits wake on mailbox, approval, channel, and HTTP emit with wake delivery" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        upsert_agent(mut db, rwtest_mock_agent("ag_a", "Alpha"))?
+        upsert_agent(mut db, rwtest_mock_agent("ag_b", "Beta"))?
+        create_thread(mut db, Thread { id: "th_w1", agent_id: "ag_a", title: "WaitThread", created_ms: 10, updated_ms: 10 })?
+
+        // 1. Mailbox wait (matching to_agent AND matching from_agent, plus thread wake)
+        let wm1 = rwtest_call(mut db, "await_event", r#"{"event_kind":"mailbox","match_key":"ag_a","thread_id":"th_w1","reason":"reply from beta","agent_id":"ag_a"}"#, 1000)
+        assert wm1.0 && wm1.1.contains("\"status\":\"open\"")
+        let wid1 = rwtest_json_id(wm1.1)
+        let wm2 = rwtest_call(mut db, "await_event", r#"{"event_kind":"mailbox","match_key":"ag_b","reason":"watch beta outgoing","agent_id":"ag_b"}"#, 1001)
+        assert wm2.0
+        let wid2 = rwtest_json_id(wm2.1)
+
+        // Check count_open_waits_by_agent before firing
+        let counts_pre = count_open_waits_by_agent(mut db)?
+        assert counts_pre.get_cloned_str("ag_a").unwrap_or(0) == 1i64
+        assert counts_pre.get_cloned_str("ag_b").unwrap_or(0) == 1i64
+
+        // send_mailbox fires both to_agent and from_agent without recursion
+        send_mailbox(mut db, MailboxMessage { id: "mbx_1", from_agent: "ag_b", to_agent: "ag_a", subject: "Done", body: "PR green", created_ms: 2000 })?
+        assert get_wait(mut db, wid1)? is .Some(w1) && w1.status == "woken" && w1.woken_ms == 2000 && w1.payload_json.contains("PR green")
+        assert get_wait(mut db, wid2)? is .Some(w2) && w2.status == "woken" && w2.woken_ms == 2000
+
+        // Wake notification delivered to bb_mailbox and system message to thread_id
+        let inbox = list_mailbox(mut db, "ag_a", true)?
+        let found_wake = false
+        for msg in inbox {
+            if msg.from_agent == "system:wait" && msg.reply_to_id == wid1 && msg.body.contains("PR green") {
+                found_wake = true
+            }
+        }
+        assert found_wake
+        let th_msgs = list_messages(mut db, "th_w1")?
+        assert th_msgs.len() == 1u64 && th_msgs[0].role == "system" && th_msgs[0].content.contains(wid1)
+
+        // 2. Approval wait wakes on decide_approval
+        create_approval(mut db, ApprovalItem { id: "apr_42", agent_id: "ag_a", title: "Deploy?", status: "pending", created_ms: 100 })?
+        let wa = rwtest_call(mut db, "await_event", r#"{"event_kind":"approval","match_key":"apr_42","agent_id":"ag_a"}"#, 1100)
+        assert wa.0
+        let wid_a = rwtest_json_id(wa.1)
+        assert decide_approval(mut db, "apr_42", "approved", "go live", 2100)?
+        assert get_wait(mut db, wid_a)? is .Some(wa_done) && wa_done.status == "woken" && wa_done.payload_json.contains("go live")
+
+        // 3. Channel wait wakes on post_channel_message
+        let wc = rwtest_call(mut db, "await_event", r#"{"event_kind":"channel","match_key":"ch_ops","agent_id":"ag_b"}"#, 1200)
+        assert wc.0
+        let wid_c = rwtest_json_id(wc.1)
+        post_channel_message(mut db, ChannelMessage { id: "chm_9", channel_id: "ch_ops", author: "founder", body: "all hands", created_ms: 2200 })?
+        assert get_wait(mut db, wid_c)? is .Some(wc_done) && wc_done.status == "woken" && wc_done.payload_json.contains("all hands")
+
+        // 4. HTTP POST /api/waits + GET /api/waits + GET /api/waits/counts + /api/waits/emit + /close
+        let wh = handle_v04_route(mut db, rwtest_req("POST", "/api/waits", "", r#"{"event_kind":"webhook","match_key":"stripe.paid","agent_id":"ag_a"}"#), "", ".")?
+        assert wh is .Some(wh_r) && wh_r.status == 200u16
+        let gw = handle_v04_route(mut db, rwtest_req("GET", "/api/waits", "agent_id=ag_a&status=open", ""), "", ".")?
+        assert gw is .Some(gw_r) && gw_r.status == 200u16 && gw_r.body.contains("stripe.paid")
+        let cnt = handle_v04_route(mut db, rwtest_req("GET", "/api/waits/counts", "", ""), "", ".")?
+        assert cnt is .Some(cnt_r) && cnt_r.status == 200u16 && cnt_r.body.contains("\"ag_a\":1")
+        let em = handle_v04_route(mut db, rwtest_req("POST", "/api/waits/emit", "", r#"{"event_kind":"webhook","match_key":"stripe.paid","payload":{"amount":99}}"#), "", ".")?
+        assert em is .Some(em_r) && em_r.status == 200u16 && em_r.body.contains("\"woken_count\":1") && em_r.body.contains("amount") && em_r.body.contains("99")
+
+        // 5. Cross-agent thread hijacking in await_event is blocked, and HTTP /close works
+        let bad_th = rwtest_call(mut db, "await_event", r#"{"event_kind":"custom","match_key":"x","thread_id":"th_w1","agent_id":"ag_b"}"#, 2500)
+        assert !bad_th.0 && bad_th.1.contains("another agent")
+        let wh2 = handle_v04_route(mut db, rwtest_req("POST", "/api/waits", "", r#"{"event_kind":"custom","match_key":"c1","agent_id":"ag_b"}"#), "", ".")?
+        let wid_h2 = match move wh2 {
+            .Some(r) => { assert r.status == 200u16; rwtest_json_id(r.body) }
+            .None => { assert false; "" }
+        }
+        let hc = handle_v04_route(mut db, rwtest_req("POST", "/api/waits/${wid_h2}/close", "", r#"{"note":"done via http"}"#), "", ".")?
+        assert hc is .Some(hc_r) && hc_r.status == 200u16 && hc_r.body.contains("\"status\":\"closed\"") && hc_r.body.contains("done via http")
+    }
+}
+
+test "event wait expiration, close_wait idempotency, state immutability, and SQL injection safety" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+
+        // Expiration: wait with 1s timeout created at t=1000 expires at t=2000
+        let we = rwtest_call(mut db, "await_event", r#"{"event_kind":"custom","match_key":"topic1","timeout_secs":1,"agent_id":"ag_1"}"#, 1000)
+        assert we.0
+        let wid_e = rwtest_json_id(we.1)
+        // Triggering at t=2500 must NOT wake it; it transitions to expired
+        let woken_late = trigger_matching_waits(mut db, "custom", "topic1", "{\"late\":true}", 2500)
+        assert woken_late.is_empty()
+        assert get_wait(mut db, wid_e)? is .Some(exp_w) && exp_w.status == "expired"
+
+        // list_waits expires overdue waits before returning
+        let we2 = rwtest_call(mut db, "await_event", r#"{"event_kind":"custom","match_key":"topic2","timeout_secs":2,"agent_id":"ag_1"}"#, 1000)
+        assert we2.0
+        let wid_e2 = rwtest_json_id(we2.1)
+        let open_after = rwtest_call(mut db, "list_waits", r#"{"agent_id":"ag_1","status":"open"}"#, 5000)
+        assert open_after.0 && !open_after.1.contains(wid_e2)
+        let exp_list = rwtest_call(mut db, "list_waits", r#"{"agent_id":"ag_1","status":"expired"}"#, 5000)
+        assert exp_list.0 && exp_list.1.contains(wid_e2)
+
+        // close_wait idempotency & state immutability on woken waits
+        let wc = rwtest_call(mut db, "await_event", r#"{"event_kind":"task","match_key":"t_9","agent_id":"ag_1"}"#, 1000)
+        assert wc.0
+        let wid_c = rwtest_json_id(wc.1)
+        let cl1 = rwtest_call(mut db, "close_wait", "{\"wait_id\":\"${wid_c}\",\"note\":\"no longer needed\"}", 3000)
+        assert cl1.0 && cl1.1.contains("\"status\":\"closed\"") && cl1.1.contains("\"closed_ms\":3000")
+        let cl2 = rwtest_call(mut db, "close_wait", "{\"id\":\"${wid_c}\",\"note\":\"second call\"}", 9000)
+        assert cl2.0 && cl2.1.contains("\"status\":\"closed\"") && cl2.1.contains("\"closed_ms\":3000")
+
+        // Closing an already-woken wait preserves woken state
+        let ww = rwtest_call(mut db, "await_event", r#"{"event_kind":"custom","match_key":"done","agent_id":"ag_1"}"#, 1000)
+        let wid_w = rwtest_json_id(ww.1)
+        let woke = trigger_matching_waits(mut db, "custom", "done", "{\"ok\":1}", 2000)
+        assert woke.len() == 1u64
+        let cl_w = rwtest_call(mut db, "close_wait", "{\"wait_id\":\"${wid_w}\"}", 4000)
+        assert cl_w.0 && cl_w.1.contains("\"status\":\"woken\"") && cl_w.1.contains("\"woken_ms\":2000")
+
+        // SQL injection safety across routines and waits
+        let hostile = "x'); DROP TABLE bb_waits; --"
+        let r_inj = rwtest_call(mut db, "create_routine", "{\"name\":${std.json.encode(hostile)},\"schedule\":\"@daily\",\"prompt\":${std.json.encode(hostile)},\"agent_id\":\"ag_1\"}", 1000)
+        assert r_inj.0
+        let w_inj = rwtest_call(mut db, "await_event", "{\"event_kind\":\"custom\",\"match_key\":${std.json.encode(hostile)},\"reason\":${std.json.encode(hostile)},\"agent_id\":\"ag_1\"}", 1000)
+        assert w_inj.0
+        let wid_inj = rwtest_json_id(w_inj.1)
+        let woke_inj = trigger_matching_waits(mut db, "custom", hostile, "{\"sql\":\"' OR '1'='1\"}", 1500)
+        assert woke_inj.len() == 1u64 && woke_inj[0].id == wid_inj
+        // Verify bb_waits table is completely intact
+        assert list_waits(mut db, "", "all", 1600)?.len() >= 5u64
+    }
+}
+
+test "MCP tools/list registers all 8 routine and wait tools" {
+    let listing = mcp_tools_list_result()
+    assert listing.contains("\"name\":\"list_routines\"")
+    assert listing.contains("\"name\":\"create_routine\"")
+    assert listing.contains("\"name\":\"update_routine\"")
+    assert listing.contains("\"name\":\"delete_routine\"")
+    assert listing.contains("\"name\":\"test_routine\"")
+    assert listing.contains("\"name\":\"await_event\"")
+    assert listing.contains("\"name\":\"list_waits\"")
+    assert listing.contains("\"name\":\"close_wait\"")
+}
+
+test "perf: routines and waits benchmark across 200 waits and 200 routines" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        let b = begin_write_batch(mut db)
+        for i in 0i64..200i64 {
+            let aid = "ag_${i % 10}"
+            upsert_routine(mut db, Routine {
+                id: "rtn_b_${i}", agent_id: aid.clone(), name: "Routine ${i}",
+                schedule: "*/15 * * * *", prompt: "Check ${i}", gate_cmd: "", enabled: true, created_ms: 1000 + i,
+            })?
+            create_wait(mut db, EventWait {
+                id: "wt_b_${i}", agent_id: aid, thread_id: "",
+                event_kind: if i % 2 == 0 { "mailbox" } else { "webhook" },
+                match_key: "key_${i}", reason: "bench", status: "open",
+                expires_ms: if i % 5 == 0 { 9_000_000_000i64 } else { 0i64 },
+                created_ms: 1000 + i,
+            })?
+        }
+        end_write_batch(mut db, b, true)
+
+        // Measure 100 miss calls + 20 hit calls of trigger_matching_waits
+        let t0 = std.sys.Clock.wall().ns
+        for i in 0i64..100i64 {
+            let w = trigger_matching_waits(mut db, "mailbox", "no_such_key_${i}", "{}", 2000)
+            assert w.is_empty()
+        }
+        let t1 = std.sys.Clock.wall().ns
+        for i in 0i64..20i64 {
+            let w = trigger_matching_waits(mut db, "mailbox", "key_${i * 2}", "{\"hit\":true}", 2000)
+            assert w.len() == 1u64
+        }
+        let t2 = std.sys.Clock.wall().ns
+
+        // Measure 50 calls of list_waits (agent-filtered)
+        for _i in 0i64..50i64 {
+            let ws = list_waits(mut db, "ag_3", "open", 2000)?
+            assert !ws.is_empty()
+        }
+        let t3 = std.sys.Clock.wall().ns
+
+        // Measure 50 calls of list_routines_for_agent
+        for _i in 0i64..50i64 {
+            let rs = list_routines_for_agent(mut db, "ag_3")?
+            assert rs.len() == 20u64
+        }
+        let t4 = std.sys.Clock.wall().ns
+
+        let _elapsed_ns = t4 - t0
+        assert _elapsed_ns >= 0i64
+    }
+}

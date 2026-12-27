@@ -1,0 +1,785 @@
+namespace bloodbot
+
+// ---------------------------------------------------------------------------
+// Routines CRUD + Test Harness & Event Waits (Wake-on-Event Engine)
+// MCP tools + HTTP twins sharing one validation and storage layer.
+// ---------------------------------------------------------------------------
+
+priv const RW_NAME_MAX: u64 = 120u64
+priv const RW_GATE_MAX: u64 = 4096u64
+priv const RW_KIND_MAX: u64 = 64u64
+priv const RW_MATCH_MAX: u64 = 256u64
+priv const RW_REASON_MAX: u64 = 512u64
+priv const RW_PAYLOAD_MAX: u64 = 16_384u64
+priv const RW_TIMEOUT_MAX_S: i64 = 2_592_000i64
+
+priv const RW_WAIT_COLS: str = "id, agent_id, thread_id, event_kind, match_key, reason, status, payload_json, expires_ms, created_ms, woken_ms, closed_ms"
+
+@derive(std.Json, Eq, Show)
+pub struct EventWait {
+    pub id: str
+    pub agent_id: str
+    pub thread_id: str = ""
+    pub event_kind: str
+    pub match_key: str = ""
+    pub reason: str = ""
+    pub status: str = "open"
+    pub payload_json: str = ""
+    pub expires_ms: i64 = 0
+    pub created_ms: i64 = 0
+    pub woken_ms: i64 = 0
+    pub closed_ms: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct RoutineTestReport {
+    pub routine_id: str
+    pub ok: bool = true
+    pub would_fire: bool = false
+    pub dry_run: bool = false
+    pub gate_ran: bool = false
+    pub gate_exit_code: i64 = 0
+    pub gate_passed: bool = true
+    pub gate_output: str = ""
+    pub status: str = ""
+    pub run_id: str = ""
+    pub output: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WaitEmitReport {
+    pub ok: bool = true
+    pub event_kind: str
+    pub match_key: str = ""
+    pub woken_count: i64 = 0
+    pub woken: Vec<EventWait> = []
+}
+
+priv struct GateOutcome {
+    ran: bool = false
+    exit_code: i64 = 0
+    passed: bool = true
+    output: str = ""
+    skip_status: str = ""
+}
+
+// ---------------------------------------------------------------------------
+// Schema & Decoders
+// ---------------------------------------------------------------------------
+
+pub fn ensure_waits_table(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let ddl = """
+        CREATE TABLE IF NOT EXISTS bb_waits (
+            id TEXT PRIMARY KEY,
+            agent_id TEXT NOT NULL,
+            thread_id TEXT NOT NULL DEFAULT '',
+            event_kind TEXT NOT NULL,
+            match_key TEXT NOT NULL DEFAULT '',
+            reason TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'open',
+            payload_json TEXT NOT NULL DEFAULT '',
+            expires_ms INTEGER NOT NULL DEFAULT 0,
+            created_ms INTEGER NOT NULL DEFAULT 0,
+            woken_ms INTEGER NOT NULL DEFAULT 0,
+            closed_ms INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_bb_waits_open ON bb_waits(status, event_kind, match_key);
+        CREATE INDEX IF NOT EXISTS idx_bb_waits_agent ON bb_waits(status, agent_id);
+        CREATE INDEX IF NOT EXISTS idx_bb_waits_exp ON bb_waits(status, expires_ms);
+        CREATE INDEX IF NOT EXISTS idx_bb_routines_agent ON bb_routines(agent_id, name);
+    """
+    let _ = db.exec(ddl)?
+}
+
+priv fn rw_decode_wait(row: bsqlite.OutRow) -> EventWait {
+    EventWait {
+        id: row_str(row, 0u64), agent_id: row_str(row, 1u64), thread_id: row_str(row, 2u64),
+        event_kind: row_str(row, 3u64), match_key: row_str(row, 4u64), reason: row_str(row, 5u64),
+        status: row_str(row, 6u64), payload_json: row_str(row, 7u64), expires_ms: row_i64(row, 8u64),
+        created_ms: row_i64(row, 9u64), woken_ms: row_i64(row, 10u64), closed_ms: row_i64(row, 11u64),
+    }
+}
+
+priv fn rw_has_nul(s: str) -> bool {
+    for i in 0u64..s.len() { if s.byte(i) == 0u8 { return true } }
+    false
+}
+
+priv fn rw_has_ctrl(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 0x20u8 || b == 0x7Fu8 { return true }
+    }
+    false
+}
+
+priv fn rw_is_kind_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+}
+
+priv fn rw_clean_schedule(raw: str) -> Result<str, str> {
+    let s = raw.trim()
+    if s.is_empty() { return .Err("schedule is required") }
+    if ascii_lower_str(s) == "webhook" { return .Ok("webhook") }
+    if !cron_is_valid(s) { return .Err("invalid cron schedule: ${s}") }
+    .Ok(s)
+}
+
+priv fn rw_clean_prompt(raw: str) -> Result<str, str> {
+    if rw_has_nul(raw) { return .Err("prompt may not contain NUL bytes") }
+    let p = raw.trim()
+    if p.is_empty() { return .Err("prompt is required") }
+    .Ok(p)
+}
+
+priv fn rw_clean_gate(raw: str, by_http: bool) -> Result<str, str> {
+    if rw_has_nul(raw) { return .Err("gate_cmd may not contain NUL bytes") }
+    let g = raw.trim()
+    if g.len() > RW_GATE_MAX { return .Err("gate_cmd exceeds ${RW_GATE_MAX} bytes") }
+    if by_http && !g.is_empty() && g != "board" { return .Err("HTTP API only allows empty or 'board' gate_cmd; shell gates require local MCP or CLI") }
+    .Ok(g)
+}
+
+priv fn rw_clean_event_kind(raw: str) -> Result<str, str> {
+    let k = ascii_lower_str(raw.trim())
+    if k.is_empty() || k.len() > RW_KIND_MAX { return .Err("event_kind must be 1..${RW_KIND_MAX} bytes") }
+    for i in 0u64..k.len() { if !rw_is_kind_byte(k.byte(i)) { return .Err("event_kind may only contain a-z, 0-9, '_' or '-'") } }
+    .Ok(k)
+}
+
+priv fn rw_clean_match_key(raw: str) -> Result<str, str> {
+    let m = raw.trim()
+    if m.len() > RW_MATCH_MAX { return .Err("match_key exceeds ${RW_MATCH_MAX} bytes") }
+    if rw_has_ctrl(m) { return .Err("match_key may not contain control characters") }
+    .Ok(m)
+}
+
+priv fn rw_clean_reason(raw: str) -> Result<str, str> {
+    if rw_has_nul(raw) { return .Err("reason may not contain NUL bytes") }
+    let r = raw.trim()
+    if r.len() > RW_REASON_MAX { return .Err("reason exceeds ${RW_REASON_MAX} bytes") }
+    .Ok(r)
+}
+
+priv fn rw_clean_status_filter(raw: str) -> Result<str, str> {
+    let s = ascii_lower_str(raw.trim())
+    if s.is_empty() { return .Ok("open") }
+    if s == "open" || s == "woken" || s == "closed" || s == "expired" || s == "all" { return .Ok(s) }
+    .Err("invalid status filter: ${s}")
+}
+
+priv fn rw_resolve_agent(mut db: bsqlite.Database, raw: str, fallback: str) -> Result<str, str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let t = raw.trim()
+    let key = if t.is_empty() { fallback.trim() } else { t }
+    if key.is_empty() { return .Err("missing required argument: agent_id") }
+    match agt_clean_name(key, RW_NAME_MAX, "agent_id") { .Err(m) => return .Err(m), .Ok(_) => {} }
+    match agt_resolve(mut db, key)? { .Some(a) => .Ok(a.id), .None => .Ok(key) }
+}
+
+priv fn rw_bound_payload(raw: str) -> str {
+    let t = raw.trim()
+    if t.len() <= RW_PAYLOAD_MAX { t } else { truncate_preview(t, RW_PAYLOAD_MAX) }
+}
+
+// ---------------------------------------------------------------------------
+// Routine CRUD + Test Harness
+// ---------------------------------------------------------------------------
+
+priv fn rw_sort_routines_asc(mut items: Vec<Routine>) {
+    let n = items.len()
+    let i: u64 = 1u64
+    while i < n {
+        let cur = items[i].clone()
+        let j = i
+        while j > 0u64 && items[j - 1u64].name > cur.name {
+            items[j] = items[j - 1u64].clone()
+            j -= 1u64
+        }
+        items[j] = cur
+        i += 1u64
+    }
+}
+
+priv fn rw_routines_by_exact_agent(mut db: bsqlite.Database, agent_id: str) -> Vec<Routine> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(agent_id)]
+    let rs = db.query_params("SELECT ${STORE_ROUTINE_COLS} FROM bb_routines WHERE agent_id = ?", params)?
+    let out: Vec<Routine> = []
+    for row in rs.rows { out.push(store_decode_routine(row)) }
+    rw_sort_routines_asc(mut out)
+    out
+}
+
+pub fn list_routines_for_agent(mut db: bsqlite.Database, agent_id: str) -> Vec<Routine> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let key = agent_id.trim()
+    if key.is_empty() { return list_routines(mut db)? }
+    let direct = rw_routines_by_exact_agent(mut db, key)?
+    if !direct.is_empty() { return direct }
+    match find_agent_by_name(mut db, key)? {
+        .Some(a) => if a.id != key { rw_routines_by_exact_agent(mut db, a.id)? } else { direct }
+        .None => direct
+    }
+}
+
+priv fn rw_patch_routine_fields(mut db: bsqlite.Database, move r: Routine, c: std.json.Cursor, by_http: bool) -> Result<Routine, str> needs { std.sys.Fs } fails { bsqlite.Error, std.json.Bad } {
+    let out = r
+    if c.opt_str("name")? is .Some(v) {
+        match agt_clean_name(v, RW_NAME_MAX, "Routine name") { .Err(m) => return .Err(m), .Ok(n) => out.name = n }
+    }
+    if c.opt_str("schedule")? is .Some(v) {
+        match rw_clean_schedule(v) { .Err(m) => return .Err(m), .Ok(s) => out.schedule = s }
+    }
+    if c.opt_str("prompt")? is .Some(v) {
+        match rw_clean_prompt(v) { .Err(m) => return .Err(m), .Ok(p) => out.prompt = p }
+    }
+    if c.opt_str("gate_cmd")? is .Some(v) {
+        match rw_clean_gate(v, by_http) { .Err(m) => return .Err(m), .Ok(g) => out.gate_cmd = g }
+    }
+    if c.opt_bool("enabled")? is .Some(b) { out.enabled = b }
+    if c.opt_str("agent_id")? is .Some(v) {
+        match rw_resolve_agent(mut db, v, "")? { .Err(m) => return .Err(m), .Ok(aid) => out.agent_id = aid }
+    }
+    .Ok(out)
+}
+
+pub fn rw_create_routine(mut db: bsqlite.Database, args: Option<std.json.Cursor>, by_http: bool, ts: i64) -> Result<Routine, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let name = match agt_clean_name(arg_str(args, "name", ""), RW_NAME_MAX, "Routine name") { .Err(m) => return .Err(m), .Ok(n) => n }
+    let sched = match rw_clean_schedule(arg_str(args, "schedule", "")) { .Err(m) => return .Err(m), .Ok(s) => s }
+    let prompt = match rw_clean_prompt(arg_str(args, "prompt", "")) { .Err(m) => return .Err(m), .Ok(p) => p }
+    let gate = match rw_clean_gate(arg_str(args, "gate_cmd", ""), by_http) { .Err(m) => return .Err(m), .Ok(g) => g }
+    let caller = fleet_caller(mut db, .None).0
+    let agent_id = match rw_resolve_agent(mut db, arg_str(args, "agent_id", ""), caller)? { .Err(m) => return .Err(m), .Ok(a) => a }
+    let r = Routine {
+        id: make_id("rtn"), agent_id: agent_id, name: name, schedule: sched,
+        prompt: prompt, gate_cmd: gate, enabled: arg_bool(args, "enabled", true), created_ms: ts,
+    }
+    upsert_routine(mut db, r)?
+    .Ok(r)
+}
+
+pub fn rw_update_routine(mut db: bsqlite.Database, id: str, args: Option<std.json.Cursor>, by_http: bool) -> Result<Routine, str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rid = id.trim()
+    if rid.is_empty() { return .Err("missing required argument: routine_id") }
+    let .Some(existing) = get_routine(mut db, rid)? else { return .Err("Routine not found: ${rid}") }
+    let .Some(c) = args else { return .Err("missing arguments") }
+    let patched: Result<Routine, str> = try {
+        rw_patch_routine_fields(mut db, move existing, c, by_http)?
+    } catch { std.json.Bad { .. } => .Err("arguments are not valid JSON"), e => fail e }
+    match move patched {
+        .Err(m) => .Err(m)
+        .Ok(r) => { upsert_routine(mut db, r)?; .Ok(r) }
+    }
+}
+
+priv fn rw_eval_gate(mut db: bsqlite.Database, r: Routine, allow_shell: bool) -> GateOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let gate = r.gate_cmd.trim()
+    if gate.is_empty() { return GateOutcome {} }
+    if gate == "board" {
+        let g: (bool, str) = try { board_gate(mut db, r.agent_id)? } catch { _ => (false, "board_gate db error") }
+        let out = truncate_preview(g.1, 2048u64)
+        return GateOutcome { ran: true, exit_code: if g.0 { 0i64 } else { 1i64 }, passed: g.0, output: out, skip_status: if g.0 { "" } else { "skipped:board_gate" } }
+    }
+    if !allow_shell {
+        return GateOutcome { ran: false, exit_code: -1i64, passed: false, output: "shell gate blocked over HTTP", skip_status: "skipped:shell_gate_blocked" }
+    }
+    let sh = run_shell_gate_capture(gate)
+    GateOutcome { ran: true, exit_code: sh.1, passed: sh.0, output: sh.2, skip_status: if sh.0 { "" } else { "skipped:gate_cmd" } }
+}
+
+priv fn rw_mk_report(
+    rid: str, ok: bool, would_fire: bool, dry_run: bool, gate: GateOutcome, status: str, run_id: str, output: str,
+) -> RoutineTestReport {
+    RoutineTestReport {
+        routine_id: rid.clone(), ok: ok, would_fire: would_fire, dry_run: dry_run,
+        gate_ran: gate.ran, gate_exit_code: gate.exit_code, gate_passed: gate.passed,
+        gate_output: gate.output.clone(), status: status.clone(), run_id: run_id.clone(), output: output.clone(),
+    }
+}
+
+priv fn rw_run_test_exec(
+    mut db: bsqlite.Database, db_path: str, r: Routine, agent: Agent, gate: GateOutcome,
+) -> RoutineTestReport needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let now = now_ms()
+    if agent.provider == "mock" || db_path.is_empty() {
+        let out = run_agent_turn(mut db, agent.id, "", r.prompt, "", "Test run of routine '${r.name}' (${r.schedule}).")
+        let st = if out.ok { "ok" } else { "error" }
+        update_routine_run(mut db, r.id, st, now)?
+        let msg = truncate_preview(if out.ok { out.reply } else { out.error }, 4096u64)
+        return rw_mk_report(r.id, out.ok, true, false, gate, st, out.trace_id, msg)
+    }
+    match move start_async_run(mut db, resolve_self_bin(), db_path, agent.id, "", r.prompt, "", "routine_test") {
+        .Ok(run) => { update_routine_run(mut db, r.id, "queued", now)?; rw_mk_report(r.id, true, true, false, gate, "queued", run.id, "dispatched async run ${run.id}") }
+        .Err(msg) => { update_routine_run(mut db, r.id, "error", now)?; rw_mk_report(r.id, false, true, false, gate, "error", "", msg) }
+    }
+}
+
+pub fn run_test_routine(
+    mut db: bsqlite.Database, db_path: str, routine_id: str, dry_run: bool, allow_shell: bool,
+) -> Result<RoutineTestReport, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let rid = routine_id.trim()
+    if rid.is_empty() { return .Err("missing required argument: routine_id") }
+    let .Some(r) = get_routine(mut db, rid)? else { return .Err("Routine not found: ${rid}") }
+    let gate = rw_eval_gate(mut db, r.clone(), allow_shell)
+    if !gate.passed { return .Ok(rw_mk_report(r.id, true, false, dry_run, gate, gate.skip_status, "", "")) }
+    if dry_run { return .Ok(rw_mk_report(r.id, true, r.enabled, true, gate, "dry_run", "", "")) }
+    let .Some(agent) = agt_resolve(mut db, r.agent_id)? else {
+        return .Ok(rw_mk_report(r.id, false, false, false, gate, "error", "", "agent not found: ${r.agent_id}"))
+    }
+    .Ok(rw_run_test_exec(mut db, db_path, r, agent, gate)?)
+}
+
+// ---------------------------------------------------------------------------
+// Event Waits Store & Wake-on-Event Engine
+// Explicit state machine: "open" -> "woken" | "closed" | "expired"
+// ---------------------------------------------------------------------------
+
+pub fn get_wait(mut db: bsqlite.Database, id: str) -> Option<EventWait> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(id)]
+    let rs = db.query_params("SELECT ${RW_WAIT_COLS} FROM bb_waits WHERE id = ? LIMIT 1", params)?
+    if rs.rows.is_empty() { return .None }
+    .Some(rw_decode_wait(rs.rows[0u64]))
+}
+
+pub fn create_wait(mut db: bsqlite.Database, w: EventWait) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sql = "INSERT OR REPLACE INTO bb_waits (${RW_WAIT_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(w.id), sql_text(w.agent_id), sql_text(w.thread_id), sql_text(w.event_kind),
+        sql_text(w.match_key), sql_text(w.reason), sql_text(w.status), sql_text(w.payload_json),
+        sql_int(w.expires_ms), sql_int(w.created_ms), sql_int(w.woken_ms), sql_int(w.closed_ms),
+    ]
+    let _ = db.exec_params(sql, params)?
+}
+
+pub fn expire_overdue_waits(mut db: bsqlite.Database, now: i64) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    if now <= 0i64 { return 0i64 }
+    let probe_p: Vec<bsqlite.OwnedVal> = [sql_int(now)]
+    let probe = db.query_params("SELECT 1 FROM bb_waits WHERE status = 'open' AND expires_ms > 0 AND expires_ms <= ? LIMIT 1", probe_p)?
+    if probe.rows.is_empty() { return 0i64 }
+    let params: Vec<bsqlite.OwnedVal> = [sql_int(now), sql_int(now)]
+    db.exec_params("UPDATE bb_waits SET status = 'expired', closed_ms = ? WHERE status = 'open' AND expires_ms > 0 AND expires_ms <= ?", params)?
+}
+
+priv fn rw_sort_waits_desc(mut waits: Vec<EventWait>) {
+    let n = waits.len()
+    let i: u64 = 1u64
+    while i < n {
+        let cur = waits[i].clone()
+        let j = i
+        while j > 0u64 && (waits[j - 1u64].created_ms < cur.created_ms || (waits[j - 1u64].created_ms == cur.created_ms && waits[j - 1u64].id < cur.id)) {
+            waits[j] = waits[j - 1u64].clone()
+            j -= 1u64
+        }
+        waits[j] = cur
+        i += 1u64
+    }
+}
+
+pub fn list_waits(mut db: bsqlite.Database, agent_id: str, status: str, now: i64) -> Vec<EventWait> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _exp = expire_overdue_waits(mut db, now)?
+    let st = if status.is_empty() { "open" } else { status }
+    let aid = agent_id.trim()
+    let rs = if !aid.is_empty() && st != "all" {
+        let p: Vec<bsqlite.OwnedVal> = [sql_text(st), sql_text(aid)]
+        db.query_params("SELECT ${RW_WAIT_COLS} FROM bb_waits WHERE status = ? AND agent_id = ?", p)?
+    } else if !aid.is_empty() {
+        let p: Vec<bsqlite.OwnedVal> = [sql_text(aid)]
+        db.query_params("SELECT ${RW_WAIT_COLS} FROM bb_waits WHERE agent_id = ?", p)?
+    } else if st != "all" {
+        let p: Vec<bsqlite.OwnedVal> = [sql_text(st)]
+        db.query_params("SELECT ${RW_WAIT_COLS} FROM bb_waits WHERE status = ?", p)?
+    } else {
+        db.query("SELECT ${RW_WAIT_COLS} FROM bb_waits")?
+    }
+    let out: Vec<EventWait> = []
+    for row in rs.rows { out.push(rw_decode_wait(row)) }
+    rw_sort_waits_desc(mut out)
+    out
+}
+
+pub fn close_event_wait(mut db: bsqlite.Database, wait_id: str, note: str, ts: i64) -> Result<EventWait, str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let id = wait_id.trim()
+    if id.is_empty() { return .Err("missing required argument: wait_id") }
+    let .Some(w) = get_wait(mut db, id)? else { return .Err("Wait not found: ${id}") }
+    // Terminal states ("closed", "woken", "expired") stay immutable and idempotent.
+    if w.status != "open" { return .Ok(w) }
+    if rw_has_nul(note) { return .Err("note may not contain NUL bytes") }
+    let clean_note = note.trim()
+    let payload = if !clean_note.is_empty() && w.payload_json.is_empty() {
+        "{\"close_note\":${std.json.encode(truncate_preview(clean_note, 1024u64))}}"
+    } else {
+        w.payload_json.clone()
+    }
+    let params: Vec<bsqlite.OwnedVal> = [sql_int(ts), sql_text(payload), sql_text(w.id)]
+    let n = db.exec_params("UPDATE bb_waits SET status = 'closed', closed_ms = ?, payload_json = ? WHERE id = ? AND status = 'open'", params)?
+    if n == 0i64 {
+        return match get_wait(mut db, id)? { .Some(cur) => .Ok(cur), .None => .Err("Wait not found: ${id}") }
+    }
+    let out = w
+    out.status = "closed"
+    out.closed_ms = ts
+    out.payload_json = payload
+    .Ok(out)
+}
+
+pub fn count_open_waits_by_agent(mut db: bsqlite.Database) -> std.Map<str, i64> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let out: std.Map<str, i64> = std.Map.new()
+    let now = now_ms()
+    let params: Vec<bsqlite.OwnedVal> = [sql_int(now)]
+    let rs = db.query_params("SELECT agent_id, COUNT(*) FROM bb_waits WHERE status = 'open' AND (expires_ms = 0 OR expires_ms > ?) GROUP BY agent_id", params)?
+    for row in rs.rows {
+        out.insert(row_str(row, 0u64), row_i64(row, 1u64))
+    }
+    out
+}
+
+priv fn rw_wake_body(w: EventWait, payload: str) -> str {
+    let key_part = if w.match_key.is_empty() { "" } else { " match=${w.match_key}" }
+    let reason_part = if w.reason.is_empty() { "" } else { " reason=${w.reason}" }
+    "[event_wake] wait=${w.id} kind=${w.event_kind}${key_part}${reason_part}\npayload: ${payload}"
+}
+
+// Writes directly to bb_mailbox (never calls send_mailbox) so waking on a
+// mailbox event can never recurse.
+priv fn rw_deliver_wake(mut db: bsqlite.Database, w: EventWait, payload: str, ts: i64) needs { std.sys.Fs } {
+    let body = rw_wake_body(w, payload)
+    let subj = if w.match_key.is_empty() { "Event wake: ${w.event_kind}" } else { "Event wake: ${w.event_kind}:${w.match_key}" }
+    let mbx_p: Vec<bsqlite.OwnedVal> = [
+        sql_text("mbx_wk_${w.id}"), sql_text("system:wait"), sql_text(w.agent_id), sql_text(subj),
+        sql_text(body), sql_bool(false), sql_text("unread"), sql_text(w.id), sql_int(ts),
+    ]
+    let _m = try db.exec_params("INSERT OR REPLACE INTO bb_mailbox (${STORE_MAILBOX_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", mbx_p)
+    if w.thread_id.is_empty() { return }
+    let msg_p: Vec<bsqlite.OwnedVal> = [
+        sql_text("msg_wk_${w.id}"), sql_text(w.thread_id), sql_text(w.agent_id), sql_text("system"),
+        sql_text(body), sql_text("[]"), sql_text(w.id), sql_int(ts),
+    ]
+    let _t = try db.exec_params("INSERT OR REPLACE INTO bb_messages (${STORE_MESSAGE_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", msg_p)
+}
+
+priv fn rw_query_candidates(mut db: bsqlite.Database, kind: str, mkey: str) -> Vec<EventWait> needs { std.sys.Fs } {
+    let rs_res = if mkey.is_empty() {
+        let p: Vec<bsqlite.OwnedVal> = [sql_text(kind)]
+        try db.query_params("SELECT ${RW_WAIT_COLS} FROM bb_waits WHERE status = 'open' AND event_kind = ? AND match_key = ''", p)
+    } else {
+        let p: Vec<bsqlite.OwnedVal> = [sql_text(kind), sql_text(mkey)]
+        try db.query_params("SELECT ${RW_WAIT_COLS} FROM bb_waits WHERE status = 'open' AND event_kind = ? AND (match_key = '' OR match_key = ?)", p)
+    }
+    let out: Vec<EventWait> = []
+    if rs_res is .Ok(rs) {
+        for row in rs.rows { out.push(rw_decode_wait(row)) }
+    }
+    out
+}
+
+pub fn trigger_matching_waits(
+    mut db: bsqlite.Database, event_kind: str, match_key: str, payload_json: str, ts: i64,
+) -> Vec<EventWait> needs { std.sys.Fs } {
+    let kind = ascii_lower_str(event_kind.trim())
+    if kind.is_empty() { return [] }
+    let mkey = match_key.trim()
+    let cands = rw_query_candidates(mut db, kind, mkey)
+    if cands.is_empty() { return [] }
+    let payload = rw_bound_payload(payload_json)
+    let woken: Vec<EventWait> = []
+    let own_tx = cands.len() > 1u64 && !db.is_in_transaction() && begin_write_batch(mut db)
+    for w in cands {
+        if ts > 0i64 && w.expires_ms > 0i64 && w.expires_ms <= ts {
+            let ep: Vec<bsqlite.OwnedVal> = [sql_int(ts), sql_text(w.id)]
+            let _e = try db.exec_params("UPDATE bb_waits SET status = 'expired', closed_ms = ? WHERE id = ? AND status = 'open'", ep)
+            continue
+        }
+        let up: Vec<bsqlite.OwnedVal> = [sql_text(payload), sql_int(ts), sql_text(w.id)]
+        let upd = try db.exec_params("UPDATE bb_waits SET status = 'woken', payload_json = ?, woken_ms = ? WHERE id = ? AND status = 'open'", up)
+        if upd is .Ok(n) && n > 0i64 {
+            let ww = w.clone()
+            ww.status = "woken"
+            ww.payload_json = payload.clone()
+            ww.woken_ms = ts
+            rw_deliver_wake(mut db, ww.clone(), payload, ts)
+            woken.push(ww)
+        }
+    }
+    end_write_batch(mut db, own_tx, true)
+    woken
+}
+
+priv fn rw_has_open_kind(mut db: bsqlite.Database, kind: str) -> bool needs { std.sys.Fs } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(kind)]
+    match try db.query_params("SELECT 1 FROM bb_waits WHERE status = 'open' AND event_kind = ? LIMIT 1", p) {
+        .Ok(rs) => !rs.rows.is_empty()
+        .Err(_) => false
+    }
+}
+
+// Store hooks: called from send_mailbox, decide_approval, post_channel_message.
+priv fn rw_on_mailbox_sent(mut db: bsqlite.Database, m: MailboxMessage) needs { std.sys.Fs } {
+    if !rw_has_open_kind(mut db, "mailbox") { return }
+    let to_a = m.to_agent.trim()
+    let from_a = m.from_agent.trim()
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("message_id", m.id)
+    w.field_str("from_agent", m.from_agent)
+    w.field_str("to_agent", m.to_agent)
+    w.field_str("subject", m.subject)
+    w.field_str("body", truncate_preview(m.body, 4096u64))
+    w.end_object()
+    let payload = w.finish()
+    if !to_a.is_empty() { let _w1 = trigger_matching_waits(mut db, "mailbox", to_a, payload, m.created_ms) }
+    if !from_a.is_empty() && from_a != to_a { let _w2 = trigger_matching_waits(mut db, "mailbox", from_a, payload, m.created_ms) }
+    if to_a.is_empty() && from_a.is_empty() { let _w0 = trigger_matching_waits(mut db, "mailbox", "", payload, m.created_ms) }
+}
+
+priv fn rw_on_approval_decided(mut db: bsqlite.Database, id: str, status: str, note: str, decided_ms: i64) needs { std.sys.Fs } {
+    if !rw_has_open_kind(mut db, "approval") { return }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("approval_id", id)
+    w.field_str("status", status)
+    w.field_str("note", truncate_preview(note, 2048u64))
+    w.end_object()
+    let _w = trigger_matching_waits(mut db, "approval", id, w.finish(), decided_ms)
+}
+
+priv fn rw_on_channel_posted(mut db: bsqlite.Database, m: ChannelMessage) needs { std.sys.Fs } {
+    if !rw_has_open_kind(mut db, "channel") { return }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("message_id", m.id)
+    w.field_str("channel_id", m.channel_id)
+    w.field_str("author", m.author)
+    w.field_str("body", truncate_preview(m.body, 4096u64))
+    w.end_object()
+    let _w = trigger_matching_waits(mut db, "channel", m.channel_id, w.finish(), m.created_ms)
+}
+
+// ---------------------------------------------------------------------------
+// MCP Tool Specs & Handlers
+// ---------------------------------------------------------------------------
+
+priv fn rw_specs(mut w: std.json.Writer) {
+    push_tool_spec(mut w, "list_routines", "List scheduled routines, optionally filtered by agent_id", r#"{"type":"object","properties":{"agent_id":{"type":"string"}}}"#)
+    push_tool_spec(mut w, "create_routine", "Create a scheduled cron or webhook routine with an optional $0 gate_cmd", r#"{"type":"object","properties":{"name":{"type":"string"},"schedule":{"type":"string","description":"5-field UTC cron, shorthand (@hourly/@daily/@weekly), or 'webhook'"},"prompt":{"type":"string"},"agent_id":{"type":"string"},"gate_cmd":{"type":"string","description":"Optional $0 pre-wake gate ('board' or shell command)"},"enabled":{"type":"boolean"}},"required":["name","schedule","prompt"]}"#)
+    push_tool_spec(mut w, "update_routine", "Patch an existing routine by routine_id (or id); only provided fields change", r#"{"type":"object","properties":{"routine_id":{"type":"string"},"id":{"type":"string"},"name":{"type":"string"},"schedule":{"type":"string"},"prompt":{"type":"string"},"gate_cmd":{"type":"string"},"enabled":{"type":"boolean"},"agent_id":{"type":"string"}}}"#)
+    push_tool_spec(mut w, "delete_routine", "Delete a scheduled routine by routine_id (or id)", r#"{"type":"object","properties":{"routine_id":{"type":"string"},"id":{"type":"string"}}}"#)
+    push_tool_spec(mut w, "test_routine", "Evaluate a routine's $0 gate and optionally run/dispatch it (use dry_run:true to test gate only)", r#"{"type":"object","properties":{"routine_id":{"type":"string"},"id":{"type":"string"},"dry_run":{"type":"boolean"}}}"#)
+    push_tool_spec(mut w, "await_event", "Register an open event wait (mailbox, approval, webhook, channel, task, custom) that wakes the agent when a matching event arrives", r#"{"type":"object","properties":{"event_kind":{"type":"string"},"match_key":{"type":"string"},"reason":{"type":"string"},"thread_id":{"type":"string"},"timeout_secs":{"type":"integer"},"agent_id":{"type":"string"}},"required":["event_kind"]}"#)
+    push_tool_spec(mut w, "list_waits", "List event waits (expires overdue open waits first); filter by agent_id and status (default 'open', or 'all')", r#"{"type":"object","properties":{"agent_id":{"type":"string"},"status":{"type":"string"}}}"#)
+    push_tool_spec(mut w, "close_wait", "Close an open event wait by wait_id (or id); idempotent on already closed waits", r#"{"type":"object","properties":{"wait_id":{"type":"string"},"id":{"type":"string"},"note":{"type":"string"}}}"#)
+}
+
+priv fn rw_res<T: std.Json>(move r: Result<T, str>) -> (bool, str) {
+    match move r {
+        .Ok(v) => (true, std.json.encode(v))
+        .Err(m) => (false, m)
+    }
+}
+
+priv fn rw_t_list_routines(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> (bool, str) needs { std.sys.Fs } {
+    try { (true, std.json.encode(list_routines_for_agent(mut db, arg_str(args, "agent_id", ""))?)) }
+    catch { e => mcp04_db_res(e) }
+}
+
+priv fn rw_t_create_routine(mut db: bsqlite.Database, args: Option<std.json.Cursor>, by_http: bool, ts: i64) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let r = try { rw_create_routine(mut db, args, by_http, ts)? } catch { e => return mcp04_db_res(e) }
+    rw_res(move r)
+}
+
+priv fn rw_t_update_routine(mut db: bsqlite.Database, id: str, args: Option<std.json.Cursor>, by_http: bool) -> (bool, str) needs { std.sys.Fs } {
+    let r = try { rw_update_routine(mut db, id, args, by_http)? } catch { e => return mcp04_db_res(e) }
+    rw_res(move r)
+}
+
+priv fn rw_t_delete_routine(mut db: bsqlite.Database, id: str) -> (bool, str) needs { std.sys.Fs } {
+    let rid = id.trim()
+    if rid.is_empty() { return (false, "missing required argument: routine_id") }
+    let ok = try { delete_routine(mut db, rid)? } catch { e => return mcp04_db_res(e) }
+    if !ok { return (false, "Routine not found: ${rid}") }
+    (true, "{\"deleted\":true,\"routine_id\":${std.json.encode(rid)}}")
+}
+
+priv fn rw_t_test_routine(mut db: bsqlite.Database, db_path: str, id: str, dry_run: bool, allow_shell: bool) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let r = try { run_test_routine(mut db, db_path, id, dry_run, allow_shell)? } catch { e => return mcp04_db_res(e) }
+    rw_res(move r)
+}
+
+pub fn rw_create_wait(mut db: bsqlite.Database, args: Option<std.json.Cursor>, ts: i64) -> Result<EventWait, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let kind = match rw_clean_event_kind(arg_str(args, "event_kind", "")) { .Err(m) => return .Err(m), .Ok(k) => k }
+    let mkey = match rw_clean_match_key(arg_str(args, "match_key", "")) { .Err(m) => return .Err(m), .Ok(k) => k }
+    let reason = match rw_clean_reason(arg_str(args, "reason", "")) { .Err(m) => return .Err(m), .Ok(r) => r }
+    let timeout_s = arg_i64(args, "timeout_secs", 0i64)
+    if timeout_s < 0i64 || timeout_s > RW_TIMEOUT_MAX_S {
+        return .Err("timeout_secs must be between 0 and ${RW_TIMEOUT_MAX_S}")
+    }
+    let caller = fleet_caller(mut db, .None).0
+    let agent_id = match rw_resolve_agent(mut db, arg_str(args, "agent_id", ""), caller)? { .Err(m) => return .Err(m), .Ok(a) => a }
+    let tid = att_tool_thread(args).trim()
+    if !tid.is_empty() {
+        if tid.len() > RW_NAME_MAX || rw_has_ctrl(tid) { return .Err("invalid thread_id") }
+        if get_thread(mut db, tid)? is .Some(th) && !th.agent_id.is_empty() && th.agent_id != agent_id {
+            return .Err("thread belongs to another agent")
+        }
+    }
+    let expires_ms = if timeout_s > 0i64 { ts + timeout_s * 1_000i64 } else { 0i64 }
+    let w = EventWait {
+        id: make_id("wt"), agent_id: agent_id, thread_id: tid, event_kind: kind, match_key: mkey,
+        reason: reason, status: "open", payload_json: "", expires_ms: expires_ms, created_ms: ts,
+    }
+    create_wait(mut db, w)?
+    .Ok(w)
+}
+
+priv fn rw_t_await_event(mut db: bsqlite.Database, args: Option<std.json.Cursor>, ts: i64) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let r = try { rw_create_wait(mut db, args, ts)? } catch { e => return mcp04_db_res(e) }
+    rw_res(move r)
+}
+
+priv fn rw_t_list_waits(mut db: bsqlite.Database, agent_raw: str, status_raw: str, ts: i64) -> (bool, str) needs { std.sys.Fs } {
+    let st = match rw_clean_status_filter(status_raw) { .Err(m) => return (false, m), .Ok(s) => s }
+    let aid = agent_raw.trim()
+    let resolved = if aid.is_empty() { "" } else {
+        try { match agt_resolve(mut db, aid)? { .Some(a) => a.id, .None => aid.clone() } } catch { e => return mcp04_db_res(e) }
+    }
+    let rows = try { list_waits(mut db, resolved, st, ts)? } catch { e => return mcp04_db_res(e) }
+    (true, std.json.encode(rows))
+}
+
+priv fn rw_t_close_wait(mut db: bsqlite.Database, id: str, note: str, ts: i64) -> (bool, str) needs { std.sys.Fs } {
+    let r = try { close_event_wait(mut db, id, note, ts)? } catch { e => return mcp04_db_res(e) }
+    rw_res(move r)
+}
+
+priv fn rw_call_routines(mut db: bsqlite.Database, db_path: str, tool_name: str, args: Option<std.json.Cursor>, ts: i64) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let rid = arg_str(args, "routine_id", arg_str(args, "id", ""))
+    if tool_name == "list_routines" { return .Some(rw_t_list_routines(mut db, args)) }
+    if tool_name == "create_routine" { return .Some(rw_t_create_routine(mut db, args, false, ts)) }
+    if tool_name == "update_routine" { return .Some(rw_t_update_routine(mut db, rid, args, false)) }
+    if tool_name == "delete_routine" { return .Some(rw_t_delete_routine(mut db, rid)) }
+    if tool_name == "test_routine" { return .Some(rw_t_test_routine(mut db, db_path, rid, arg_bool(args, "dry_run", false), true)) }
+    .None
+}
+
+priv fn rw_call_tool(mut db: bsqlite.Database, db_path: str, tool_name: str, args: Option<std.json.Cursor>, ts: i64) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if rw_call_routines(mut db, db_path, tool_name, args, ts) is .Some(res) { return .Some(res) }
+    if tool_name == "await_event" { return .Some(rw_t_await_event(mut db, args, ts)) }
+    if tool_name == "list_waits" { return .Some(rw_t_list_waits(mut db, arg_str(args, "agent_id", ""), arg_str(args, "status", "open"), ts)) }
+    if tool_name == "close_wait" {
+        let wid = arg_str(args, "wait_id", arg_str(args, "id", ""))
+        return .Some(rw_t_close_wait(mut db, wid, arg_str(args, "note", ""), ts))
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// HTTP Twins: /api/routines/:id*, /api/waits*
+// ---------------------------------------------------------------------------
+
+priv fn rw_http_res(r: (bool, str)) -> HttpResponse {
+    if r.0 { return http_json(200u16, "OK", r.1) }
+    if r.1.starts_with("Routine not found:") || r.1.starts_with("Wait not found:") {
+        return http_error(404u16, r.1)
+    }
+    http_error(400u16, r.1)
+}
+
+priv fn rw_emit_payload(args: Option<std.json.Cursor>) -> str {
+    let raw_s = arg_str(args, "payload_json", "")
+    if !raw_s.trim().is_empty() { return raw_s }
+    let .Some(c) = args else { return "{}" }
+    let got: str = try {
+        match c.opt_field("payload")? {
+            .Some(f) => {
+                if f.kind()? is .Str { f.as_str()? } else { std.text.from_utf8_lossy(f.raw()?) }
+            }
+            .None => "{}"
+        }
+    } catch { std.json.Bad { .. } => "{}" }
+    got
+}
+
+priv fn rw_http_emit(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> HttpResponse needs { std.sys.Fs, std.sys.Clock } {
+    let kind = match rw_clean_event_kind(arg_str(args, "event_kind", "")) {
+        .Err(m) => return http_error(400u16, m)
+        .Ok(k) => k
+    }
+    let mkey = match rw_clean_match_key(arg_str(args, "match_key", "")) {
+        .Err(m) => return http_error(400u16, m)
+        .Ok(k) => k
+    }
+    let payload = rw_emit_payload(args)
+    if rw_has_nul(payload) { return http_error(400u16, "payload may not contain NUL bytes") }
+    let woken = trigger_matching_waits(mut db, kind, mkey, payload, now_ms())
+    let rep = WaitEmitReport { ok: true, event_kind: kind, match_key: mkey, woken_count: woken.len().to_i64(), woken: woken }
+    http_json(200u16, "OK", std.json.encode(rep))
+}
+
+priv fn rw_http_routines(mut db: bsqlite.Database, req: HttpRequest, db_path: str) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    if req.method == "GET" {
+        let .Some(id) = s04_seg_after(req.path, "/api/routines/") else { return .None }
+        return .Some(match get_routine(mut db, id)? {
+            .Some(r) => http_json(200u16, "OK", std.json.encode(r))
+            .None => http_error(404u16, "Routine not found: ${id}")
+        })
+    }
+    if req.method == "DELETE" {
+        let .Some(id) = s04_seg_after(req.path, "/api/routines/") else { return .None }
+        return .Some(rw_http_res(rw_t_delete_routine(mut db, id)))
+    }
+    let body = if req.body.trim().is_empty() { "{}" } else { req.body }
+    let raw = std.bytes.of_str(body)
+    let args: Option<std.json.Cursor> = .Some(std.json.Cursor.new(raw.view_of()))
+    if req.method == "PUT" {
+        let .Some(id) = s04_seg_after(req.path, "/api/routines/") else { return .None }
+        return .Some(rw_http_res(rw_t_update_routine(mut db, id, args, true)))
+    }
+    if req.method != "POST" { return .None }
+    if s04_seg_between(req.path, "/api/routines/", "/patch") is .Some(id) {
+        return .Some(rw_http_res(rw_t_update_routine(mut db, id, args, true)))
+    }
+    if s04_seg_between(req.path, "/api/routines/", "/test") is .Some(id) {
+        return .Some(rw_http_res(rw_t_test_routine(mut db, db_path, id, arg_bool(args, "dry_run", false), false)))
+    }
+    .None
+}
+
+priv fn rw_http_waits_counts(mut db: bsqlite.Database) -> HttpResponse needs { std.sys.Fs, std.sys.Clock } {
+    let counts = try { count_open_waits_by_agent(mut db)? } catch { e => return http_error(500u16, "db error: ${e}") }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    for kv in counts.entries() {
+        w.field_i64(kv.0, kv.1)
+    }
+    w.end_object()
+    http_json(200u16, "OK", w.finish())
+}
+
+priv fn rw_http_waits(mut db: bsqlite.Database, req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    if req.method == "GET" && req.path == "/api/waits" {
+        let aid = query_param(req.query, "agent_id")
+        let st = query_param(req.query, "status")
+        return .Some(rw_http_res(rw_t_list_waits(mut db, aid, st, now_ms())))
+    }
+    if req.method == "GET" && req.path == "/api/waits/counts" {
+        return .Some(rw_http_waits_counts(mut db))
+    }
+    if req.method != "POST" { return .None }
+    let body = if req.body.trim().is_empty() { "{}" } else { req.body }
+    let raw = std.bytes.of_str(body)
+    let args: Option<std.json.Cursor> = .Some(std.json.Cursor.new(raw.view_of()))
+    if req.path == "/api/waits" {
+        return .Some(rw_http_res(rw_t_await_event(mut db, args, now_ms())))
+    }
+    if req.path == "/api/waits/emit" {
+        return .Some(rw_http_emit(mut db, args))
+    }
+    if s04_seg_between(req.path, "/api/waits/", "/close") is .Some(id) {
+        return .Some(rw_http_res(rw_t_close_wait(mut db, id, arg_str(args, "note", ""), now_ms())))
+    }
+    .None
+}
+
+pub fn handle_routines_waits_route(
+    mut db: bsqlite.Database, req: HttpRequest, db_path: str,
+) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    match move rw_http_routines(mut db, req, db_path)? { .Some(r) => return .Some(r), .None => {} }
+    rw_http_waits(mut db, req)
+}

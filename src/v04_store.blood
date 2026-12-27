@@ -401,6 +401,7 @@ pub fn post_channel_message(mut db: bsqlite.Database, m: ChannelMessage) needs {
         sql_int(m.created_ms),
     ]
     let _ = db.exec_params(sql, params)?
+    rw_on_channel_posted(mut db, m)
 }
 
 pub fn list_channel_messages(mut db: bsqlite.Database, channel_id: str, limit: i64) -> Vec<ChannelMessage> needs { std.sys.Fs } fails { bsqlite.Error } {

@@ -160,6 +160,68 @@ pub fn cron_matches(expr: str, unix_secs: i64) -> bool {
     cron_field_matches(fields[4], utc.dow, 0, 6, true)
 }
 
+priv fn cron_range_valid(range_parts: Vec<str>, min_v: i64, max_v: i64, is_dow: bool) -> bool {
+    let .Some(lo_raw) = parse_cron_int(range_parts[0]) else { return false }
+    let .Some(hi_raw) = parse_cron_int(range_parts[1]) else { return false }
+    let eff_max = if is_dow { 7 } else { max_v }
+    lo_raw >= min_v && hi_raw <= eff_max && lo_raw <= hi_raw
+}
+
+priv fn cron_part_valid(part: str, min_v: i64, max_v: i64, is_dow: bool) -> bool {
+    let trimmed = part.trim()
+    if trimmed.is_empty() { return false }
+    let slash_parts = trimmed.split("/")
+    if slash_parts.len() > 2u64 || cron_step(slash_parts.clone()) == 0 { return false }
+    let base = slash_parts[0].trim()
+    if base == "*" { return true }
+    let range_parts = base.split("-")
+    if range_parts.len() > 2u64 { return false }
+    if range_parts.len() == 2u64 { return cron_range_valid(range_parts, min_v, max_v, is_dow) }
+    let .Some(single_raw) = parse_cron_int(base) else { return false }
+    let eff_max = if is_dow { 7 } else { max_v }
+    single_raw >= min_v && single_raw <= eff_max
+}
+
+priv fn cron_field_valid(field: str, min_v: i64, max_v: i64, is_dow: bool) -> bool {
+    let parts = field.split(",")
+    if parts.is_empty() { return false }
+    for p in parts {
+        if !cron_part_valid(p, min_v, max_v, is_dow) { return false }
+    }
+    true
+}
+
+pub fn cron_is_valid(expr: str) -> bool {
+    let t = expr.trim()
+    if t.is_empty() { return false }
+    let fields = split_cron_fields(expand_cron_shorthand(t))
+    if fields.len() != 5u64 { return false }
+    if !cron_field_valid(fields[0], 0, 59, false) { return false }
+    if !cron_field_valid(fields[1], 0, 23, false) { return false }
+    if !cron_field_valid(fields[2], 1, 31, false) { return false }
+    if !cron_field_valid(fields[3], 1, 12, false) { return false }
+    cron_field_valid(fields[4], 0, 6, true)
+}
+
+pub fn run_shell_gate_capture(gate_cmd: str) -> (bool, i64, str) needs { std.sys.Process, std.sys.Env } {
+    let cmd = std.sys.command("sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, gate_cmd)
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    scrub_child_env(mut cmd)
+    std.sys.timeout(mut cmd, GATE_CMD_TIMEOUT_NS)
+    try {
+        let out = std.sys.Process.run_status(cmd)?
+        if out.timed_out { return (false, -1i64, "gate command timed out") }
+        let code = exit_code_i64(out.status)
+        let combined = "${out.stdout}${out.stderr}".trim()
+        (code == 0i64, code, truncate_preview(combined, 2048u64))
+    } catch {
+        std.sys.IoError { .. } => (false, -1i64, "failed to execute gate command")
+    }
+}
+
 priv fn run_shell_gate(gate_cmd: str) -> bool needs { std.sys.Process, std.sys.Env } {
     let cmd = std.sys.command("sh")
     std.sys.arg(mut cmd, "-c")

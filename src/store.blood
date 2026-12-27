@@ -72,8 +72,8 @@ pub fn open_store_ro(db_path: str) -> bsqlite.Database needs { std.sys.Fs } fail
             .Ok(db) => {
                 // An older file (no extra_json on bb_agents) falls through to
                 // open_store, which migrates it once.
-                let probe = try db.query("SELECT COUNT(*) FROM sqlite_master WHERE (type = 'table' AND name = 'bb_reactions') OR (type = 'index' AND name = 'idx_bb_active_runs_started') OR (type = 'table' AND name = 'bb_agents' AND sql LIKE '%extra_json%')")
-                if probe is .Ok(rs) && !rs.rows.is_empty() && row_i64(rs.rows[0u64], 0u64) >= 3i64 {
+                let probe = try db.query("SELECT COUNT(*) FROM sqlite_master WHERE (type = 'table' AND name IN ('bb_reactions', 'bb_waits')) OR (type = 'index' AND name = 'idx_bb_active_runs_started') OR (type = 'table' AND name = 'bb_agents' AND sql LIKE '%extra_json%')")
+                if probe is .Ok(rs) && !rs.rows.is_empty() && row_i64(rs.rows[0u64], 0u64) >= 4i64 {
                     return db
                 }
                 bsqlite.Database.close(move db)
@@ -87,8 +87,8 @@ pub fn open_store_ro(db_path: str) -> bsqlite.Database needs { std.sys.Fs } fail
 pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
     // Probe the newest tables and the newest index: an older database missing
     // any of them gets the whole (IF NOT EXISTS) schema pass again.
-    let probe = db.query("SELECT COUNT(*) FROM sqlite_master WHERE (type = 'table' AND name IN ('bb_reactions', 'bb_library', 'bb_library_folders', 'bb_sections', 'bb_settings')) OR (type = 'index' AND name = 'idx_bb_active_runs_started') OR (type = 'table' AND name = 'bb_agents' AND sql LIKE '%extra_json%')")?
-    if !probe.rows.is_empty() && row_i64(probe.rows[0u64], 0u64) >= 7i64 {
+    let probe = db.query("SELECT COUNT(*) FROM sqlite_master WHERE (type = 'table' AND name IN ('bb_reactions', 'bb_library', 'bb_library_folders', 'bb_sections', 'bb_settings', 'bb_waits')) OR (type = 'index' AND name = 'idx_bb_active_runs_started') OR (type = 'table' AND name = 'bb_agents' AND sql LIKE '%extra_json%')")?
+    if !probe.rows.is_empty() && row_i64(probe.rows[0u64], 0u64) >= 8i64 {
         return
     }
     let ddl = """
@@ -255,6 +255,7 @@ pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlit
     ensure_library_tables(mut db)?
     ensure_sections_table(mut db)?
     ensure_settings_table(mut db)?
+    ensure_waits_table(mut db)?
 }
 
 // ---------------------------------------------------------------------------
@@ -652,6 +653,9 @@ pub fn decide_approval(mut db: bsqlite.Database, id: str, status: str, note: str
         sql_text(status), sql_text(note), sql_int(decided_ms), sql_text(id),
     ]
     let n = db.exec_params("UPDATE bb_approvals SET status = ?, decision_note = ?, decided_ms = ? WHERE id = ?", params)?
+    if n > 0i64 {
+        rw_on_approval_decided(mut db, id, status, note, decided_ms)
+    }
     n > 0i64
 }
 
@@ -664,6 +668,19 @@ pub fn upsert_routine(mut db: bsqlite.Database, r: Routine) needs { std.sys.Fs }
         sql_int(r.created_ms),
     ]
     let _ = db.exec_params(sql, params)?
+}
+
+pub fn get_routine(mut db: bsqlite.Database, id: str) -> Option<Routine> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(id)]
+    let rs = db.query_params("SELECT ${STORE_ROUTINE_COLS} FROM bb_routines WHERE id = ? LIMIT 1", params)?
+    if rs.rows.is_empty() { return .None }
+    .Some(store_decode_routine(rs.rows[0u64]))
+}
+
+pub fn delete_routine(mut db: bsqlite.Database, id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(id)]
+    let n = db.exec_params("DELETE FROM bb_routines WHERE id = ?", params)?
+    n > 0i64
 }
 
 pub fn list_routines(mut db: bsqlite.Database) -> Vec<Routine> needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -686,6 +703,7 @@ pub fn send_mailbox(mut db: bsqlite.Database, m: MailboxMessage) needs { std.sys
         sql_text(m.reply_to_id), sql_int(m.created_ms),
     ]
     let _ = db.exec_params(sql, params)?
+    rw_on_mailbox_sent(mut db, m)
 }
 
 pub fn list_mailbox(mut db: bsqlite.Database, to_agent: str, only_unread: bool) -> Vec<MailboxMessage> needs { std.sys.Fs } fails { bsqlite.Error } {
