@@ -1,0 +1,285 @@
+namespace bloodbot
+
+// Provider catalog API for onboarding and the model picker.
+//
+//   GET  /api/providers               -> [ProviderCard]
+//   GET  /api/providers/<id>/models   -> [ModelInfo]
+//   POST /api/providers/<id>/test     -> ProviderTestResult   body: {"model":""}
+//   GET  /api/providers/<id>/test     -> ProviderTestResult (poll until !pending)
+//
+// The test turn runs in a detached `bloodbot _provider-test` worker so the
+// single-threaded server keeps answering while a CLI takes 5-30 s.
+//
+// Install and sign-in commands come from each vendor's docs and the CLIs'
+// own --help (claude auth login, codex login, opencode auth login). Claude
+// aliases are from `claude --help` (--model). Codex and Gemini expose no
+// model list, so they offer the CLI default plus a free-text model.
+
+const MODELS_CACHE_TTL_MS: i64 = 600_000
+const MODELS_PROBE_TIMEOUT_NS: u64 = 20_000_000_000u64
+const PROVIDER_TEST_STALE_MS: i64 = 180_000
+
+@derive(std.Json, Eq, Show)
+pub struct ModelInfo {
+    pub id: str
+    pub label: str
+    pub is_default: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ProviderCard {
+    pub id: str
+    pub label: str
+    pub blurb: str = ""
+    pub installed: bool = false
+    pub signed_in: bool = false
+    pub ready: bool = false
+    pub version: str = ""
+    pub binary_path: str = ""
+    pub note: str = ""
+    pub install_cmd: str = ""
+    pub install_mac: str = ""
+    pub login_cmd: str = ""
+    pub login_optional: bool = false
+    pub docs_url: str = ""
+    pub custom_models: bool = true
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ProviderTestResult {
+    pub ok: bool = false
+    pub provider: str = ""
+    pub model: str = ""
+    pub reply: str = ""
+    pub duration_ms: i64 = 0
+    pub error: str = ""
+    pub pending: bool = false
+    pub started_ms: i64 = 0
+}
+
+priv fn provider_card_base(id: str) -> ProviderCard {
+    match id {
+        "claude" => ProviderCard {
+            id: "claude", label: "Claude", blurb: "Claude Code on your Claude Pro or Max plan",
+            install_cmd: "curl -fsSL https://claude.ai/install.sh | bash",
+            install_mac: "brew install --cask claude-code",
+            login_cmd: "claude auth login", docs_url: "https://docs.anthropic.com/en/docs/claude-code",
+        }
+        "codex" => ProviderCard {
+            id: "codex", label: "Codex", blurb: "OpenAI Codex CLI on your ChatGPT plan",
+            install_cmd: "npm install -g @openai/codex",
+            install_mac: "brew install --cask codex",
+            login_cmd: "codex login", docs_url: "https://github.com/openai/codex",
+        }
+        "gemini" => ProviderCard {
+            id: "gemini", label: "Gemini", blurb: "Gemini CLI or Antigravity on your Google account",
+            install_cmd: "npm install -g @google/gemini-cli",
+            install_mac: "brew install gemini-cli",
+            login_cmd: "gemini", docs_url: "https://github.com/google-gemini/gemini-cli",
+        }
+        "opencode" => ProviderCard {
+            id: "opencode", label: "OpenCode", blurb: "Free models out of the box, plus any provider you add",
+            install_cmd: "curl -fsSL https://opencode.ai/install | bash",
+            install_mac: "brew install sst/tap/opencode",
+            login_cmd: "opencode auth login", login_optional: true, docs_url: "https://opencode.ai/docs",
+        }
+        _ => ProviderCard { id: id.clone(), label: id.clone() }
+    }
+}
+
+pub fn provider_card_from(st: ProviderStatus) -> ProviderCard {
+    let card = provider_card_base(st.name)
+    card.installed = st.available
+    card.signed_in = st.available && st.auth_detected
+    card.ready = card.signed_in
+    card.version = st.version.clone()
+    card.binary_path = st.binary_path.clone()
+    card.note = st.note.clone()
+    card
+}
+
+pub fn list_provider_cards() -> Vec<ProviderCard> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let out: Vec<ProviderCard> = []
+    for st in detect_providers() { out.push(provider_card_from(st)) }
+    out
+}
+
+/// One model id per line, as `opencode models` prints them.
+pub fn parse_model_lines(raw: str) -> Vec<ModelInfo> {
+    let out: Vec<ModelInfo> = []
+    for line in raw.lines() {
+        let t = line.trim()
+        // Skip blanks, ANSI-coloured errors and anything that is not an id.
+        if t.is_empty() || t.contains(" ") || t.contains("\u{1b}") || !t.contains("/") { continue }
+        out.push(ModelInfo { id: t.clone(), label: t.clone() })
+    }
+    out
+}
+
+priv fn static_models(id: str) -> Vec<ModelInfo> {
+    let out: Vec<ModelInfo> = [ModelInfo { id: "", label: "CLI default", is_default: true }]
+    if id == "claude" {
+        out.push(ModelInfo { id: "fable", label: "Fable (latest)" })
+        out.push(ModelInfo { id: "opus", label: "Opus (latest)" })
+        out.push(ModelInfo { id: "sonnet", label: "Sonnet (latest)" })
+    }
+    out
+}
+
+priv fn models_cache_path(id: str) -> str needs { std.sys.Env } {
+    std.path.join(default_data_dir(), "cache/models-${id}.txt")
+}
+
+// Cache file: first line is the write time in ms, the rest is CLI output.
+priv fn read_models_cache(path: str, now: i64) -> Option<str> needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return .None }
+    let nl = try { text.find("\n")? } catch { NotFound { .. } => return .None }
+    let at = srv_parse_i64_or(text[0u64..nl].clone(), 0)
+    if at <= 0 || now - at > MODELS_CACHE_TTL_MS { return .None }
+    .Some(text[(nl + 1u64)..text.len()].clone())
+}
+
+priv fn probe_opencode_models() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let bin = find_opencode_bin()
+    if bin.is_empty() { return "" }
+    let cmd = std.sys.command(bin)
+    std.sys.arg(mut cmd, "models")
+    std.sys.timeout(mut cmd, MODELS_PROBE_TIMEOUT_NS)
+    try {
+        let out = std.sys.Process.run_status(cmd)?
+        if out.timed_out || !exit_ok(out.status) { "" } else { out.stdout.clone() }
+    } catch { std.sys.IoError { .. } => "" }
+}
+
+pub fn list_provider_models(id: str, refresh: bool) -> Vec<ModelInfo> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let out = static_models(id)
+    if id != "opencode" { return out }
+    let path = models_cache_path(id)
+    let now = now_ms()
+    let cached: Option<str> = if refresh { .None } else { read_models_cache(path, now) }
+    let raw = match move cached {
+        .Some(r) => r
+        .None => {
+            let fresh = probe_opencode_models()
+            if !fresh.trim().is_empty() {
+                try {
+                    std.sys.Fs.make_dir_all(std.path.join(default_data_dir(), "cache"))?
+                    std.sys.write_text(path, "${now}\n${fresh}")?
+                } catch { std.sys.IoError { .. } => {} }
+            }
+            fresh
+        }
+    }
+    for m in parse_model_lines(raw) { out.push(m.clone()) }
+    out
+}
+
+pub fn run_provider_test(id: str, model: str) -> ProviderTestResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let probe = Agent { id: "provider-test", name: "provider-test", provider: id.clone(), model: model.clone(), workspace: default_data_dir() }
+    let r = dispatch_provider(probe, "Reply with exactly one word: ready", "", "", "")
+    ProviderTestResult {
+        ok: r.ok && !r.reply.trim().is_empty(),
+        provider: id.clone(),
+        model: if r.model.is_empty() { model.clone() } else { r.model.clone() },
+        reply: truncate_preview(r.reply.trim(), 200u64),
+        duration_ms: r.duration_ms,
+        error: if r.ok && r.reply.trim().is_empty() { "provider returned an empty reply" } else { r.error.clone() },
+    }
+}
+
+priv fn provider_test_path(id: str) -> str needs { std.sys.Env } {
+    std.path.join(default_data_dir(), "cache/test-${id}.json")
+}
+
+priv fn write_test_result(path: str, r: ProviderTestResult) needs { std.sys.Fs, std.sys.Env } {
+    try {
+        std.sys.Fs.make_dir_all(std.path.join(default_data_dir(), "cache"))?
+        std.sys.write_text(path, std.json.encode(r))?
+    } catch { std.sys.IoError { .. } => {} }
+}
+
+/// Last test result for a provider; a pending test older than 3 min is a timeout.
+pub fn read_provider_test(id: str, now: i64) -> ProviderTestResult needs { std.sys.Fs, std.sys.Env } {
+    let none = ProviderTestResult { provider: id.clone(), error: "not run" }
+    let text = try { std.sys.Fs.read_text(provider_test_path(id))? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return none }
+    let dec = try std.json.decode<ProviderTestResult>(text)
+    match move dec {
+        .Ok(r) => settle_test_result(r, now)
+        .Err(_) => none
+    }
+}
+
+/// A pending marker whose worker never wrote back turns into a timeout.
+pub fn settle_test_result(src: ProviderTestResult, now: i64) -> ProviderTestResult {
+    let r = src.clone()
+    if r.pending && r.started_ms > 0 && now - r.started_ms > PROVIDER_TEST_STALE_MS {
+        r.pending = false
+        r.error = "test timed out after 3 minutes"
+    }
+    r
+}
+
+/// Start a detached test turn and return the pending marker at once.
+pub fn start_provider_test(id: str, model: str) -> ProviderTestResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let path = provider_test_path(id)
+    let pending = ProviderTestResult { provider: id.clone(), model: model.clone(), pending: true, started_ms: now_ms() }
+    write_test_result(path, pending.clone())
+    let cmd = std.sys.command(wrk_self_bin(""))
+    std.sys.arg(mut cmd, "_provider-test")
+    std.sys.arg(mut cmd, id)
+    std.sys.arg(mut cmd, "--model")
+    std.sys.arg(mut cmd, model)
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null, stdout: std.sys.Stream.Null, stderr: std.sys.Stream.Null,
+        own_group: true, reset_sigpipe: true, detached: true,
+    }
+    let err = try {
+        let child = std.sys.spawn_io(cmd, opts)?
+        match move std.sys.IoChild.detach(move child) {
+            .Ok(_) => ""
+            .Err(std.sys.IoDetachError { child: c, error: e }) => {
+                std.sys.IoChild.abort(move c)
+                "failed to detach test worker (${e.kind})"
+            }
+        }
+    } catch { std.sys.IoError { kind, .. } => "failed to start test worker (${kind})" }
+    if err.is_empty() { return pending }
+    let failed = ProviderTestResult { provider: id.clone(), model: model.clone(), error: err }
+    write_test_result(path, failed.clone())
+    failed
+}
+
+/// `bloodbot _provider-test <id> [--model M]`: the detached worker body.
+pub fn cli_provider_test(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let pos = positional_args(opts.rest, 1u64)
+    if pos.is_empty() || !known_provider(pos[0u64]) {
+        write_stderr("usage: bloodbot _provider-test <claude|codex|gemini|opencode> [--model M]")
+        return 2u8
+    }
+    let id = pos[0u64].clone()
+    let r = run_provider_test(id, flag_str(opts.rest, "--model", ""))
+    write_test_result(provider_test_path(id), r.clone())
+    if r.ok { 0u8 } else { 1u8 }
+}
+
+priv fn known_provider(id: str) -> bool {
+    id == "claude" || id == "codex" || id == "gemini" || id == "opencode"
+}
+
+pub fn handle_providers_route(req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if !req.path.starts_with("/api/providers") { return .None }
+    if req.method == "GET" && req.path == "/api/providers" { return .Some(ok_json(list_provider_cards())) }
+    if req.method == "GET" && s04_seg_between(req.path, "/api/providers/", "/models") is .Some(pid) {
+        if !known_provider(pid) { return .Some(http_error(404u16, "unknown provider: ${pid}")) }
+        return .Some(ok_json(list_provider_models(pid, query_param(req.query, "refresh") == "1")))
+    }
+    if req.method == "POST" && s04_seg_between(req.path, "/api/providers/", "/test") is .Some(pid) {
+        if !known_provider(pid) { return .Some(http_error(404u16, "unknown provider: ${pid}")) }
+        return .Some(ok_json(start_provider_test(pid, s04_json_str(req.body, "model", ""))))
+    }
+    if req.method == "GET" && s04_seg_between(req.path, "/api/providers/", "/test") is .Some(pid) {
+        if !known_provider(pid) { return .Some(http_error(404u16, "unknown provider: ${pid}")) }
+        return .Some(ok_json(read_provider_test(pid, now_ms())))
+    }
+    .None
+}

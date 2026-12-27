@@ -514,6 +514,7 @@ priv fn route_api_inner(
     if req.method == "GET" && req.path == "/api/traces" {
         return ok_json(list_traces(mut db, query_param(req.query, "trace_id"), query_param(req.query, "agent_id"), srv_parse_i64_or(query_param(req.query, "limit"), 200))?)
     }
+    match move handle_providers_route(req) { .Some(r) => return r, .None => {} }
     match move handle_agents_chat_route(mut db, req, db_path, repo_dir)? { .Some(r) => return r, .None => {} }
     match move handle_board_route(mut db, req)? { .Some(r) => return r, .None => {} }
     match move handle_data_ops_route(mut db, req, db_path, repo_dir)? { .Some(r) => return r, .None => {} }

@@ -1,0 +1,66 @@
+namespace bloodbot
+
+test "model lines keep provider/model ids and drop noise" {
+    let raw = "opencode/big-pickle\n\n  opencode/gpt-5-nano  \nError: \u{1b}[31mboom\nnot a model\nanthropic/claude-sonnet-4\n"
+    let ms = parse_model_lines(raw)
+    assert ms.len() == 3u64
+    assert ms[0].id == "opencode/big-pickle"
+    assert ms[1].id == "opencode/gpt-5-nano"
+    assert ms[2].id == "anthropic/claude-sonnet-4"
+    assert !ms[0].is_default
+}
+
+test "claude offers CLI default plus aliases, codex only the default" {
+    let c = static_models("claude")
+    assert c.len() == 4u64
+    assert c[0].is_default
+    assert c[0].id == ""
+    assert c[1].id == "fable"
+    let x = static_models("codex")
+    assert x.len() == 1u64
+    assert x[0].is_default
+}
+
+test "provider card needs the CLI for signed_in and ready" {
+    let missing = provider_card_from(ProviderStatus { name: "codex", available: false, auth_detected: true })
+    assert !missing.installed
+    assert !missing.signed_in
+    assert !missing.ready
+    assert missing.login_cmd == "codex login"
+    assert missing.install_mac.starts_with("brew ")
+    let oc = provider_card_from(ProviderStatus { name: "opencode", available: true, auth_detected: true, version: "1.19.6" })
+    assert oc.ready
+    assert oc.login_optional
+    assert oc.version == "1.19.6"
+}
+
+test "stale pending test becomes a timeout, fresh one stays pending" {
+    let fresh = settle_test_result(ProviderTestResult { provider: "claude", pending: true, started_ms: 1000 }, 61_000)
+    assert fresh.pending
+    assert fresh.error.is_empty()
+    let stale = settle_test_result(ProviderTestResult { provider: "claude", pending: true, started_ms: 1000 }, 500_000)
+    assert !stale.pending
+    assert stale.error.contains("timed out")
+    let done = settle_test_result(ProviderTestResult { provider: "claude", ok: true, reply: "ready" }, 500_000)
+    assert done.ok
+    assert !done.pending
+}
+
+test "providers route rejects unknown ids and ignores other paths" {
+    provide { std.sys.Host } {
+        let r = handle_providers_route(HttpRequest { method: "GET", path: "/api/providers/nope/models", query: "" })
+        if r is .Some(resp) {
+            assert resp.status == 404u16
+            assert resp.body.contains("unknown provider")
+        } else { assert false }
+        let t = handle_providers_route(HttpRequest { method: "POST", path: "/api/providers/nope/test", query: "", body: "{}" })
+        if t is .Some(resp) { assert resp.status == 404u16 } else { assert false }
+        let other = handle_providers_route(HttpRequest { method: "GET", path: "/api/agents", query: "" })
+        assert other.is_none()
+        let claude = handle_providers_route(HttpRequest { method: "GET", path: "/api/providers/claude/models", query: "" })
+        if claude is .Some(resp) {
+            assert resp.status == 200u16
+            assert resp.body.contains("fable")
+        } else { assert false }
+    }
+}

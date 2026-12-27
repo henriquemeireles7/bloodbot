@@ -123,6 +123,17 @@ pre.code{background:var(--bg);border:1px solid var(--bd);border-radius:8px;paddi
   .view{padding:12px}
   .top{padding:10px 12px}
 }
+.onb{position:fixed;inset:0;z-index:60;background:rgba(5,6,10,.82);backdrop-filter:blur(6px);display:none;align-items:flex-start;justify-content:center;overflow-y:auto;padding:5vh 14px}
+.onb.on{display:flex}
+.onb-box{background:var(--bg2);border:1px solid var(--bd2);border-radius:16px;padding:24px;width:min(880px,100%);display:flex;flex-direction:column;gap:14px}
+.onb-box h2{font-size:22px}.onb-box label{display:flex;flex-direction:column;gap:5px;color:var(--tx2);font-size:13px}
+.onb-box ol{padding-left:20px;display:flex;flex-direction:column;gap:4px}
+.ob-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(380px,100%),1fr));gap:12px}
+.ob-card.sel{border-color:var(--ac)}.ob-card button[disabled]{opacity:.45;cursor:not-allowed}
+.ob-cmd{display:flex;flex-direction:column;gap:4px;font-size:12px}
+.ob-cmd code{flex:1;min-width:0;overflow-x:auto;white-space:nowrap;background:var(--bg);border:1px solid var(--bd);border-radius:7px;padding:6px 8px;font-family:var(--mono)}
+.ob-ok{color:var(--ok)}.ob-bad{color:var(--ac2);word-break:break-word}
+.ob-dots{display:flex;gap:6px}.ob-dot{width:26px;height:4px;border-radius:4px;background:var(--bg4)}.ob-dot.on{background:var(--ac)}
 </style>
 </head>
 <body>
@@ -144,6 +155,7 @@ pre.code{background:var(--bg);border:1px solid var(--bd);border-radius:8px;paddi
     <button data-tab="skills"><span>Skills</span><span class="badge" id="b-skl">0</span></button>
     <button data-tab="routines"><span>Routines &amp; Browser</span><span class="badge" id="b-rtn">0</span></button>
     <button data-tab="vault"><span>Vault, MCP &amp; Nodes</span><span class="badge" id="b-vlt">0</span></button>
+    <button id="nav-setup"><span>Connect providers</span><span class="badge">setup</span></button>
   </nav>
   <div class="sse"><span class="dot" id="sse-dot"></span><span id="sse-txt">Connecting SSE…</span></div>
 </aside>
@@ -424,7 +436,9 @@ pre.code{background:var(--bg);border:1px solid var(--bd);border-radius:8px;paddi
 
 <div class="modalbg" id="modalbg" onclick="if(event.target===this)closeModal()"><div class="modal" id="modal"></div></div>
 <div class="toast" id="toast"></div>
+<div class="onb" id="onb"><div class="onb-box" id="onb-box"></div></div>
 <script src="/app.js"></script>
+<script src="/onboard.js"></script>
 <script>if('serviceWorker' in navigator){navigator.serviceWorker.register('/sw.js').catch(()=>{});}</script>
 </body>
 </html>

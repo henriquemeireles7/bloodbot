@@ -658,6 +658,7 @@ pub fn cmd_v04_dispatch(
     opts: CliOpts,
 ) -> Option<u8> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
     if cmd == "_exec-run" { return .Some(cliv4_exec_run(opts)) }
+    if cmd == "_provider-test" { return .Some(cli_provider_test(opts)) }
     if cmd == "spawn" { return .Some(cliv4_spawn(opts)) }
     if cmd == "runs" { return .Some(cliv4_runs(opts)) }
     if cmd == "companion" { return .Some(cliv4_companion(opts)) }
