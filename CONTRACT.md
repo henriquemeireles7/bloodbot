@@ -129,7 +129,9 @@ $BLOOD test
 
 ### Module 2 v0.4 (`src/worker.blood`, `src/companion.blood`)
 - `pub fn start_async_run(mut db: bsqlite.Database, self_bin: str, db_path: str, agent_id: str, thread_id: str, prompt: str, parent_run_id: str, role: str) -> Result<ActiveRun, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random }`
-- `pub fn exec_run_worker(db_path: str, run_id: str, repo_dir: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random }`
+- (test support, `src/support_tests.blood`) `pub fn exec_run_worker(db_path: str, run_id: str, repo_dir: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random }`
+- `pub fn exec_run_worker_for(db_path: str, run_id: str, repo_dir: str, thread_id: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random }` (v0.4.1: the launcher passes the thread id, saving a database read)
+- `pub fn reap_dead_runs(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs, std.sys.Process, std.sys.Clock }` (v0.4.1: marks runs whose worker died as failed)
 - `pub fn stop_active_run(mut db: bsqlite.Database, run_id: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock }`
 - `pub fn host_load_1m() -> f64 needs { std.sys.Fs }`
 - `pub fn trigger_webhook_routine(mut db: bsqlite.Database, self_bin: str, db_path: str, routine_id: str, payload: str) -> Result<ActiveRun, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random }`
