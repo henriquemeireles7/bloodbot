@@ -93,6 +93,14 @@ priv fn download_release(tag: str, asset: str, dir: str) -> SvcOut needs { std.s
     if gh.ok { gh } else { SvcOut { ok: false, out: "${d1.out} ${d2.out} ${gh.out}" } }
 }
 
+/// True when a launchd plist or systemd unit starts this binary. macOS
+/// reports temp paths as /private/var/... while plists may say /var/...
+pub fn service_runs_bin(unit: str, bin: str) -> bool {
+    if bin.is_empty() { return false }
+    if unit.contains(bin) { return true }
+    bin.starts_with("/private/") && unit.contains(bin[8u64..bin.len()])
+}
+
 pub fn cmd_update(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Clock } {
     let latest = latest_release_tag()
     if !latest.ok { write_stderr("update: could not read the latest release (private repo? sign in with: gh auth login): ${latest.out}"); return 1u8 }
@@ -135,7 +143,10 @@ pub fn cmd_update(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.
     if !svc_run(["mv", "-f", staged.clone(), self_bin.clone()]).ok { write_stderr("update: could not replace ${self_bin}"); return 1u8 }
     let fresh_ver = if check.out.starts_with("bloodbot ") { check.out[9u64..check.out.len()].clone() } else { check.out.clone() }
     write_stdout("Updated ${self_bin}: ${VERSION} -> ${fresh_ver}\n")
-    if path_exists(svc_file(is_macos())) {
+    let svc = svc_file(is_macos())
+    if path_exists(svc) && !service_runs_bin(read_small(svc), self_bin) {
+        write_stdout("The background service runs a different bloodbot; it was left alone.\n")
+    } else if path_exists(svc) {
         let r = if is_macos() { launchd_kick(svc_file(true), true) } else { svc_run(["systemctl", "--user", "restart", "bloodbot.service"]) }
         if r.ok && wait_healthy(opts.port) { write_stdout("Background service restarted.\n") } else { write_stdout("Restart the service with `bloodbot service restart`.\n") }
     }

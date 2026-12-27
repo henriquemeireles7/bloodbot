@@ -27,3 +27,11 @@ test "SHA256SUMS lookup handles text and binary markers" {
     assert sums_lookup(sums, "bloodbot-linux-x86_64.tar.gz") == "bbb222"
     assert sums_lookup(sums, "bloodbot-linux-arm64.tar.gz") == ""
 }
+
+test "update restarts only the service that runs this binary" {
+    let plist = "<string>/Users/a/.local/bin/bloodbot</string><string>serve</string>"
+    assert(service_runs_bin(plist, "/Users/a/.local/bin/bloodbot"))
+    assert(!service_runs_bin(plist, "/private/var/folders/x/T/bin/bloodbot"))
+    assert(service_runs_bin("ExecStart=/var/x/bloodbot serve", "/private/var/x/bloodbot"))
+    assert(!service_runs_bin(plist, ""))
+}
