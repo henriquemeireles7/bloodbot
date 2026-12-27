@@ -1,0 +1,66 @@
+namespace bloodbot
+
+// A provider CLI's version read from its install files, without running it.
+//
+// `opencode --version` boots a whole JS runtime and takes 1.2-2 s, and the
+// server answers one request at a time, so a first visit to the Providers page
+// froze the app for that long. Most installs say their version on disk:
+//   - Claude's native installer links ~/.local/bin/claude to .../versions/2.1.261
+//   - Homebrew keeps it in the Cellar path: .../Cellar/opencode/2.5.1/bin/opencode
+//   - npm and bun installs have node_modules/<pkg>/package.json with "version"
+// When none of these match, the caller still asks the CLI itself.
+
+const INSTALL_PKG_LEVELS: i64 = 4
+
+/// "2.1.261" or "1.0.0-beta.3": starts with a digit, has a dot, no spaces or slashes.
+pub fn looks_like_version(s: str) -> bool {
+    if s.is_empty() || s.len > 40u64 { return false }
+    let c0 = s.byte(0u64)
+    if c0 < 48u8 || c0 > 57u8 { return false }
+    if !s.contains(".") { return false }
+    !(s.contains(" ") || s.contains("/") || s.contains("\\"))
+}
+
+/// The version a resolved binary path names by itself: a versioned file name
+/// (Claude) or a Homebrew Cellar folder. "" when the path says nothing.
+pub fn version_from_install_path(p: str) -> str {
+    let base = match try std.path.file_name(p) { .Ok(n) => n, .Err(_) => "" }
+    if looks_like_version(base) { return base }
+    let parts = std.text.split(p, "/")
+    let i: u64 = 0u64
+    while i + 2u64 < parts.len() {
+        if parts[i] == "Cellar" && looks_like_version(parts[i + 2u64]) { return parts[i + 2u64].clone() }
+        i += 1u64
+    }
+    ""
+}
+
+/// The "version" field of a package.json, or "" when it is missing or odd.
+pub fn version_from_package_json(text: str) -> str {
+    let v = json_line_str(text, "version")
+    if looks_like_version(v) { v } else { "" }
+}
+
+// Walks up from the binary to the package.json of a node_modules install.
+priv fn package_json_version_near(p: str) -> str needs { std.sys.Fs } {
+    if !p.contains("/node_modules/") { return "" }
+    let dir = match try std.path.parent(p) { .Ok(d) => d, .Err(_) => return "" }
+    let levels: i64 = 0
+    while levels < INSTALL_PKG_LEVELS {
+        let pj = std.path.join(dir, "package.json")
+        let text: str = try { std.sys.Fs.read_text(pj)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+        if !text.is_empty() { return version_from_package_json(text) }
+        dir = match try std.path.parent(dir) { .Ok(d) => d, .Err(_) => return "" }
+        levels += 1
+    }
+    ""
+}
+
+/// The installed version of a CLI binary read from disk, or "" when unknown.
+pub fn cli_version_from_install(bin: str) -> str needs { std.sys.Fs } {
+    if bin.is_empty() { return "" }
+    let real = try { std.sys.Fs.resolve(bin)? } catch { std.sys.IoError { .. } => return "" }
+    let from_path = version_from_install_path(real)
+    if !from_path.is_empty() { return from_path }
+    package_json_version_near(real)
+}

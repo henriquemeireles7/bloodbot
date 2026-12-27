@@ -77,6 +77,13 @@ priv fn finish_version_probe(move child: std.sys.IoChild) -> str needs { std.sys
 priv fn maybe_spawn_probe(mut st: ProviderStatus) -> Option<std.sys.IoChild> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     if !st.available || !st.version.is_empty() || st.binary_path.is_empty() { return .None }
     if cached_cli_version(st.name, st.binary_path) is .Some(v) { st.version = v; return .None }
+    // Reading the install files costs well under a millisecond; running the CLI can take seconds.
+    let disk = cli_version_from_install(st.binary_path)
+    if !disk.is_empty() {
+        st.version = disk
+        save_cli_version(st.name, st.binary_path, st.version)
+        return .None
+    }
     spawn_version_probe(st.binary_path)
 }
 

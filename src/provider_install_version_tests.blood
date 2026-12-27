@@ -1,0 +1,41 @@
+namespace bloodbot
+
+test "version strings are told apart from other file names" {
+    assert looks_like_version("2.1.261")
+    assert looks_like_version("1.0.0-beta.3")
+    assert !looks_like_version("claude")
+    assert !looks_like_version("v2.1")
+    assert !looks_like_version("12")
+    assert !looks_like_version("")
+}
+
+test "a versioned file name or a Homebrew folder gives the version" {
+    assert version_from_install_path("/Users/a/.local/share/claude/versions/2.1.261") == "2.1.261"
+    assert version_from_install_path("/opt/homebrew/Cellar/opencode/2.5.1/bin/opencode") == "2.5.1"
+    assert version_from_install_path("/usr/local/bin/gemini") == ""
+    assert version_from_install_path("/home/a/.bun/install/global/node_modules/opencode-ai/bin/opencode.exe") == ""
+}
+
+test "package.json gives its version only when it looks like one" {
+    assert version_from_package_json("{\"name\":\"opencode-ai\",\"version\":\"1.19.6\"}") == "1.19.6"
+    assert version_from_package_json("{\"name\":\"x\"}") == ""
+    assert version_from_package_json("{\"version\":\"latest\"}") == ""
+    assert version_from_package_json("not json") == ""
+}
+
+test "an npm or bun install is read from its package.json without running it" {
+    provide { std.sys.Host } {
+        let base = "/tmp/bloodbot_ivtest_${make_id("d")}"
+        let pkg = std.path.join(base, "node_modules/@openai/codex")
+        std.sys.Fs.make_dir_all(std.path.join(pkg, "bin"))?
+        std.sys.write_text(std.path.join(pkg, "package.json"), "{\"name\":\"@openai/codex\",\"version\":\"0.77.0\"}")?
+        let bin = std.path.join(pkg, "bin/codex.js")
+        std.sys.write_text(bin, "#!/bin/sh\nsleep 30\n")?
+        assert cli_version_from_install(bin) == "0.77.0"
+        let loose = std.path.join(base, "loose-cli")
+        std.sys.write_text(loose, "#!/bin/sh\necho 1.0.0\n")?
+        assert cli_version_from_install(loose) == ""
+        assert cli_version_from_install(std.path.join(base, "missing")) == ""
+        std.sys.Fs.remove_tree(base)?
+    }
+}
