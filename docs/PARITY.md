@@ -39,6 +39,14 @@ Rules for ticking an item:
 - [x] API keys: save, list (names only), remove from UI and by MCP; never echoed (`save_api_key`, `list_api_keys`, `remove_api_key`)
 - [x] Commit co-author setting (MCP `set_commit_co_author`; agents get the trailer line in their system prompt)
 - [x] Settings page that covers every setting above in one place (`read_settings` gives agents the same view)
+- [x] Run settings per agent: reasoning effort, access (full or workspace), Computer Use, notifications, avatar colour, extra folders, backup models, browser profile (API + MCP `update_profile`; an agent may only narrow them; they reach the claude and codex command lines)
+- [x] One change to many agents (MCP `update_agents`, `POST /api/agents/bulk`), each agent reported on its own
+- [ ] Web UI controls for the run settings above (frontend owner)
+- [ ] Live status in the agent list: idle or working, queued messages and why, turn start, last activity, open waits (MCP `list_agents`)
+- [ ] Start a fresh chat for an agent (MCP `start_new_chat`)
+- [ ] Extra folders asked for by an agent, granted by the user through an approval (MCP `add_agent_folders`)
+- [ ] Named browser profiles that really keep cookies apart (MCP `set_browser_profile`)
+- [ ] Install and switch skills per agent (`read_agent` lists skills with state and version)
 
 ## 4. Skills
 - [x] SKILL.md loader across providers
@@ -69,6 +77,7 @@ Rules for ticking an item:
 ## 8. Data
 - [x] Shared tables with `bb_*` system-table protection (API + MCP)
 - [x] Usage and traces
+- [ ] Plan usage per provider account: percent left and reset time for each window (MCP `read_usage`, `GET /api/usage/plan`)
 
 ## 9. Browser and vault
 - [x] Vault store (API)

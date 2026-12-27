@@ -123,9 +123,10 @@ priv fn agt_patch_text(mut a: Agent, c: std.json.Cursor) fails { std.json.Bad } 
 
 /// Apply only the fields present in `c` to `a`, checking name, provider and
 /// section.
-pub fn agt_patch(move a: Agent, c: std.json.Cursor) -> Result<Agent, str> fails { std.json.Bad } {
+pub fn agt_patch(move a: Agent, c: std.json.Cursor, by_agent: bool) -> Result<Agent, str> fails { std.json.Bad } {
     let out = a
     agt_patch_text(mut out, c)?
+    match agt_patch_extra(mut out, c, by_agent)? { .Err(m) => return .Err(m), .Ok(_) => {} }
     if c.opt_str("name")? is .Some(v) {
         match agt_clean_name(v, AGT_NAME_MAX, "Name") { .Err(m) => return .Err(m), .Ok(n) => out.name = n }
     }
@@ -156,7 +157,7 @@ pub fn agt_save(mut db: bsqlite.Database, move a: Agent, old_name: str, old_sect
 }
 
 /// Create (when `existing` is .None) or patch an agent from JSON arguments.
-pub fn agt_apply(mut db: bsqlite.Database, move existing: Option<Agent>, args: Option<std.json.Cursor>) -> Result<Agent, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+pub fn agt_apply(mut db: bsqlite.Database, move existing: Option<Agent>, args: Option<std.json.Cursor>, by_agent: bool) -> Result<Agent, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
     let c = match args { .Some(c) => c, .None => return .Err("missing arguments") }
     let ts = now_ms()
     let base = match move existing {
@@ -165,7 +166,7 @@ pub fn agt_apply(mut db: bsqlite.Database, move existing: Option<Agent>, args: O
     }
     let old_name = base.name.clone()
     let old_section = base.section.clone()
-    let patched: Result<Agent, str> = try { agt_patch(move base, c)? } catch { std.json.Bad { .. } => .Err("arguments are not valid JSON") }
+    let patched: Result<Agent, str> = try { agt_patch(move base, c, by_agent)? } catch { std.json.Bad { .. } => .Err("arguments are not valid JSON") }
     match move patched {
         .Err(m) => .Err(m)
         .Ok(p) => agt_save(mut db, move p, old_name, old_section, ts)?
@@ -189,9 +190,10 @@ pub fn agt_delete(mut db: bsqlite.Database, key: str, me: str) -> Result<Agent, 
 // ---------------------------------------------------------------------------
 
 priv fn agt_specs(mut w: std.json.Writer) {
-    push_tool_spec(mut w, "create_agent", "Create a teammate agent. name is required and unique; provider is claude, codex, gemini, opencode or mock (default claude); a new section is created", r#"{"type":"object","properties":{"name":{"type":"string"},"title":{"type":"string"},"description":{"type":"string"},"provider":{"type":"string"},"model":{"type":"string","description":"Model id from list_models; empty uses the provider default"},"instructions":{"type":"string"},"section":{"type":"string"},"workspace":{"type":"string"},"browser_enabled":{"type":"boolean"}},"required":["name"]}"#)
-    push_tool_spec(mut w, "read_agent", "Read an agent's full profile (title, description, provider, model, section, instructions). Without agent_id or name it reads your own", r#"{"type":"object","properties":{"agent_id":{"type":"string"},"name":{"type":"string"}}}"#)
-    push_tool_spec(mut w, "update_profile", "Change an agent profile; only the fields you pass change. Without agent_id it changes your own", r#"{"type":"object","properties":{"agent_id":{"type":"string"},"name":{"type":"string"},"title":{"type":"string"},"description":{"type":"string"},"provider":{"type":"string"},"model":{"type":"string"},"instructions":{"type":"string"},"section":{"type":"string"},"workspace":{"type":"string"},"paused":{"type":"boolean"},"browser_enabled":{"type":"boolean"}}}"#)
+    push_tool_spec(mut w, "create_agent", "Create a teammate agent. name is required and unique; provider is claude, codex, gemini, opencode or mock (default claude); a new section is created", r#"{"type":"object","properties":{"name":{"type":"string"},"title":{"type":"string"},"description":{"type":"string"},"provider":{"type":"string"},"model":{"type":"string","description":"Model id from list_models; empty uses the provider default"},"instructions":{"type":"string"},"section":{"type":"string"},"workspace":{"type":"string"},"browser_enabled":{"type":"boolean"},"reasoning_effort":{"type":"string","enum":["","none","minimal","low","medium","high","xhigh","max"]},"access":{"type":"string","enum":["full","workspace"],"description":"workspace: edits only in the workspace and folders. An agent can narrow it; only the user sets full"},"computer_use":{"type":"boolean","description":"false turns it off; only the user turns it on"},"notifications":{"type":"boolean"},"avatar_hue":{"type":"integer","description":"-1 automatic, else 0..359"},"folders":{"type":"array","items":{"type":"string"},"description":"Absolute folders the agent may change besides its workspace. An agent can remove folders; only the user adds them"},"backup_models":{"type":"array","items":{"type":"string"},"description":"Model ids tried in order when the main model is busy (claude --fallback-model)"},"browser_profile":{"type":"string","description":"shared, own, or a profile name"}},"required":["name"]}"#)
+    push_tool_spec(mut w, "read_agent", "Read an agent's full setup: profile, provider, model, reasoning effort, access, Computer Use, notifications, folders, backup models, browser profile, section and instructions. Without agent_id or name it reads your own", r#"{"type":"object","properties":{"agent_id":{"type":"string"},"name":{"type":"string"}}}"#)
+    push_tool_spec(mut w, "update_profile", "Change an agent profile; only the fields you pass change. Without agent_id it changes your own", r#"{"type":"object","properties":{"agent_id":{"type":"string"},"name":{"type":"string"},"title":{"type":"string"},"description":{"type":"string"},"provider":{"type":"string"},"model":{"type":"string"},"instructions":{"type":"string"},"section":{"type":"string"},"workspace":{"type":"string"},"paused":{"type":"boolean"},"browser_enabled":{"type":"boolean"},"reasoning_effort":{"type":"string","enum":["","none","minimal","low","medium","high","xhigh","max"]},"access":{"type":"string","enum":["full","workspace"],"description":"workspace: edits only in the workspace and folders. An agent can narrow it; only the user sets full"},"computer_use":{"type":"boolean","description":"false turns it off; only the user turns it on"},"notifications":{"type":"boolean"},"avatar_hue":{"type":"integer","description":"-1 automatic, else 0..359"},"folders":{"type":"array","items":{"type":"string"},"description":"Absolute folders the agent may change besides its workspace. An agent can remove folders; only the user adds them"},"backup_models":{"type":"array","items":{"type":"string"},"description":"Model ids tried in order when the main model is busy (claude --fallback-model)"},"browser_profile":{"type":"string","description":"shared, own, or a profile name"}}}"#)
+    push_tool_spec(mut w, "update_agents", "Give several agents the same provider, model, reasoning effort, access, Computer Use or notifications in one call. Each agent gets the update_profile checks; one failure does not stop or undo the others. Returns updated, failed and a result per id", r#"{"type":"object","properties":{"agent_ids":{"type":"array","items":{"type":"string"}},"provider":{"type":"string"},"model":{"type":"string"},"reasoning_effort":{"type":"string"},"access":{"type":"string","enum":["full","workspace"]},"computer_use":{"type":"boolean"},"notifications":{"type":"boolean"}},"required":["agent_ids"]}"#)
     push_tool_spec(mut w, "delete_agent", "Delete another agent (never yourself); its chats stay. Needs confirm:true", r#"{"type":"object","properties":{"agent_id":{"type":"string","description":"Id or name"},"confirm":{"type":"boolean"}},"required":["agent_id","confirm"]}"#)
     push_tool_spec(mut w, "list_sections", "List the sidebar sections with the agents in each", r#"{"type":"object","properties":{}}"#)
     push_tool_spec(mut w, "create_section", "Add a sidebar section (no-op when it exists)", r#"{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}"#)
@@ -214,17 +216,17 @@ priv fn agt_key(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> str 
     fleet_caller(mut db, args).0
 }
 
-priv fn agt_t_create(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> (bool, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    let r = try { agt_apply(mut db, .None, args)? } catch { e => return (false, "db error: ${e}") }
+priv fn agt_t_create(mut db: bsqlite.Database, args: Option<std.json.Cursor>, by_agent: bool) -> (bool, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let r = try { agt_apply(mut db, .None, args, by_agent)? } catch { e => return (false, "db error: ${e}") }
     agt_res(move r)
 }
 
-priv fn agt_update_key(mut db: bsqlite.Database, key: str, args: Option<std.json.Cursor>) -> (bool, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+priv fn agt_update_key(mut db: bsqlite.Database, key: str, args: Option<std.json.Cursor>, by_agent: bool) -> (bool, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if key.is_empty() { return (false, "missing argument: agent_id (no current run to default to)") }
     let r: Result<Agent, str> = try {
         match move agt_resolve(mut db, key)? {
             .None => .Err("No agent ${key}")
-            .Some(a) => agt_apply(mut db, .Some(a), args)?
+            .Some(a) => agt_apply(mut db, .Some(a), args, by_agent)?
         }
     } catch { e => return (false, "db error: ${e}") }
     agt_res(move r)
@@ -233,7 +235,49 @@ priv fn agt_update_key(mut db: bsqlite.Database, key: str, args: Option<std.json
 priv fn agt_assign_key(mut db: bsqlite.Database, key: str, section: str) -> (bool, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if section.trim().is_empty() { return (false, "missing required argument: section") }
     let raw = std.bytes.of_str("{\"section\":${std.json.encode(section.trim())}}")
-    agt_update_key(mut db, key, .Some(std.json.Cursor.new(raw.view_of())))
+    agt_update_key(mut db, key, .Some(std.json.Cursor.new(raw.view_of())), false)
+}
+
+// update_agents: the same settings on several agents, one after the other.
+// A refused agent does not stop the others or undo earlier changes. All
+// writes share one transaction: one disk flush instead of one per agent.
+priv fn agt_t_bulk(mut db: bsqlite.Database, args: Option<std.json.Cursor>, by_agent: bool) -> (bool, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let ids: Vec<str> = match args {
+        .Some(c) => try { match c.opt_field("agent_ids")? { .Some(f) => f.decode<Vec<str>>()?, .None => [] } } catch { std.json.Bad { .. } => [] }
+        .None => []
+    }
+    if ids.is_empty() { return (false, "missing required argument: agent_ids (a list of ids)") }
+    if ids.len() > 500u64 { return (false, "At most 500 agents per update_agents call") }
+    let w = std.json.Writer.new()
+    let ok_n = 0i64
+    let began = begin_write_batch(mut db)
+    w.begin_object()
+    w.key("results")
+    w.begin_object()
+    for id in ids {
+        let r = agt_update_key(mut db, id, args, by_agent)
+        w.key(id)
+        w.begin_object()
+        w.key("ok")
+        w.bool(r.0)
+        if r.0 {
+            w.key("agent")
+            let _raw = try { w.raw(r.1)? } catch { std.json.Bad { .. } => w.null() }
+            ok_n += 1i64
+        } else {
+            w.key("error")
+            w.str(r.1)
+        }
+        w.end_object()
+    }
+    end_write_batch(mut db, began, true)
+    w.end_object()
+    w.key("updated")
+    w.i64(ok_n)
+    w.key("failed")
+    w.i64(ids.len().to_i64() - ok_n)
+    w.end_object()
+    (true, w.finish())
 }
 
 priv fn agt_t_read(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> (bool, str) needs { std.sys.Fs, std.sys.Env } {
@@ -297,9 +341,10 @@ priv fn agt_call_sections(mut db: bsqlite.Database, tool_name: str, args: Option
 }
 
 priv fn agt_call_tool(mut db: bsqlite.Database, tool_name: str, args: Option<std.json.Cursor>) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
-    if tool_name == "create_agent" { return .Some(agt_t_create(mut db, args)) }
+    if tool_name == "create_agent" { return .Some(agt_t_create(mut db, args, true)) }
+    if tool_name == "update_agents" { return .Some(agt_t_bulk(mut db, args, true)) }
     if tool_name == "read_agent" { return .Some(agt_t_read(mut db, args)) }
-    if tool_name == "update_profile" { return .Some(agt_update_key(mut db, agt_key(mut db, args), args)) }
+    if tool_name == "update_profile" { return .Some(agt_update_key(mut db, agt_key(mut db, args), args, true)) }
     if tool_name == "delete_agent" { return .Some(agt_t_delete(mut db, args)) }
     agt_call_sections(mut db, tool_name, args)
 }
@@ -311,7 +356,7 @@ priv fn agt_http(r: (bool, str)) -> HttpResponse {
 /// Agents without their instructions (the longest field), for lists: the
 /// sidebar and the agents page fetch one agent in full only to edit it.
 pub fn list_agents_lite(mut db: bsqlite.Database) -> Vec<Agent> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rs = db.query("SELECT id, name, title, description, provider, model, workspace, '', section, paused, skills_csv, browser_enabled, created_ms, updated_ms FROM bb_agents ORDER BY section ASC, name ASC")?
+    let rs = db.query("SELECT id, name, title, description, provider, model, workspace, '', section, paused, skills_csv, browser_enabled, created_ms, updated_ms, extra_json FROM bb_agents ORDER BY section ASC, name ASC")?
     let out: Vec<Agent> = []
     for row in rs.rows { out.push(store_decode_agent(row)) }
     out
@@ -334,10 +379,11 @@ pub fn handle_agent_tools_route(mut db: bsqlite.Database, req: HttpRequest) -> O
     if req.method != "POST" { return .None }
     let raw = std.bytes.of_str(req.body)
     let args: Option<std.json.Cursor> = .Some(std.json.Cursor.new(raw.view_of()))
-    if req.path == "/api/agents/new" { return .Some(agt_http(agt_t_create(mut db, args))) }
+    if req.path == "/api/agents/new" { return .Some(agt_http(agt_t_create(mut db, args, false))) }
+    if req.path == "/api/agents/bulk" { return .Some(agt_http(agt_t_bulk(mut db, args, false))) }
     if req.path == "/api/sections" { return .Some(agt_http(agt_t_create_section(mut db, args))) }
     if req.path == "/api/sections/delete" { return .Some(agt_http(agt_t_delete_section(mut db, args))) }
-    if seg_between(req.path, "/api/agents/", "/patch") is .Some(id) { return .Some(agt_http(agt_update_key(mut db, id, args))) }
+    if seg_between(req.path, "/api/agents/", "/patch") is .Some(id) { return .Some(agt_http(agt_update_key(mut db, id, args, false))) }
     if seg_between(req.path, "/api/agents/", "/section") is .Some(id) { return .Some(agt_http(agt_assign_key(mut db, id, arg_str(args, "section", "")))) }
     .None
 }

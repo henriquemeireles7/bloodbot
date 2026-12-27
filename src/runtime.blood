@@ -110,6 +110,7 @@ priv fn dispatch_provider(
             agent.model,
             existing_session_id,
             mcp_config_path,
+            turn_opts_for(agent),
             mut sink,
         )
         "codex" => run_codex_turn(
@@ -119,6 +120,7 @@ priv fn dispatch_provider(
             agent.model,
             existing_session_id,
             mcp_config_path,
+            turn_opts_for(agent),
             mut sink,
         )
         "gemini" | "antigravity" => run_gemini_turn(

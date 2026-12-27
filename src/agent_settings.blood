@@ -1,0 +1,202 @@
+namespace bloodbot
+
+// Per-agent run settings, as in OpenBot's agent settings: reasoning effort,
+// access (full or workspace), Computer Use, notifications, avatar colour,
+// extra folders, backup models and browser profile. They live in one JSON
+// column (bb_agents.extra_json), so a new setting needs no schema change.
+//
+// Who may change what: an agent (over MCP) may narrow its reach but never
+// widen it. Access to full, Computer Use on and new folders come only from
+// the person (the HTTP routes behind the web UI).
+
+priv const AGS_MAX_FOLDERS: u64 = 20u64
+priv const AGS_MAX_BACKUPS: u64 = 5u64
+priv const AGS_TEXT_MAX: u64 = 4096u64
+
+@derive(std.Json, Eq, Show)
+priv struct AgentExtra {
+    reasoning_effort: str = ""
+    access: str = "workspace"
+    computer_use: bool = false
+    notifications: bool = true
+    avatar_hue: i64 = -1
+    folders: Vec<str> = []
+    backup_models: Vec<str> = []
+    browser_profile: str = "shared"
+}
+
+/// The settings of `a` as the JSON stored in bb_agents.extra_json. Only
+/// fields that differ from the defaults are written, so most agents store
+/// `{}` and reading them skips the JSON decode.
+pub fn agent_extra_json(a: Agent) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if !a.reasoning_effort.is_empty() { w.key("reasoning_effort"); w.str(a.reasoning_effort) }
+    if a.access == "full" { w.key("access"); w.str("full") }
+    if a.computer_use { w.key("computer_use"); w.bool(true) }
+    if !a.notifications { w.key("notifications"); w.bool(false) }
+    if a.avatar_hue != -1i64 { w.key("avatar_hue"); w.i64(a.avatar_hue) }
+    if !a.folders.is_empty() { w.key("folders"); w.value(a.folders) }
+    if !a.backup_models.is_empty() { w.key("backup_models"); w.value(a.backup_models) }
+    if a.browser_profile != "shared" && !a.browser_profile.is_empty() { w.key("browser_profile"); w.str(a.browser_profile) }
+    w.end_object()
+    w.finish()
+}
+
+/// Copy stored settings onto `a`; empty or broken JSON keeps the defaults.
+pub fn agent_apply_extra(mut a: Agent, text: str) {
+    if text.is_empty() || text == "{}" { return }
+    let dec = try std.json.decode<AgentExtra>(text)
+    if dec is .Ok(x) {
+        a.reasoning_effort = x.reasoning_effort.clone()
+        a.access = if x.access == "full" { "full" } else { "workspace" }
+        a.computer_use = x.computer_use
+        a.notifications = x.notifications
+        a.avatar_hue = x.avatar_hue
+        a.folders = x.folders.clone()
+        a.backup_models = x.backup_models.clone()
+        a.browser_profile = x.browser_profile.clone()
+    }
+}
+
+pub fn ags_effort_ok(v: str) -> bool {
+    match v {
+        "" | "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" => true,
+        _ => false,
+    }
+}
+
+priv fn ags_has(xs: [str], v: str) -> bool {
+    for x in xs { if x == v { return true } }
+    false
+}
+
+priv fn ags_strs(c: std.json.Cursor, key: str) -> Option<Vec<str>> fails { std.json.Bad } {
+    match c.opt_field(key)? {
+        .Some(f) => .Some(f.decode<Vec<str>>()?),
+        .None => .None,
+    }
+}
+
+priv fn ags_clean_list(xs: [str], max: u64, what: str) -> Result<Vec<str>, str> {
+    let out: Vec<str> = []
+    for x in xs {
+        let v = x.trim()
+        if v.is_empty() || ags_has(out.view_of(), v) { continue }
+        if v.len() > AGS_TEXT_MAX { return .Err("${what} entry is too long") }
+        for i in 0u64..v.len() {
+            if v.byte(i) < 0x20u8 { return .Err("${what} may not hold control characters") }
+        }
+        out.push(v)
+    }
+    if out.len() > max { return .Err("At most ${max} ${what}") }
+    .Ok(out)
+}
+
+// Folders are absolute paths. An agent may drop folders, never add one.
+priv fn ags_folders(mut a: Agent, raw: [str], by_agent: bool) -> Result<bool, str> {
+    let clean = match ags_clean_list(raw, AGS_MAX_FOLDERS, "folders") { .Err(m) => return .Err(m), .Ok(v) => v }
+    for f in clean {
+        if !f.starts_with("/") { return .Err("Folder ${f} is not an absolute path") }
+        if by_agent && !ags_has(a.folders.view_of(), f) { return .Err("Only the user can add folder ${f}; ask them in the agent settings") }
+    }
+    a.folders = clean
+    .Ok(true)
+}
+
+priv fn ags_access(mut a: Agent, v: str, by_agent: bool) -> Result<bool, str> {
+    if v != "full" && v != "workspace" { return .Err("access is full or workspace") }
+    if by_agent && v == "full" && a.access != "full" { return .Err("Only the user can widen access to full; ask them in the agent settings") }
+    a.access = v.clone()
+    .Ok(true)
+}
+
+priv fn ags_profile(v: str) -> Result<str, str> {
+    let p = v.trim()
+    if p.is_empty() { return .Ok("shared") }
+    if p.len() > 40u64 { return .Err("browser_profile is longer than 40 bytes") }
+    for i in 0u64..p.len() {
+        let b = p.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+        if !ok { return .Err("browser_profile allows letters, digits, - and _") }
+    }
+    .Ok(p)
+}
+
+priv fn ags_switches(mut a: Agent, c: std.json.Cursor, by_agent: bool) -> Result<bool, str> fails { std.json.Bad } {
+    if c.opt_bool("computer_use")? is .Some(on) {
+        if by_agent && on && !a.computer_use { return .Err("Only the user can turn Computer Use on") }
+        a.computer_use = on
+    }
+    if c.opt_bool("notifications")? is .Some(on) { a.notifications = on }
+    if c.opt_i64("avatar_hue")? is .Some(h) {
+        if h < -1i64 || h > 359i64 { return .Err("avatar_hue is -1 (automatic) or 0..359") }
+        a.avatar_hue = h
+    }
+    .Ok(true)
+}
+
+/// Apply the run settings present in `c` to `a`.
+pub fn agt_patch_extra(mut a: Agent, c: std.json.Cursor, by_agent: bool) -> Result<bool, str> fails { std.json.Bad } {
+    if c.opt_str("reasoning_effort")? is .Some(v) {
+        if !ags_effort_ok(v.trim()) { return .Err("reasoning_effort is none, minimal, low, medium, high, xhigh or max") }
+        a.reasoning_effort = v.trim()
+    }
+    if c.opt_str("access")? is .Some(v) {
+        match ags_access(mut a, v.trim(), by_agent) { .Err(m) => return .Err(m), .Ok(_) => {} }
+    }
+    match ags_switches(mut a, c, by_agent)? { .Err(m) => return .Err(m), .Ok(_) => {} }
+    if ags_strs(c, "folders")? is .Some(fs) {
+        match ags_folders(mut a, fs.view_of(), by_agent) { .Err(m) => return .Err(m), .Ok(_) => {} }
+    }
+    if ags_strs(c, "backup_models")? is .Some(ms) {
+        match ags_clean_list(ms.view_of(), AGS_MAX_BACKUPS, "backup models") { .Err(m) => return .Err(m), .Ok(v) => a.backup_models = v }
+    }
+    if c.opt_str("browser_profile")? is .Some(v) {
+        match ags_profile(v) { .Err(m) => return .Err(m), .Ok(p) => a.browser_profile = p }
+    }
+    .Ok(true)
+}
+
+/// How a provider CLI runs for this agent.
+pub fn turn_opts_for(a: Agent) -> TurnOpts {
+    TurnOpts { effort: a.reasoning_effort.clone(), access: a.access.clone(), folders: a.folders.clone(), fallback: a.backup_models.clone() }
+}
+
+/// Extra `claude` arguments: folders, effort, permission mode, fallbacks.
+/// workspace = edits allowed, other tools follow the user's allow rules;
+/// full = every permission check skipped. `--add-dir` takes a list, so it
+/// goes first: the flags after it end the list before the prompt.
+pub fn claude_opt_args(o: TurnOpts) -> Vec<str> {
+    let out: Vec<str> = []
+    if !o.folders.is_empty() {
+        out.push("--add-dir")
+        for f in o.folders { out.push(f.clone()) }
+    }
+    match o.effort { "low" | "medium" | "high" | "xhigh" | "max" => { out.push("--effort"); out.push(o.effort.clone()) }, _ => {} }
+    out.push("--permission-mode")
+    out.push(if o.access == "full" { "bypassPermissions" } else { "acceptEdits" })
+    if !o.fallback.is_empty() {
+        let joined = ""
+        for m in o.fallback { joined = if joined.is_empty() { m.clone() } else { "${joined},${m}" } }
+        out.push("--fallback-model")
+        out.push(joined)
+    }
+    out
+}
+
+/// Extra `codex exec` arguments: effort, sandbox, folders. They are all
+/// `-c` config overrides because `codex exec resume` has no `-s` or
+/// `--add-dir`. Codex has no `max`; it maps to `xhigh`.
+pub fn codex_opt_args(o: TurnOpts) -> Vec<str> {
+    let out: Vec<str> = []
+    let eff = if o.effort == "max" { "xhigh" } else { o.effort.clone() }
+    match eff { "none" | "minimal" | "low" | "medium" | "high" | "xhigh" => { out.push("-c"); out.push("model_reasoning_effort=\"${eff}\"") }, _ => {} }
+    out.push("-c")
+    out.push(if o.access == "full" { "sandbox_mode=\"danger-full-access\"" } else { "sandbox_mode=\"workspace-write\"" })
+    if !o.folders.is_empty() {
+        out.push("-c")
+        out.push("sandbox_workspace_write.writable_roots=${std.json.encode(o.folders)}")
+    }
+    out
+}

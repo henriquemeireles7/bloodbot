@@ -1,0 +1,102 @@
+namespace bloodbot
+
+priv fn agstest_patch(mut a: Agent, json: str, by_agent: bool) -> Result<bool, str> {
+    let raw = std.bytes.of_str(json)
+    try { agt_patch_extra(mut a, std.json.Cursor.new(raw.view_of()), by_agent)? } catch { std.json.Bad { .. } => .Err("bad json") }
+}
+
+priv fn agstest_has(xs: [str], v: str) -> bool {
+    for x in xs { if x == v { return true } }
+    false
+}
+
+test "reasoning effort, hue and browser profile are validated" {
+    let a = Agent { id: "ag_1", name: "Ops" }
+    assert agstest_patch(mut a, r#"{"reasoning_effort":"high"}"#, true) is .Ok(_) && a.reasoning_effort == "high"
+    assert agstest_patch(mut a, r#"{"reasoning_effort":"turbo"}"#, true) is .Err(_)
+    assert a.reasoning_effort == "high"
+    assert agstest_patch(mut a, r#"{"avatar_hue":360}"#, false) is .Err(_)
+    assert agstest_patch(mut a, r#"{"avatar_hue":210}"#, true) is .Ok(_) && a.avatar_hue == 210i64
+    assert agstest_patch(mut a, r#"{"browser_profile":"work 1"}"#, false) is .Err(_)
+    assert agstest_patch(mut a, r#"{"browser_profile":"work-1"}"#, true) is .Ok(_) && a.browser_profile == "work-1"
+    assert agstest_patch(mut a, r#"{"browser_profile":""}"#, true) is .Ok(_) && a.browser_profile == "shared"
+    assert agstest_patch(mut a, r#"{"backup_models":["a","b","a"," "]}"#, true) is .Ok(_) && a.backup_models.len() == 2u64
+    assert agstest_patch(mut a, r#"{"backup_models":["1","2","3","4","5","6"]}"#, true) is .Err(_)
+}
+
+test "an agent narrows its reach and only the user widens it" {
+    let a = Agent { id: "ag_1", name: "Ops" }
+    assert a.access == "workspace" && !a.computer_use && a.notifications
+    assert agstest_patch(mut a, r#"{"access":"full"}"#, true) is .Err(m) && m.contains("Only the user")
+    assert agstest_patch(mut a, r#"{"computer_use":true}"#, true) is .Err(_)
+    assert agstest_patch(mut a, r#"{"folders":["/srv/data"]}"#, true) is .Err(_)
+    assert a.access == "workspace" && !a.computer_use && a.folders.is_empty()
+    assert agstest_patch(mut a, r#"{"access":"full","computer_use":true,"folders":["/srv/data","/srv/logs"]}"#, false) is .Ok(_)
+    assert a.access == "full" && a.computer_use && a.folders.len() == 2u64
+    assert agstest_patch(mut a, r#"{"folders":["relative/dir"]}"#, false) is .Err(_)
+    assert agstest_patch(mut a, r#"{"folders":["/srv/data"]}"#, true) is .Ok(_) && a.folders.len() == 1u64
+    assert agstest_patch(mut a, r#"{"access":"workspace","computer_use":false,"notifications":false}"#, true) is .Ok(_)
+    assert a.access == "workspace" && !a.computer_use && !a.notifications
+    assert agstest_patch(mut a, r#"{"access":"root"}"#, false) is .Err(_)
+}
+
+test "run settings become claude and codex arguments" {
+    let ws = TurnOpts { effort: "max", folders: ["/a", "/b"], fallback: ["sonnet", "haiku"] }
+    let c = claude_opt_args(ws)
+    assert c.len() == 9u64 && c[0u64] == "--add-dir" && c[1u64] == "/a" && c[2u64] == "/b" && c[3u64] == "--effort" && c[4u64] == "max"
+    assert c[5u64] == "--permission-mode" && c[6u64] == "acceptEdits" && c[7u64] == "--fallback-model" && c[8u64] == "sonnet,haiku"
+    let x = codex_opt_args(ws)
+    assert agstest_has(x.view_of(), "model_reasoning_effort=\"xhigh\"") && agstest_has(x.view_of(), "sandbox_mode=\"workspace-write\"")
+    assert agstest_has(x.view_of(), "sandbox_workspace_write.writable_roots=[\"/a\",\"/b\"]")
+    let full = TurnOpts { access: "full", effort: "none" }
+    let c2 = claude_opt_args(full)
+    assert c2.len() == 2u64 && c2[1u64] == "bypassPermissions"
+    let x2 = codex_opt_args(full)
+    assert x2.len() == 4u64 && x2[1u64] == "model_reasoning_effort=\"none\"" && x2[3u64] == "sandbox_mode=\"danger-full-access\""
+    assert turn_opts_for(Agent { id: "ag_1", name: "Ops", reasoning_effort: "low", access: "full" }) == TurnOpts { effort: "low", access: "full" }
+}
+
+test "run settings survive the store and old databases gain the column" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        upsert_agent(mut db, Agent { id: "ag_1", name: "Ops", reasoning_effort: "high", access: "full", computer_use: true, avatar_hue: 40i64, folders: ["/srv"], backup_models: ["sonnet"], browser_profile: "own" })?
+        assert get_agent(mut db, "ag_1")? is .Some(a) && a.reasoning_effort == "high" && a.access == "full" && a.computer_use && a.avatar_hue == 40i64 && a.folders[0u64] == "/srv" && a.browser_profile == "own"
+        let lite = list_agents_lite(mut db)?
+        assert lite.len() == 1u64 && lite[0u64].backup_models[0u64] == "sonnet"
+        assert agent_extra_json(Agent { id: "ag_2", name: "Plain" }) == "{}"
+        assert agent_extra_json(Agent { id: "ag_3", name: "Quiet", notifications: false }) == "{\"notifications\":false}"
+        let back = Agent { id: "ag_3", name: "Quiet" }
+        agent_apply_extra(mut back, "{\"notifications\":false,\"browser_profile\":\"own\"}")
+        assert !back.notifications && back.browser_profile == "own" && back.access == "workspace" && back.avatar_hue == -1i64
+
+        let old = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move old)
+        let _t = old.exec("CREATE TABLE bb_agents (id TEXT PRIMARY KEY, name TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', description TEXT NOT NULL DEFAULT '', provider TEXT NOT NULL DEFAULT 'claude', model TEXT NOT NULL DEFAULT '', workspace TEXT NOT NULL DEFAULT '', instructions TEXT NOT NULL DEFAULT '', section TEXT NOT NULL DEFAULT 'general', paused INTEGER NOT NULL DEFAULT 0, skills_csv TEXT NOT NULL DEFAULT '', browser_enabled INTEGER NOT NULL DEFAULT 1, created_ms INTEGER NOT NULL DEFAULT 0, updated_ms INTEGER NOT NULL DEFAULT 0); INSERT INTO bb_agents (id, name) VALUES ('ag_old', 'Old')")?
+        init_schema(mut old)?
+        assert get_agent(mut old, "ag_old")? is .Some(o) && o.name == "Old" && o.access == "workspace" && o.notifications
+        init_schema(mut old)?
+        let probe = old.query("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'bb_agents' AND sql LIKE '%extra_json%'")?
+        assert row_i64(probe.rows[0u64], 0u64) == 1i64
+    }
+}
+
+test "update_agents applies one change to many agents and reports each" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        upsert_agent(mut db, Agent { id: "ag_1", name: "Ops" })?
+        upsert_agent(mut db, Agent { id: "ag_2", name: "Dev", access: "full" })?
+        let r = agtest_call(mut db, "update_agents", r#"{"agent_ids":["ag_1","Dev","ag_missing"],"reasoning_effort":"low","access":"workspace"}"#)
+        assert r.0 && r.1.contains("\"updated\":2") && r.1.contains("\"failed\":1") && r.1.contains("No agent ag_missing")
+        assert get_agent(mut db, "ag_2")? is .Some(d) && d.access == "workspace" && d.reasoning_effort == "low"
+        let up = agtest_call(mut db, "update_agents", r#"{"agent_ids":["ag_1"],"access":"full"}"#)
+        assert up.0 && up.1.contains("\"failed\":1") && up.1.contains("Only the user")
+        assert !agtest_call(mut db, "update_agents", r#"{"reasoning_effort":"low"}"#).0
+        let http = handle_agent_tools_route(mut db, agtest_req("POST", "/api/agents/bulk", r#"{"agent_ids":["ag_1","ag_2"],"access":"full","computer_use":true}"#))?
+        assert http is .Some(h) && h.status == 200u16 && h.body.contains("\"updated\":2")
+        assert get_agent(mut db, "ag_1")? is .Some(o) && o.access == "full" && o.computer_use
+        let self_up = agtest_call(mut db, "update_profile", r#"{"agent_id":"ag_1","computer_use":true,"notifications":false}"#)
+        assert self_up.0 && self_up.1.contains("\"notifications\":false")
+    }
+}

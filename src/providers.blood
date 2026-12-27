@@ -547,7 +547,7 @@ priv fn run_cli_status(cmd: std.sys.Command, provider: str) -> Result<std.sys.Ou
     catch { std.sys.IoError { path, .. } => .Err("failed to spawn ${provider} (${path})") }
 }
 
-pub fn run_claude_turn(prompt: str, system_prompt: str, cwd: str, model: str, session_id: str, mcp_config_path: str, mut sink: LiveSink) -> ProviderTurnResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+pub fn run_claude_turn(prompt: str, system_prompt: str, cwd: str, model: str, session_id: str, mcp_config_path: str, opts: TurnOpts, mut sink: LiveSink) -> ProviderTurnResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let bin = find_claude_bin()
     if bin.is_empty() { return err_turn("claude", model, 0, "claude subscription cli not found") }
     if !session_id.is_empty() && !is_safe_cli_token(session_id) { return err_turn("claude", model, 0, "invalid session_id") }
@@ -562,6 +562,7 @@ pub fn run_claude_turn(prompt: str, system_prompt: str, cwd: str, model: str, se
     if !session_id.is_empty() { arg2(mut cmd, "--resume", session_id) }
     if !model.is_empty() { arg2(mut cmd, "--model", model) }
     if !system_prompt.is_empty() { arg2(mut cmd, "--append-system-prompt", system_prompt) }
+    for a in claude_opt_args(opts) { std.sys.arg(mut cmd, a) }
     std.sys.arg(mut cmd, "--")
     std.sys.arg(mut cmd, prompt)
     if !cwd.is_empty() && path_exists(cwd) { std.sys.in_dir(mut cmd, cwd) }
@@ -576,7 +577,7 @@ pub fn run_claude_turn(prompt: str, system_prompt: str, cwd: str, model: str, se
     }
 }
 
-pub fn run_codex_turn(prompt: str, system_prompt: str, cwd: str, model: str, session_id: str, _mcp_config_path: str, mut sink: LiveSink) -> ProviderTurnResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+pub fn run_codex_turn(prompt: str, system_prompt: str, cwd: str, model: str, session_id: str, _mcp_config_path: str, opts: TurnOpts, mut sink: LiveSink) -> ProviderTurnResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let bin = find_codex_bin()
     if bin.is_empty() { return err_turn("codex", model, 0, "codex subscription cli not found") }
     if !session_id.is_empty() && !is_safe_cli_token(session_id) { return err_turn("codex", model, 0, "invalid session_id") }
@@ -588,6 +589,7 @@ pub fn run_codex_turn(prompt: str, system_prompt: str, cwd: str, model: str, ses
     std.sys.arg(mut cmd, "--skip-git-repo-check")
     if !cwd.is_empty() && path_exists(cwd) { arg2(mut cmd, "-C", cwd) }
     if !model.is_empty() { arg2(mut cmd, "-m", model) }
+    for a in codex_opt_args(opts) { std.sys.arg(mut cmd, a) }
     if !session_id.is_empty() { arg2(mut cmd, "resume", session_id) }
     std.sys.arg(mut cmd, "--")
     std.sys.arg(mut cmd, combine_system_and_prompt(system_prompt, prompt))

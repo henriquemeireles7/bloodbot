@@ -23,6 +23,24 @@ pub struct Agent {
     pub browser_enabled: bool = true
     pub created_ms: i64 = 0
     pub updated_ms: i64 = 0
+    // Run settings (stored in bb_agents.extra_json, see agent_settings.blood)
+    pub reasoning_effort: str = ""
+    pub access: str = "workspace"
+    pub computer_use: bool = false
+    pub notifications: bool = true
+    pub avatar_hue: i64 = -1
+    pub folders: Vec<str> = []
+    pub backup_models: Vec<str> = []
+    pub browser_profile: str = "shared"
+}
+
+/// How one provider CLI turn runs: effort, access, extra folders, fallbacks.
+@derive(Eq, Show)
+pub struct TurnOpts {
+    pub effort: str = ""
+    pub access: str = "workspace"
+    pub folders: Vec<str> = []
+    pub fallback: Vec<str> = []
 }
 
 @derive(std.Json, Eq, Show)

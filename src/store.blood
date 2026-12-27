@@ -70,8 +70,10 @@ pub fn open_store_ro(db_path: str) -> bsqlite.Database needs { std.sys.Fs } fail
     if exists {
         match move try bsqlite.Database.open(db_path) {
             .Ok(db) => {
-                let probe = try db.query("SELECT COUNT(*) FROM sqlite_master WHERE (type = 'table' AND name = 'bb_reactions') OR (type = 'index' AND name = 'idx_bb_active_runs_started')")
-                if probe is .Ok(rs) && !rs.rows.is_empty() && row_i64(rs.rows[0u64], 0u64) >= 2i64 {
+                // An older file (no extra_json on bb_agents) falls through to
+                // open_store, which migrates it once.
+                let probe = try db.query("SELECT COUNT(*) FROM sqlite_master WHERE (type = 'table' AND name = 'bb_reactions') OR (type = 'index' AND name = 'idx_bb_active_runs_started') OR (type = 'table' AND name = 'bb_agents' AND sql LIKE '%extra_json%')")
+                if probe is .Ok(rs) && !rs.rows.is_empty() && row_i64(rs.rows[0u64], 0u64) >= 3i64 {
                     return db
                 }
                 bsqlite.Database.close(move db)
@@ -85,8 +87,8 @@ pub fn open_store_ro(db_path: str) -> bsqlite.Database needs { std.sys.Fs } fail
 pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
     // Probe the newest tables and the newest index: an older database missing
     // any of them gets the whole (IF NOT EXISTS) schema pass again.
-    let probe = db.query("SELECT COUNT(*) FROM sqlite_master WHERE (type = 'table' AND name IN ('bb_reactions', 'bb_library', 'bb_library_folders', 'bb_sections', 'bb_settings')) OR (type = 'index' AND name = 'idx_bb_active_runs_started')")?
-    if !probe.rows.is_empty() && row_i64(probe.rows[0u64], 0u64) >= 6i64 {
+    let probe = db.query("SELECT COUNT(*) FROM sqlite_master WHERE (type = 'table' AND name IN ('bb_reactions', 'bb_library', 'bb_library_folders', 'bb_sections', 'bb_settings')) OR (type = 'index' AND name = 'idx_bb_active_runs_started') OR (type = 'table' AND name = 'bb_agents' AND sql LIKE '%extra_json%')")?
+    if !probe.rows.is_empty() && row_i64(probe.rows[0u64], 0u64) >= 7i64 {
         return
     }
     let ddl = """
@@ -97,7 +99,8 @@ pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlit
             instructions TEXT NOT NULL DEFAULT '', section TEXT NOT NULL DEFAULT 'general',
             paused INTEGER NOT NULL DEFAULT 0, skills_csv TEXT NOT NULL DEFAULT '',
             browser_enabled INTEGER NOT NULL DEFAULT 1,
-            created_ms INTEGER NOT NULL DEFAULT 0, updated_ms INTEGER NOT NULL DEFAULT 0
+            created_ms INTEGER NOT NULL DEFAULT 0, updated_ms INTEGER NOT NULL DEFAULT 0,
+            extra_json TEXT NOT NULL DEFAULT '{}'
         );
         CREATE INDEX IF NOT EXISTS idx_bb_agents_name ON bb_agents(name);
 
@@ -247,6 +250,7 @@ pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlit
     """
     let _ = db.exec(ddl)?
     let _alter_opts = try db.exec("ALTER TABLE bb_approvals ADD COLUMN options_json TEXT NOT NULL DEFAULT '[]'")
+    let _alter_extra = try db.exec("ALTER TABLE bb_agents ADD COLUMN extra_json TEXT NOT NULL DEFAULT '{}'")
     ensure_reactions_table(mut db)?
     ensure_library_tables(mut db)?
     ensure_sections_table(mut db)?
@@ -258,7 +262,7 @@ pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlit
 // ---------------------------------------------------------------------------
 
 priv fn store_decode_agent(row: bsqlite.OutRow) -> Agent {
-    Agent {
+    let a = Agent {
         id: row_str(row, 0u64), name: row_str(row, 1u64), title: row_str(row, 2u64),
         description: row_str(row, 3u64), provider: row_str(row, 4u64), model: row_str(row, 5u64),
         workspace: row_str(row, 6u64), instructions: row_str(row, 7u64), section: row_str(row, 8u64),
@@ -266,6 +270,8 @@ priv fn store_decode_agent(row: bsqlite.OutRow) -> Agent {
         browser_enabled: row_bool(row, 11u64), created_ms: row_i64(row, 12u64),
         updated_ms: row_i64(row, 13u64),
     }
+    agent_apply_extra(mut a, row_str(row, 14u64))
+    a
 }
 
 priv fn store_decode_thread(row: bsqlite.OutRow) -> Thread {
@@ -349,15 +355,16 @@ priv fn store_decode_mailbox(row: bsqlite.OutRow) -> MailboxMessage {
 // Agents CRUD
 // ---------------------------------------------------------------------------
 
-priv const STORE_AGENT_COLS: str = "id, name, title, description, provider, model, workspace, instructions, section, paused, skills_csv, browser_enabled, created_ms, updated_ms"
+priv const STORE_AGENT_COLS: str = "id, name, title, description, provider, model, workspace, instructions, section, paused, skills_csv, browser_enabled, created_ms, updated_ms, extra_json"
 
 pub fn upsert_agent(mut db: bsqlite.Database, a: Agent) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let sql = "INSERT OR REPLACE INTO bb_agents (${STORE_AGENT_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    let sql = "INSERT OR REPLACE INTO bb_agents (${STORE_AGENT_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
     let params: Vec<bsqlite.OwnedVal> = [
         sql_text(a.id), sql_text(a.name), sql_text(a.title), sql_text(a.description),
         sql_text(a.provider), sql_text(a.model), sql_text(a.workspace), sql_text(a.instructions),
         sql_text(a.section), sql_bool(a.paused), sql_text(a.skills_csv),
         sql_bool(a.browser_enabled), sql_int(a.created_ms), sql_int(a.updated_ms),
+        sql_text(agent_extra_json(a)),
     ]
     let _ = db.exec_params(sql, params)?
 }
