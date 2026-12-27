@@ -12,7 +12,9 @@ namespace bloodbot
 //
 // Install and sign-in commands come from each vendor's docs and the CLIs'
 // own --help (claude auth login, codex login, opencode auth login). Claude
-// aliases are from `claude --help` (--model). Codex and Gemini expose no
+// aliases are from `claude --help` (--model). Homebrew names checked with
+// `brew info` (claude-code and codex casks, gemini-cli and opencode formulae).
+// The OpenCode driver is verified on 1.19 and 2.6. Codex and Gemini expose no
 // model list, so they offer the CLI default plus a free-text model.
 
 const MODELS_CACHE_TTL_MS: i64 = 600_000
@@ -80,7 +82,7 @@ priv fn provider_card_base(id: str) -> ProviderCard {
         "opencode" => ProviderCard {
             id: "opencode", label: "OpenCode", blurb: "Free models out of the box, plus any provider you add",
             install_cmd: "curl -fsSL https://opencode.ai/install | bash",
-            install_mac: "brew install sst/tap/opencode",
+            install_mac: "brew install opencode",
             login_cmd: "opencode auth login", login_optional: true, docs_url: "https://opencode.ai/docs",
         }
         _ => ProviderCard { id: id.clone(), label: id.clone() }
