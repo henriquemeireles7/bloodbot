@@ -1,0 +1,45 @@
+namespace bloodbot
+
+priv fn sample_spec() -> SvcSpec {
+    SvcSpec {
+        bin: "/Users/a b/bin/bloodbot", port: 7777u16, path_env: "/usr/bin:/opt/homebrew/bin",
+        home: "/Users/a b", log_path: "/Users/a b/.bloodbot/serve.log", work_dir: "/Users/a b/.bloodbot",
+    }
+}
+
+test "service PATH keeps the shell order, adds install folders once" {
+    let p = service_path_env("/x/bin:/usr/bin::/x/bin", "/h")
+    assert p.starts_with("/x/bin:/usr/bin:/opt/homebrew/bin")
+    assert p.contains("/h/.bun/bin")
+    assert p.contains("/h/.npm-global/bin")
+    assert p.split(":").len() == service_path_env(p, "/h").split(":").len()
+    let parts = p.split(":")
+    let n = 0u64
+    for d in parts { if d == "/usr/bin" { n += 1u64 } }
+    assert n == 1u64
+}
+
+test "launchd plist runs serve with PATH and logs, escapes XML" {
+    let s = sample_spec()
+    s.bin = "/Apps/R&D/bloodbot"
+    let x = render_launchd_plist(s)
+    assert x.contains("<string>dev.bloodbot.serve</string>")
+    assert x.contains("<string>/Apps/R&amp;D/bloodbot</string>")
+    assert x.contains("<string>serve</string>")
+    assert x.contains("<string>7777</string>")
+    assert x.contains("<key>PATH</key><string>/usr/bin:/opt/homebrew/bin</string>")
+    assert x.contains("<key>RunAtLoad</key><true/>")
+    assert x.contains("serve.log")
+    assert !x.contains("BLOODBOT_HOME")
+    assert x.ends_with("</plist>\n")
+}
+
+test "systemd unit quotes paths with spaces and passes BLOODBOT_HOME when set" {
+    let s = sample_spec()
+    s.data_home = "/data/bb"
+    let u = render_systemd_unit(s)
+    assert u.contains("ExecStart=\"/Users/a b/bin/bloodbot\" serve --port 7777")
+    assert u.contains("Environment=\"PATH=/usr/bin:/opt/homebrew/bin\"")
+    assert u.contains("Environment=\"BLOODBOT_HOME=/data/bb\"")
+    assert u.contains("WantedBy=default.target")
+}

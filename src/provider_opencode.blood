@@ -12,13 +12,9 @@ namespace bloodbot
 priv fn find_opencode_bin() -> str needs { std.sys.Fs, std.sys.Env } {
     let ov = env_non_empty("BLOODBOT_OPENCODE_BIN")
     if !ov.is_empty() && path_exists(ov) { return ov }
-    let p = find_in_path("opencode")
+    // PATH, Homebrew, the official installer's ~/.opencode/bin, bun and npm.
+    let p = find_cli("opencode")
     if !p.is_empty() { return p }
-    let home = default_home_dir()
-    // Official installer target, then bun's and npm's global bins.
-    for cand in ["${home}/.opencode/bin/opencode", "${home}/.bun/bin/opencode", "${home}/.npm-global/bin/opencode"] {
-        if path_exists(cand) { return cand.clone() }
-    }
     find_in_openbot_runtimes("opencode", "opencode")
 }
 

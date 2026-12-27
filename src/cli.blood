@@ -640,6 +640,8 @@ priv fn run_cli_command(cmd: str, opts: CliOpts) -> Option<u8> needs { std.sys.F
     if cmd == "init" { return .Some(cmd_init(opts)) }
     if cmd == "doctor" { return .Some(cmd_doctor(opts)) }
     if cmd == "serve" { return .Some(start_http_server(opts.host, opts.port, opts.db_path, opts.repo_dir)) }
+    if cmd == "service" { return .Some(cmd_service(opts)) }
+    if cmd == "open" { return .Some(cmd_open(opts)) }
     if cmd == "agent" { return .Some(cmd_agent(opts)) }
     if cmd == "thread" { return .Some(cmd_thread(opts)) }
     if cmd == "chat" { return .Some(cmd_chat(opts)) }

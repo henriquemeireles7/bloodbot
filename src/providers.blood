@@ -76,7 +76,8 @@ priv fn find_in_path(bin_name: str) -> str needs { std.sys.Fs, std.sys.Env } {
 }
 
 priv fn find_in_openbot_runtimes(runtime_name: str, bin_name: str) -> str needs { std.sys.Fs, std.sys.Env } {
-    let base = "${default_home_dir()}/.config/OpenBot/provider-runtimes/${runtime_name}/linux-x64"
+    let plat = if is_macos() { "darwin-arm64" } else { "linux-x64" }
+    let base = "${default_home_dir()}/.config/OpenBot/provider-runtimes/${runtime_name}/${plat}"
     let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(base)? } catch { std.sys.IoError { .. } => [] }
     let i = entries.len()
     while i > 0u64 {
@@ -119,9 +120,9 @@ priv fn probe_version(bin: str) -> str needs { std.sys.Process } {
 priv fn find_claude_bin() -> str needs { std.sys.Fs, std.sys.Env } {
     let ov = env_non_empty("BLOODBOT_CLAUDE_BIN")
     if !ov.is_empty() && path_exists(ov) { return ov }
-    let p = find_in_path("claude")
+    let p = find_cli("claude")
     if !p.is_empty() { return p }
-    let loc = "${default_home_dir()}/.local/bin/claude"
+    let loc = "${default_home_dir()}/.claude/local/claude"
     if path_exists(loc) { return loc }
     find_in_openbot_runtimes("claude", "claude")
 }
@@ -129,7 +130,7 @@ priv fn find_claude_bin() -> str needs { std.sys.Fs, std.sys.Env } {
 priv fn find_codex_bin() -> str needs { std.sys.Fs, std.sys.Env } {
     let ov = env_non_empty("BLOODBOT_CODEX_BIN")
     if !ov.is_empty() && path_exists(ov) { return ov }
-    let p = find_in_path("codex")
+    let p = find_cli("codex")
     if !p.is_empty() { return p }
     find_in_openbot_runtimes("codex", "codex")
 }
@@ -137,9 +138,9 @@ priv fn find_codex_bin() -> str needs { std.sys.Fs, std.sys.Env } {
 priv fn find_gemini_bin() -> str needs { std.sys.Fs, std.sys.Env } {
     let ov = env_non_empty("BLOODBOT_GEMINI_BIN")
     if !ov.is_empty() && path_exists(ov) { return ov }
-    let g = find_in_path("gemini")
+    let g = find_cli("gemini")
     if !g.is_empty() { return g }
-    let ag = find_in_path("antigravity")
+    let ag = find_cli("antigravity")
     if !ag.is_empty() { return ag }
     find_in_openbot_runtimes("antigravity", "antigravity")
 }

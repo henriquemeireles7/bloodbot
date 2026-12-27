@@ -1,0 +1,281 @@
+namespace bloodbot
+
+// `bloodbot service install|uninstall|status|restart` keeps `bloodbot serve`
+// running in the background: a launchd LaunchAgent on macOS, a systemd user
+// unit on Linux. `bloodbot open` makes sure the server answers, then opens
+// Mission Control in the default browser.
+//
+// launchd and systemd start programs with a bare PATH (/usr/bin:/bin), where
+// Homebrew, npm and bun CLIs are missing, so the unit carries the installing
+// shell's PATH plus the usual install folders.
+
+pub const SERVICE_LABEL: str = "dev.bloodbot.serve"
+const SERVICE_UNIT: str = "bloodbot.service"
+const HEALTH_WAIT_STEPS: u64 = 30u64
+
+pub struct SvcSpec {
+    pub bin: str
+    pub port: u16
+    pub path_env: str
+    pub home: str
+    pub data_home: str = ""
+    pub log_path: str
+    pub work_dir: str
+}
+
+struct SvcOut {
+    ok: bool
+    out: str
+}
+
+pub fn is_macos() -> bool needs { std.sys.Fs } {
+    path_exists("/System/Library/CoreServices/SystemVersion.plist")
+}
+
+/// Folders CLIs usually land in, in lookup order after $PATH.
+pub fn common_bin_dirs(home: str) -> Vec<str> {
+    [
+        "/opt/homebrew/bin", "/usr/local/bin", "${home}/.local/bin", "${home}/.bun/bin",
+        "${home}/.npm-global/bin", "${home}/.opencode/bin", "${home}/.volta/bin",
+        "/usr/bin", "/bin", "/usr/sbin", "/sbin",
+    ]
+}
+
+// $PATH first, then the usual install folders: launchd and systemd start
+// bloodbot with a bare PATH that misses Homebrew, npm and bun.
+priv fn find_cli(bin_name: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let p = find_in_path(bin_name)
+    if !p.is_empty() { return p }
+    for d in common_bin_dirs(default_home_dir()) {
+        let cand = "${d}/${bin_name}"
+        if path_exists(cand) { return cand }
+    }
+    ""
+}
+
+/// `current` PATH entries first, then the common folders, without repeats.
+pub fn service_path_env(current: str, home: str) -> str {
+    let out: Vec<str> = []
+    for d in current.split(":") {
+        let t = d.trim()
+        if !t.is_empty() && !out.contains(t) { out.push(t.clone()) }
+    }
+    for d in common_bin_dirs(home) {
+        if !out.contains(d) { out.push(d.clone()) }
+    }
+    std.text.join(out, ":")
+}
+
+priv fn xml_esc(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+}
+
+priv fn plist_kv(indent: str, key: str, val: str) -> str {
+    "${indent}<key>${xml_esc(key)}</key><string>${xml_esc(val)}</string>\n"
+}
+
+pub fn render_launchd_plist(s: SvcSpec) -> str {
+    let i1 = "    "
+    let i2 = "      "
+    let out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+    out.push("<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n")
+    out.push("<plist version=\"1.0\">\n<dict>\n")
+    out.push(plist_kv(i1, "Label", SERVICE_LABEL))
+    out.push("${i1}<key>ProgramArguments</key>\n${i1}<array>\n")
+    out.push("${i2}<string>${xml_esc(s.bin)}</string>\n${i2}<string>serve</string>\n")
+    out.push("${i2}<string>--port</string>\n${i2}<string>${s.port}</string>\n${i1}</array>\n")
+    out.push(plist_kv(i1, "WorkingDirectory", s.work_dir))
+    out.push("${i1}<key>EnvironmentVariables</key>\n${i1}<dict>\n")
+    out.push(plist_kv(i2, "PATH", s.path_env))
+    out.push(plist_kv(i2, "HOME", s.home))
+    if !s.data_home.is_empty() { out.push(plist_kv(i2, "BLOODBOT_HOME", s.data_home)) }
+    out.push("${i1}</dict>\n")
+    out.push("${i1}<key>RunAtLoad</key><true/>\n")
+    out.push("${i1}<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>\n")
+    out.push("${i1}<key>ThrottleInterval</key><integer>5</integer>\n")
+    out.push("${i1}<key>ProcessType</key><string>Interactive</string>\n")
+    out.push(plist_kv(i1, "StandardOutPath", s.log_path))
+    out.push(plist_kv(i1, "StandardErrorPath", s.log_path))
+    out.push("</dict>\n</plist>\n")
+    out
+}
+
+// systemd splits Environment= on spaces, so each value is quoted.
+pub fn render_systemd_unit(s: SvcSpec) -> str {
+    let out = "[Unit]\nDescription=BloodBot agent server\nAfter=network.target\n\n"
+    out.push("[Service]\nExecStart=\"${s.bin}\" serve --port ${s.port}\nWorkingDirectory=${s.work_dir}\n")
+    out.push("Environment=\"PATH=${s.path_env}\"\nEnvironment=\"HOME=${s.home}\"\n")
+    if !s.data_home.is_empty() { out.push("Environment=\"BLOODBOT_HOME=${s.data_home}\"\n") }
+    out.push("Restart=on-failure\nRestartSec=3\nStandardOutput=append:${s.log_path}\nStandardError=append:${s.log_path}\n\n")
+    out.push("[Install]\nWantedBy=default.target\n")
+    out
+}
+
+priv fn svc_spec(port: u16) -> SvcSpec needs { std.sys.Env, std.sys.Process } {
+    let home = default_home_dir()
+    let data = default_data_dir()
+    SvcSpec {
+        bin: wrk_self_bin(""),
+        port: port,
+        path_env: service_path_env(std.sys.Env.var("PATH") ?? "", home),
+        home: home.clone(),
+        data_home: env_non_empty("BLOODBOT_HOME"),
+        log_path: std.path.join(data, "serve.log"),
+        work_dir: data.clone(),
+    }
+}
+
+priv fn svc_file(mac: bool) -> str needs { std.sys.Env } {
+    let home = default_home_dir()
+    if mac { "${home}/Library/LaunchAgents/${SERVICE_LABEL}.plist" } else { "${home}/.config/systemd/user/${SERVICE_UNIT}" }
+}
+
+priv fn svc_run(argv: Vec<str>) -> SvcOut needs { std.sys.Process } {
+    let cmd = std.sys.argv_command(argv)
+    std.sys.timeout(mut cmd, 20_000_000_000u64)
+    try {
+        let o = std.sys.Process.run_status(cmd)?
+        SvcOut { ok: !o.timed_out && exit_ok(o.status), out: "${o.stdout}${o.stderr}".trim() }
+    } catch { std.sys.IoError { kind, path } => SvcOut { ok: false, out: "${kind} ${path}" } }
+}
+
+priv fn svc_uid() -> str needs { std.sys.Process } {
+    let r = svc_run(["id", "-u"])
+    if r.ok { r.out.clone() } else { "501" }
+}
+
+pub fn server_healthy(port: u16) -> bool needs { std.sys.Process } {
+    svc_run(["curl", "-fsS", "-m", "2", "http://127.0.0.1:${port}/api/health"]).ok
+}
+
+priv fn wait_healthy(port: u16) -> bool needs { std.sys.Process, std.sys.Clock } {
+    for _ in 0u64..HEALTH_WAIT_STEPS {
+        if server_healthy(port) { return true }
+        std.sys.Clock.sleep(std.time.millis(200))
+    }
+    false
+}
+
+priv fn svc_load(mac: bool, file: str) -> SvcOut needs { std.sys.Process } {
+    if mac {
+        let dom = "gui/${svc_uid()}"
+        svc_run(["launchctl", "bootout", "${dom}/${SERVICE_LABEL}"])
+        return svc_run(["launchctl", "bootstrap", dom, file.clone()])
+    }
+    let r = svc_run(["systemctl", "--user", "daemon-reload"])
+    if !r.ok { return r }
+    svc_run(["systemctl", "--user", "enable", "--now", SERVICE_UNIT])
+}
+
+priv fn svc_install(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    let mac = is_macos()
+    let spec = svc_spec(opts.port)
+    let body = if mac { render_launchd_plist(spec) } else { render_systemd_unit(spec) }
+    let file = svc_file(mac)
+    if opts.dry_run {
+        write_stdout("# would write ${file}\n${body}")
+        return 0u8
+    }
+    let wrote = try {
+        std.sys.Fs.make_dir_all(std.path.join(default_home_dir(), if mac { "Library/LaunchAgents" } else { ".config/systemd/user" }))?
+        std.sys.Fs.make_dir_all(spec.work_dir)?
+        std.sys.write_text(file, body)?
+        ""
+    } catch { std.sys.IoError { kind, path } => "${kind} ${path}" }
+    if !wrote.is_empty() { write_stderr("service: could not write ${file}: ${wrote}"); return 1u8 }
+    let r = svc_load(mac, file)
+    if !r.ok { write_stderr("service: wrote ${file} but loading failed: ${r.out}"); return 1u8 }
+    if !wait_healthy(opts.port) {
+        write_stderr("service: installed, but nothing answers on port ${opts.port} yet. Log: ${spec.log_path}")
+        return 1u8
+    }
+    write_stdout("BloodBot runs in the background and starts at login.\n  file: ${file}\n  url:  http://127.0.0.1:${opts.port}\n  log:  ${spec.log_path}\n")
+    0u8
+}
+
+priv fn svc_uninstall(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
+    let mac = is_macos()
+    let file = svc_file(mac)
+    if opts.dry_run { write_stdout("# would stop the service and remove ${file}\n"); return 0u8 }
+    if mac { svc_run(["launchctl", "bootout", "gui/${svc_uid()}/${SERVICE_LABEL}"]) } else { svc_run(["systemctl", "--user", "disable", "--now", SERVICE_UNIT]) }
+    try { std.sys.Fs.remove(file)? } catch { std.sys.IoError { .. } => {} }
+    write_stdout("BloodBot background service removed (${file}).\n")
+    0u8
+}
+
+priv fn svc_status(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
+    let mac = is_macos()
+    let file = svc_file(mac)
+    let installed = path_exists(file)
+    let up = server_healthy(opts.port)
+    if opts.json {
+        write_stdout("{\"installed\":${installed},\"healthy\":${up},\"port\":${opts.port},\"file\":${std.json.encode(file)}}\n")
+    } else {
+        write_stdout("service: ${if installed { "installed" } else { "not installed" }} (${file})\nserver:  ${if up { "running" } else { "not answering" }} on http://127.0.0.1:${opts.port}\n")
+    }
+    if up { 0u8 } else { 1u8 }
+}
+
+priv fn svc_restart(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    let mac = is_macos()
+    let r = if mac { svc_run(["launchctl", "kickstart", "-k", "gui/${svc_uid()}/${SERVICE_LABEL}"]) } else { svc_run(["systemctl", "--user", "restart", SERVICE_UNIT]) }
+    if !r.ok { write_stderr("service: restart failed: ${r.out} (is it installed? run `bloodbot service install`)"); return 1u8 }
+    if wait_healthy(opts.port) { write_stdout("restarted\n"); 0u8 } else { write_stderr("service: restarted but not answering yet"); 1u8 }
+}
+
+pub fn cmd_service(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    let pos = positional_args(opts.rest, 1u64)
+    let sub = if pos.is_empty() { "status" } else { pos[0u64].clone() }
+    match sub {
+        "install" => svc_install(opts)
+        "uninstall" | "remove" => svc_uninstall(opts)
+        "status" => svc_status(opts)
+        "restart" => svc_restart(opts)
+        _ => {
+            write_stderr("usage: bloodbot service install|uninstall|status|restart [--port 7777] [--dry-run]")
+            2u8
+        }
+    }
+}
+
+// Start a detached `serve` when nothing answers and no service is installed.
+priv fn spawn_detached_serve(port: u16) -> bool needs { std.sys.Env, std.sys.Process } {
+    let cmd = std.sys.command(wrk_self_bin(""))
+    std.sys.arg(mut cmd, "serve")
+    std.sys.arg(mut cmd, "--port")
+    std.sys.arg(mut cmd, "${port}")
+    std.sys.in_dir(mut cmd, default_data_dir())
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null, stdout: std.sys.Stream.Null, stderr: std.sys.Stream.Null,
+        own_group: true, reset_sigpipe: true, detached: true,
+    }
+    try {
+        let child = std.sys.spawn_io(cmd, opts)?
+        match move std.sys.IoChild.detach(move child) {
+            .Ok(_) => true
+            .Err(std.sys.IoDetachError { child: c, .. }) => { std.sys.IoChild.abort(move c); false }
+        }
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// `bloodbot open`: make sure the server answers, then open it in the browser.
+pub fn cmd_open(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    let url = "http://127.0.0.1:${opts.port}"
+    if !server_healthy(opts.port) {
+        let mac = is_macos()
+        let started = if path_exists(svc_file(mac)) {
+            if mac { svc_run(["launchctl", "kickstart", "gui/${svc_uid()}/${SERVICE_LABEL}"]).ok } else { svc_run(["systemctl", "--user", "start", SERVICE_UNIT]).ok }
+        } else {
+            try { std.sys.Fs.make_dir_all(default_data_dir())? } catch { std.sys.IoError { .. } => {} }
+            spawn_detached_serve(opts.port)
+        }
+        if !started || !wait_healthy(opts.port) {
+            write_stderr("open: could not start BloodBot on port ${opts.port}. Try `bloodbot serve` to see why.")
+            return 1u8
+        }
+    }
+    if opts.dry_run { write_stdout("${url}\n"); return 0u8 }
+    let r = svc_run([if is_macos() { "open" } else { "xdg-open" }, url.clone()])
+    if !r.ok { write_stdout("BloodBot is running: ${url}\n") }
+    0u8
+}
