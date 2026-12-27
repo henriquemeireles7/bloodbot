@@ -1,0 +1,61 @@
+namespace bloodbot
+
+// MCP tools and HTTP routes over skill_tools.blood.
+
+priv fn sk_specs(mut w: std.json.Writer) {
+    push_tool_spec(mut w, "list_skills", "List skills: name, description, scope, path and whether each is on", r#"{"type":"object","properties":{}}"#)
+    push_tool_spec(mut w, "read_skill", "Read one skill's full SKILL.md instructions by name", r#"{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}"#)
+    push_tool_spec(mut w, "create_skill", "Save a reusable workflow as a skill (SKILL.md) that every agent can use from its next turn. Keep steps generic, with no personal data", r#"{"type":"object","properties":{"name":{"type":"string","description":"Letters, digits, - and _"},"description":{"type":"string","description":"One line: when an agent should use it"},"body":{"type":"string","description":"Markdown steps the agent follows"}},"required":["name","description","body"]}"#)
+    push_tool_spec(mut w, "revise_skill", "Change a skill's description or body; only the fields you pass change and other front matter stays", r#"{"type":"object","properties":{"name":{"type":"string"},"description":{"type":"string"},"body":{"type":"string"}},"required":["name"]}"#)
+    push_tool_spec(mut w, "set_skill_enabled", "Turn a skill on or off for every agent", r#"{"type":"object","properties":{"name":{"type":"string"},"enabled":{"type":"boolean"}},"required":["name","enabled"]}"#)
+    push_tool_spec(mut w, "uninstall_skill", "Delete a skill's folder. Needs confirm:true. Skills checked into a repo stay (remove those with git)", r#"{"type":"object","properties":{"name":{"type":"string"},"confirm":{"type":"boolean"}},"required":["name","confirm"]}"#)
+}
+
+priv fn sk_opt(args: Option<std.json.Cursor>, key: str) -> Option<str> {
+    if st_has(args, key) { .Some(arg_str(args, key, "")) } else { .None }
+}
+
+priv fn sk_read(repo_dir: str, key: str) -> Result<SkillInfo, str> needs { std.sys.Fs, std.sys.Env } {
+    match move find_skill(repo_dir, key) {
+        .Some(s) => .Ok(s)
+        .None => .Err("No skill ${key}")
+    }
+}
+
+/// Runs a skill tool against the skills seen from `repo_dir`.
+pub fn sk_call_tool(repo_dir: str, tool_name: str, args: Option<std.json.Cursor>) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Env } {
+    let key = arg_str(args, "name", arg_str(args, "id", ""))
+    if tool_name == "list_skills" { return .Some((true, std.json.encode(list_skill_heads(repo_dir)))) }
+    if tool_name == "read_skill" { return .Some(st_res(sk_read(repo_dir, key))) }
+    if tool_name == "create_skill" { return .Some(st_res(create_skill(repo_dir, key, arg_str(args, "description", ""), arg_str(args, "body", "")))) }
+    if tool_name == "revise_skill" { return .Some(st_res(revise_skill(repo_dir, key, sk_opt(args, "description"), sk_opt(args, "body")))) }
+    if tool_name == "set_skill_enabled" { return .Some(st_res(set_skill_enabled(repo_dir, key, arg_bool(args, "enabled", true)))) }
+    if tool_name == "uninstall_skill" { return .Some(st_res(uninstall_skill(repo_dir, key, arg_bool(args, "confirm", false)))) }
+    .None
+}
+
+// POST /api/skills {name, description, body} creates a skill,
+// POST /api/skills/<name>/save {description, body} revises it,
+// POST /api/skills/<name>/enabled {enabled} switches it,
+// POST /api/skills/<name>/delete removes it. GET /api/skills lists them.
+// GET /api/skills/<id>: one skill with its body (the list sends heads only).
+priv fn sk_get_one(path: str, repo_dir: str) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env } {
+    let k = strip_prefix_opt(path, "/api/skills/") ?? ""
+    if k.is_empty() || k.contains("/") { return .None }
+    match find_skill(repo_dir, k) {
+        .Some(s) => .Some(http_json(200u16, "OK", std.json.encode(s))),
+        .None => .Some(http_error(404u16, "No skill ${k}")),
+    }
+}
+
+pub fn handle_skill_route(req: HttpRequest, repo_dir: str) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env } {
+    if req.method == "GET" { return sk_get_one(req.path, repo_dir) }
+    if req.method != "POST" || !req.path.starts_with("/api/skills") { return .None }
+    let raw = std.bytes.of_str(if req.body.trim().is_empty() { "{}" } else { req.body })
+    let args: Option<std.json.Cursor> = .Some(std.json.Cursor.new(raw.view_of()))
+    if req.path == "/api/skills" { return .Some(st_http(sk_call_tool(repo_dir, "create_skill", args) ?? (false, "create failed"))) }
+    if seg_between(req.path, "/api/skills/", "/save") is .Some(n) { return .Some(st_http(st_res(revise_skill(repo_dir, n, sk_opt(args, "description"), sk_opt(args, "body"))))) }
+    if seg_between(req.path, "/api/skills/", "/enabled") is .Some(n) { return .Some(st_http(st_res(set_skill_enabled(repo_dir, n, arg_bool(args, "enabled", true))))) }
+    if seg_between(req.path, "/api/skills/", "/delete") is .Some(n) { return .Some(st_http(st_res(uninstall_skill(repo_dir, n, true)))) }
+    .None
+}

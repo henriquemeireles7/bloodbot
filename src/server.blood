@@ -492,7 +492,7 @@ priv fn handle_data_ops_route(
         return .Some(ok_json(if !q.is_empty() { search_memories(mut db, aid, q, 100)? } else { list_memories(mut db, aid)? }))
     }
     if req.method == "POST" && req.path == "/api/memories" { return .Some(srv_post_memory(mut db, req)?) }
-    if req.method == "GET" && req.path == "/api/skills" { return .Some(ok_json(discover_skills(repo_dir))) }
+    if req.method == "GET" && req.path == "/api/skills" { return .Some(ok_json(if query_param(req.query, "heads") == "1" { discover_skill_headers(repo_dir) } else { discover_skills(repo_dir) })) }
     handle_ops_route(mut db, req, db_path)?
 }
 
@@ -571,6 +571,10 @@ priv struct ServerCache {
     tables_at_ms: i64 = 0
     skills_json: str = ""
     skills_at_ms: i64 = 0
+    skills_list_sig: str = ""
+    skill_heads_json: str = ""
+    skill_heads_sig: str = ""
+    skill_heads_at_ms: i64 = 0
     skill_headers: Vec<SkillInfo> = []
     skill_sig: str = ""
     skill_headers_at_ms: i64 = 0
@@ -595,7 +599,7 @@ priv fn srv_invalidate_caches(mut cache: ServerCache, req: HttpRequest) {
     if req.path == "/api/tables/exec" || req.path.starts_with("/api/tables/") || req.path == "/api/migrate-openbot" {
         cache.tables_user_json = ""; cache.tables_all_json = ""; cache.tables_at_ms = 0
     }
-    if req.path == "/api/migrate-openbot" { cache.skills_json = ""; cache.skills_at_ms = 0; cache.skill_headers_at_ms = 0 }
+    if req.path == "/api/migrate-openbot" || req.path.starts_with("/api/skills") { cache.skills_json = ""; cache.skill_heads_json = ""; cache.skills_at_ms = 0; cache.skill_headers_at_ms = 0 }
     if req.path.starts_with("/api/agents") || req.path == "/api/templates/apply" || req.path == "/api/migrate-openbot" {
         cache.agents_json = ""; cache.agents_at_ms = 0; cache.agents_lite_json = ""; cache.agents_lite_at_ms = 0; cache.doctor_at_ms = 0
     }
@@ -640,11 +644,23 @@ priv fn srv_cached_doctor(mut db: bsqlite.Database, mut cache: ServerCache, db_p
     http_json(200u16, "OK", cache.doctor_json.clone())
 }
 
-priv fn srv_cached_skills(mut cache: ServerCache, repo_dir: str) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+priv fn srv_cached_skills(mut cache: ServerCache, repo_dir: str, heads: bool) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let now = now_ms()
-    if cache.skills_json.is_empty() || (now - cache.skills_at_ms) > 30_000 {
+    // A skill added, removed or switched by an agent (another process)
+    // changes the folder signature, so the list refreshes at once.
+    let sig = skill_roots_signature(repo_dir)
+    if heads {
+        if cache.skill_heads_json.is_empty() || cache.skill_heads_sig != sig || (now - cache.skill_heads_at_ms) > 30_000 {
+            cache.skill_heads_json = std.json.encode(discover_skill_headers(repo_dir))
+            cache.skill_heads_at_ms = now
+            cache.skill_heads_sig = sig
+        }
+        return http_json(200u16, "OK", cache.skill_heads_json.clone())
+    }
+    if cache.skills_json.is_empty() || cache.skills_list_sig != sig || (now - cache.skills_at_ms) > 30_000 {
         cache.skills_json = std.json.encode(discover_skills(repo_dir))
         cache.skills_at_ms = now
+        cache.skills_list_sig = sig
     }
     http_json(200u16, "OK", cache.skills_json.clone())
 }
@@ -666,7 +682,7 @@ priv fn srv_cached_get(mut db: bsqlite.Database, mut cache: ServerCache, req: Ht
     if req.method != "GET" { return .None }
     let refresh = query_param(req.query, "refresh") == "1"
     if req.path == "/api/doctor" && !refresh { return .Some(srv_cached_doctor(mut db, mut cache, db_path, repo_dir)) }
-    if req.path == "/api/skills" && !refresh { return .Some(srv_cached_skills(mut cache, repo_dir)) }
+    if req.path == "/api/skills" && !refresh { return .Some(srv_cached_skills(mut cache, repo_dir, query_param(req.query, "heads") == "1")) }
     if req.path == "/api/agents" && query_param(req.query, "lite") == "1" {
         let c = srv_cached_route(mut db, req, db_path, repo_dir, cache.agents_lite_json, cache.agents_lite_at_ms, 3_000)
         if c.fresh { cache.agents_lite_json = c.res.body.clone(); cache.agents_lite_at_ms = c.at_ms }

@@ -1,0 +1,81 @@
+namespace bloodbot
+
+priv fn sktest_call(repo: str, tool: str, json: str) -> (bool, str) needs { std.sys.Fs, std.sys.Env } {
+    let raw = std.bytes.of_str(json)
+    sk_call_tool(repo, tool, .Some(std.json.Cursor.new(raw.view_of()))) ?? (false, "not a skill tool")
+}
+
+priv fn sktest_post(repo: str, path: str, body: str) -> HttpResponse needs { std.sys.Fs, std.sys.Env } {
+    let req = HttpRequest { method: "POST", path: path.clone(), query: "", content_length: body.len(), body: body.clone() }
+    handle_skill_route(req, repo) ?? http_error(404u16, "no route")
+}
+
+priv fn sktest_seed(path: str, dir: str, text: str) needs { std.sys.Fs } {
+    sk_mkdir_all(dir)
+    assert sk_write(path, text) is .Ok(_)
+}
+
+test "skill names, descriptions and bodies are validated" {
+    assert clean_skill_name(" Deploy-Check ") is .Ok(n) && n == "deploy-check"
+    assert clean_skill_name("bad name") is .Err(_)
+    assert clean_skill_name("") is .Err(_)
+    assert clean_skill_desc("two\nlines") is .Err(_)
+    assert clean_skill_body("   ") is .Err(_)
+    assert sk_remove_target("/x/skills/a/SKILL.md") == "/x/skills/a"
+    assert sk_remove_target("/x/skills/loose.md") == "/x/skills/loose.md"
+    assert sk_remove_target("/etc/a/SKILL.md") == ""
+}
+
+test "skills are created, read, revised, switched and removed by MCP" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            let repo = "/skrepo"
+            sktest_seed("/skrepo/skills/repo-skill/SKILL.md", "/skrepo/skills/repo-skill", "---\nname: repo-skill\ndescription: From git\n---\n\nRepo steps\n")
+            let mk = sktest_call(repo, "create_skill", r#"{"name":"Deploy-Check","description":"Use before a deploy","body":"1. Run tests\n2. Ship"}"#)
+            assert mk.0 && mk.1.contains("\"id\":\"deploy-check\"") && mk.1.contains(global_skills_dir())
+            assert !sktest_call(repo, "create_skill", r#"{"name":"deploy-check","description":"again","body":"x"}"#).0
+            assert !sktest_call(repo, "create_skill", r#"{"name":"bad name","description":"d","body":"x"}"#).0
+            let rd = sktest_call(repo, "read_skill", r#"{"name":"deploy-check"}"#)
+            assert rd.0 && rd.1.contains("1. Run tests\\n2. Ship")
+            let rv = sktest_call(repo, "revise_skill", r#"{"name":"deploy-check","body":"1. Run tests\n2. Check the board\n3. Ship"}"#)
+            assert rv.0 && rv.1.contains("Check the board") && rv.1.contains("Use before a deploy")
+            assert sktest_call(repo, "set_skill_enabled", r#"{"name":"deploy-check","enabled":false}"#).0
+            let off_prompt = render_skills_prompt(discover_skill_headers(repo).view_of(), "")
+            assert !off_prompt.contains("deploy-check") && off_prompt.contains("repo-skill")
+            assert sktest_call(repo, "list_skills", "{}").1.contains("\"enabled\":false")
+            assert sktest_call(repo, "set_skill_enabled", r#"{"name":"deploy-check","enabled":true}"#).0
+            assert render_skills_prompt(discover_skill_headers(repo).view_of(), "").contains("deploy-check")
+            assert !sktest_call(repo, "uninstall_skill", r#"{"name":"deploy-check"}"#).0
+            assert sktest_call(repo, "uninstall_skill", r#"{"name":"deploy-check","confirm":true}"#).0
+            assert find_skill(repo, "deploy-check") is .None
+            let keep = sktest_call(repo, "uninstall_skill", r#"{"name":"repo-skill","confirm":true}"#)
+            assert !keep.0 && keep.1.contains("git") && find_skill(repo, "repo-skill") is .Some(_)
+        }
+    }
+}
+
+test "a revise keeps other front matter and the routes manage skills" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            let repo = "/skrepo2"
+            let dir = std.path.join(global_skills_dir(), "keeper")
+            sktest_seed(std.path.join(dir, "SKILL.md"), dir, "---\nname: keeper\ndescription: Old line\nallowed-tools: Bash\n---\n\nOld body\n")
+            assert revise_skill(repo, "keeper", .Some("New line"), .None) is .Ok(k) && k.description == "New line" && k.body == "Old body"
+            let text = try { std.sys.Fs.read_text(std.path.join(dir, "SKILL.md"))? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+            assert text.contains("allowed-tools: Bash") && text.contains("description: New line")
+            assert sktest_post(repo, "/api/skills", r#"{"name":"web-skill","description":"From the UI","body":"Steps"}"#).status == 200u16
+            assert sktest_post(repo, "/api/skills", r#"{"name":"web-skill","description":"dup","body":"Steps"}"#).status == 400u16
+            assert sktest_post(repo, "/api/skills/web-skill/save", r#"{"body":"New steps"}"#).body.contains("New steps")
+            let one = handle_skill_route(HttpRequest { method: "GET", path: "/api/skills/web-skill", query: "", content_length: 0u64, body: "" }, repo) ?? http_error(500u16, "none")
+            assert one.status == 200u16 && one.body.contains("New steps")
+            let miss = handle_skill_route(HttpRequest { method: "GET", path: "/api/skills/nope", query: "", content_length: 0u64, body: "" }, repo) ?? http_error(500u16, "none")
+            assert miss.status == 404u16
+            assert list_skill_heads(repo).len() == 2u64 && list_skill_heads(repo)[1].body.is_empty()
+            assert sktest_post(repo, "/api/skills/web-skill/enabled", r#"{"enabled":false}"#).body.contains("\"enabled\":false")
+            assert read_disabled_skills().len() == 1u64
+            assert sktest_post(repo, "/api/skills/web-skill/delete", "").status == 200u16
+            assert find_skill(repo, "web-skill") is .None && read_disabled_skills().is_empty()
+            assert sktest_post(repo, "/api/skills/nope/save", r#"{"body":"x"}"#).status == 400u16
+        }
+    }
+}

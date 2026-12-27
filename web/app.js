@@ -675,12 +675,7 @@ async function dropTable() {
   toast(r.ok ? 'Table dropped' : 'Error: ' + r.error); S.selTable = ''; el('tb-drop').style.display = 'none'; loadTables();
 }
 
-async function loadSkills() {
-  S.skills = await api('/api/skills'); el('b-skl').textContent = S.skills.length;
-  el('sk-list').innerHTML = S.skills.length ? S.skills.map((s, i) => `<div class="card" style="cursor:pointer" onclick="pickSkill(${i})"><div class="row sp"><strong>${esc(s.name)}</strong><span class="badge in">${esc(s.scope)}</span></div><div class="muted">${esc(s.description || 'No description')}</div><div class="mono muted">${esc(s.source_path)}</div></div>`).join('') : '<div class="card muted">No SKILL.md files discovered yet.</div>';
-  if (S.skills[0]) pickSkill(0);
-}
-function pickSkill(i) { const s = S.skills[i]; if (!s) return; el('sk-name').textContent = s.name; el('sk-scope').textContent = s.scope; el('sk-path').textContent = s.source_path; el('sk-body').textContent = s.body || '(empty)'; }
+// Skills: list, editor, on/off and uninstall live in skills.js
 
 // 10. ROUTINES, WEBHOOKS & MAILBOX
 function copyWebhook(id) { const url = `${location.origin}/api/webhooks/${encodeURIComponent(id)}`; navigator.clipboard?.writeText(url).then(() => toast('Copied webhook: ' + url)).catch(() => prompt('Webhook URL:', url)); }

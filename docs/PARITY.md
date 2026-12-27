@@ -42,9 +42,9 @@ Rules for ticking an item:
 
 ## 4. Skills
 - [x] SKILL.md loader across providers
-- [ ] Create a skill from chat and from the UI (MCP `create_skill`)
-- [ ] Revise, enable, disable and uninstall skills (MCP `revise_skill`, `set_skill_enabled`, `uninstall_skill`)
-- [ ] Skill editor in the web UI
+- [x] Create a skill from chat and from the UI (MCP `create_skill`)
+- [x] Revise, enable, disable and uninstall skills (MCP `revise_skill`, `set_skill_enabled`, `uninstall_skill`)
+- [x] Skill editor in the web UI
 
 ## 5. Memory
 - [x] Remember and search memories (API + MCP)

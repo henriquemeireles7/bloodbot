@@ -663,6 +663,7 @@ pub fn handle_v04_route(
     if req.method == "GET" && req.path == "/sw.js" {
         return .Some(serve_static_asset(repo_dir, "web/sw.js", "application/javascript; charset=utf-8", "self.addEventListener('install',()=>self.skipWaiting());\n"))
     }
+    match move handle_skill_route(req, repo_dir) { .Some(r) => return .Some(r), .None => {} }
     match move handle_reactions_route(mut db, req)? { .Some(r) => return .Some(r), .None => {} }
     match move handle_library_route(mut db, req)? { .Some(r) => return .Some(r), .None => {} }
     match move handle_agent_tools_route(mut db, req)? { .Some(r) => return .Some(r), .None => {} }

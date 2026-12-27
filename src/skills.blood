@@ -233,7 +233,7 @@ priv fn discover_skills_with(repo_dir: str, mode: SkillRead) -> Vec<SkillInfo> n
     if home_skills != data_skills {
         scan_skills_dir(home_skills, "global", mode, mut seen, mut out)
     }
-
+    mark_disabled_skills(mut out)
     out
 }
 
@@ -244,6 +244,7 @@ pub fn skill_roots_signature(repo_dir: str) -> str needs { std.sys.Fs, std.sys.E
     let roots = [
         std.path.join(base, "skills"), std.path.join(base, ".bloodbot/skills"), std.path.join(base, ".agents/skills"),
         std.path.join(default_data_dir(), "skills"), std.path.join(default_home_dir(), ".bloodbot/skills"),
+        skills_disabled_path(),
     ]
     let b = std.text.Builder.new()
     for r in roots {

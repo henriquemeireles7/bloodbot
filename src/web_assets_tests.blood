@@ -3,7 +3,7 @@ namespace bloodbot
 // Fails when web/ changed but `bun tools/gen-web-assets.ts` was not re-run.
 test "baked web assets match web/ on disk" {
     provide { std.sys.Host } {
-        let names: Vec<str> = ["index.html", "app.js", "blocks.js", "library.js", "agents.js", "settings.js", "onboard.js", "notify.js", "sw.js", "manifest.webmanifest"]
+        let names: Vec<str> = ["index.html", "app.js", "blocks.js", "library.js", "agents.js", "settings.js", "skills.js", "onboard.js", "notify.js", "sw.js", "manifest.webmanifest"]
         for n in names {
             let rel = "web/${n}"
             let disk = try { std.sys.Fs.read_text(rel)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
@@ -120,4 +120,13 @@ test "the settings page saves the co-author, keys and tests MCP servers" {
     let index = embedded_web_asset("web/index.html")
     assert index.contains("<script src=\"/settings.js\"></script>") && index.contains("id=\"st-co\"") && index.contains("<span>Settings</span>")
     assert embedded_web_asset("web/sw.js").contains("'/settings.js'")
+}
+
+test "the skills page creates, saves, switches and uninstalls skills" {
+    let sk = embedded_web_asset("web/skills.js")
+    assert sk.contains("'/api/skills'") && sk.contains("/save`") && sk.contains("/enabled`") && sk.contains("/delete`")
+    assert sk.contains("function loadSkills") && !embedded_web_asset("web/app.js").contains("function loadSkills")
+    let index = embedded_web_asset("web/index.html")
+    assert index.contains("<script src=\"/skills.js\"></script>") && index.contains("id=\"sk-body\"") && index.contains("onclick=\"newSkill()\"")
+    assert embedded_web_asset("web/sw.js").contains("'/skills.js'")
 }

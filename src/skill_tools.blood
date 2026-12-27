@@ -1,0 +1,218 @@
+namespace bloodbot
+
+// Skills a person or an agent creates, revises, switches off and removes.
+// New skills live in <data dir>/skills/<name>/SKILL.md. Ids of skills that
+// are off sit one per line in <data dir>/skills-disabled.txt, which every
+// skill scan reads once, so turns, the UI and MCP all agree.
+
+priv const SK_NAME_MAX: u64 = 64u64
+priv const SK_DESC_MAX: u64 = 1024u64
+priv const SK_BODY_MAX: u64 = 200_000u64
+
+pub fn global_skills_dir() -> str needs { std.sys.Env } {
+    std.path.join(default_data_dir(), "skills")
+}
+
+pub fn skills_disabled_path() -> str needs { std.sys.Env } {
+    std.path.join(default_data_dir(), "skills-disabled.txt")
+}
+
+priv fn sk_has(ids: [str], id: str) -> bool {
+    for x in ids {
+        if x == id { return true }
+    }
+    false
+}
+
+/// Lowercase ids of the skills that are off.
+pub fn read_disabled_skills() -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let text = try { std.sys.Fs.read_text(skills_disabled_path())? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+    let out: Vec<str> = []
+    for line in text.lines() {
+        let id = std.text.ascii_lower_str(line.trim())
+        if !id.is_empty() && !sk_has(out.view_of(), id) { out.push(move id) }
+    }
+    out
+}
+
+/// Marks the skills listed in skills-disabled.txt as off.
+pub fn mark_disabled_skills(mut skills: Vec<SkillInfo>) needs { std.sys.Fs, std.sys.Env } {
+    let off = read_disabled_skills()
+    if off.is_empty() { return }
+    let i = 0u64
+    while i < skills.len() {
+        if sk_has(off.view_of(), skills[i].id) { skills[i].enabled = false }
+        i += 1u64
+    }
+}
+
+/// A skill name: 1..64 of a-z 0-9 - _ (upper case is lowered).
+pub fn clean_skill_name(raw: str) -> Result<str, str> {
+    let n = std.text.ascii_lower_str(raw.trim())
+    if n.is_empty() { return .Err("Skill name is empty") }
+    if n.len() > SK_NAME_MAX { return .Err("Skill name is longer than ${SK_NAME_MAX} characters") }
+    for i in 0u64..n.len() {
+        let b = n.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+        if !ok { return .Err("Skill name may hold only letters, digits, - and _ (no spaces)") }
+    }
+    .Ok(n)
+}
+
+priv fn clean_skill_desc(raw: str) -> Result<str, str> {
+    let d = raw.trim()
+    if d.is_empty() { return .Err("Skill description is empty: say when an agent should use it") }
+    if d.len() > SK_DESC_MAX { return .Err("Skill description is longer than ${SK_DESC_MAX} characters") }
+    if d.contains("\n") || d.contains("\r") { return .Err("Skill description must be one line") }
+    .Ok(d)
+}
+
+priv fn clean_skill_body(raw: str) -> Result<str, str> {
+    let b = raw.trim()
+    if b.is_empty() { return .Err("Skill body is empty: write the steps the agent follows") }
+    if b.len() > SK_BODY_MAX { return .Err("Skill body is longer than ${SK_BODY_MAX} bytes") }
+    .Ok(b)
+}
+
+/// The skill whose id or name matches `key` (case does not matter).
+pub fn find_skill(repo_dir: str, key: str) -> Option<SkillInfo> needs { std.sys.Fs, std.sys.Env } {
+    let k = std.text.ascii_lower_str(key.trim())
+    if k.is_empty() { return .None }
+    // Match on heads, then read only the one SKILL.md that matched.
+    for h in discover_skill_headers(repo_dir) {
+        if h.id == k || std.text.ascii_lower_str(h.name) == k {
+            let text = try { std.sys.Fs.read_text(h.source_path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return .Some(h.clone()) }
+            let s = parse_skill_md(h.source_path, h.scope, text)
+            s.enabled = h.enabled
+            return .Some(move s)
+        }
+    }
+    .None
+}
+
+/// Every skill without its body: what a list needs.
+pub fn list_skill_heads(repo_dir: str) -> Vec<SkillInfo> needs { std.sys.Fs, std.sys.Env } {
+    discover_skill_headers(repo_dir)
+}
+
+// Front-matter lines other than name and description, kept on a revise.
+priv fn sk_extra_front(content: str) -> str {
+    let lines = content.lines()
+    let end = skill_front_matter_end(lines.clone())
+    let b = std.text.Builder.new()
+    let j = 1u64
+    while j < end {
+        let kv = skill_front_matter_pair(lines[j])
+        if kv.0 != "name" && kv.0 != "description" {
+            b.push_str(lines[j])
+            b.push_str("\n")
+        }
+        j += 1u64
+    }
+    b.finish()
+}
+
+priv fn sk_render(name: str, desc: str, extra: str, body: str) -> str {
+    "---\nname: ${name}\ndescription: ${desc}\n${extra}---\n\n${body}\n"
+}
+
+// Creates a folder and any missing parents; a folder that exists is fine.
+priv fn sk_mkdir_all(path: str) needs { std.sys.Fs } {
+    let acc = if path.starts_with("/") { "" } else { "." }
+    for part in path.split("/") {
+        if part.is_empty() { continue }
+        acc = "${acc}/${part}"
+        try { std.sys.Fs.create_dir(acc)? } catch { std.sys.IoError { .. } => () }
+    }
+}
+
+priv fn sk_write(path: str, text: str) -> Result<bool, str> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(text).view_of())?
+        .Ok(true)
+    } catch { e => .Err("Could not write ${path}: ${e}") }
+}
+
+/// Writes a new global skill. Refuses a name that is taken.
+pub fn create_skill(repo_dir: str, raw_name: str, raw_desc: str, raw_body: str) -> Result<SkillInfo, str> needs { std.sys.Fs, std.sys.Env } {
+    let name = match clean_skill_name(raw_name) { .Err(m) => return .Err(m), .Ok(n) => n }
+    let desc = match clean_skill_desc(raw_desc) { .Err(m) => return .Err(m), .Ok(d) => d }
+    let body = match clean_skill_body(raw_body) { .Err(m) => return .Err(m), .Ok(b) => b }
+    if find_skill(repo_dir, name) is .Some(s) { return .Err("A skill named ${name} already exists at ${s.source_path}; change it with revise_skill") }
+    let dir = std.path.join(global_skills_dir(), name)
+    sk_mkdir_all(dir)
+    let path = std.path.join(dir, "SKILL.md")
+    let text = sk_render(name, desc, "", body)
+    match sk_write(path, text) { .Err(m) => return .Err(m), .Ok(_) => {} }
+    .Ok(parse_skill_md(path, "global", text))
+}
+
+/// Changes the description and/or body. Other front matter stays as it was.
+pub fn revise_skill(repo_dir: str, key: str, new_desc: Option<str>, new_body: Option<str>) -> Result<SkillInfo, str> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(s) = find_skill(repo_dir, key) else { return .Err("No skill ${key}") }
+    let content = try { std.sys.Fs.read_text(s.source_path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return .Err("Could not read ${s.source_path}") }
+    let desc = match clean_skill_desc(new_desc ?? s.description) { .Err(m) => return .Err(m), .Ok(d) => d }
+    let body = match clean_skill_body(new_body ?? s.body) { .Err(m) => return .Err(m), .Ok(b) => b }
+    let text = sk_render(s.name, desc, sk_extra_front(content), body)
+    match sk_write(s.source_path, text) { .Err(m) => return .Err(m), .Ok(_) => {} }
+    let out = parse_skill_md(s.source_path, s.scope, text)
+    out.enabled = s.enabled
+    .Ok(out)
+}
+
+priv fn write_disabled_skills(ids: [str]) -> Result<bool, str> needs { std.sys.Fs, std.sys.Env } {
+    let b = std.text.Builder.new()
+    for id in ids {
+        b.push_str(id)
+        b.push_str("\n")
+    }
+    sk_mkdir_all(default_data_dir())
+    sk_write(skills_disabled_path(), b.finish())
+}
+
+priv fn sk_set_off(id: str, off: bool) -> Result<bool, str> needs { std.sys.Fs, std.sys.Env } {
+    let next: Vec<str> = []
+    for x in read_disabled_skills() {
+        if x != id { next.push(x.clone()) }
+    }
+    if off { next.push(id.clone()) }
+    write_disabled_skills(next.view_of())
+}
+
+/// Turns a skill on or off for every agent.
+pub fn set_skill_enabled(repo_dir: str, key: str, on: bool) -> Result<SkillInfo, str> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(s) = find_skill(repo_dir, key) else { return .Err("No skill ${key}") }
+    match sk_set_off(s.id, !on) { .Err(m) => return .Err(m), .Ok(_) => {} }
+    let out = s
+    out.enabled = on
+    out.body = ""
+    .Ok(out)
+}
+
+// The folder (or loose .md file) a skill lives in, when it sits right inside
+// a skills folder; "" otherwise.
+priv fn sk_remove_target(path: str) -> str {
+    let leaf = try { std.path.file_name(path)? } catch { NotFound {} => "" }
+    let is_folder = std.text.eq_ignore_ascii_case(leaf, "SKILL.md")
+    let target = if is_folder { try { std.path.parent(path)? } catch { NotFound {} => "" } } else { path.clone() }
+    let root = try { std.path.parent(target)? } catch { NotFound {} => "" }
+    if target.is_empty() || !root.ends_with("skills") { "" } else { target }
+}
+
+/// Deletes a skill's folder. Skills checked into the repo stay.
+pub fn uninstall_skill(repo_dir: str, key: str, confirm: bool) -> Result<SkillInfo, str> needs { std.sys.Fs, std.sys.Env } {
+    if !confirm { return .Err("uninstall_skill needs confirm:true") }
+    let .Some(s) = find_skill(repo_dir, key) else { return .Err("No skill ${key}") }
+    if s.scope == "repo" { return .Err("${s.name} is checked into the repo at ${s.source_path}; remove it there with git") }
+    let target = sk_remove_target(s.source_path)
+    if target.is_empty() { return .Err("${s.source_path} is not inside a skills folder; remove it by hand") }
+    let removed = try {
+        if target == s.source_path { std.sys.Fs.remove(target)? } else { std.sys.Fs.remove_tree(target)? }
+        ""
+    } catch { e => "Could not remove ${target}: ${e}" }
+    if !removed.is_empty() { return .Err(removed) }
+    let _ = sk_set_off(s.id, false)
+    let out = s
+    out.body = ""
+    .Ok(out)
+}
