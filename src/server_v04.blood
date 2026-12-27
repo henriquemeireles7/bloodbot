@@ -241,10 +241,15 @@ pub fn save_base64_attachment(
 
 pub fn serve_static_asset(repo_dir: str, rel_path: str, content_type: str, fallback: str) -> HttpResponse needs { std.sys.Fs } {
     let full = if repo_dir.is_empty() { rel_path.clone() } else { std.path.join(repo_dir, rel_path) }
+    // Disk first so edits in web/ show without a rebuild; then the copy
+    // baked into the binary (installed apps have no web/ folder).
     let body = try {
         std.sys.Fs.read_text(full)?
     } catch {
-        std.sys.IoError { .. } | std.Malformed { .. } => fallback.clone()
+        std.sys.IoError { .. } | std.Malformed { .. } => {
+            let baked = embedded_web_asset(rel_path)
+            if baked.is_empty() { fallback.clone() } else { baked }
+        }
     }
     HttpResponse { status: 200u16, status_text: "OK", content_type: content_type.clone(), body: body, is_sse: false }
 }

@@ -1,0 +1,25 @@
+namespace bloodbot
+
+// Fails when web/ changed but `bun tools/gen-web-assets.ts` was not re-run.
+test "baked web assets match web/ on disk" {
+    provide { std.sys.Host } {
+        let names: Vec<str> = ["index.html", "app.js", "onboard.js", "sw.js", "manifest.webmanifest"]
+        for n in names {
+            let rel = "web/${n}"
+            let disk = try { std.sys.Fs.read_text(rel)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+            assert !disk.is_empty()
+            assert embedded_web_asset(rel) == disk
+        }
+        assert embedded_web_asset("web/nope.js").is_empty()
+    }
+}
+
+test "static assets fall back to the baked copy without a repo folder" {
+    provide { std.sys.Host } {
+        let r = serve_static_asset("/nonexistent-bloodbot-dir", "web/app.js", "application/javascript", "MISSING")
+        assert r.body.contains("BloodBot")
+        assert r.body != "MISSING"
+        let none = serve_static_asset("/nonexistent-bloodbot-dir", "web/none.js", "application/javascript", "MISSING")
+        assert none.body == "MISSING"
+    }
+}
