@@ -12,6 +12,22 @@
   --bg-hover: rgba(255, 255, 255, 0.055);
   --bg-active: rgba(255, 255, 255, 0.085);
   --bg-pill: #1c1c1c;
+  --bg-btn-hover: #2c2c2c;
+  --bg-input-focus: #1e1e1e;
+  --bg-popover: #1d1d1d;
+  --bg-code: #191919;
+  --bg-msg-user: #242424;
+  --bg-switch: #2b2b2b;
+  --bg-switch-on: rgba(255, 255, 255, 0.24);
+  --bg-switch-knob: #f2f2f2;
+  --bg-switch-knob-off: #8c8c8c;
+  --bg-th: #1d1d1d;
+  --bg-subbar: rgba(20, 20, 20, 0.92);
+  --shadow-soft: 0 4px 20px rgba(0, 0, 0, 0.28);
+  --shadow-pop: 0 10px 30px rgba(0, 0, 0, 0.55);
+  --ring-track: rgba(255, 255, 255, 0.10);
+  --ring-fill: rgba(255, 255, 255, 0.03);
+  --ring-mark: #ececec;
 
   /* Legacy token aliases so existing blocks/charts stay cohesive */
   --bg: #141414;
@@ -24,8 +40,9 @@
   --bd-focus: rgba(255, 255, 255, 0.28);
 
   --tx: #ececec;
+  --tx-body: #e2e2e2;
   --tx2: #9b9b9b;
-  --tx3: #6c6c6c;
+  --tx3: #7c7c7c;
 
   --ac: #ececec;
   --ac-inv: #111111;
@@ -37,12 +54,16 @@
   --unread-tx: #91a7ff;
 
   --ok: #34d399;
+  --ok-tx: #6ee7b7;
   --okg: rgba(52, 211, 153, 0.14);
   --wr: #fbbf24;
+  --wr-tx: #fde68a;
   --wrg: rgba(251, 191, 36, 0.14);
   --bad: #f87171;
+  --bad-tx: #fca5a5;
   --badg: rgba(248, 113, 113, 0.14);
   --in: #60a5fa;
+  --in-tx: #93c5fd;
   --ing: rgba(96, 165, 250, 0.14);
   --lav: #c4b5fd;
   --lav-bg: rgba(196, 181, 253, 0.22);
@@ -57,6 +78,75 @@
   --r-lg: 14px;
   --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", Roboto, sans-serif;
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+  accent-color: #141416;
+  --bg-rail: #f1f2f4;
+  --bg-top: #f7f7f9;
+  --bg-side: #f4f5f7;
+  --bg-canvas: #ffffff;
+  --bg-insp: #f8f9fa;
+  --bg-surf: #f2f3f5;
+  --bg-surf2: #e7e9ed;
+  --bg-hover: rgba(15, 23, 42, 0.055);
+  --bg-active: rgba(15, 23, 42, 0.10);
+  --bg-pill: #f4f5f7;
+  --bg-btn-hover: #dcdfe5;
+  --bg-input-focus: #ffffff;
+  --bg-popover: #ffffff;
+  --bg-code: #f4f5f8;
+  --bg-msg-user: #eef0f5;
+  --bg-switch: #d4d7de;
+  --bg-switch-on: #18181b;
+  --bg-switch-knob: #ffffff;
+  --bg-switch-knob-off: #52525b;
+  --bg-th: #eceef2;
+  --bg-subbar: rgba(255, 255, 255, 0.94);
+  --shadow-soft: 0 4px 18px rgba(15, 23, 42, 0.08);
+  --shadow-pop: 0 10px 28px rgba(15, 23, 42, 0.14);
+  --ring-track: rgba(15, 23, 42, 0.12);
+  --ring-fill: rgba(15, 23, 42, 0.03);
+  --ring-mark: #18181b;
+
+  --bg: #ffffff;
+  --bg2: #f4f5f7;
+  --bg3: #eceef2;
+  --bg4: #e0e3e9;
+
+  --bd: rgba(15, 23, 42, 0.11);
+  --bd2: rgba(15, 23, 42, 0.19);
+  --bd-focus: rgba(15, 23, 42, 0.40);
+
+  --tx: #141416;
+  --tx-body: #27272a;
+  --tx2: #4b5563;
+  --tx3: #64748b;
+
+  --ac: #141416;
+  --ac-inv: #ffffff;
+  --ac2: #27272a;
+  --acg: rgba(15, 23, 42, 0.08);
+
+  --unread: #3b5bdb;
+  --unread-bg: rgba(59, 91, 219, 0.14);
+  --unread-tx: #2b4acb;
+
+  --ok: #059669;
+  --ok-tx: #065f46;
+  --okg: rgba(5, 150, 105, 0.14);
+  --wr: #d97706;
+  --wr-tx: #92400e;
+  --wrg: rgba(217, 119, 6, 0.14);
+  --bad: #dc2626;
+  --bad-tx: #991b1b;
+  --badg: rgba(220, 38, 38, 0.13);
+  --in: #2563eb;
+  --in-tx: #1e40af;
+  --ing: rgba(37, 99, 235, 0.13);
+  --lav: #7c3aed;
+  --lav-bg: rgba(124, 58, 237, 0.14);
 }
 
 * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -75,11 +165,11 @@ html, body {
   -moz-osx-font-smoothing: grayscale;
 }
 
-/* Subtle dark scrollbars */
+/* Subtle scrollbars */
 ::-webkit-scrollbar { width: 6px; height: 6px; }
 ::-webkit-scrollbar-track { background: transparent; }
-::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.10); border-radius: 99px; }
-::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, 0.20); }
+::-webkit-scrollbar-thumb { background: var(--bd2); border-radius: 99px; }
+::-webkit-scrollbar-thumb:hover { background: var(--bd-focus); }
 
 button, input, select, textarea { font: inherit; color: inherit; }
 
@@ -98,13 +188,13 @@ button {
   font-weight: 500;
   max-width: 100%;
 }
-button:hover { background: #2c2c2c; border-color: var(--bd2); }
+button:hover { background: var(--bg-btn-hover); border-color: var(--bd2); }
 button:disabled { opacity: 0.45; cursor: not-allowed; }
 button.pri { background: var(--ac); border-color: var(--ac); color: var(--ac-inv); font-weight: 600; }
 button.pri:hover { background: var(--ac2); border-color: var(--ac2); }
-button.ok { background: var(--okg); border-color: rgba(52, 211, 153, 0.35); color: #6ee7b7; }
-button.bad { background: var(--badg); border-color: rgba(248, 113, 113, 0.35); color: #fca5a5; }
-button.wr { background: var(--wrg); border-color: rgba(251, 191, 36, 0.35); color: #fde68a; }
+button.ok { background: var(--okg); border-color: rgba(5, 150, 105, 0.35); color: var(--ok-tx); }
+button.bad { background: var(--badg); border-color: rgba(220, 38, 38, 0.35); color: var(--bad-tx); }
+button.wr { background: var(--wrg); border-color: rgba(217, 119, 6, 0.35); color: var(--wr-tx); }
 button.sm { padding: 4px 9px; font-size: 12px; border-radius: 7px; }
 button.xs { padding: 2px 6px; font-size: 11px; border-radius: 6px; }
 button.icon-btn {
@@ -131,7 +221,7 @@ input, select, textarea {
   transition: border-color 0.12s ease, background 0.12s ease;
 }
 input::placeholder, textarea::placeholder { color: var(--tx3); }
-input:focus, select:focus, textarea:focus { border-color: var(--bd-focus); background: #1e1e1e; }
+input:focus, select:focus, textarea:focus { border-color: var(--bd-focus); background: var(--bg-input-focus); }
 textarea { resize: vertical; min-height: 70px; font-size: 13px; line-height: 1.45; }
 
 .muted { color: var(--tx2); font-size: 12.5px; }
@@ -154,10 +244,10 @@ textarea { resize: vertical; min-height: 70px; font-size: 13px; line-height: 1.4
   color: var(--tx2);
   white-space: nowrap;
 }
-.badge.red { background: var(--badg); color: #fca5a5; }
-.badge.ok { background: var(--okg); color: #6ee7b7; }
-.badge.wr { background: var(--wrg); color: #fde68a; }
-.badge.in { background: var(--ing); color: #93c5fd; }
+.badge.red { background: var(--badg); color: var(--bad-tx); }
+.badge.ok { background: var(--okg); color: var(--ok-tx); }
+.badge.wr { background: var(--wrg); color: var(--wr-tx); }
+.badge.in { background: var(--ing); color: var(--in-tx); }
 
 .sr-only {
   position: absolute;

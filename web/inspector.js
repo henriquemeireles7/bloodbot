@@ -4,6 +4,7 @@
 const INSP = {
   agentId: '',
   agent: null,
+  skills: [],
   subTab: '',
   previews: [],
   activePreviewId: '',
@@ -20,10 +21,12 @@ async function uiSyncInspector() {
   const lite = (S.agents || []).find((a) => a.id === aid);
   if (lite) uiPaintInspectorFields(lite);
   INSP.agentId = aid;
-  const full = await api(`/api/agents/${encodeURIComponent(aid)}`).catch(() => null);
+  const full = await api(`/api/agents/${encodeURIComponent(aid)}?include_skills=1`).catch(() => null);
   if (aid !== S.curAgent || !full || full.ok === false) return;
   INSP.agent = full;
+  INSP.skills = Array.isArray(full.skills) ? full.skills : [];
   uiPaintInspectorFields(full);
+  uiPaintInspSkillsInline();
   uiLoadInspectorModels(full.provider, full.model || '');
   clearTimeout(INSP._ct);
   INSP._ct = setTimeout(() => uiLoadInspectorCounts(aid), 40);
@@ -48,10 +51,37 @@ function uiPaintInspectorFields(a) {
   setVal('in-desc', a.instructions ? a.instructions.slice(0, 260) : '');
   const prov = el('in-prov');
   if (prov && document.activeElement !== prov) prov.value = a.provider || 'claude';
-  const col = el('in-color');
-  if (col) col.value = UI.colors[a.id] || '';
+  const eff = el('in-effort');
+  if (eff && document.activeElement !== eff) eff.value = a.reasoning_effort || '';
+  const acc = el('in-access');
+  const accVal = a.access === 'full' ? 'full' : 'workspace';
+  if (acc && document.activeElement !== acc) acc.value = accVal;
+  const cap = el('in-access-cap');
+  if (cap) cap.textContent = accVal === 'full' ? 'Full machine access: skips workspace edit restrictions.' : 'Edits limited to workspace & granted folders.';
+  if (el('in-cu')) el('in-cu').checked = !!a.computer_use;
+  if (el('in-notif')) el('in-notif').checked = a.notifications !== false;
+  const hue = typeof a.avatar_hue === 'number' ? a.avatar_hue : -1;
+  const isAuto = hue < 0;
+  if (el('in-hue-auto')) el('in-hue-auto').checked = isAuto;
+  const slider = el('in-hue');
+  if (slider) { slider.disabled = isAuto; if (!isAuto) slider.value = String(hue); }
   const dot = el('in-color-dot');
   if (dot && typeof uiPalette === 'function') dot.style.background = uiPalette(a).bg;
+  if (el('in-hue-val')) el('in-hue-val').textContent = isAuto ? 'Auto' : `${hue}°`;
+  uiPaintInspFolders(Array.isArray(a.folders) ? a.folders : []);
+  uiPaintInspBackups(Array.isArray(a.backup_models) ? a.backup_models : []);
+  const bp = (a.browser_profile || 'shared').trim() || 'shared';
+  const bpSel = el('in-bp'), bpRow = el('in-bp-custom-row'), bpIn = el('in-bp-custom');
+  if (bpSel && document.activeElement !== bpSel) {
+    if (bp === 'shared' || bp === 'own') {
+      bpSel.value = bp;
+      if (bpRow) bpRow.style.display = 'none';
+    } else {
+      bpSel.value = 'custom';
+      if (bpRow) bpRow.style.display = 'flex';
+      if (bpIn && document.activeElement !== bpIn) bpIn.value = bp;
+    }
+  }
   const act = el('in-active');
   if (act) act.checked = !a.paused;
   const pin = el('in-pin');
@@ -62,6 +92,43 @@ function uiPaintInspectorFields(a) {
     ws.textContent = raw === '.' ? 'Current folder' : raw.split('/').filter(Boolean).pop() || raw;
     ws.title = raw;
   }
+}
+
+function uiPaintInspFolders(folders) {
+  const box = el('in-folders');
+  if (el('in-fld-cnt')) el('in-fld-cnt').textContent = String(folders.length);
+  if (!box) return;
+  box.innerHTML = folders.length
+    ? folders.map((f) => `<span class="chip" title="${esc(f)}"><span>${esc(f)}</span><button type="button" title="Remove folder" onclick="uiRemoveInspFolder(${ja(f)})">×</button></span>`).join('')
+    : '<span class="insp-cap">No extra folders granted.</span>';
+}
+
+function uiPaintInspBackups(models) {
+  const box = el('in-bmodels');
+  if (el('in-bm-cnt')) el('in-bm-cnt').textContent = `${models.length}/5`;
+  if (!box) return;
+  box.innerHTML = models.length
+    ? models.map((m) => `<span class="chip" title="${esc(m)}"><span>${esc(m)}</span><button type="button" title="Remove backup model" onclick="uiRemoveInspBackupModel(${ja(m)})">×</button></span>`).join('')
+    : '<span class="insp-cap">No fallback models set.</span>';
+}
+
+function uiPaintInspSkillsInline() {
+  const box = el('in-skills-inline');
+  const skills = INSP.skills || [];
+  const enabledCount = skills.filter((s) => s.enabled).length;
+  if (el('in-skl-cnt')) el('in-skl-cnt').textContent = `${enabledCount} / ${skills.length} on`;
+  if (!box) return;
+  if (!skills.length) {
+    box.innerHTML = '<span class="insp-cap">No skills discovered yet.</span>';
+    return;
+  }
+  const html = skills.slice(0, 4).map((sk) => `<div class="sk-ag-row">
+    <div class="sk-ag-info">
+      <div class="sk-ag-top"><strong style="font-size:12px">${esc(sk.name || sk.id)}</strong><span class="badge ok">v${esc(sk.version || '1.0.0')}</span><span class="badge">${esc(sk.scope || 'global')}</span></div>
+    </div>
+    <label class="switch"><input type="checkbox"${sk.enabled ? ' checked' : ''} onchange="uiToggleInspSkill(${ja(sk.id)},this.checked)"><span class="switch-track"></span></label>
+  </div>`).join('') + (skills.length > 4 ? `<button class="xs" style="align-self:flex-start" onclick="uiOpenInspSub('skills')">View all ${skills.length} skills →</button>` : '');
+  if (typeof setHtml === 'function') setHtml(box, html); else box.innerHTML = html;
 }
 
 async function uiLoadInspectorModels(prov, current) {
@@ -88,18 +155,16 @@ async function uiLoadInspectorModels(prov, current) {
 }
 
 async function uiLoadInspectorCounts(aid) {
-  const stale = Date.now() - INSP.globalTs > 60000;
+  const stale = Date.now() - INSP.globalTs > 120000;
   const memP = api(`/api/memories?agent_id=${encodeURIComponent(aid)}`).catch(() => []);
-  let skls, lib, tbls, rtns;
+  let lib, tbls, rtns;
   if (stale) {
-    [skls, lib, tbls, rtns] = await Promise.all([
-      api('/api/skills').catch(() => []),
+    [lib, tbls, rtns] = await Promise.all([
       api('/api/library?limit=1').catch(() => null),
       api('/api/tables').catch(() => []),
       api('/api/routines').catch(() => []),
     ]);
     INSP.globalTs = Date.now();
-    INSP.counts.skills = Array.isArray(skls) ? skls.length : 0;
     INSP.counts.files = lib && typeof lib.total === 'number' ? lib.total : 0;
     INSP.counts.tables = Array.isArray(tbls) ? tbls.length : 0;
     INSP.routines = Array.isArray(rtns) ? rtns : [];
@@ -107,10 +172,11 @@ async function uiLoadInspectorCounts(aid) {
   const mems = await memP;
   if (aid !== S.curAgent) return;
   INSP.counts.memories = Array.isArray(mems) ? mems.length : 0;
+  INSP.counts.skills = INSP.skills.length;
   INSP.counts.routines = INSP.routines.filter((r) => r.agent_id === aid).length;
   const setTxt = (id, t) => { const n = el(id); if (n) n.textContent = t; };
   setTxt('in-mem-cnt', `${INSP.counts.memories} saved`);
-  setTxt('in-skl-cnt', `${INSP.counts.skills} assigned`);
+  if (!INSP.skills.length) setTxt('in-skl-cnt', `${INSP.counts.skills} assigned`);
   setTxt('in-lib-cnt', `${INSP.counts.files} files`);
   setTxt('in-tbl-cnt', `${INSP.counts.tables} tables`);
   setTxt('in-rtn-cnt', `${INSP.counts.routines} configured`);
@@ -122,7 +188,7 @@ async function uiPatchAgent(patch, quiet) {
   INSP.saving = true;
   try {
     const r = await api(`/api/agents/${encodeURIComponent(aid)}/patch`, { method: 'POST', body: JSON.stringify(patch) });
-    if (r && r.ok === false) { toast(r.error || 'Could not save agent'); return; }
+    if (r && r.ok === false) { toast(r.error || 'Could not save agent'); if (INSP.agent) uiPaintInspectorFields(INSP.agent); return; }
     const item = (S.agents || []).find((a) => a.id === aid);
     if (item && r && r.id) Object.assign(item, r);
     if (INSP.agent && r && r.id) Object.assign(INSP.agent, r);
@@ -150,16 +216,146 @@ async function uiChangeInspProvider(prov) {
   await uiLoadInspectorModels(prov, '');
 }
 
-function uiChangeInspColor(col) {
+function uiChangeInspAccess(val) {
+  const cap = el('in-access-cap');
+  if (cap) cap.textContent = val === 'full' ? 'Full machine access: skips workspace edit restrictions.' : 'Edits limited to workspace & granted folders.';
+  uiPatchAgent({ access: val }, false);
+}
+
+function uiApplyLocalHue(hue) {
   const aid = S.curAgent;
   if (!aid) return;
-  if (col) UI.colors[aid] = col; else delete UI.colors[aid];
-  localStorage.setItem('bb_ag_col', JSON.stringify(UI.colors));
-  const cur = (S.agents || []).find((a) => a.id === aid);
+  const item = (S.agents || []).find((a) => a.id === aid);
+  if (item) item.avatar_hue = hue;
+  if (INSP.agent && INSP.agent.id === aid) INSP.agent.avatar_hue = hue;
   const dot = el('in-color-dot');
-  if (dot && cur && typeof uiPalette === 'function') dot.style.background = uiPalette(cur).bg;
+  if (dot && item && typeof uiPalette === 'function') dot.style.background = uiPalette(item).bg;
+  if (el('in-hue-val')) el('in-hue-val').textContent = hue < 0 ? 'Auto' : `${hue}°`;
   if (typeof renderAgentList === 'function') renderAgentList();
   uiRenderTopTabs();
+}
+
+function uiChangeInspHueAuto(autoOn) {
+  const slider = el('in-hue');
+  if (slider) slider.disabled = autoOn;
+  const hue = autoOn ? -1 : Number(slider?.value || 210);
+  uiApplyLocalHue(hue);
+  uiPatchAgent({ avatar_hue: hue }, false);
+}
+
+function uiPreviewInspHue(val) {
+  if (el('in-hue-auto')) el('in-hue-auto').checked = false;
+  if (el('in-hue')) el('in-hue').disabled = false;
+  uiApplyLocalHue(Number(val));
+}
+
+function uiCommitInspHue(val) {
+  const hue = Math.max(0, Math.min(359, Math.round(Number(val))));
+  uiApplyLocalHue(hue);
+  uiPatchAgent({ avatar_hue: hue }, false);
+}
+
+async function uiAddInspFolder() {
+  const inp = el('in-folder-in');
+  const raw = (inp?.value || '').trim();
+  if (!raw) return;
+  if (!raw.startsWith('/')) { toast('Folder must be an absolute path starting with /'); return; }
+  const cur = Array.isArray(INSP.agent?.folders) ? [...INSP.agent.folders] : [];
+  if (!cur.includes(raw)) cur.push(raw);
+  if (inp) inp.value = '';
+  await uiPatchAgent({ folders: cur }, false);
+  uiPaintInspFolders(INSP.agent?.folders || cur);
+}
+
+async function uiRemoveInspFolder(path) {
+  const cur = (Array.isArray(INSP.agent?.folders) ? INSP.agent.folders : []).filter((f) => f !== path);
+  await uiPatchAgent({ folders: cur }, false);
+  uiPaintInspFolders(INSP.agent?.folders || cur);
+}
+
+async function uiAddInspBackupModel() {
+  const inp = el('in-bmodel-in');
+  const raw = (inp?.value || '').trim();
+  if (!raw) return;
+  const parts = raw.split(',').map((s) => s.trim()).filter(Boolean);
+  const cur = Array.isArray(INSP.agent?.backup_models) ? [...INSP.agent.backup_models] : [];
+  for (const p of parts) {
+    if (!cur.includes(p)) cur.push(p);
+  }
+  if (cur.length > 5) { toast('Maximum 5 backup models allowed'); return; }
+  if (inp) inp.value = '';
+  await uiPatchAgent({ backup_models: cur }, false);
+  uiPaintInspBackups(INSP.agent?.backup_models || cur);
+}
+
+async function uiRemoveInspBackupModel(modelId) {
+  const cur = (Array.isArray(INSP.agent?.backup_models) ? INSP.agent.backup_models : []).filter((m) => m !== modelId);
+  await uiPatchAgent({ backup_models: cur }, false);
+  uiPaintInspBackups(INSP.agent?.backup_models || cur);
+}
+
+async function uiChangeInspBrowserProfile(val) {
+  const row = el('in-bp-custom-row'), inp = el('in-bp-custom');
+  if (val === 'custom') {
+    if (row) row.style.display = 'flex';
+    inp?.focus();
+    return;
+  }
+  if (row) row.style.display = 'none';
+  await uiSaveBrowserProfile(val);
+}
+
+async function uiSaveInspCustomProfile() {
+  const val = (el('in-bp-custom')?.value || '').trim();
+  if (!val) { toast('Enter a browser profile name'); return; }
+  await uiSaveBrowserProfile(val);
+}
+
+async function uiSaveBrowserProfile(profile) {
+  const aid = S.curAgent;
+  if (!aid) return;
+  const r = await api(`/api/agents/${encodeURIComponent(aid)}/browser-profile`, { method: 'POST', body: JSON.stringify({ profile }) });
+  if (r && r.ok === false) { toast(r.error || 'Invalid browser profile'); return; }
+  if (INSP.agent) INSP.agent.browser_profile = r.profile || profile;
+  const item = (S.agents || []).find((a) => a.id === aid);
+  if (item) item.browser_profile = r.profile || profile;
+  toast(`Browser profile: ${r.profile || profile}`);
+}
+
+async function uiToggleInspSkill(skillId, enabled) {
+  const aid = S.curAgent;
+  if (!aid) return;
+  const r = await api(`/api/agents/${encodeURIComponent(aid)}/skills/toggle`, { method: 'POST', body: JSON.stringify({ skill_id: skillId, enabled }) });
+  if (r && r.ok === false) { toast(r.error || 'Could not update skill'); return; }
+  const rows = await api(`/api/agents/${encodeURIComponent(aid)}/skills`).catch(() => null);
+  if (Array.isArray(rows)) INSP.skills = rows;
+  uiPaintInspSkillsInline();
+  if (INSP.subTab === 'skills') uiOpenInspSub('skills');
+  toast(`${skillId}: ${enabled ? 'enabled' : 'disabled'}`);
+}
+
+async function uiInstallInspSkill(skillId) {
+  const aid = S.curAgent;
+  if (!aid) return;
+  const r = await api(`/api/agents/${encodeURIComponent(aid)}/skills/install`, { method: 'POST', body: JSON.stringify({ skill_id: skillId, enabled: true }) });
+  if (r && r.ok === false) { toast(r.error || 'Install failed'); return; }
+  const rows = await api(`/api/agents/${encodeURIComponent(aid)}/skills`).catch(() => null);
+  if (Array.isArray(rows)) INSP.skills = rows;
+  uiPaintInspSkillsInline();
+  if (INSP.subTab === 'skills') uiOpenInspSub('skills');
+  toast(`Installed ${skillId}`);
+}
+
+async function uiUninstallInspSkill(skillId) {
+  const aid = S.curAgent;
+  if (!aid) return;
+  const r = await api(`/api/agents/${encodeURIComponent(aid)}/skills/${encodeURIComponent(skillId)}`, { method: 'DELETE' });
+  if (r && r.ok === false) { toast(r.error || 'Remove failed'); return; }
+  const rows = await api(`/api/agents/${encodeURIComponent(aid)}/skills`).catch(() => null);
+  if (Array.isArray(rows)) INSP.skills = rows;
+  uiPaintInspSkillsInline();
+  if (INSP.subTab === 'skills') uiOpenInspSub('skills');
+  toast(`Reset ${skillId}`);
 }
 
 function uiToggleInspActive(on) { uiPatchAgent({ paused: !on }, false); }
@@ -189,7 +385,7 @@ function uiRenderInspectorTabs() {
   const onMain = !INSP.subTab && !INSP.activePreviewId;
   let html = `<button class="tb-tab${onMain ? ' on' : ''}" onclick="uiCloseInspSub()"><span style="opacity:.7">⚙</span><span class="tb-lbl">Agent settings</span></button>`;
   if (INSP.subTab) {
-    const lbl = INSP.subTab === 'instructions' ? 'Instructions' : 'Memories';
+    const lbl = INSP.subTab === 'instructions' ? 'Instructions' : INSP.subTab === 'skills' ? 'Agent skills' : 'Memories';
     html += `<button class="tb-tab${!INSP.activePreviewId ? ' on' : ''}" onclick="uiOpenInspSub(${ja(INSP.subTab)})"><span class="tb-lbl">${lbl}</span><span class="tb-x" onclick="event.stopPropagation();uiCloseInspSub()">×</span></button>`;
   }
   for (const p of INSP.previews) {
@@ -284,6 +480,25 @@ async function uiOpenInspSub(kind) {
       <div class="muted">System prompt and standing rules for ${esc(full?.name || 'this agent')}.</div>
       <textarea id="in-inst-full" style="min-height:360px;font-family:var(--mono);font-size:12px">${esc(full?.instructions || '')}</textarea>
       <div class="row sp"><button class="sm" onclick="uiCloseInspSub()">Cancel</button><button class="sm pri" onclick="uiSaveFullInst()">Save instructions</button></div>`;
+    return;
+  }
+  if (kind === 'skills') {
+    const aid = S.curAgent;
+    const rows = await api(`/api/agents/${encodeURIComponent(aid)}/skills`).catch(() => []);
+    INSP.skills = Array.isArray(rows) ? rows : [];
+    uiPaintInspSkillsInline();
+    sub.innerHTML = `<div class="row sp"><strong>Agent Skills (${INSP.skills.length})</strong><div class="row" style="gap:4px"><button class="xs" onclick="go('skills')">All skills</button><button class="xs" onclick="uiCloseInspSub()">← Back</button></div></div>
+      <div class="muted">Per-agent skill overrides with version &amp; scope badges.</div>
+      <div class="col">${INSP.skills.length ? INSP.skills.map((sk) => `<div class="sk-ag-row">
+        <div class="sk-ag-info">
+          <div class="sk-ag-top"><strong>${esc(sk.name || sk.id)}</strong><span class="badge ok">v${esc(sk.version || '1.0.0')}</span><span class="badge">${esc(sk.scope || 'global')}</span>${sk.installed ? '<span class="badge in">installed</span>' : ''}</div>
+          ${sk.description ? `<div class="muted" style="font-size:11.5px">${esc(sk.description)}</div>` : ''}
+        </div>
+        <div class="row nw" style="gap:6px">
+          ${sk.installed ? `<button class="xs bad" title="Remove per-agent override" onclick="uiUninstallInspSkill(${ja(sk.id)})">×</button>` : `<button class="xs" title="Install onto agent" onclick="uiInstallInspSkill(${ja(sk.id)})">Install</button>`}
+          <label class="switch"><input type="checkbox"${sk.enabled ? ' checked' : ''} onchange="uiToggleInspSkill(${ja(sk.id)},this.checked)"><span class="switch-track"></span></label>
+        </div>
+      </div>`).join('') : '<div class="muted">No skills discovered yet.</div>'}</div>`;
     return;
   }
   if (kind === 'memories') {

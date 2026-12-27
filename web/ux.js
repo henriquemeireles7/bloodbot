@@ -153,14 +153,14 @@ function uiUsageSparkline(events) {
   const maxT = Math.max(1, ...pts.map((p) => p.tokens));
   const W = 960, H = 92, padB = 20, span = H - padB - 10;
   const slot = W / Math.max(1, pts.length), bw = Math.min(34, Math.max(10, slot * 0.42));
-  let svg = `<line x1="0" y1="${H - padB}" x2="${W}" y2="${H - padB}" stroke="rgba(255,255,255,0.08)" stroke-width="1"/>`;
+  let svg = `<line x1="0" y1="${H - padB}" x2="${W}" y2="${H - padB}" stroke="var(--bd2)" stroke-width="1"/>`;
   pts.forEach((p, i) => {
     const cx = i * slot + slot / 2;
     const h = Math.max(4, Math.round((p.tokens / maxT) * span));
     const y = H - padB - h;
     svg += `<rect x="${(cx - bw / 2).toFixed(1)}" y="${y}" width="${bw.toFixed(1)}" height="${h}" rx="4" fill="#60a5fa" opacity="0.85"><title>${esc(p.label)}: ${fmtN(p.tokens)} tokens · ${p.turns} turns</title></rect>`;
     if (pts.length <= 10 || i % 2 === 0 || i === pts.length - 1) {
-      svg += `<text x="${cx.toFixed(1)}" y="${H - 5}" text-anchor="middle" fill="#808080" font-size="11" font-family="sans-serif">${esc(p.label)}</text>`;
+      svg += `<text x="${cx.toFixed(1)}" y="${H - 5}" text-anchor="middle" fill="var(--tx3)" font-size="11" font-family="sans-serif">${esc(p.label)}</text>`;
     }
   });
   return `<svg width="100%" viewBox="0 0 ${W} ${H}" style="display:block;max-height:104px">${svg}</svg>`;
@@ -403,7 +403,10 @@ function uiBuildCmdKItems(q) {
     ['New thread', 'Start a fresh chat', '✎', () => { if (S.tab !== 'chat') go('chat'); newThread(); }],
     ['New agent', 'Create an agent', '+', () => uiOpenNewAgentModal()],
     ['Usage', 'Tokens, turns & provider quota', '∿', () => go('usage')],
-    ['Settings', 'API keys, MCP & co-author', '⚙', () => go('vault')],
+    ['Dashboards', 'Persistent KPI, chart & status cards', '◫', () => go('dashboards')],
+    ['Static Sites', 'Sandboxed hosted static sites', '🌐', () => go('sites')],
+    ['Settings', 'API keys, logins, browser profiles & MCP', '⚙', () => go('vault')],
+    ['Toggle theme', 'Switch light / dark mode', '◐', () => { if (typeof uiToggleTheme === 'function') uiToggleTheme(); }],
     ['Files', 'Browse library files', '▤', () => go('library')],
     ['Skills', 'Manage reusable skills', '⚡', () => go('skills')],
     ['Tables', 'Query SQLite tables', '▦', () => go('tables')],

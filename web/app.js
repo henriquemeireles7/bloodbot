@@ -106,6 +106,7 @@ function renderMarkdown(src) {
 const TITLES = {
   mission: 'Mission Control', chat: 'Chat & Threads', channels: 'Group Channels',
   agents: 'Agents Fleet', board: 'Unified Work Board', usage: 'Subscription Usage',
+  dashboards: 'Dashboards', sites: 'Static Sites',
   traces: 'Execution Traces', library: 'File Library', tables: 'Shared SQLite Tables', skills: 'Discovered Skills',
   routines: 'Routines & Browser', vault: 'Settings',
 };
@@ -114,7 +115,7 @@ function go(tab) {
   document.querySelectorAll('.nav button').forEach((b) => b.classList.toggle('on', b.dataset.tab === tab));
   document.querySelectorAll('.view').forEach((v) => v.classList.toggle('on', v.id === 'v-' + tab));
   if (typeof uiSyncShellMode === 'function') uiSyncShellMode(tab);
-  const loaders = { mission: loadMission, chat: loadChatTab, channels: loadChannelsTab, agents: loadAgents, board: loadBoard, usage: loadUsage, traces: loadTraces, library: loadLibrary, tables: loadTables, skills: loadSkills, routines: loadRoutinesTab, vault: loadVaultTab };
+  const loaders = { mission: loadMission, chat: loadChatTab, channels: loadChannelsTab, agents: loadAgents, board: loadBoard, usage: loadUsage, dashboards: loadDashboards, sites: loadSites, traces: loadTraces, library: loadLibrary, tables: loadTables, skills: loadSkills, routines: loadRoutinesTab, vault: loadVaultTab };
   if (loaders[tab]) loaders[tab]();
 }
 document.querySelectorAll('.nav button').forEach((b) => { b.onclick = () => go(b.dataset.tab); });
@@ -731,7 +732,8 @@ async function loadRoutinesTab() {
   const [rtns, ags] = await Promise.all([api('/api/routines'), api('/api/agents?lite=1')]);
   S.agents = ags; el('b-rtn').textContent = rtns.length;
   el('rf-ag').innerHTML = ags.map((a) => `<option value="${esc(a.id)}">${esc(a.name)}</option>`).join('') || '<option value="default">default</option>';
-  el('r-list').innerHTML = rtns.length ? rtns.map((r) => `<div class="item"><div class="row sp"><strong>${esc(r.name)}</strong><span class="badge ${r.enabled ? 'ok' : 'wr'}">${esc(r.schedule)}</span></div><div class="muted">${esc(r.prompt)}</div><div class="row sp"><span class="mono muted">agent: ${esc(r.agent_id)} · gate: ${esc(r.gate_cmd || 'none')} · runs: ${r.run_count}</span><div class="row"><button class="xs" onclick="copyWebhook(${ja(r.id)})">Copy Webhook</button><button class="xs pri" onclick="triggerWebhookUI(${ja(r.id)})">Trigger</button></div></div></div>`).join('') : '<div class="muted">No cron routines configured yet.</div>';
+  el('r-list').innerHTML = rtns.length ? rtns.map((r) => `<div class="item"><div class="row sp"><strong>${esc(r.name)}</strong><span class="badge ${r.enabled ? 'ok' : 'wr'}">${esc(r.schedule)}</span></div><div class="muted">${esc(r.prompt)}</div><div class="row sp"><span class="mono muted">agent: ${esc(r.agent_id)} · gate: ${esc(r.gate_cmd || 'none')} · runs: ${r.run_count}</span><div class="row"><button class="xs" onclick="testRoutineUI(${ja(r.id)})">Test</button><button class="xs" onclick="copyWebhook(${ja(r.id)})">Copy Webhook</button><button class="xs pri" onclick="triggerWebhookUI(${ja(r.id)})">Trigger</button><button class="xs bad" onclick="deleteRoutineUI(${ja(r.id)},${ja(r.name)})">Delete</button></div></div><div id="rtn-test-${esc(r.id)}">${typeof outRenderRoutineTest === 'function' ? outRenderRoutineTest(r.id) : ''}</div></div>`).join('') : '<div class="muted">No cron routines configured yet.</div>';
+  if (typeof loadWaits === 'function') loadWaits();
   loadMailbox(); loadMission();
 }
 async function saveRoutine() { await api('/api/routines', { method: 'POST', body: JSON.stringify({ name: el('rf-name').value || 'Routine', agent_id: el('rf-ag').value, schedule: el('rf-sched').value || '*/30 * * * *', gate_cmd: el('rf-gate').value, prompt: el('rf-prompt').value, enabled: true }) }); el('rf-name').value = ''; el('rf-prompt').value = ''; toast('Routine saved'); loadRoutinesTab(); }
@@ -746,8 +748,9 @@ function refreshAll() { go(S.tab); }
 function startSSE() {
   let lastPulse = 0;
   const es = new EventSource('/api/events');
+  window.addEventListener('pagehide', () => es.close());
   es.onopen = () => { el('sse-dot').classList.add('live'); el('sse-txt').textContent = 'Live pulse active'; };
-  es.addEventListener('pulse', (e) => { lastPulse = Date.now(); el('sse-dot').classList.add('live'); el('sse-txt').textContent = 'Live pulse active'; try { renderPulse(JSON.parse(e.data)); } catch {} });
+  es.addEventListener('pulse', (e) => { lastPulse = Date.now(); el('sse-dot').classList.add('live'); el('sse-txt').textContent = 'Live pulse active'; try { renderPulse(JSON.parse(e.data)); } catch {} if (typeof uiRefreshFleetStatus === 'function') uiRefreshFleetStatus(false); });
   es.onerror = () => { if (Date.now() - lastPulse > 10000) { el('sse-dot').classList.remove('live'); el('sse-txt').textContent = 'Reconnecting…'; } };
 }
 loadChatTab();

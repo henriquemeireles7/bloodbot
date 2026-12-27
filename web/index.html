@@ -10,6 +10,7 @@
 <link rel="stylesheet" href="/tokens.css">
 <link rel="stylesheet" href="/layout.css">
 <link rel="stylesheet" href="/views.css">
+<script>try{const t=localStorage.getItem('bb_theme');if(t==='light'||t==='dark')document.documentElement.dataset.theme=t;}catch{}</script>
 <style>
 .react-pick{display:none;position:absolute;bottom:120%;left:0;z-index:5;background:var(--bg-surf2);border:1px solid var(--bd2);border-radius:10px;padding:4px;gap:2px;white-space:nowrap}
 .ask-row .ask-in{flex:1;min-width:0;margin:0}
@@ -45,6 +46,9 @@
         <button class="icon-btn" id="tb-trace-btn" style="display:none" onclick="jumpTrace(S.lastTrace)" title="Inspect last trace">
           <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35"><path d="M2 8h2.5l2-4.5 2.5 9 1.8-4.5H14"/></svg>
         </button>
+        <button class="icon-btn" id="tb-theme-btn" onclick="uiToggleTheme()" title="Toggle light / dark theme">
+          <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><circle cx="8" cy="8" r="3"/><path d="M8 1.8v1.4M8 12.8v1.4M1.8 8h1.4M12.8 8h1.4M3.6 3.6l1 1M11.4 11.4l1 1M12.4 3.6l-1 1M4.6 11.4l-1 1"/></svg>
+        </button>
         <button class="icon-btn" onclick="obOpen('providers')" title="Providers &amp; OpenBot import">
           <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35"><path d="M8 2L9.4 6.2L13.6 7.6L9.4 9L8 13.2L6.6 9L2.4 7.6L6.6 6.2Z"/></svg>
         </button>
@@ -74,6 +78,12 @@
         <button class="rail-btn" data-tab="usage" title="Usage">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg>
         </button>
+        <button class="rail-btn" data-tab="dashboards" title="Dashboards">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg>
+        </button>
+        <button class="rail-btn" data-tab="sites" title="Static Sites">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3.5 12h17M12 3a13 13 0 0 1 0 18M12 3a13 13 0 0 0 0 18"/></svg>
+        </button>
       </nav>
 
       <div class="rail-spacer"></div>
@@ -81,6 +91,9 @@
       <div class="rail-sep"></div>
 
       <div class="rail-bot">
+        <button class="rail-btn" id="rail-theme-btn" onclick="uiToggleTheme()" title="Switch light / dark theme">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.8A9 9 0 1 1 11.2 3 7 7 0 0 0 21 12.8Z"/></svg>
+        </button>
         <button class="rail-btn" id="nav-setup" title="Connect providers &amp; import OpenBot">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M9.5 9.5a2.5 2.5 0 1 1 3.6 2.2c-.7.4-1.1.9-1.1 1.8"/><circle cx="12" cy="17" r=".8" fill="currentColor"/></svg>
         </button>
@@ -194,6 +207,57 @@
         </div>
       </section>
 
+      <!-- DASHBOARDS VIEW -->
+      <section class="view" id="v-dashboards">
+        <div class="view-hdr">
+          <div class="row"><h2>Dashboards</h2><span class="badge" id="dash-cnt">0 cards</span></div>
+          <div class="row">
+            <button class="sm pri" onclick="outToggleDashForm()">+ New Card</button>
+            <button class="sm" onclick="loadDashboards()">↻ Refresh</button>
+            <button class="sm" onclick="go('chat')">← Back to Agents</button>
+          </div>
+        </div>
+        <div class="card" id="dash-form" style="display:none">
+          <h3>Create Dashboard Card</h3>
+          <div class="grid g3">
+            <input id="df-title" placeholder="Card title * (e.g. Monthly ARR)">
+            <input id="df-sub" placeholder="Subtitle (optional)">
+            <select id="df-kind"><option value="metric">metric (stat + delta)</option><option value="chart">chart (SVG)</option><option value="table">table</option><option value="markdown">markdown</option><option value="status">status</option></select>
+            <input id="df-val" placeholder="Value / Status (e.g. $48.2k or Healthy)">
+            <input id="df-delta" placeholder="Delta / Badge (e.g. +14.2%)">
+            <label class="row muted"><input type="checkbox" id="df-pin" style="width:auto"> Pin to top</label>
+          </div>
+          <textarea id="df-md" placeholder="Markdown body or markdown table (optional)"></textarea>
+          <textarea id="df-chart" placeholder='Chart JSON (e.g. {"type":"bar","data":[{"label":"Mon","value":12},{"label":"Tue","value":19}]})'></textarea>
+          <div class="row sp"><button class="sm" onclick="outToggleDashForm()">Cancel</button><button class="sm pri" onclick="createDashboardCard()">Save Card</button></div>
+        </div>
+        <div class="dash-grid" id="dash-grid"></div>
+      </section>
+
+      <!-- STATIC SITES VIEW -->
+      <section class="view" id="v-sites">
+        <div class="view-hdr">
+          <div class="row"><h2>Static Sites</h2><span class="badge" id="sites-cnt">0 sites</span></div>
+          <div class="row">
+            <button class="sm pri" onclick="outToggleSiteForm()">+ Publish Site</button>
+            <button class="sm" onclick="loadSites()">↻ Refresh</button>
+            <button class="sm" onclick="go('chat')">← Back to Agents</button>
+          </div>
+        </div>
+        <div class="card" id="site-form" style="display:none">
+          <h3>Publish Sandboxed Static Site</h3>
+          <div class="grid g3">
+            <input id="sf-slug" placeholder="Slug * (e.g. launch-status)">
+            <input id="sf-title" placeholder="Title (e.g. Launch Status)">
+            <input id="sf-desc" placeholder="Short description">
+          </div>
+          <textarea id="sf-html" style="min-height:110px;font-family:var(--mono);font-size:12px" placeholder="<!doctype html><html><body><h1>Hello from BloodBot</h1></body></html>"></textarea>
+          <textarea id="sf-files" style="min-height:60px;font-family:var(--mono);font-size:12px" placeholder='Optional files JSON (overrides HTML): {"index.html":"...","app.css":"..."}'></textarea>
+          <div class="row sp"><button class="sm" onclick="outToggleSiteForm()">Cancel</button><button class="sm pri" onclick="publishSiteUI()">Publish Site</button></div>
+        </div>
+        <div class="site-grid" id="sites-grid"></div>
+      </section>
+
       <!-- SETTINGS (Vault, MCP, Co-Author, Companions, Providers) -->
       <section class="view" id="v-vault">
         <div class="view-hdr">
@@ -220,6 +284,26 @@
               <button class="sm" onclick="go('board')">Work Board</button>
               <button class="sm" onclick="go('channels')">Channels</button>
             </div>
+          </div>
+        </div>
+        <div class="grid g2">
+          <div class="card">
+            <h3><span>Saved Logins (Zero-Leak Vault)</span><span class="badge ok">passwords never shown</span></h3>
+            <div class="grid g2">
+              <input id="lg-name" placeholder="Label * (e.g. Stripe Dashboard)">
+              <input id="lg-dom" placeholder="Domain (e.g. dashboard.stripe.com)">
+              <input id="lg-url" placeholder="Login URL (https://…)">
+              <input id="lg-user" placeholder="Username / Email">
+              <input id="lg-pass" type="password" placeholder="Password * (AES-256-GCM encrypted)">
+              <input id="lg-prof" placeholder="Browser profile (default: shared)" value="shared">
+            </div>
+            <div class="row"><button class="sm pri" onclick="saveLoginUI()">+ Save Login</button></div>
+            <div class="col" id="lg-list"></div>
+          </div>
+          <div class="card">
+            <h3><span>Isolated Browser Profiles</span><button class="xs" onclick="loadBrowserProfiles()">↻</button></h3>
+            <div class="muted">Per-agent or named browser profiles with isolated cookies and storage.</div>
+            <div class="col" id="bp-list"></div>
           </div>
         </div>
         <div class="grid g2">
@@ -332,6 +416,16 @@
             <div class="col" id="r-list"></div>
           </div>
           <div class="col">
+            <div class="card">
+              <h3><span>Open Event Waits</span><div class="row"><span class="badge in" id="w-cnt">0 open</span><button class="xs" onclick="loadWaits()">↻</button></div></h3>
+              <div class="grid g3">
+                <input id="we-kind" placeholder="Event kind (e.g. webhook)">
+                <input id="we-key" placeholder="Match key (e.g. stripe.paid)">
+                <input id="we-payload" placeholder='Payload JSON (e.g. {"ok":true})' value="{}">
+              </div>
+              <div class="row"><button class="sm pri" onclick="emitWaitEventUI()">⚡ Emit Event</button></div>
+              <div class="col" id="w-list"></div>
+            </div>
             <div class="card"><h3>Browser &amp; Toolchain</h3><div id="r-browser" class="col"></div></div>
             <div class="card">
               <h3><span>Agent Mailbox</span><button class="sm" onclick="loadMailbox()">Refresh</button></h3>
@@ -360,7 +454,33 @@
             <select id="af-prov"><option value="claude">claude (Claude Code sub)</option><option value="codex">codex (Codex CLI sub)</option><option value="gemini">gemini (Gemini CLI sub)</option><option value="opencode">opencode (OpenCode CLI, free + any provider)</option><option value="mock">mock (local deterministic)</option></select>
             <input id="af-model" list="af-models" placeholder="Model (empty = provider default)"><datalist id="af-models"></datalist>
             <input id="af-ws" placeholder="Workspace path" value=".">
+            <select id="af-eff" title="Reasoning effort">
+              <option value="">Effort: Default</option><option value="none">none</option><option value="minimal">minimal</option><option value="low">low</option><option value="medium">medium</option><option value="high">high</option><option value="xhigh">xhigh</option><option value="max">max</option>
+            </select>
+            <select id="af-acc" title="Filesystem access">
+              <option value="workspace">Access: Workspace only (safer)</option><option value="full">Access: Full machine</option>
+            </select>
+            <div class="row nw" style="gap:6px">
+              <select id="af-bp" onchange="agSyncProfileInput()" style="max-width:120px"><option value="shared">Browser: shared</option><option value="own">Browser: own</option><option value="custom">Custom…</option></select>
+              <input id="af-bp-custom" placeholder="Profile name" style="display:none">
+            </div>
             <label class="row muted"><input type="checkbox" id="af-br" checked style="width:auto"> Enable blood-browser MCP</label>
+            <label class="row muted"><input type="checkbox" id="af-cu" style="width:auto"> Computer Use (desktop control)</label>
+            <label class="row muted"><input type="checkbox" id="af-nt" checked style="width:auto"> Notifications</label>
+            <div class="col" style="gap:4px">
+              <div class="row sp"><span class="muted">Avatar colour</span><label class="row muted" style="font-size:11.5px;gap:4px"><input type="checkbox" id="af-hue-auto" checked style="width:auto" onchange="agSyncHueUI()"> Auto</label></div>
+              <div class="hue-bar"><span class="hue-swatch" id="af-hue-swatch"></span><input class="hue-slider" type="range" id="af-hue" min="0" max="359" value="210" oninput="agSyncHueUI(true)"></div>
+            </div>
+            <div class="col" style="gap:4px">
+              <span class="muted">Extra writable folders (absolute paths)</span>
+              <div class="row nw"><input id="af-folder-in" placeholder="/abs/path/to/dir" onkeydown="if(event.key==='Enter'){event.preventDefault();agAddFormFolder()}"><button class="sm" type="button" onclick="agAddFormFolder()">+ Add</button></div>
+              <div class="chip-list" id="af-folders"></div>
+            </div>
+            <div class="col" style="gap:4px">
+              <span class="muted">Backup models (up to 5)</span>
+              <div class="row nw"><input id="af-bmodel-in" placeholder="Fallback model id" onkeydown="if(event.key==='Enter'){event.preventDefault();agAddFormBackup()}"><button class="sm" type="button" onclick="agAddFormBackup()">+ Add</button></div>
+              <div class="chip-list" id="af-bmodels"></div>
+            </div>
             <textarea id="af-inst" placeholder="Instructions / AGENTS.md system prompt…" style="grid-column:1/-1"></textarea>
             <div class="row" style="grid-column:1/-1"><button class="pri" id="af-save" onclick="saveAgent()">Save Agent</button><button id="af-cancel" style="display:none" onclick="agResetForm()">Cancel edit</button></div>
           </div>
@@ -428,8 +548,24 @@
                   <span class="insp-row-r"><select id="in-prov" onchange="uiChangeInspProvider(this.value)"><option value="claude">Claude</option><option value="codex">Codex</option><option value="gemini">Gemini</option><option value="opencode">OpenCode</option><option value="mock">Mock</option></select></span>
                 </div>
                 <div class="insp-row">
-                  <span class="insp-row-l"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="8" r="5.5"/><circle cx="6" cy="6.5" r=".8" fill="currentColor"/><circle cx="10" cy="6.5" r=".8" fill="currentColor"/><circle cx="8" cy="10.2" r=".8" fill="currentColor"/></svg><span>Chat color</span></span>
-                  <span class="insp-row-r"><span class="insp-color-dot" id="in-color-dot"></span><select id="in-color" onchange="uiChangeInspColor(this.value)"><option value="">Auto</option><option value="emerald">Emerald</option><option value="sky">Sky</option><option value="amber">Amber</option><option value="coral">Coral</option><option value="violet">Violet</option><option value="rose">Rose</option><option value="orange">Orange</option><option value="teal">Teal</option><option value="lime">Lime</option></select></span>
+                  <span class="insp-row-l"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M8 2.5v11M4.5 6l3.5-3.5L11.5 6M4.5 10l3.5 3.5L11.5 10"/></svg><span>Reasoning effort</span></span>
+                  <span class="insp-row-r"><select id="in-effort" onchange="uiPatchAgent({reasoning_effort:this.value},false)"><option value="">Default</option><option value="none">none</option><option value="minimal">minimal</option><option value="low">low</option><option value="medium">medium</option><option value="high">high</option><option value="xhigh">xhigh</option><option value="max">max</option></select></span>
+                </div>
+                <div class="insp-sub-row">
+                  <div class="row sp">
+                    <span class="insp-row-l" style="font-size:12.5px"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" style="width:14px;height:14px"><circle cx="8" cy="8" r="5.5"/><circle cx="6" cy="6.5" r=".8" fill="currentColor"/><circle cx="10" cy="6.5" r=".8" fill="currentColor"/><circle cx="8" cy="10.2" r=".8" fill="currentColor"/></svg><span>Avatar colour</span></span>
+                    <label class="row muted" style="font-size:11.5px;gap:5px"><input type="checkbox" id="in-hue-auto" checked style="width:auto" onchange="uiChangeInspHueAuto(this.checked)"> Auto</label>
+                  </div>
+                  <div class="hue-bar">
+                    <span class="hue-swatch" id="in-color-dot"></span>
+                    <input class="hue-slider" type="range" id="in-hue" min="0" max="359" value="210" oninput="uiPreviewInspHue(this.value)" onchange="uiCommitInspHue(this.value)">
+                    <span class="mono muted" id="in-hue-val" style="min-width:34px;text-align:right">Auto</span>
+                  </div>
+                </div>
+                <div class="insp-sub-row">
+                  <div class="row sp"><span class="insp-lbl">Backup models (max 5)</span><span class="muted" id="in-bm-cnt" style="font-size:11px">0/5</span></div>
+                  <div class="chip-list" id="in-bmodels"></div>
+                  <div class="row nw"><input id="in-bmodel-in" placeholder="Fallback model id…" style="padding:4px 8px;font-size:12px" onkeydown="if(event.key==='Enter'){event.preventDefault();uiAddInspBackupModel()}"><button class="xs" onclick="uiAddInspBackupModel()">+ Add</button></div>
                 </div>
               </div>
             </div>
@@ -446,10 +582,11 @@
                 <span class="insp-row-l"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M3 3.5h10v9H3z"/><path d="M6 3.5v9M8.5 6.5h2.5M8.5 9h2.5"/></svg><span>Memories</span></span>
                 <span class="insp-row-r"><span id="in-mem-cnt">0 saved</span><span class="insp-chev">›</span></span>
               </button>
-              <button class="insp-row click" onclick="go('skills')">
+              <button class="insp-row click" onclick="uiOpenInspSub('skills')">
                 <span class="insp-row-l"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M9 2L4 9h4l-1 5 5-7H8z"/></svg><span>Skills</span></span>
                 <span class="insp-row-r"><span id="in-skl-cnt">0 assigned</span><span class="insp-chev">›</span></span>
               </button>
+              <div class="insp-sub-row" id="in-skills-inline"></div>
               <button class="insp-row click" data-tab="library" onclick="go('library')">
                 <span class="insp-row-l"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M2.5 4.5C2.5 3.7 3.1 3 4 3h2.4l1.3 1.4H12c.8 0 1.5.7 1.5 1.5v5.6c0 .8-.7 1.5-1.5 1.5H4c-.8 0-1.5-.7-1.5-1.5z"/></svg><span>Files</span></span>
                 <span class="insp-row-r"><span id="in-lib-cnt">0 files</span><span class="insp-chev">›</span></span>
@@ -462,7 +599,7 @@
           </div>
 
           <div>
-            <div class="insp-sec-lbl">Does</div>
+            <div class="insp-sec-lbl">Does &amp; Safety</div>
             <div class="insp-group">
               <div class="insp-row">
                 <span class="insp-row-l"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M8 2.5a4 4 0 0 1 4 4v2.8l1.2 1.7H2.8L4 9.3V6.5a4 4 0 0 1 4-4z"/><path d="M6.7 12.8a1.5 1.5 0 0 0 2.6 0"/></svg><span>Active agent</span></span>
@@ -471,6 +608,33 @@
               <div class="insp-row">
                 <span class="insp-row-l"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M8 2.5l1.6 3.3 3.6.5-2.6 2.5.6 3.6L8 10.7 4.8 12.4l.6-3.6-2.6-2.5 3.6-.5z"/></svg><span>Pin to top grid</span></span>
                 <label class="switch"><input type="checkbox" id="in-pin" onchange="uiToggleInspPin(this.checked)"><span class="switch-track"></span></label>
+              </div>
+              <div class="insp-sub-row">
+                <div class="row sp">
+                  <span class="insp-row-l" style="font-size:12.5px"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" style="width:14px;height:14px"><rect x="3" y="7" width="10" height="6.5" rx="1.5"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2"/></svg><span>Access</span></span>
+                  <select id="in-access" style="width:auto;padding:3px 7px;font-size:12px" onchange="uiChangeInspAccess(this.value)"><option value="workspace">Workspace</option><option value="full">Full</option></select>
+                </div>
+                <div class="insp-cap" id="in-access-cap">Edits limited to workspace &amp; granted folders.</div>
+              </div>
+              <div class="insp-row">
+                <span class="insp-row-l"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="2" y="3" width="12" height="8.5" rx="1.5"/><path d="M5.5 13.5h5M8 11.5v2"/></svg><span>Computer Use</span></span>
+                <label class="switch"><input type="checkbox" id="in-cu" onchange="uiPatchAgent({computer_use:this.checked},false)"><span class="switch-track"></span></label>
+              </div>
+              <div class="insp-row">
+                <span class="insp-row-l"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M8 2.5a3.8 3.8 0 0 1 3.8 3.8v2.5l1.2 1.7H3l1.2-1.7V6.3A3.8 3.8 0 0 1 8 2.5z"/></svg><span>Notifications</span></span>
+                <label class="switch"><input type="checkbox" id="in-notif" checked onchange="uiPatchAgent({notifications:this.checked},false)"><span class="switch-track"></span></label>
+              </div>
+              <div class="insp-sub-row">
+                <div class="row sp">
+                  <span class="insp-row-l" style="font-size:12.5px"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" style="width:14px;height:14px"><circle cx="8" cy="8" r="5.5"/><path d="M2.8 8h10.4M8 2.5c1.5 1.8 1.5 9.2 0 11"/></svg><span>Browser profile</span></span>
+                  <select id="in-bp" style="width:auto;padding:3px 7px;font-size:12px" onchange="uiChangeInspBrowserProfile(this.value)"><option value="shared">shared</option><option value="own">own</option><option value="custom">Custom…</option></select>
+                </div>
+                <div class="row nw" id="in-bp-custom-row" style="display:none"><input id="in-bp-custom" placeholder="profile-name" style="padding:4px 8px;font-size:12px" onkeydown="if(event.key==='Enter'){event.preventDefault();uiSaveInspCustomProfile()}"><button class="xs pri" onclick="uiSaveInspCustomProfile()">Save</button></div>
+              </div>
+              <div class="insp-sub-row">
+                <div class="row sp"><span class="insp-lbl">Extra folders</span><span class="muted" id="in-fld-cnt" style="font-size:11px">0</span></div>
+                <div class="chip-list" id="in-folders"></div>
+                <div class="row nw"><input id="in-folder-in" placeholder="/abs/folder/path" style="padding:4px 8px;font-size:12px" onkeydown="if(event.key==='Enter'){event.preventDefault();uiAddInspFolder()}"><button class="xs" onclick="uiAddInspFolder()">+ Add</button></div>
               </div>
               <button class="insp-row click" onclick="go('routines')">
                 <span class="insp-row-l"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="8" r="5.5"/><path d="M8 5v3.2l2.2 1.3"/></svg><span>Routines</span></span>
@@ -525,6 +689,7 @@
 <script src="/agents.js"></script>
 <script src="/settings.js"></script>
 <script src="/skills.js"></script>
+<script src="/outputs.js"></script>
 <script src="/onboard.js"></script>
 <script src="/notify.js"></script>
 <script>if('serviceWorker' in navigator){window.addEventListener('load',()=>{setTimeout(()=>navigator.serviceWorker.register('/sw.js').catch(()=>{}),2500);});}</script>

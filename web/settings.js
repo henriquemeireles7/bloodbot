@@ -29,6 +29,15 @@ function stCompanionRow(c) {
   return `<div class="item"><div class="row sp"><strong>${esc(c.name)}</strong><div class="row"><span class="badge in">${esc(c.os_name)}</span><span class="badge ok">${esc(c.status)}</span><button class="xs bad" onclick="delCompanion(${ja(c.id)})">×</button></div></div><div class="mono muted">${esc(c.host)}:${c.port} · token ${esc(c.token_hint || '****')}</div><div class="row nw"><input id="cm-cmd-${esc(c.id)}" placeholder="Remote command (e.g. uname -a)"><button class="sm pri" onclick="runCompanion(${ja(c.id)})">Run</button></div><pre class="code" id="cm-out-${esc(c.id)}" style="display:none;max-height:140px"></pre></div>`;
 }
 
+function stLoginRow(l) {
+  return `<div class="item"><div class="row sp"><strong>${esc(l.name)}</strong><div class="row"><span class="badge in">${esc(l.profile || 'shared')}</span><span class="badge ok">encrypted</span><button class="xs bad" data-act="dellogin" data-id="${esc(l.login_id)}" data-name="${esc(l.name)}">×</button></div></div><div class="mono muted">${esc(l.domain)}${l.username ? ` · user: ${esc(l.username)}` : ''}${l.url ? ` · ${esc(l.url)}` : ''}</div></div>`;
+}
+
+function stProfileRow(p) {
+  const ags = Array.isArray(p.agents) && p.agents.length ? p.agents.join(', ') : 'none assigned';
+  return `<div class="item"><div class="row sp"><strong>${esc(p.name)}</strong><div class="row"><span class="badge in">${esc(p.kind || 'named')}</span><span class="badge ${p.exists ? 'ok' : ''}">${p.exists ? 'initialized' : 'ready'}</span></div></div><div class="mono muted">agents: ${esc(ags)}<br>${esc(p.dir || '')}</div></div>`;
+}
+
 function stWire() {
   if (ST.wired) return;
   ST.wired = true;
@@ -40,21 +49,72 @@ function stWire() {
     else if (b.dataset.act === 'toggle') toggleMcp(id, b.dataset.on === '1');
     else if (b.dataset.act === 'delmcp') delMcp(id, b.dataset.name);
     else if (b.dataset.act === 'delkey') delVault(id, b.dataset.name);
+    else if (b.dataset.act === 'dellogin') delLoginUI(id, b.dataset.name);
   });
 }
 
+async function loadLogins() {
+  const rows = await api('/api/logins').catch(() => []);
+  const box = el('lg-list');
+  if (!box) return;
+  const list = Array.isArray(rows) ? rows : [];
+  const html = list.length ? list.map(stLoginRow).join('') : '<div class="muted">No saved logins yet. Passwords are AES-256-GCM encrypted and injected via private pipe without exposing secrets.</div>';
+  if (typeof setHtml === 'function') setHtml(box, html); else box.innerHTML = html;
+}
+
+async function saveLoginUI() {
+  const name = (el('lg-name')?.value || '').trim();
+  const password = el('lg-pass')?.value || '';
+  if (!name || !password) { toast('Login label and password required'); return; }
+  const payload = {
+    name,
+    domain: (el('lg-dom')?.value || '').trim(),
+    url: (el('lg-url')?.value || '').trim(),
+    username: (el('lg-user')?.value || '').trim(),
+    password,
+    profile: (el('lg-prof')?.value || '').trim() || 'shared',
+  };
+  const r = await api('/api/logins', { method: 'POST', body: JSON.stringify(payload) });
+  if (stFail(r)) return;
+  ['lg-name', 'lg-dom', 'lg-url', 'lg-user', 'lg-pass'].forEach((id) => { if (el(id)) el(id).value = ''; });
+  toast('Login encrypted & saved');
+  loadLogins();
+}
+
+async function delLoginUI(id, name) {
+  if (!confirm(`Delete saved login "${name || id}"?`)) return;
+  await api(`/api/logins/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  toast('Saved login deleted');
+  loadLogins();
+}
+
+async function loadBrowserProfiles() {
+  const res = await api('/api/browser/profiles').catch(() => ({ profiles: [] }));
+  const box = el('bp-list');
+  if (!box) return;
+  const list = Array.isArray(res?.profiles) ? res.profiles : (Array.isArray(res) ? res : []);
+  const html = list.length ? list.map(stProfileRow).join('') : '<div class="muted">No isolated browser profiles created yet.</div>';
+  if (typeof setHtml === 'function') setHtml(box, html); else box.innerHTML = html;
+}
+
 async function loadVaultTab() {
+  if (ST._vaultP) return ST._vaultP;
   stWire();
-  const st = await api('/api/settings');
-  if (stFail(st)) return;
-  const keys = st.api_keys || [], mcps = st.mcp_servers || [], cArr = st.companions || [];
-  el('b-vlt').textContent = keys.length + mcps.length + cArr.length;
-  const co = el('st-co');
-  if (document.activeElement !== co) co.value = st.commit_co_author || '';
-  el('st-co-state').textContent = st.commit_co_author ? `On: agents end commits with Co-authored-by: ${st.commit_co_author}` : 'Off: agents add no co-author trailer.';
-  el('vl-list').innerHTML = keys.length ? keys.map(stKeyRow).join('') : '<div class="muted">No keys stored yet. Values are encrypted at rest and never shown again.</div>';
-  el('mc-list').innerHTML = mcps.length ? mcps.map(stMcpRow).join('') : '<div class="muted">No external MCP servers yet. Agents get the enabled ones from their next turn.</div>';
-  el('cm-list').innerHTML = cArr.length ? cArr.map(stCompanionRow).join('') : '<div class="muted">No companion nodes paired yet. Pair a Mac or cloud box above.</div>';
+  ST._vaultP = (async () => {
+    const [st] = await Promise.all([api('/api/settings'), loadLogins(), loadBrowserProfiles()]);
+    if (stFail(st)) return;
+    const keys = (st.api_keys || []).filter((k) => k.kind !== 'login'), mcps = st.mcp_servers || [], cArr = st.companions || [];
+    el('b-vlt').textContent = keys.length + mcps.length + cArr.length;
+    const co = el('st-co');
+    if (document.activeElement !== co) co.value = st.commit_co_author || '';
+    el('st-co-state').textContent = st.commit_co_author ? `On: agents end commits with Co-authored-by: ${st.commit_co_author}` : 'Off: agents add no co-author trailer.';
+    const vlHtml = keys.length ? keys.map(stKeyRow).join('') : '<div class="muted">No keys stored yet. Values are encrypted at rest and never shown again.</div>';
+    const mcHtml = mcps.length ? mcps.map(stMcpRow).join('') : '<div class="muted">No external MCP servers yet. Agents get the enabled ones from their next turn.</div>';
+    const cmHtml = cArr.length ? cArr.map(stCompanionRow).join('') : '<div class="muted">No companion nodes paired yet. Pair a Mac or cloud box above.</div>';
+    if (typeof setHtml === 'function') { setHtml(el('vl-list'), vlHtml); setHtml(el('mc-list'), mcHtml); setHtml(el('cm-list'), cmHtml); }
+    else { el('vl-list').innerHTML = vlHtml; el('mc-list').innerHTML = mcHtml; el('cm-list').innerHTML = cmHtml; }
+  })().finally(() => { ST._vaultP = null; });
+  return ST._vaultP;
 }
 
 async function saveCoAuthor() {

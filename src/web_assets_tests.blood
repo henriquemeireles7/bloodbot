@@ -3,7 +3,7 @@ namespace bloodbot
 // Fails when web/ changed but `bun tools/gen-web-assets.ts` was not re-run.
 test "baked web assets match web/ on disk" {
     provide { std.sys.Host } {
-        let names: Vec<str> = ["index.html", "tokens.css", "layout.css", "views.css", "chrome.js", "inspector.js", "ux.js", "app.js", "blocks.js", "library.js", "agents.js", "settings.js", "skills.js", "onboard.js", "notify.js", "sw.js", "manifest.webmanifest"]
+        let names: Vec<str> = ["index.html", "tokens.css", "layout.css", "views.css", "chrome.js", "inspector.js", "ux.js", "app.js", "blocks.js", "library.js", "agents.js", "settings.js", "skills.js", "outputs.js", "onboard.js", "notify.js", "sw.js", "manifest.webmanifest"]
         for n in names {
             let rel = "web/${n}"
             let disk = try { std.sys.Fs.read_text(rel)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
@@ -157,4 +157,53 @@ test "daily-driver ux polish ships tool grouping, usage cockpit, cmd+k, preview 
     assert insp.contains("uiOpenPreviewTab") && insp.contains("uiEditInspWorkspace")
     assert chrome.contains("RING_MARKS") && chrome.contains("uiSyncNavArrows")
     assert embedded_web_asset("web/sw.js").contains("'/ux.js'")
+}
+
+test "wave 2 ui parity exposes run settings, per-agent skills, live status, outputs, logins, waits, and light theme" {
+    let index = embedded_web_asset("web/index.html")
+    let tokens = embedded_web_asset("web/tokens.css")
+    let insp = embedded_web_asset("web/inspector.js")
+    let ag = embedded_web_asset("web/agents.js")
+    let chrome = embedded_web_asset("web/chrome.js")
+    let out = embedded_web_asset("web/outputs.js")
+    let st = embedded_web_asset("web/settings.js")
+    let sw = embedded_web_asset("web/sw.js")
+
+    // 1. Per-agent run settings in both Inspector and Agents form
+    assert index.contains("id=\"in-effort\"") && index.contains("id=\"in-access\"")
+    assert index.contains("id=\"in-cu\"") && index.contains("id=\"in-notif\"")
+    assert index.contains("id=\"in-hue\"") && index.contains("id=\"in-folders\"")
+    assert index.contains("id=\"in-bmodels\"") && index.contains("id=\"in-bp\"")
+    assert index.contains("id=\"af-eff\"") && index.contains("id=\"af-acc\"")
+    assert index.contains("id=\"af-cu\"") && index.contains("id=\"af-nt\"")
+    assert index.contains("id=\"af-hue\"") && index.contains("id=\"af-folders\"")
+    assert index.contains("id=\"af-bmodels\"") && index.contains("id=\"af-bp\"")
+    assert insp.contains("reasoning_effort") && insp.contains("computer_use") && insp.contains("avatar_hue")
+    assert insp.contains("backup_models") && insp.contains("/browser-profile")
+    assert ag.contains("reasoning_effort") && ag.contains("computer_use") && ag.contains("avatar_hue")
+
+    // 2. Per-agent skills UI
+    assert insp.contains("/skills/toggle") && insp.contains("/skills/install") && insp.contains("/skills/")
+    assert ag.contains("/skills/toggle") && ag.contains("agOpenSkillsModal")
+
+    // 3. Live fleet status + new chat
+    assert chrome.contains("/api/agents/status") && chrome.contains("/new-chat")
+    assert chrome.contains("uiRefreshFleetStatus") && chrome.contains("uiStartNewChat")
+
+    // 4. Dashboards & Static Sites UI + outputs.js baked & cached
+    assert index.contains("data-tab=\"dashboards\"") && index.contains("data-tab=\"sites\"")
+    assert index.contains("id=\"v-dashboards\"") && index.contains("id=\"v-sites\"")
+    assert index.contains("<script src=\"/outputs.js\"></script>")
+    assert out.contains("/api/dashboards") && out.contains("/api/sites") && out.contains("/replace")
+    assert out.contains("/api/routines/") && out.contains("/test") && out.contains("/api/waits") && out.contains("/api/waits/emit")
+    assert sw.contains("'/outputs.js'")
+
+    // 5. Saved Logins (zero-leak) & Isolated Browser Profiles
+    assert st.contains("/api/logins") && st.contains("/api/browser/profiles")
+    assert index.contains("id=\"lg-list\"") && index.contains("id=\"bp-list\"")
+    assert !st.contains("l.password") && !out.contains("cdn.")
+
+    // 6. Light & Dark theme parity
+    assert tokens.contains(":root[data-theme=\"light\"]")
+    assert chrome.contains("uiToggleTheme") && index.contains("onclick=\"uiToggleTheme()\"")
 }

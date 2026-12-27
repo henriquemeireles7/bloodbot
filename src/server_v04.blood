@@ -669,6 +669,9 @@ priv fn s04_handle_static_get(req: HttpRequest, repo_dir: str) -> Option<HttpRes
     if req.path == "/library.js" {
         return .Some(serve_static_asset(repo_dir, "web/library.js", "application/javascript; charset=utf-8", "// bloodbot library.js missing\n"))
     }
+    if req.path == "/outputs.js" {
+        return .Some(serve_static_asset(repo_dir, "web/outputs.js", "application/javascript; charset=utf-8", "// bloodbot outputs.js missing\n"))
+    }
     if req.path == "/onboard.js" {
         return .Some(serve_static_asset(repo_dir, "web/onboard.js", "application/javascript; charset=utf-8", "// bloodbot onboard.js missing\n"))
     }
