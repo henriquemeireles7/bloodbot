@@ -1,0 +1,72 @@
+namespace bloodbot
+
+test "parse_skill_md reads folded and literal YAML descriptions" {
+    let folded = """
+---
+name: ship
+description: >-
+  Use when someone says "ship it"
+  or a landing is refused.
+---
+# Ship
+"""
+    let sk = parse_skill_md("/repo/skills/ship/SKILL.md", "repo", folded)
+    assert sk.name == "ship"
+    assert sk.description == "Use when someone says \"ship it\" or a landing is refused."
+    assert sk.body.starts_with("# Ship")
+
+    let literal = "---\nname: notes\ndescription: |\n  Line one\n  Line two\n---\nBody"
+    let lit = parse_skill_md("/repo/skills/notes/SKILL.md", "repo", literal)
+    assert lit.description == "Line one\nLine two"
+}
+
+test "parse_skill_md decodes YAML quotes and drops comments" {
+    let raw = "---\nname: 'it''s'  # the name\ndescription: \"Tab\\there\"\nallowed-tools: [Read, Grep]\n---\nx"
+    let sk = parse_skill_md("/s/SKILL.md", "repo", raw)
+    assert sk.name == "it's"
+    assert sk.description == "Tab\there"
+}
+
+test "parse_skill_md keeps the line reader for front matter that is not YAML" {
+    // An unquoted ": " inside a plain value is invalid YAML but common.
+    let raw = "---\nname: deploy\ndescription: Use when: the build is green\n---\nGo"
+    let sk = parse_skill_md("/s/deploy/SKILL.md", "repo", raw)
+    assert sk.name == "deploy"
+    assert sk.description == "Use when: the build is green"
+    let upper = parse_skill_md("/s/x/SKILL.md", "repo", "---\nName: Upper\n---\n")
+    assert upper.name == "Upper"
+}
+
+test "skill discovery reads headers past one block, CRLF files and in-root links" {
+    provide { std.sys.Host } {
+        let base = "/tmp/bloodbot_skl_hdr_${make_id("d")}"
+        std.sys.Fs.make_dir_all("${base}/repo/skills/long")?
+        std.sys.Fs.make_dir_all("${base}/repo/skills/crlf")?
+        std.sys.Fs.make_dir_all("${base}/repo/skills/linked")?
+        std.sys.Fs.make_dir_all("${base}/repo/skills/real")?
+        defer sec_rm_tree(base)
+        let pad = std.text.Builder.new()
+        for i in 0u64..300u64 { pad.push_str("# padding line ${i}\n") }
+        std.sys.write_text("${base}/repo/skills/long/SKILL.md", "---\nname: long\n${pad.finish()}description: past the first block\n---\nbody")?
+        std.sys.write_text("${base}/repo/skills/crlf/SKILL.md", "---\r\nname: crlf\r\ndescription: windows line ends\r\n---\r\nbody")?
+        std.sys.write_text("${base}/repo/skills/real/skill-src.md", "---\nname: linked\ndescription: a link inside the root\n---\nbody")?
+        let ln = std.sys.command("ln")
+        std.sys.arg(mut ln, "-s")
+        std.sys.arg(mut ln, "${base}/repo/skills/real/skill-src.md")
+        std.sys.arg(mut ln, "${base}/repo/skills/linked/SKILL.md")
+        let _ = std.sys.Process.run_status(ln)?
+        let heads = discover_skill_headers("${base}/repo")
+        let full = discover_skills("${base}/repo")
+        for name in ["long", "crlf", "linked"] {
+            let h: Vec<str> = []
+            for s in heads { if s.name == name { h.push(s.description.clone()) } }
+            let f: Vec<str> = []
+            for s in full { if s.name == name { f.push(s.description.clone()) } }
+            assert h.len() == 1u64
+            assert f.len() == 1u64
+            assert h[0u64] == f[0u64]
+        }
+        for s in heads { if s.name == "long" { assert s.description == "past the first block" } }
+        for s in heads { if s.name == "crlf" { assert s.description == "windows line ends" } }
+    }
+}

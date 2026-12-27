@@ -80,17 +80,82 @@ priv fn skill_body_after(lines: Vec<str>, body_start: u64) -> str {
     b.finish()
 }
 
-pub fn parse_skill_md(path: str, scope: str, content: str) -> SkillInfo {
-    let lines = content.lines()
+/// YAML parse buffers, kept across the files of one discovery pass so each
+/// skill reuses them instead of allocating its own.
+pub struct SkillYaml {
+    scratch: yaml.ParseScratch
+    doc: yaml.Doc
+}
+
+pub fn SkillYaml.new() -> SkillYaml {
+    SkillYaml { scratch: yaml.ParseScratch.new(), doc: yaml.Doc.new() }
+}
+
+// A scalar field of the front-matter map, trimmed; "" when missing or not text.
+priv fn skill_yaml_field(doc: yaml.Doc, src: [u8], root: yaml.NodeId, key: str) -> str {
+    let .Some(id) = doc.get_with(src, root, key) else { return "" }
+    match doc.as_str_with(src, id) { .Some(s) => s.trim(), .None => "" }
+}
+
+// Byte range of lines 1..close_idx of `content` (the front matter between
+// the fences), found by counting newlines, so nothing is copied or joined.
+priv fn skill_front_matter_span(content: str, close_idx: u64) -> (u64, u64) {
+    let bs: [u8] = content
+    let start: u64 = 0u64
+    let line: u64 = 0u64
+    for i in 0u64..bs.len() {
+        if bs[i] != '\n' { continue }
+        line += 1u64
+        if line == 1u64 { start = i + 1u64 }
+        if line == close_idx { return (start, i + 1u64) }
+    }
+    (start, bs.len())
+}
+
+// (name, description) of the front matter read as YAML 1.2, so folded
+// (`>-`) and literal (`|`) descriptions, quotes, escapes and comments come
+// out as the author meant. .None when the block is not a YAML map; an
+// unquoted ": " inside a value is common in hand-written skills, and the
+// line reader takes those.
+priv fn skill_front_matter_yaml(mut y: SkillYaml, content: str, close_idx: u64) -> Option<(str, str)> {
+    if close_idx == 0u64 { return .None }
+    let (start, end) = skill_front_matter_span(content, close_idx)
+    let all: [u8] = content
+    let src = all[start..end]
+    y.scratch.clear()
+    y.doc.reset()
+    try { yaml.Doc.parse_view_into(src, mut y.scratch, mut y.doc)? } catch { yaml.Error { .. } => return .None }
+    let .Some(root) = y.doc.root_id() else { return .None }
+    if !(y.doc.kind(root) is .Map) { return .None }
+    let name = skill_yaml_field(y.doc, src, root, "name")
+    let description = skill_yaml_field(y.doc, src, root, "description")
+    if name.is_empty() && description.is_empty() { return .None }
+    .Some((name, description))
+}
+
+// The old "key: value" line reader: case-insensitive keys, one line each.
+priv fn skill_front_matter_lines(lines: Vec<str>, close_idx: u64) -> (str, str) {
     let name: str = ""
     let description: str = ""
-    let close_idx = skill_front_matter_end(lines.clone())
-    let j: u64 = 1u64
-    while j < close_idx {
+    for j in 1u64..close_idx {
         let kv = skill_front_matter_pair(lines[j])
         if kv.0 == "name" { name = kv.1 }
         else if kv.0 == "description" { description = kv.1 }
-        j += 1u64
+    }
+    (name, description)
+}
+
+pub fn parse_skill_md(path: str, scope: str, content: str) -> SkillInfo {
+    let y = SkillYaml.new()
+    parse_skill_md_with(mut y, path, scope, content)
+}
+
+pub fn parse_skill_md_with(mut y: SkillYaml, path: str, scope: str, content: str) -> SkillInfo {
+    let lines = content.lines()
+    let close_idx = skill_front_matter_end(lines.clone())
+    let (name, description) = match skill_front_matter_yaml(mut y, content, close_idx) {
+        .Some(found) => found,
+        .None => skill_front_matter_lines(lines.clone(), close_idx),
     }
     if name.is_empty() { name = fallback_skill_name(path) }
     let body = if close_idx == 0u64 { content.clone() } else { skill_body_after(lines.clone(), close_idx + 1u64) }
@@ -114,11 +179,43 @@ pub enum SkillRead { Full, Header }
 // Reads lines through the closing frontmatter fence (or just line 1 when
 // there is no frontmatter). An unterminated fence reads to EOF, exactly what
 // parse_skill_md sees in a full read, so name/description stay identical.
+// Front matter of nearly every skill fits in one block this size.
+priv const SKILL_HEAD_BLOCK: u64 = 4096u64
+
+// The header from the file's first bytes: lines through the closing fence,
+// or line 1 without front matter. .None leaves it to the line reader: a CR,
+// bad UTF-8, or no newline-ended answer inside the block.
+priv fn skill_header_from_block(bs: [u8]) -> Option<str> {
+    let start: u64 = 0u64
+    for i in 0u64..bs.len() {
+        if bs[i] == 13u8 { return .None }
+        if bs[i] != 10u8 { continue }
+        let line = try { std.text.from_utf8_slice(bs[start..i])? } catch { std.Malformed { .. } => return .None }
+        let fence = line.trim() == "---"
+        if (start == 0u64) != fence {
+            return try { .Some(std.text.from_utf8_slice(bs[0u64..i])?) } catch { std.Malformed { .. } => .None }
+        }
+        start = i + 1u64
+    }
+    .None
+}
+
 priv fn read_skill_header(path: str) -> Option<str> needs { std.sys.Fs } {
     let fd = try {
         std.sys.Fs.open(path, std.sys.OpenHow.Read)?
     } catch {
         std.sys.IoError { .. } => return .None
+    }
+    // One positional read first; the line reader below starts at byte 0 again.
+    let buf = std.bytes.Bytes.with_capacity(SKILL_HEAD_BLOCK)
+    let more = true
+    while more && buf.len() < SKILL_HEAD_BLOCK {
+        let got = try { std.sys.Fs.read_at(fd, buf.len(), SKILL_HEAD_BLOCK - buf.len(), mut buf)? } catch { std.sys.IoError { .. } => 0u64 }
+        more = got > 0u64
+    }
+    if skill_header_from_block(buf.view_of()) is .Some(head) {
+        std.sys.Fs.close_quiet(move fd)
+        return .Some(head)
     }
     let reader = std.io.FdLineReader.new(move fd, path, std.io.Options {})
     let b = std.text.Builder.new()
@@ -156,29 +253,41 @@ priv fn read_skill_text(path: str, mode: SkillRead) -> Option<str> needs { std.s
     }
 }
 
+// One discovery pass: the skills found so far, their names, and the YAML
+// buffers every file reuses.
+priv struct SkillScan {
+    seen: Set<str>
+    out: Vec<SkillInfo>
+    yaml: SkillYaml
+}
+
 priv fn try_add_skill_file(
     real_root: str,
     path: str,
+    under_root: str,
     scope: str,
     mode: SkillRead,
-    mut seen: Set<str>,
-    mut out: Vec<SkillInfo>,
+    mut scan: SkillScan,
 ) -> bool needs { std.sys.Fs } {
-    // Reject symlinks escaping the scanned skills directory.
-    let real_path = try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { .. } => return false }
+    // `under_root` is `path` inside the resolved root through listed,
+    // non-symlink entries: a plain file there is its own real path, so one
+    // lstat replaces a full resolve. Symlinks still resolve, and links
+    // escaping the scanned skills directory are rejected.
+    let plain = try { std.sys.Fs.lstat(under_root)?.kind is .File } catch { std.sys.IoError { .. } => return false }
+    let real_path = if plain { under_root } else { try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { .. } => return false } }
     if !real_root.is_empty() && !is_path_within_workspace(real_root, real_path) {
         return false
     }
     let .Some(text) = read_skill_text(real_path, mode) else {
         return false
     }
-    let info = parse_skill_md(path, scope, text)
+    let info = parse_skill_md_with(mut scan.yaml, path, scope, text)
     let key = std.text.ascii_lower_str(info.name)
-    if key.is_empty() || seen.contains(key) {
+    if key.is_empty() || scan.seen.contains(key) {
         return true
     }
-    let _ = seen.insert(move key)
-    out.push(move info)
+    let _ = scan.seen.insert(move key)
+    scan.out.push(move info)
     true
 }
 
@@ -186,8 +295,7 @@ priv fn scan_skills_dir(
     dir: str,
     scope: str,
     mode: SkillRead,
-    mut seen: Set<str>,
-    mut out: Vec<SkillInfo>,
+    mut scan: SkillScan,
 ) needs { std.sys.Fs } {
     let real_dir = try { std.sys.Fs.resolve(dir)? } catch { std.sys.IoError { .. } => return }
     let entries = try {
@@ -197,17 +305,17 @@ priv fn scan_skills_dir(
     }
     for entry in entries {
         let full = std.path.join(dir, entry.name)
+        let real_full = std.path.join(real_dir, entry.name)
         if entry.kind is .Dir {
-            // Open directly instead of stat-then-open: one syscall less per
-            // skill folder; a missing SKILL.md falls back to skill.md.
-            if !try_add_skill_file(real_dir, std.path.join(full, "SKILL.md"), scope, mode, mut seen, mut out) {
-                let _ = try_add_skill_file(real_dir, std.path.join(full, "skill.md"), scope, mode, mut seen, mut out)
+            // A missing SKILL.md falls back to skill.md.
+            if !try_add_skill_file(real_dir, std.path.join(full, "SKILL.md"), std.path.join(real_full, "SKILL.md"), scope, mode, mut scan) {
+                let _ = try_add_skill_file(real_dir, std.path.join(full, "skill.md"), std.path.join(real_full, "skill.md"), scope, mode, mut scan)
             }
         } else if entry.kind is .File {
             if entry.name.len() > 3u64 && !std.text.eq_ignore_ascii_case(entry.name, "README.md") {
                 let tail: view str = entry.name[(entry.name.len() - 3u64)..]
                 if std.text.eq_ignore_ascii_case(tail, ".md") {
-                    let _ = try_add_skill_file(real_dir, full, scope, mode, mut seen, mut out)
+                    let _ = try_add_skill_file(real_dir, full, real_full, scope, mode, mut scan)
                 }
             }
         }
@@ -225,21 +333,21 @@ pub fn discover_skill_headers(repo_dir: str) -> Vec<SkillInfo> needs { std.sys.F
 }
 
 priv fn discover_skills_with(repo_dir: str, mode: SkillRead) -> Vec<SkillInfo> needs { std.sys.Fs, std.sys.Env } {
-    let seen: Set<str> = Set.new()
-    let out: Vec<SkillInfo> = []
+    let scan = SkillScan { seen: Set.new(), out: [], yaml: SkillYaml.new() }
     let base = if repo_dir.is_empty() { "." } else { repo_dir }
 
-    scan_skills_dir(std.path.join(base, "skills"), "repo", mode, mut seen, mut out)
-    scan_skills_dir(std.path.join(base, ".bloodbot/skills"), "project", mode, mut seen, mut out)
-    scan_skills_dir(std.path.join(base, ".agents/skills"), "project", mode, mut seen, mut out)
+    scan_skills_dir(std.path.join(base, "skills"), "repo", mode, mut scan)
+    scan_skills_dir(std.path.join(base, ".bloodbot/skills"), "project", mode, mut scan)
+    scan_skills_dir(std.path.join(base, ".agents/skills"), "project", mode, mut scan)
 
     let data_skills = std.path.join(default_data_dir(), "skills")
-    scan_skills_dir(data_skills, "global", mode, mut seen, mut out)
+    scan_skills_dir(data_skills, "global", mode, mut scan)
 
     let home_skills = std.path.join(default_home_dir(), ".bloodbot/skills")
     if home_skills != data_skills {
-        scan_skills_dir(home_skills, "global", mode, mut seen, mut out)
+        scan_skills_dir(home_skills, "global", mode, mut scan)
     }
+    let out = move scan.out
     mark_disabled_skills(mut out)
     out
 }
