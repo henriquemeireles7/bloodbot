@@ -243,6 +243,7 @@ priv fn mcp04_push_tools(mut w: std.json.Writer) {
     rw_specs(mut w)
     br_specs(mut w)
     login_specs(mut w)
+    out_specs(mut w)
     push_tool_spec(mut w, "channel_history", "Read recent messages from a shared group channel", r#"{"type":"object","properties":{"channel_id":{"type":"string"},"limit":{"type":"integer"}},"required":["channel_id"]}"#)
 }
 
@@ -407,6 +408,7 @@ priv fn mcp04_call_tool(
     if rw_call_tool(mut db, db_path, tool_name, args, ts) is .Some(rw_r) { return .Some(rw_r) }
     if br_call_tool(mut db, tool_name, args) is .Some(br_r) { return .Some(br_r) }
     if login_call_tool(mut db, tool_name, args, ts) is .Some(lg_r) { return .Some(lg_r) }
+    if out_call_tool(mut db, db_path, tool_name, args, ts) is .Some(out_r) { return .Some(out_r) }
     if tool_name == "attach_files_to_response" { return .Some(att_t_attach(mut db, args)) }
     if tool_name == "react_to_user_message" { return .Some(react_t_react(mut db, args)) }
     if tool_name == "spawn_subagent" { return .Some(mcp04_t_spawn(mut db, db_path, args)) }

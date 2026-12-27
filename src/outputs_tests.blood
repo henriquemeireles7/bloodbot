@@ -1,0 +1,309 @@
+namespace bloodbot
+
+// ---------------------------------------------------------------------------
+// Outputs Tests: Dashboards CRUD/Ordering, Static Sites Lifecycle, Security &
+// HTTP Serving (/api/dashboards, /api/sites, /sites/:slug/*)
+// ---------------------------------------------------------------------------
+
+priv fn otest_rm_tree(path: str) needs { std.sys.Fs } {
+    let _rm = try std.sys.Fs.remove_tree(path)
+}
+
+priv fn otest_call_mcp(mut db: bsqlite.Database, db_path: str, tool: str, json: str, ts: i64) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let raw = std.bytes.of_str(json)
+    match mcp04_call_tool(mut db, db_path, tool, .Some(std.json.Cursor.new(raw.view_of())), ts) {
+        .Some(r) => r
+        .None => (false, "tool not found: ${tool}")
+    }
+}
+
+test "outputs: slug, kind, path, and content-type validators enforce strict rules" {
+    for k in ["metric", "chart", "table", "markdown", "status"] {
+        assert is_valid_dashboard_kind(k)
+    }
+    assert !is_valid_dashboard_kind("") && !is_valid_dashboard_kind("unknown")
+
+    assert is_valid_site_slug("a")
+    assert is_valid_site_slug("my-site-01")
+    assert is_valid_site_slug("a".repeat(48u64))
+    assert !is_valid_site_slug("")
+    assert !is_valid_site_slug("-leading")
+    assert !is_valid_site_slug("trailing-")
+    assert !is_valid_site_slug("UpperCase")
+    assert !is_valid_site_slug("has/slash")
+    assert !is_valid_site_slug("..")
+    assert !is_valid_site_slug("a..b")
+    assert !is_valid_site_slug("bad space")
+    assert !is_valid_site_slug("a".repeat(49u64))
+
+    assert validate_site_rel_path("index.html") is .Ok(_)
+    assert validate_site_rel_path("assets/js/app.js") is .Ok(_)
+    assert validate_site_rel_path("") is .Err(_)
+    assert validate_site_rel_path("/etc/passwd") is .Err(_)
+    assert validate_site_rel_path("../etc/passwd") is .Err(_)
+    assert validate_site_rel_path("assets/../../etc/passwd") is .Err(_)
+    assert validate_site_rel_path("dir/") is .Err(_)
+    assert validate_site_rel_path("a//b.html") is .Err(_)
+    assert validate_site_rel_path("a\\b.html") is .Err(_)
+    assert validate_site_rel_path(".env") is .Err(_)
+    assert validate_site_rel_path("sub/.secret") is .Err(_)
+    assert validate_site_rel_path("bad\nname.html") is .Err(_)
+    assert validate_site_rel_path("bad\0name.html") is .Err(_)
+    assert validate_site_rel_path("a/b/c/d/e/f/g/h/i.html") is .Err(_)
+
+    assert site_content_type("index.html") == "text/html; charset=utf-8"
+    assert site_content_type("app.css") == "text/css; charset=utf-8"
+    assert site_content_type("app.js") == "application/javascript; charset=utf-8"
+    assert site_content_type("icon.svg") == "image/svg+xml"
+    assert site_content_type("data.json") == "application/json; charset=utf-8"
+    assert site_content_type("notes.txt") == "text/plain; charset=utf-8"
+    assert site_content_type("shot.png") == "image/png"
+    assert site_content_type("hero.webp") == "image/webp"
+    assert site_content_type("unknown.xyz") == "application/octet-stream"
+}
+
+test "outputs: dashboards CRUD, ordering, filtering, and bb_* SQL guard" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+
+        // Create cards with different pinned / sort_order / updated_ms
+        let c1 = upsert_dashboard(mut db, DashboardCard { id: "", slug: "mrr", title: "MRR", kind: "metric", value_text: "$12k", delta_text: "+10%", agent_id: "ag_1", pinned: false, sort_order: 20 }, .None, 100)?
+        assert c1 is .Ok(mrr) && mrr.slug == "mrr" && mrr.created_ms == 100
+
+        let c2 = upsert_dashboard(mut db, DashboardCard { id: "", slug: "latency", title: "P99 Latency", kind: "chart", chart_json: "{\"series\":[1,2,3]}", agent_id: "ag_1", pinned: true, sort_order: 50 }, .None, 200)?
+        assert c2 is .Ok(_)
+
+        let c3 = upsert_dashboard(mut db, DashboardCard { id: "", slug: "uptime", title: "Uptime", kind: "status", value_text: "99.9%", agent_id: "ag_2", pinned: true, sort_order: 10 }, .None, 150)?
+        assert c3 is .Ok(_)
+
+        let c4 = upsert_dashboard(mut db, DashboardCard { id: "", slug: "notes", title: "Daily Notes", kind: "markdown", body_md: "# All green", agent_id: "ag_2", pinned: false, sort_order: 20 }, .None, 300)?
+        assert c4 is .Ok(_)
+
+        // Ordering: pinned DESC, sort_order ASC, updated_ms DESC -> uptime, latency, notes, mrr
+        let all = list_dashboards(mut db, "", "")?
+        assert all.len() == 4u64
+        assert all[0u64].slug == "uptime"
+        assert all[1u64].slug == "latency"
+        assert all[2u64].slug == "notes"
+        assert all[3u64].slug == "mrr"
+
+        // Filtering by agent_id and kind
+        assert list_dashboards(mut db, "ag_1", "")?.len() == 2u64
+        assert list_dashboards(mut db, "", "chart")?.len() == 1u64
+        assert list_dashboards(mut db, "ag_2", "status")?.len() == 1u64
+
+        // Upsert by slug preserves id and created_ms, updates value_text and updated_ms
+        let saved_id = match c1 { .Ok(v) => v.id, .Err(_) => "" }
+        let upd = upsert_dashboard(mut db, DashboardCard { id: "", slug: "mrr", title: "MRR", kind: "metric", value_text: "$15k", agent_id: "ag_1", pinned: false, sort_order: 20 }, .None, 500)?
+        assert upd is .Ok(u) && u.id == saved_id && u.created_ms == 100 && u.updated_ms == 500 && u.value_text == "$15k"
+
+        // Slug collision with another existing card id is rejected
+        assert upsert_dashboard(mut db, DashboardCard { id: saved_id.clone(), slug: "latency", title: "Collide" }, .None, 550)? is .Err(_)
+
+        // Validation failures
+        assert upsert_dashboard(mut db, DashboardCard { id: "", slug: "x", title: "" }, .None, 600)? is .Err(_)
+        assert upsert_dashboard(mut db, DashboardCard { id: "", slug: "x", title: "T", kind: "bogus" }, .None, 600)? is .Err(_)
+        assert upsert_dashboard(mut db, DashboardCard { id: "", slug: "../bad", title: "T" }, .None, 600)? is .Err(_)
+        assert upsert_dashboard(mut db, DashboardCard { id: "", slug: "bad-json", title: "T", chart_json: "{broken" }, .None, 600)? is .Err(_)
+
+        // Delete by slug and by id
+        assert delete_dashboard(mut db, "uptime")? is .Ok(d1) && d1.deleted
+        assert delete_dashboard(mut db, saved_id)? is .Ok(d2) && d2.deleted && d2.id == saved_id
+        assert delete_dashboard(mut db, "missing-card")? is .Ok(d3) && !d3.deleted
+        assert list_dashboards(mut db, "", "")?.len() == 2u64
+
+        // System-table SQL guard protects bb_dashboards and bb_sites
+        assert !query_table_sql(mut db, "SELECT * FROM bb_dashboards").ok
+        assert !query_table_sql(mut db, "SELECT * FROM bb_sites").ok
+        assert !execute_table_sql(mut db, "DELETE FROM bb_dashboards").ok
+        assert !execute_table_sql(mut db, "DROP TABLE bb_sites").ok
+    }
+}
+
+test "outputs: MCP tools list and dashboard MCP + HTTP routes work end-to-end" {
+    provide { std.sys.Host } {
+        let base = "/tmp/bloodbot_out_dash_${make_id("d")}"
+        std.sys.Fs.make_dir_all(base)?
+        defer otest_rm_tree(base)
+        let db_path = "${base}/test.db"
+        let db = open_store(db_path)?
+        defer bsqlite.Database.close(move db)
+
+        // All 7 MCP tools appear in tools/list
+        let tools_json = mcp_tools_list_result()
+        for name in ["dashboard", "list_dashboards", "delete_dashboard", "publish_site", "replace_site", "list_sites", "delete_site"] {
+            assert tools_json.contains("\"${name}\"")
+        }
+
+        // MCP dashboard upsert with raw chart_json object + auto-slug
+        let r1 = otest_call_mcp(mut db, db_path, "dashboard", r#"{"title":"Weekly Revenue","kind":"chart","value_text":"$42k","chart_json":{"points":[10,20,42]},"pinned":true,"sort_order":5,"agent_id":"ag_ceo"}"#, 1000)
+        assert r1.0 && r1.1.contains("\"slug\":\"weekly-revenue\"") && r1.1.contains("\"pinned\":true")
+
+        // MCP partial update by slug preserves chart_json and pinned
+        let r2 = otest_call_mcp(mut db, db_path, "dashboard", r#"{"slug":"weekly-revenue","value_text":"$48k"}"#, 2000)
+        assert r2.0 && r2.1.contains("\"value_text\":\"$48k\"") && r2.1.contains("\"pinned\":true") && r2.1.contains("42")
+
+        // MCP list_dashboards
+        let r_list = otest_call_mcp(mut db, db_path, "list_dashboards", r#"{"agent_id":"ag_ceo"}"#, 2001)
+        assert r_list.0 && r_list.1.contains("weekly-revenue")
+
+        // HTTP POST /api/dashboards + GET /api/dashboards + DELETE /api/dashboards/:id
+        let h_post = route_api(mut db, HttpRequest { method: "POST", path: "/api/dashboards", query: "", body: r#"{"slug":"queue-depth","title":"Queue Depth","kind":"metric","value_text":"0"}"# }, db_path, ".")
+        assert h_post.status == 200u16 && h_post.body.contains("queue-depth")
+
+        let h_get = route_api(mut db, HttpRequest { method: "GET", path: "/api/dashboards", query: "" }, db_path, ".")
+        assert h_get.status == 200u16 && h_get.body.contains("weekly-revenue") && h_get.body.contains("queue-depth")
+
+        let h_del = route_api(mut db, HttpRequest { method: "DELETE", path: "/api/dashboards/queue-depth", query: "" }, db_path, ".")
+        assert h_del.status == 200u16 && h_del.body.contains("\"deleted\":true")
+
+        let m_del = otest_call_mcp(mut db, db_path, "delete_dashboard", r#"{"slug":"weekly-revenue"}"#, 3000)
+        assert m_del.0 && m_del.1.contains("\"deleted\":true")
+        assert list_dashboards(mut db, "", "")?.is_empty()
+    }
+}
+
+test "outputs: static site publish, replace, stale cleanup, list, delete, and HTTP serving" {
+    provide { std.sys.Host } {
+        let base = "/tmp/bloodbot_out_site_${make_id("d")}"
+        std.sys.Fs.make_dir_all(base)?
+        defer otest_rm_tree(base)
+        let db_path = "${base}/test.db"
+        let db = open_store(db_path)?
+        defer bsqlite.Database.close(move db)
+
+        // 1. Publish via MCP html shorthand
+        let p1 = otest_call_mcp(mut db, db_path, "publish_site", r#"{"slug":"hello-page","title":"Hello","html":"<h1>Hello v1</h1>"}"#, 100)
+        assert p1.0 && p1.1.contains("\"/sites/hello-page/\"") && p1.1.contains("\"version\":1") && p1.1.contains("\"file_count\":1")
+
+        // Duplicate publish refused (MCP + HTTP 409)
+        let p_dup = otest_call_mcp(mut db, db_path, "publish_site", r#"{"slug":"hello-page","html":"<h1>dup</h1>"}"#, 101)
+        assert !p_dup.0 && p_dup.1.contains("replace_site")
+        let h_dup = route_api(mut db, HttpRequest { method: "POST", path: "/api/sites", query: "", body: r#"{"slug":"hello-page","html":"<h1>dup</h1>"}"# }, db_path, ".")
+        assert h_dup.status == 409u16
+
+        // 2. Publish multi-file site via files map (HTML, CSS, JS, SVG, JSON, TXT)
+        let p2 = otest_call_mcp(mut db, db_path, "publish_site", r#"{"slug":"demo-app","title":"Demo App","files":{"index.html":"<link href=style.css><h1>V1</h1>","style.css":"body{color:red}","assets/app.js":"console.log(1)","icon.svg":"<svg/>","data.json":"{\"ok\":true}","notes.txt":"hi","stale.js":"old"}}"#, 200)
+        assert p2.0 && p2.1.contains("\"file_count\":7") && p2.1.contains("\"version\":1")
+
+        // 3. HTTP GET /sites/demo-app -> 301 redirect to /sites/demo-app/
+        let redir = route_api(mut db, HttpRequest { method: "GET", path: "/sites/demo-app", query: "" }, db_path, ".")
+        assert redir.status == 301u16 && redir.extra_headers.contains("Location: /sites/demo-app/")
+
+        // 4. HTTP GET /sites/demo-app/ serves index.html + strict security headers
+        let idx = route_api(mut db, HttpRequest { method: "GET", path: "/sites/demo-app/", query: "" }, db_path, ".")
+        assert idx.status == 200u16 && idx.content_type == "text/html; charset=utf-8"
+        assert std.text.from_utf8_lossy(idx.body_bytes.view_of()).contains("<h1>V1</h1>")
+        assert idx.extra_headers.contains("X-Content-Type-Options: nosniff")
+        assert idx.extra_headers.contains("Content-Security-Policy:")
+        assert idx.extra_headers.contains("sandbox")
+        assert idx.extra_headers.contains("connect-src 'none'")
+        assert idx.extra_headers.contains("form-action 'none'")
+        assert !idx.extra_headers.contains("allow-same-origin")
+
+        // ETag 304 revalidation
+        let not_mod = route_api(mut db, HttpRequest { method: "GET", path: "/sites/demo-app/", query: "", if_none_match: idx.etag.clone() }, db_path, ".")
+        assert not_mod.status == 304u16 && not_mod.body_bytes.is_empty()
+
+        // Asset Content-Types
+        assert route_api(mut db, HttpRequest { method: "GET", path: "/sites/demo-app/style.css", query: "" }, db_path, ".").content_type == "text/css; charset=utf-8"
+        assert route_api(mut db, HttpRequest { method: "GET", path: "/sites/demo-app/assets/app.js", query: "" }, db_path, ".").content_type == "application/javascript; charset=utf-8"
+        assert route_api(mut db, HttpRequest { method: "GET", path: "/sites/demo-app/icon.svg", query: "" }, db_path, ".").content_type == "image/svg+xml"
+        assert route_api(mut db, HttpRequest { method: "GET", path: "/sites/demo-app/data.json", query: "" }, db_path, ".").content_type == "application/json; charset=utf-8"
+        assert route_api(mut db, HttpRequest { method: "GET", path: "/sites/demo-app/notes.txt", query: "" }, db_path, ".").content_type == "text/plain; charset=utf-8"
+
+        // 5. Failed replace leaves v1 intact on disk
+        let bad_rep = otest_call_mcp(mut db, db_path, "replace_site", r#"{"slug":"demo-app","files":[{"path":"../escape.html","content":"pwn"}]}"#, 250)
+        assert !bad_rep.0
+        assert std.sys.Fs.exists("${base}/sites/demo-app/stale.js")?
+
+        // 6. Successful replace via HTTP with files array increments version & removes stale.js!
+        let rep = route_api(mut db, HttpRequest { method: "POST", path: "/api/sites/demo-app/replace", query: "", body: r#"{"files":[{"path":"index.html","content":"<h1>V2</h1>"},{"path":"fresh.js","content":"console.log(2)"}]}"# }, db_path, ".")
+        assert rep.status == 200u16 && rep.body.contains("\"version\":2") && rep.body.contains("\"file_count\":2")
+        assert !std.sys.Fs.exists("${base}/sites/demo-app/stale.js")?
+        assert route_api(mut db, HttpRequest { method: "GET", path: "/sites/demo-app/stale.js", query: "" }, db_path, ".").status == 404u16
+        let idx2 = route_api(mut db, HttpRequest { method: "GET", path: "/sites/demo-app/", query: "" }, db_path, ".")
+        assert idx2.status == 200u16 && std.text.from_utf8_lossy(idx2.body_bytes.view_of()) == "<h1>V2</h1>"
+
+        // 7. list_sites & delete_site remove both DB row and files on disk
+        let ls = route_api(mut db, HttpRequest { method: "GET", path: "/api/sites", query: "" }, db_path, ".")
+        assert ls.status == 200u16 && ls.body.contains("demo-app") && ls.body.contains("hello-page")
+
+        let del = route_api(mut db, HttpRequest { method: "DELETE", path: "/api/sites/demo-app", query: "" }, db_path, ".")
+        assert del.status == 200u16 && del.body.contains("\"deleted\":true")
+        assert !std.sys.Fs.exists("${base}/sites/demo-app")?
+        assert route_api(mut db, HttpRequest { method: "GET", path: "/sites/demo-app/", query: "" }, db_path, ".").status == 404u16
+    }
+}
+
+test "outputs: security blocks path traversal, symlink escapes, bad slugs, and oversized uploads" {
+    provide { std.sys.Host } {
+        let base = "/tmp/bloodbot_out_sec_${make_id("d")}"
+        std.sys.Fs.make_dir_all("${base}/data")?
+        std.sys.Fs.make_dir_all("${base}/ws/dist")?
+        std.sys.Fs.make_dir_all("${base}/outside")?
+        defer otest_rm_tree(base)
+        let db_path = "${base}/data/test.db"
+        let db = open_store(db_path)?
+        defer bsqlite.Database.close(move db)
+
+        std.sys.write_text("${base}/outside/secret.txt", "TOP_SECRET_NEVER_SERVE")?
+        std.sys.write_text("${base}/ws/dist/index.html", "<h1>From Workspace</h1>")?
+        std.sys.write_text("${base}/ws/dist/img.png", "PNGDATA")?
+        std.sys.write_text("${base}/ws/dist/pic.webp", "WEBPDATA")?
+
+        upsert_agent(mut db, Agent { id: "ag_pub", name: "Pub", provider: "mock", workspace: "${base}/ws", created_ms: 1, updated_ms: 1 })?
+
+        // Valid source_dir publish inside agent workspace works (including png & webp)
+        let ok_src = otest_call_mcp(mut db, db_path, "publish_site", "{\"slug\":\"from-ws\",\"title\":\"WS\",\"source_dir\":\"${base}/ws/dist\",\"agent_id\":\"ag_pub\"}", 100)
+        assert ok_src.0 && ok_src.1.contains("\"file_count\":3")
+        assert route_api(mut db, HttpRequest { method: "GET", path: "/sites/from-ws/img.png", query: "" }, db_path, ".").content_type == "image/png"
+        assert route_api(mut db, HttpRequest { method: "GET", path: "/sites/from-ws/pic.webp", query: "" }, db_path, ".").content_type == "image/webp"
+
+        // source_dir outside agent workspace rejected
+        let esc_src = otest_call_mcp(mut db, db_path, "publish_site", "{\"slug\":\"esc-ws\",\"source_dir\":\"${base}/outside\",\"agent_id\":\"ag_pub\"}", 101)
+        assert !esc_src.0
+
+        // Symlink inside source_dir escaping outside workspace rejected
+        let ln1 = std.sys.command("ln")
+        std.sys.arg(mut ln1, "-s")
+        std.sys.arg(mut ln1, "${base}/outside/secret.txt")
+        std.sys.arg(mut ln1, "${base}/ws/dist/leak.txt")
+        let _ = std.sys.Process.run_status(ln1)?
+        let sym_src = otest_call_mcp(mut db, db_path, "publish_site", "{\"slug\":\"sym-ws\",\"source_dir\":\"${base}/ws/dist\",\"agent_id\":\"ag_pub\"}", 102)
+        assert !sym_src.0
+
+        // Symlink planted directly inside published site dir rejected with 403 on HTTP serve
+        let ln2 = std.sys.command("ln")
+        std.sys.arg(mut ln2, "-s")
+        std.sys.arg(mut ln2, "${base}/outside/secret.txt")
+        std.sys.arg(mut ln2, "${base}/data/sites/from-ws/planted.txt")
+        let _ = std.sys.Process.run_status(ln2)?
+        let sym_http = route_api(mut db, HttpRequest { method: "GET", path: "/sites/from-ws/planted.txt", query: "" }, db_path, ".")
+        assert sym_http.status == 403u16 && !std.text.from_utf8_lossy(sym_http.body_bytes.view_of()).contains("TOP_SECRET")
+
+        // Agent pointing workspace at data_dir still cannot publish BloodBot data_dir files
+        upsert_agent(mut db, Agent { id: "ag_badws", name: "BadWs", provider: "mock", workspace: "${base}/data", created_ms: 1, updated_ms: 1 })?
+        assert !otest_call_mcp(mut db, db_path, "publish_site", "{\"slug\":\"leak-data\",\"source_dir\":\"${base}/data\",\"agent_id\":\"ag_badws\"}", 102).0
+
+        // Path traversal & bad slugs rejected over HTTP and MCP
+        assert route_api(mut db, HttpRequest { method: "GET", path: "/sites/from-ws/../../outside/secret.txt", query: "" }, db_path, ".").status == 400u16
+        assert route_api(mut db, HttpRequest { method: "GET", path: "/sites/../outside/secret.txt", query: "" }, db_path, ".").status == 400u16
+        assert route_api(mut db, HttpRequest { method: "GET", path: "/sites/Bad_Slug/", query: "" }, db_path, ".").status == 400u16
+        assert !otest_call_mcp(mut db, db_path, "publish_site", r#"{"slug":"../evil","html":"x"}"#, 103).0
+        assert !otest_call_mcp(mut db, db_path, "publish_site", r#"{"slug":"ok-slug","files":{"/etc/passwd":"x"}}"#, 104).0
+        assert !otest_call_mcp(mut db, db_path, "publish_site", r#"{"slug":"ok-slug","files":{"../etc/passwd":"x"}}"#, 105).0
+        assert !otest_call_mcp(mut db, db_path, "publish_site", r#"{"slug":"ok-slug","files":{"\u002e\u002e/etc/passwd":"x"}}"#, 105).0
+        assert !otest_call_mcp(mut db, db_path, "publish_site", r#"{"slug":"ok-slug","files":{"evil.sh":"echo pwn"}}"#, 106).0
+
+        // File count > 100 rejected
+        let many: Vec<SiteEntry> = []
+        for i in 0..101 { many.push(SiteEntry { path: "f${i}.txt", content: "x", size: 1u64 }) }
+        assert publish_site_in(mut db, base, "too-many", "T", "", "", many.view_of(), 107)? is .Err(_)
+
+        // Single file > 2 MB rejected
+        let big: Vec<SiteEntry> = [SiteEntry { path: "index.html", content: "x", size: OUT_SITE_MAX_FILE_BYTES + 1u64 }]
+        assert publish_site_in(mut db, base, "too-big", "T", "", "", big.view_of(), 108)? is .Err(_)
+    }
+}

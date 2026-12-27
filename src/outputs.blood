@@ -1,0 +1,519 @@
+namespace bloodbot
+
+// ---------------------------------------------------------------------------
+// Agent Outputs: Persistent Dashboard Cards & Sandboxed Static Site Hosting
+// ---------------------------------------------------------------------------
+
+const OUT_DASH_TITLE_MAX: u64 = 200u64
+pub const OUT_SITE_SLUG_MAX: u64 = 48u64
+pub const OUT_SITE_MAX_FILES: u64 = 100u64
+pub const OUT_SITE_MAX_FILE_BYTES: u64 = 2_097_152u64
+pub const OUT_SITE_MAX_TOTAL_BYTES: u64 = 10_485_760u64
+const OUT_SITE_MAX_PATH_BYTES: u64 = 240u64
+const OUT_SITE_MAX_DEPTH: i64 = 8
+
+// Strict sandboxed CSP for hosted static sites:
+// `sandbox allow-scripts allow-forms` (without `allow-same-origin`) puts the
+// page in an opaque origin, while `connect-src 'none'` and `form-action 'none'`
+// block fetch/XHR/WebSocket/form requests to BloodBot's `/api/`.
+pub const OUT_SITE_SEC_HEADERS: str = "X-Content-Type-Options: nosniff\r\nContent-Security-Policy: sandbox allow-scripts allow-forms; default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'none'; form-action 'none'; frame-ancestors 'none'\r\n"
+
+const OUT_SITE_CTYPE_TABLE: str = "|html=text/html; charset=utf-8|htm=text/html; charset=utf-8|css=text/css; charset=utf-8|js=application/javascript; charset=utf-8|mjs=application/javascript; charset=utf-8|svg=image/svg+xml|json=application/json; charset=utf-8|txt=text/plain; charset=utf-8|md=text/markdown; charset=utf-8|xml=application/xml; charset=utf-8|csv=text/csv; charset=utf-8|webmanifest=application/manifest+json; charset=utf-8|png=image/png|webp=image/webp|jpg=image/jpeg|jpeg=image/jpeg|gif=image/gif|ico=image/x-icon|woff=font/woff|woff2=font/woff2|"
+const OUT_SITE_TEXT_EXTS: str = "|html|htm|css|js|mjs|svg|json|txt|md|xml|csv|webmanifest|"
+const OUT_SITE_BIN_EXTS: str = "|png|webp|jpg|jpeg|gif|ico|woff|woff2|"
+
+@derive(std.Json, Eq, Show)
+pub struct DashboardCard {
+    pub id: str
+    pub slug: str
+    pub title: str
+    pub subtitle: str = ""
+    pub kind: str = "metric"
+    pub value_text: str = ""
+    pub delta_text: str = ""
+    pub body_md: str = ""
+    pub chart_json: str = ""
+    pub agent_id: str = ""
+    pub pinned: bool = false
+    pub sort_order: i64 = 100
+    pub created_ms: i64 = 0
+    pub updated_ms: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DashboardDeleteResult {
+    pub deleted: bool
+    pub id: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SiteMeta {
+    pub slug: str
+    pub title: str = ""
+    pub description: str = ""
+    pub agent_id: str = ""
+    pub entry_file: str = "index.html"
+    pub url: str = ""
+    pub file_count: i64 = 0
+    pub total_bytes: i64 = 0
+    pub version: i64 = 1
+    pub created_ms: i64 = 0
+    pub updated_ms: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SiteDeleteResult {
+    pub deleted: bool
+    pub slug: str
+}
+
+pub struct SiteEntry {
+    pub path: str
+    pub content: str = ""
+    pub src_path: str = ""
+    pub size: u64 = 0u64
+}
+
+pub fn ensure_outputs_tables(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let ddl = """
+        CREATE TABLE IF NOT EXISTS bb_dashboards (
+            id TEXT PRIMARY KEY, slug TEXT NOT NULL UNIQUE, title TEXT NOT NULL,
+            subtitle TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL DEFAULT 'metric',
+            value_text TEXT NOT NULL DEFAULT '', delta_text TEXT NOT NULL DEFAULT '',
+            body_md TEXT NOT NULL DEFAULT '', chart_json TEXT NOT NULL DEFAULT '',
+            agent_id TEXT NOT NULL DEFAULT '', pinned INTEGER NOT NULL DEFAULT 0,
+            sort_order INTEGER NOT NULL DEFAULT 100,
+            created_ms INTEGER NOT NULL DEFAULT 0, updated_ms INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_bb_dashboards_order ON bb_dashboards(pinned DESC, sort_order ASC, updated_ms DESC);
+        CREATE TABLE IF NOT EXISTS bb_sites (
+            slug TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', description TEXT NOT NULL DEFAULT '',
+            agent_id TEXT NOT NULL DEFAULT '', entry_file TEXT NOT NULL DEFAULT 'index.html',
+            file_count INTEGER NOT NULL DEFAULT 0, total_bytes INTEGER NOT NULL DEFAULT 0,
+            version INTEGER NOT NULL DEFAULT 1,
+            created_ms INTEGER NOT NULL DEFAULT 0, updated_ms INTEGER NOT NULL DEFAULT 0
+        );
+    """
+    let _ = db.exec(ddl)?
+}
+
+// ---------------------------------------------------------------------------
+// Validation & Shared Helpers
+// ---------------------------------------------------------------------------
+
+pub fn is_valid_dashboard_kind(kind: str) -> bool {
+    kind == "metric" || kind == "chart" || kind == "table" || kind == "markdown" || kind == "status"
+}
+
+priv fn out_is_slug_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+}
+
+/// Strictly 1..48 chars, `[a-z0-9-]`, no leading/trailing hyphen, no `..`, no `/`.
+pub fn is_valid_site_slug(slug: str) -> bool {
+    let n = slug.len()
+    if n == 0u64 || n > OUT_SITE_SLUG_MAX { return false }
+    if !out_is_slug_alnum(slug.byte(0u64)) || !out_is_slug_alnum(slug.byte(n - 1u64)) { return false }
+    for i in 0u64..n {
+        let b = slug.byte(i)
+        if !out_is_slug_alnum(b) && b != '-' { return false }
+    }
+    true
+}
+
+priv fn out_slugify(title: str, fallback: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(OUT_SITE_SLUG_MAX)
+    let prev_dash = true
+    for i in 0u64..title.len() {
+        if buf.len() >= OUT_SITE_SLUG_MAX { break }
+        let b = std.text.ascii_lower(title.byte(i))
+        if out_is_slug_alnum(b) {
+            buf.push_byte(b)
+            prev_dash = false
+        } else if !prev_dash && buf.len() + 1u64 < OUT_SITE_SLUG_MAX {
+            buf.push_byte('-')
+            prev_dash = true
+        }
+    }
+    let clean = std.text.from_utf8_lossy(buf.view_of())
+    while clean.ends_with("-") { clean = clean[0u64..(clean.len() - 1u64)].clone() }
+    if is_valid_site_slug(clean) { clean } else { fallback.clone() }
+}
+
+priv fn out_has_ctrl_or_bs(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 0x20u8 || b == 0x7Fu8 || b == '\\' { return true }
+    }
+    false
+}
+
+/// Relative site file path: no leading `/`, no `..`/`.`/hidden segments, no `\`, no control chars.
+pub fn validate_site_rel_path(raw: str) -> Result<str, str> {
+    if raw.is_empty() || raw.len() > OUT_SITE_MAX_PATH_BYTES { return .Err("Invalid file path length") }
+    if raw.starts_with("/") || raw.ends_with("/") || out_has_ctrl_or_bs(raw) {
+        return .Err("Invalid site file path: ${raw}")
+    }
+    let segs = raw.split("/")
+    if segs.len() > OUT_SITE_MAX_DEPTH.to_u64() { return .Err("File path exceeds max directory depth") }
+    for seg in segs {
+        if seg.is_empty() || seg.starts_with(".") {
+            return .Err("Disallowed path segment in site file: ${raw}")
+        }
+    }
+    .Ok(raw.clone())
+}
+
+priv fn out_ext_lower(path: str) -> str {
+    match try std.path.extension(path) { .Ok(e) => std.text.ascii_lower_str(e), .Err(_) => "" }
+}
+
+priv fn out_site_ext_allowed(path: str, allow_binary: bool) -> bool {
+    let ext = out_ext_lower(path)
+    if ext.is_empty() || ext.contains("|") { return false }
+    let tok = "|${ext}|"
+    if OUT_SITE_TEXT_EXTS.contains(tok) { return true }
+    allow_binary && OUT_SITE_BIN_EXTS.contains(tok)
+}
+
+pub fn site_content_type(path: str) -> str {
+    let ext = out_ext_lower(path)
+    if ext.is_empty() || ext.contains("=") || ext.contains("|") { return "application/octet-stream" }
+    let key = "|${ext}="
+    try {
+        let from = OUT_SITE_CTYPE_TABLE.find(key)? + key.len()
+        let to = OUT_SITE_CTYPE_TABLE.find_from("|", from)?
+        OUT_SITE_CTYPE_TABLE[from..to].clone()
+    } catch {
+        NotFound { .. } => "application/octet-stream"
+    }
+}
+
+pub fn outputs_data_dir(db_path: str) -> str needs { std.sys.Env } {
+    let p = db_path.trim()
+    if !p.is_empty() && p != ":memory:" {
+        let parent = try { std.path.parent(p)? } catch { std.NotFound { .. } => "" }
+        if !parent.is_empty() && parent != "." { return parent }
+    }
+    default_data_dir()
+}
+
+// ---------------------------------------------------------------------------
+// Dashboards CRUD (bb_dashboards)
+// ---------------------------------------------------------------------------
+
+const OUT_DASH_COLS: str = "id, slug, title, subtitle, kind, value_text, delta_text, body_md, chart_json, agent_id, pinned, sort_order, created_ms, updated_ms"
+
+priv fn out_decode_dashboard(row: bsqlite.OutRow) -> DashboardCard {
+    DashboardCard {
+        id: row_str(row, 0u64), slug: row_str(row, 1u64), title: row_str(row, 2u64),
+        subtitle: row_str(row, 3u64), kind: row_str(row, 4u64), value_text: row_str(row, 5u64),
+        delta_text: row_str(row, 6u64), body_md: row_str(row, 7u64), chart_json: row_str(row, 8u64),
+        agent_id: row_str(row, 9u64), pinned: row_bool(row, 10u64), sort_order: row_i64(row, 11u64),
+        created_ms: row_i64(row, 12u64), updated_ms: row_i64(row, 13u64),
+    }
+}
+
+priv fn out_get_dash_by_id(mut db: bsqlite.Database, id: str) -> Option<DashboardCard> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if id.is_empty() { return .None }
+    let rs = db.query_params("SELECT ${OUT_DASH_COLS} FROM bb_dashboards WHERE id = ? LIMIT 1", [sql_text(id)])?
+    if rs.rows.is_empty() { .None } else { .Some(out_decode_dashboard(rs.rows[0u64])) }
+}
+
+priv fn out_get_dash_by_slug(mut db: bsqlite.Database, slug: str) -> Option<DashboardCard> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if slug.is_empty() { return .None }
+    let rs = db.query_params("SELECT ${OUT_DASH_COLS} FROM bb_dashboards WHERE slug = ? LIMIT 1", [sql_text(slug)])?
+    if rs.rows.is_empty() { .None } else { .Some(out_decode_dashboard(rs.rows[0u64])) }
+}
+
+pub fn get_dashboard(mut db: bsqlite.Database, id_or_slug: str) -> Option<DashboardCard> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let key = id_or_slug.trim()
+    if key.is_empty() { return .None }
+    if out_get_dash_by_id(mut db, key)? is .Some(found) { return .Some(found) }
+    out_get_dash_by_slug(mut db, key)?
+}
+
+pub fn list_dashboards(mut db: bsqlite.Database, agent_id: str, kind: str) -> Vec<DashboardCard> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let aid = agent_id.trim()
+    let k = kind.trim()
+    let rs = if !aid.is_empty() && !k.is_empty() {
+        db.query_params("SELECT ${OUT_DASH_COLS} FROM bb_dashboards WHERE agent_id = ? AND kind = ? ORDER BY pinned DESC, sort_order ASC, updated_ms DESC", [sql_text(aid), sql_text(k)])?
+    } else if !aid.is_empty() {
+        db.query_params("SELECT ${OUT_DASH_COLS} FROM bb_dashboards WHERE agent_id = ? ORDER BY pinned DESC, sort_order ASC, updated_ms DESC", [sql_text(aid)])?
+    } else if !k.is_empty() {
+        db.query_params("SELECT ${OUT_DASH_COLS} FROM bb_dashboards WHERE kind = ? ORDER BY pinned DESC, sort_order ASC, updated_ms DESC", [sql_text(k)])?
+    } else {
+        db.query("SELECT ${OUT_DASH_COLS} FROM bb_dashboards ORDER BY pinned DESC, sort_order ASC, updated_ms DESC")?
+    }
+    let out: Vec<DashboardCard> = []
+    for row in rs.rows { out.push(out_decode_dashboard(row)) }
+    out
+}
+
+priv fn out_find_existing_dash(mut db: bsqlite.Database, id: str, slug: str) -> Option<DashboardCard> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !id.is_empty() {
+        if out_get_dash_by_id(mut db, id)? is .Some(found) { return .Some(found) }
+    }
+    if !slug.is_empty() { return out_get_dash_by_slug(mut db, slug)? }
+    .None
+}
+
+priv fn out_check_chart_json(raw: str) -> Result<str, str> {
+    let t = raw.trim()
+    if t.is_empty() { return .Ok("") }
+    try {
+        let parsed = std.json.Cursor.new(t).raw()?
+        if parsed.len() != t.len() { return .Err("chart_json must be valid JSON") }
+        .Ok(raw.clone())
+    } catch { std.json.Bad { .. } => .Err("chart_json must be valid JSON") }
+}
+
+priv fn out_resolve_dash_identity(
+    mut db: bsqlite.Database, existing: Option<DashboardCard>, raw_id: str, raw_slug: str, title: str, now: i64,
+) -> Result<(str, str, i64), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let gen_id = if existing is .Some(ex) { ex.id.clone() } else if !raw_id.is_empty() { raw_id.clone() } else { make_id("dsh") }
+    let slug = if !raw_slug.is_empty() { raw_slug.clone() } else if existing is .Some(ex) { ex.slug.clone() } else { out_slugify(title, ascii_lower_str(gen_id).replace("_", "-")) }
+    let same_slug = existing is .Some(ex) && ex.slug == slug
+    let skip_check = same_slug || (existing.is_none() && !raw_slug.is_empty())
+    if !skip_check {
+        if out_get_dash_by_slug(mut db, slug)? is .Some(conflict) && conflict.id != gen_id {
+            if existing.is_none() && raw_id.is_empty() {
+                return .Ok((conflict.id, slug, if conflict.created_ms > 0 { conflict.created_ms } else { now }))
+            }
+            return .Err("slug '${slug}' is already used by another dashboard card")
+        }
+    }
+    let created = if existing is .Some(ex) && ex.created_ms > 0 { ex.created_ms } else { now }
+    .Ok((gen_id, slug, created))
+}
+
+pub fn upsert_dashboard(mut db: bsqlite.Database, card: DashboardCard, existing_opt: Option<DashboardCard>, now: i64) -> Result<DashboardCard, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let title = card.title.trim()
+    if title.is_empty() || title.len() > OUT_DASH_TITLE_MAX { return .Err("title is required (1..${OUT_DASH_TITLE_MAX} bytes)") }
+    let kind = if card.kind.trim().is_empty() { "metric" } else { card.kind.trim() }
+    if !is_valid_dashboard_kind(kind) { return .Err("kind must be one of: metric, chart, table, markdown, status") }
+    let chart = match out_check_chart_json(card.chart_json) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let raw_slug = card.slug.trim()
+    if !raw_slug.is_empty() && !is_valid_site_slug(raw_slug) {
+        return .Err("slug must be 1..48 chars of lowercase letters, digits, and hyphens")
+    }
+    let existing = if existing_opt.is_some() { existing_opt } else { out_find_existing_dash(mut db, card.id.trim(), raw_slug)? }
+    let (gen_id, slug, created) = match out_resolve_dash_identity(mut db, existing, card.id.trim(), raw_slug, title, now)? { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let saved = DashboardCard {
+        id: gen_id, slug: slug, title: title, subtitle: card.subtitle.clone(), kind: kind,
+        value_text: card.value_text.clone(), delta_text: card.delta_text.clone(), body_md: card.body_md.clone(),
+        chart_json: chart, agent_id: card.agent_id.trim(), pinned: card.pinned, sort_order: card.sort_order,
+        created_ms: created, updated_ms: now,
+    }
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(saved.id), sql_text(saved.slug), sql_text(saved.title), sql_text(saved.subtitle),
+        sql_text(saved.kind), sql_text(saved.value_text), sql_text(saved.delta_text), sql_text(saved.body_md),
+        sql_text(saved.chart_json), sql_text(saved.agent_id), sql_bool(saved.pinned),
+        sql_int(saved.sort_order), sql_int(saved.created_ms), sql_int(saved.updated_ms),
+    ]
+    let _ = db.exec_params("INSERT OR REPLACE INTO bb_dashboards (${OUT_DASH_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", params)?
+    .Ok(saved)
+}
+
+pub fn delete_dashboard(mut db: bsqlite.Database, id_or_slug: str) -> Result<DashboardDeleteResult, str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let key = id_or_slug.trim()
+    if key.is_empty() { return .Err("id or slug is required") }
+    let .Some(found) = get_dashboard(mut db, key)? else { return .Ok(DashboardDeleteResult { deleted: false, id: key }) }
+    let n = db.exec_params("DELETE FROM bb_dashboards WHERE id = ?", [sql_text(found.id)])?
+    .Ok(DashboardDeleteResult { deleted: n > 0i64, id: found.id })
+}
+
+priv fn out_apply_dash_str(mut card: DashboardCard, key: str, v: str) {
+    if key == "title" { card.title = v.clone() }
+    else if key == "subtitle" { card.subtitle = v.clone() }
+    else if key == "kind" { card.kind = v.clone() }
+    else if key == "value_text" { card.value_text = v.clone() }
+    else if key == "delta_text" { card.delta_text = v.clone() }
+    else if key == "body_md" { card.body_md = v.clone() }
+    else if key == "agent_id" { card.agent_id = v.clone() }
+}
+
+priv fn out_apply_dash_field(mut card: DashboardCard, key: str, val: std.json.Cursor) -> Result<bool, str> fails { std.json.Bad } {
+    if key == "chart_json" { return out_apply_chart_field(mut card, val)? }
+    let k = val.kind()?
+    if k is .Str { out_apply_dash_str(mut card, key, val.as_str()?); return .Ok(true) }
+    if key == "pinned" && k is .Bool { card.pinned = val.as_bool()? }
+    else if key == "sort_order" && k is .Number { card.sort_order = val.as_i64()? }
+    .Ok(true)
+}
+
+priv fn out_apply_chart_field(mut card: DashboardCard, val: std.json.Cursor) -> Result<bool, str> fails { std.json.Bad } {
+    let k = val.kind()?
+    if k is .Null { card.chart_json = ""; return .Ok(true) }
+    if k is .Str {
+        match out_check_chart_json(val.as_str()?) { .Ok(v) => { card.chart_json = v; return .Ok(true) }, .Err(e) => return .Err(e) }
+    }
+    card.chart_json = std.text.from_utf8_lossy(val.raw()?)
+    .Ok(true)
+}
+
+priv fn out_upsert_dash_cursor(mut db: bsqlite.Database, args: Option<std.json.Cursor>, default_agent: str, now: i64) -> Result<DashboardCard, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let raw_id = arg_str(args, "id", "").trim()
+    let raw_slug = arg_str(args, "slug", "").trim()
+    let lookup_slug = if !raw_slug.is_empty() { raw_slug.clone() } else if raw_id.is_empty() { out_slugify(arg_str(args, "title", ""), "") } else { "" }
+    let existing = out_find_existing_dash(mut db, raw_id, lookup_slug)?
+    let card = existing.clone() ?? DashboardCard { id: raw_id.clone(), slug: raw_slug.clone(), title: "", agent_id: default_agent.clone() }
+    if !raw_id.is_empty() { card.id = raw_id }
+    if !raw_slug.is_empty() { card.slug = raw_slug }
+    if card.agent_id.is_empty() { card.agent_id = default_agent.clone() }
+    if args is .Some(c) {
+        let it = c
+        let ok: Result<bool, str> = try {
+            while it.next_field()? is .Some(f) {
+                let k = std.text.from_utf8_lossy(f.key_raw)
+                if out_apply_dash_field(mut card, k, f.value)? is .Err(e) { return .Err(e) }
+            }
+            .Ok(true)
+        } catch { std.json.Bad { .. } => .Err("Invalid dashboard JSON payload") }
+        if ok is .Err(e) { return .Err(e) }
+    }
+    upsert_dashboard(mut db, card, existing, now)?
+}
+
+// ---------------------------------------------------------------------------
+// MCP Tool Specs & Dispatch
+// ---------------------------------------------------------------------------
+
+pub fn out_specs(mut w: std.json.Writer) {
+    push_tool_spec(mut w, "dashboard", "Create or update a persistent dashboard card by slug or id (kinds: metric, chart, table, markdown, status)", r#"{"type":"object","properties":{"id":{"type":"string"},"slug":{"type":"string"},"title":{"type":"string"},"subtitle":{"type":"string"},"kind":{"type":"string","enum":["metric","chart","table","markdown","status"]},"value_text":{"type":"string"},"delta_text":{"type":"string"},"body_md":{"type":"string"},"chart_json":{"type":"string"},"agent_id":{"type":"string"},"pinned":{"type":"boolean"},"sort_order":{"type":"integer"}},"required":["title"]}"#)
+    push_tool_spec(mut w, "list_dashboards", "List saved dashboard cards sorted by pinned, sort_order, and updated_ms", r#"{"type":"object","properties":{"agent_id":{"type":"string"},"kind":{"type":"string"}}}"#)
+    push_tool_spec(mut w, "delete_dashboard", "Delete a dashboard card by id or slug", r#"{"type":"object","properties":{"id":{"type":"string"},"slug":{"type":"string"}}}"#)
+    push_tool_spec(mut w, "publish_site", "Publish a new static site hosted at /sites/<slug>/ from html, files (object map or [{path,content}]), or workspace source_dir", r#"{"type":"object","properties":{"slug":{"type":"string"},"title":{"type":"string"},"description":{"type":"string"},"html":{"type":"string"},"files":{"description":"JSON object map of path->content or array of {path,content}"},"source_dir":{"type":"string"},"agent_id":{"type":"string"}},"required":["slug"]}"#)
+    push_tool_spec(mut w, "replace_site", "Atomically replace an existing static site's files, incrementing version and removing stale files", r#"{"type":"object","properties":{"slug":{"type":"string"},"title":{"type":"string"},"description":{"type":"string"},"html":{"type":"string"},"files":{"description":"JSON object map of path->content or array of {path,content}"},"source_dir":{"type":"string"},"agent_id":{"type":"string"}},"required":["slug"]}"#)
+    push_tool_spec(mut w, "list_sites", "List all published static sites with URL, version, file count, and byte size", r#"{"type":"object","properties":{}}"#)
+    push_tool_spec(mut w, "delete_site", "Delete a published static site from disk and metadata store", r#"{"type":"object","properties":{"slug":{"type":"string"}},"required":["slug"]}"#)
+}
+
+priv fn out_opt_str_field(args: Option<std.json.Cursor>, key: str) -> Option<str> {
+    let .Some(c) = args else { return .None }
+    try { c.opt_str(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn out_res_json<T: std.Json>(move r: Result<T, str>) -> (bool, str) {
+    match move r { .Ok(v) => (true, std.json.encode(v)), .Err(e) => (false, e) }
+}
+
+priv fn out_t_publish_site(mut db: bsqlite.Database, data_dir: str, args: Option<std.json.Cursor>, caller: str, ts: i64) -> (bool, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let slug = arg_str(args, "slug", "").trim()
+    let agent = arg_str(args, "agent_id", caller).trim()
+    let entries_res: Result<Vec<SiteEntry>, str> = try { out_parse_site_entries(mut db, args, agent, data_dir)? } catch { e => return mcp04_db_res(e) }
+    let entries = match move entries_res { .Ok(v) => v, .Err(e) => return (false, e) }
+    try { out_res_json(publish_site_in(mut db, data_dir, slug, arg_str(args, "title", ""), arg_str(args, "description", ""), agent, entries.view_of(), ts)?) } catch { e => mcp04_db_res(e) }
+}
+
+priv fn out_t_replace_site(mut db: bsqlite.Database, data_dir: str, slug_override: str, args: Option<std.json.Cursor>, caller: str, ts: i64) -> (bool, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let slug = if !slug_override.is_empty() { slug_override.trim() } else { arg_str(args, "slug", "").trim() }
+    let agent = arg_str(args, "agent_id", caller).trim()
+    let entries_res: Result<Vec<SiteEntry>, str> = try { out_parse_site_entries(mut db, args, agent, data_dir)? } catch { e => return mcp04_db_res(e) }
+    let entries = match move entries_res { .Ok(v) => v, .Err(e) => return (false, e) }
+    try {
+        out_res_json(replace_site_in(mut db, data_dir, slug, out_opt_str_field(args, "title"), out_opt_str_field(args, "description"), out_opt_str_field(args, "agent_id"), entries.view_of(), ts)?)
+    } catch { e => mcp04_db_res(e) }
+}
+
+pub fn out_call_tool(
+    mut db: bsqlite.Database, db_path: str, tool_name: str, args: Option<std.json.Cursor>, ts: i64,
+) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let data_dir = outputs_data_dir(db_path)
+    if tool_name == "dashboard" {
+        return .Some(try { out_res_json(out_upsert_dash_cursor(mut db, args, fleet_caller(mut db, args).0, ts)?) } catch { e => mcp04_db_res(e) })
+    }
+    if tool_name == "list_dashboards" {
+        return .Some(try { (true, std.json.encode(list_dashboards(mut db, arg_str(args, "agent_id", ""), arg_str(args, "kind", ""))?)) } catch { e => mcp04_db_res(e) })
+    }
+    if tool_name == "delete_dashboard" {
+        let key = arg_str(args, "id", arg_str(args, "slug", ""))
+        return .Some(try { out_res_json(delete_dashboard(mut db, key)?) } catch { e => mcp04_db_res(e) })
+    }
+    if tool_name == "publish_site" { return .Some(out_t_publish_site(mut db, data_dir, args, fleet_caller(mut db, args).0, ts)) }
+    if tool_name == "replace_site" { return .Some(out_t_replace_site(mut db, data_dir, "", args, fleet_caller(mut db, args).0, ts)) }
+    if tool_name == "list_sites" {
+        return .Some(try { (true, std.json.encode(list_sites(mut db)?)) } catch { e => mcp04_db_res(e) })
+    }
+    if tool_name == "delete_site" {
+        return .Some(try { out_res_json(delete_site_in(mut db, data_dir, arg_str(args, "slug", ""))?) } catch { e => mcp04_db_res(e) })
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// HTTP Routes (/api/dashboards, /api/sites, /sites/:slug/*)
+// ---------------------------------------------------------------------------
+
+priv fn out_http_res(r: (bool, str), conflict_on_exists: bool) -> HttpResponse {
+    if r.0 { return http_json(200u16, "OK", r.1.clone()) }
+    if conflict_on_exists && r.1.contains("already exists") {
+        return http_json(409u16, "Conflict", std.json.encode(ErrorPayload { ok: false, error: r.1.clone() }))
+    }
+    if r.1.contains("not found") { return http_error(404u16, r.1.clone()) }
+    http_error(400u16, r.1.clone())
+}
+
+priv fn out_handle_dashboards_http(mut db: bsqlite.Database, req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    if req.method == "GET" && req.path == "/api/dashboards" {
+        return .Some(s04_ok_json(list_dashboards(mut db, query_param(req.query, "agent_id"), query_param(req.query, "kind"))?))
+    }
+    if req.method == "POST" && req.path == "/api/dashboards" {
+        let raw = std.bytes.of_str(if req.body.trim().is_empty() { "{}" } else { req.body })
+        return .Some(out_http_res(out_res_json(out_upsert_dash_cursor(mut db, .Some(std.json.Cursor.new(raw.view_of())), "", now_ms())?), false))
+    }
+    if req.method == "DELETE" {
+        if s04_seg_after(req.path, "/api/dashboards/") is .Some(id) {
+            return .Some(out_http_res(out_res_json(delete_dashboard(mut db, id)?), false))
+        }
+    }
+    .None
+}
+
+priv fn out_handle_sites_api(mut db: bsqlite.Database, req: HttpRequest, data_dir: str) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    if req.method == "GET" && req.path == "/api/sites" { return .Some(s04_ok_json(list_sites(mut db)?)) }
+    if req.method == "POST" && req.path == "/api/sites" {
+        let raw = std.bytes.of_str(if req.body.trim().is_empty() { "{}" } else { req.body })
+        return .Some(out_http_res(out_t_publish_site(mut db, data_dir, .Some(std.json.Cursor.new(raw.view_of())), "", now_ms()), true))
+    }
+    if req.method == "POST" {
+        if s04_seg_between(req.path, "/api/sites/", "/replace") is .Some(slug) {
+            let raw = std.bytes.of_str(if req.body.trim().is_empty() { "{}" } else { req.body })
+            return .Some(out_http_res(out_t_replace_site(mut db, data_dir, slug, .Some(std.json.Cursor.new(raw.view_of())), "", now_ms()), false))
+        }
+    }
+    if req.method == "DELETE" {
+        if s04_seg_after(req.path, "/api/sites/") is .Some(slug) {
+            return .Some(out_http_res(out_res_json(delete_site_in(mut db, data_dir, slug)?), false))
+        }
+    }
+    .None
+}
+
+priv fn out_handle_sites_serve(mut db: bsqlite.Database, req: HttpRequest, data_dir: str) -> Option<HttpResponse> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if req.method != "GET" { return .None }
+    let .Some(rest) = s04_strip_prefix(req.path, "/sites/") else { return .None }
+    if rest.is_empty() { return .Some(http_error(404u16, "Site not found")) }
+    let slash_opt: Option<u64> = try { .Some(rest.find("/")?) } catch { NotFound { .. } => .None }
+    match slash_opt {
+        .None => {
+            if !is_valid_site_slug(rest) { return .Some(http_error(400u16, "Invalid site slug")) }
+            if out_site_serve_meta(mut db, rest)?.is_none() { return .Some(http_error(404u16, "Site not found: ${rest}")) }
+            .Some(HttpResponse {
+                status: 301u16, status_text: "Moved Permanently", content_type: "text/plain; charset=utf-8",
+                body: "", extra_headers: "Location: /sites/${rest}/\r\nX-Content-Type-Options: nosniff\r\n",
+            })
+        }
+        .Some(pos) => .Some(serve_site_asset_in(mut db, data_dir, rest[0u64..pos].clone(), rest[(pos + 1u64)..rest.len()].clone(), req.if_none_match)?)
+    }
+}
+
+pub fn handle_outputs_route(
+    mut db: bsqlite.Database, req: HttpRequest, db_path: str,
+) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    if req.path.starts_with("/api/dashboards") { return out_handle_dashboards_http(mut db, req)? }
+    let data_dir = outputs_data_dir(db_path)
+    if req.path.starts_with("/api/sites") { return out_handle_sites_api(mut db, req, data_dir)? }
+    if req.path.starts_with("/sites/") { return out_handle_sites_serve(mut db, req, data_dir)? }
+    .None
+}

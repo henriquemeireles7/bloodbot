@@ -1,0 +1,321 @@
+namespace bloodbot
+
+// ---------------------------------------------------------------------------
+// Static Sites Storage, Atomic Staging & Sandboxed HTTP Serving
+// (bb_sites + <data_dir>/sites/<slug>/)
+// ---------------------------------------------------------------------------
+
+const OUT_SITE_COLS: str = "slug, title, description, agent_id, entry_file, file_count, total_bytes, version, created_ms, updated_ms"
+
+priv fn out_decode_site(row: bsqlite.OutRow) -> SiteMeta {
+    let slug = row_str(row, 0u64)
+    SiteMeta {
+        slug: slug.clone(), title: row_str(row, 1u64), description: row_str(row, 2u64),
+        agent_id: row_str(row, 3u64), entry_file: row_str(row, 4u64), url: "/sites/${slug}/",
+        file_count: row_i64(row, 5u64), total_bytes: row_i64(row, 6u64), version: row_i64(row, 7u64),
+        created_ms: row_i64(row, 8u64), updated_ms: row_i64(row, 9u64),
+    }
+}
+
+pub fn get_site(mut db: bsqlite.Database, slug: str) -> Option<SiteMeta> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !is_valid_site_slug(slug) { return .None }
+    let rs = db.query_params("SELECT ${OUT_SITE_COLS} FROM bb_sites WHERE slug = ? LIMIT 1", [sql_text(slug)])?
+    if rs.rows.is_empty() { return .None }
+    .Some(out_decode_site(rs.rows[0u64]))
+}
+
+pub fn list_sites(mut db: bsqlite.Database) -> Vec<SiteMeta> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query("SELECT ${OUT_SITE_COLS} FROM bb_sites ORDER BY updated_ms DESC, slug ASC")?
+    let out: Vec<SiteMeta> = []
+    for row in rs.rows { out.push(out_decode_site(row)) }
+    out
+}
+
+priv fn out_add_text_entry(
+    mut entries: Vec<SiteEntry>, mut seen: std.Map<str, bool>, total: u64, raw_path: str, content: str,
+) -> Result<u64, str> {
+    let path = match validate_site_rel_path(raw_path) { .Ok(p) => p, .Err(e) => return .Err(e) }
+    if !out_site_ext_allowed(path, false) { return .Err("Unsupported static text file extension: ${path}") }
+    if seen.contains_str(path) { return .Err("Duplicate site file path: ${path}") }
+    if entries.len() >= OUT_SITE_MAX_FILES { return .Err("Site exceeds max ${OUT_SITE_MAX_FILES} files") }
+    let sz = content.len()
+    if sz > OUT_SITE_MAX_FILE_BYTES { return .Err("File '${path}' exceeds 2 MB limit") }
+    if total + sz > OUT_SITE_MAX_TOTAL_BYTES { return .Err("Site exceeds 10 MB total limit") }
+    seen.insert(path.clone(), true)
+    entries.push(SiteEntry { path: path, content: content.clone(), size: sz })
+    .Ok(total + sz)
+}
+
+priv fn out_parse_files_map(cur: std.json.Cursor, mut entries: Vec<SiteEntry>, mut seen: std.Map<str, bool>) -> Result<u64, str> {
+    let it = cur
+    let total: u64 = 0u64
+    try {
+        while it.next_field()? is .Some(f) {
+            if !(f.value.kind()? is .Str) { return .Err("files map values must be strings") }
+            total = match out_add_text_entry(mut entries, mut seen, total, std.text.from_utf8_lossy(f.key_raw), f.value.as_str()?) { .Ok(n) => n, .Err(e) => return .Err(e) }
+        }
+        .Ok(total)
+    } catch { std.json.Bad { .. } => .Err("Invalid files object JSON") }
+}
+
+priv fn out_parse_files_array(cur: std.json.Cursor, mut entries: Vec<SiteEntry>, mut seen: std.Map<str, bool>) -> Result<u64, str> {
+    let it = cur
+    let total: u64 = 0u64
+    try {
+        while it.next_elem()? is .Some(el) {
+            if !(el.kind()? is .Object) { return .Err("files array items must be {path, content} objects") }
+            let path = el.str_or("path", "")?
+            let .Some(cv) = el.opt_field("content")? else { return .Err("files array item missing content for '${path}'") }
+            if !(cv.kind()? is .Str) { return .Err("files array content must be a string") }
+            total = match out_add_text_entry(mut entries, mut seen, total, path, cv.as_str()?) { .Ok(n) => n, .Err(e) => return .Err(e) }
+        }
+        .Ok(total)
+    } catch { std.json.Bad { .. } => .Err("Invalid files array JSON") }
+}
+
+priv fn out_add_source_file(rel: str, real: str, sz: u64, mut entries: Vec<SiteEntry>, total: u64) -> Result<u64, str> {
+    let ok_rel = match validate_site_rel_path(rel) { .Ok(p) => p, .Err(e) => return .Err(e) }
+    if !out_site_ext_allowed(ok_rel, true) { return .Err("Unsupported file type in source_dir: ${ok_rel}") }
+    if entries.len() >= OUT_SITE_MAX_FILES { return .Err("Site exceeds max ${OUT_SITE_MAX_FILES} files") }
+    if sz > OUT_SITE_MAX_FILE_BYTES { return .Err("File '${ok_rel}' exceeds 2 MB limit") }
+    if total + sz > OUT_SITE_MAX_TOTAL_BYTES { return .Err("Site exceeds 10 MB total limit") }
+    entries.push(SiteEntry { path: ok_rel, src_path: real.clone(), size: sz })
+    .Ok(total + sz)
+}
+
+priv fn out_walk_source_dir(
+    root_real: str, cur_dir: str, rel_prefix: str, data_dir: str, depth: i64, mut entries: Vec<SiteEntry>, total: u64,
+) -> Result<u64, str> needs { std.sys.Fs } {
+    if depth > OUT_SITE_MAX_DEPTH { return .Err("source_dir exceeds max directory depth") }
+    let items = try { std.sys.Fs.list(cur_dir)? } catch { std.sys.IoError { .. } => return .Err("Cannot read source_dir") }
+    let running = total
+    for item in items {
+        if item.name.starts_with(".") { continue }
+        let rel = if rel_prefix.is_empty() { item.name.clone() } else { "${rel_prefix}/${item.name}" }
+        let real = try { std.sys.Fs.resolve(std.path.join(cur_dir, item.name))? } catch { std.sys.IoError { .. } => return .Err("Unreadable path in source_dir: ${rel}") }
+        if !is_path_within_workspace(root_real, real) || att_secret_path(real, data_dir) { return .Err("Blocked path in source_dir: ${rel}") }
+        let st = try { std.sys.Fs.stat(real)? } catch { std.sys.IoError { .. } => return .Err("Cannot stat source_dir entry: ${rel}") }
+        if st.kind is .Dir {
+            running = match out_walk_source_dir(root_real, real, rel, data_dir, depth + 1, mut entries, running) { .Ok(n) => n, .Err(e) => return .Err(e) }
+        } else if st.kind is .File {
+            running = match out_add_source_file(rel, real, st.len, mut entries, running) { .Ok(n) => n, .Err(e) => return .Err(e) }
+        }
+    }
+    .Ok(running)
+}
+
+priv fn out_collect_source_dir(mut db: bsqlite.Database, source_dir: str, agent_id: str, data_dir: str) -> Result<Vec<SiteEntry>, str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if agent_id.is_empty() { return .Err("source_dir requires an agent_id with a configured workspace") }
+    let .Some(ag) = get_agent(mut db, agent_id)? else { return .Err("Agent not found for source_dir: ${agent_id}") }
+    let ws_real = try { std.sys.Fs.resolve(ag.workspace)? } catch { std.sys.IoError { .. } => return .Err("Agent workspace cannot be resolved") }
+    let src_real = try { std.sys.Fs.resolve(source_dir)? } catch { std.sys.IoError { .. } => return .Err("source_dir not found") }
+    if !is_path_within_workspace(ws_real, src_real) || att_secret_path(src_real, data_dir) { return .Err("source_dir must be inside the agent's workspace") }
+    let st = try { std.sys.Fs.stat(src_real)? } catch { std.sys.IoError { .. } => return .Err("source_dir cannot be read") }
+    if !(st.kind is .Dir) { return .Err("source_dir must be a directory") }
+    let entries: Vec<SiteEntry> = []
+    match out_walk_source_dir(src_real, src_real, "", data_dir, 0, mut entries, 0u64) {
+        .Ok(_) => if entries.is_empty() { .Err("source_dir contains no publishable files") } else { .Ok(entries) }
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn out_parse_site_entries(mut db: bsqlite.Database, args: Option<std.json.Cursor>, agent_id: str, data_dir: str) -> Result<Vec<SiteEntry>, str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let .Some(c) = args else { return .Err("Provide html, files, or source_dir") }
+    let entries: Vec<SiteEntry> = []
+    let seen: std.Map<str, bool> = std.Map.new()
+    let files_opt: Option<std.json.Cursor> = try { c.opt_field("files")? } catch { std.json.Bad { .. } => .None }
+    if files_opt is .Some(fc) {
+        let k = try { fc.kind()? } catch { std.json.Bad { .. } => return .Err("Invalid files field") }
+        let r: Result<u64, str> = if k is .Object { out_parse_files_map(fc, mut entries, mut seen) }
+            else if k is .Array { out_parse_files_array(fc, mut entries, mut seen) }
+            else { .Err("files must be a JSON object map or array of {path, content}") }
+        if r is .Err(e) { return .Err(e) }
+        return if entries.is_empty() { .Err("files cannot be empty") } else { .Ok(entries) }
+    }
+    let src_dir = arg_str(args, "source_dir", "").trim()
+    if !src_dir.is_empty() { return out_collect_source_dir(mut db, src_dir, agent_id, data_dir)? }
+    let html = arg_str(args, "html", "")
+    if !html.is_empty() {
+        return match out_add_text_entry(mut entries, mut seen, 0u64, "index.html", html) { .Ok(_) => .Ok(entries), .Err(e) => .Err(e) }
+    }
+    .Err("Provide html, files, or source_dir")
+}
+
+priv fn out_write_file_excl(dest: str, content: str) -> Result<bool, str> needs { std.sys.Fs } {
+    let fd = try {
+        std.sys.Fs.open(dest, std.sys.OpenHow.ReadWriteCreateNew)?
+    } catch { std.sys.IoError { .. } => return .Err("Failed to create staged site file") }
+    defer std.sys.Fs.close_quiet(move fd)
+    let bytes = std.bytes.of_str(content)
+    if !bytes.is_empty() {
+        try { std.sys.Fs.write_all(fd, bytes.view_of())? } catch { std.sys.IoError { .. } => return .Err("Failed to write staged site file") }
+    }
+    .Ok(true)
+}
+
+priv fn out_write_staged_file(real_stage: str, e: SiteEntry) -> Result<bool, str> needs { std.sys.Fs } {
+    let dest = std.path.join(real_stage, e.path)
+    let nested = e.path.contains("/")
+    if nested {
+        let parent = try { std.path.parent(dest)? } catch { std.NotFound { .. } => real_stage.clone() }
+        try { std.sys.Fs.make_dir_all(parent)? } catch { std.sys.IoError { .. } => return .Err("Failed to create site directory") }
+        let real_parent = try { std.sys.Fs.resolve(parent)? } catch { std.sys.IoError { .. } => return .Err("Failed to resolve site parent dir") }
+        if !is_path_within_workspace(real_stage, real_parent) { return .Err("Site file path escaped staging root") }
+    }
+    let from_src = !e.src_path.is_empty()
+    let wrote: Result<bool, str> = if from_src {
+        try { std.sys.Fs.copy_file(e.src_path, dest)?; .Ok(true) } catch { std.sys.IoError { .. } => .Err("Failed to copy site file: ${e.path}") }
+    } else {
+        out_write_file_excl(dest, e.content)
+    }
+    if wrote is .Err(msg) { return .Err(msg) }
+    if nested || from_src {
+        let real_dest = try { std.sys.Fs.resolve(dest)? } catch { std.sys.IoError { .. } => return .Err("Failed to verify staged file") }
+        if !is_path_within_workspace(real_stage, real_dest) { return .Err("Staged file escaped site root") }
+    }
+    .Ok(true)
+}
+
+priv fn out_stage_entries(sites_root: str, slug: str, entries: [SiteEntry]) -> Result<(str, i64, i64, str), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if entries.is_empty() || entries.len() > OUT_SITE_MAX_FILES { return .Err("Site must have 1..${OUT_SITE_MAX_FILES} files") }
+    let stage_dir = std.path.join(sites_root, ".staging-${slug}-${make_id("st")}")
+    try { std.sys.Fs.make_dir_all(stage_dir)? } catch { std.sys.IoError { .. } => return .Err("Failed to create staging directory") }
+    let real_stage = try { std.sys.Fs.resolve(stage_dir)? } catch { std.sys.IoError { .. } => { let _ = try std.sys.Fs.remove_tree(stage_dir); return .Err("Failed to resolve staging directory") } }
+    let total: u64 = 0u64
+    let entry_file = entries[0u64].path.clone()
+    for e in entries {
+        let valid_path = match validate_site_rel_path(e.path) { .Ok(p) => p, .Err(err) => { let _ = try std.sys.Fs.remove_tree(stage_dir); return .Err(err) } }
+        if e.size > OUT_SITE_MAX_FILE_BYTES || total + e.size > OUT_SITE_MAX_TOTAL_BYTES {
+            let _ = try std.sys.Fs.remove_tree(stage_dir)
+            return .Err("Site file size exceeds 2 MB file / 10 MB total limit")
+        }
+        total += e.size
+        if valid_path == "index.html" { entry_file = "index.html" }
+        if out_write_staged_file(real_stage, e) is .Err(err) { let _ = try std.sys.Fs.remove_tree(stage_dir); return .Err(err) }
+    }
+    .Ok((stage_dir, entries.len().to_i64(), total.to_i64(), entry_file))
+}
+
+priv fn out_save_site_row(mut db: bsqlite.Database, m: SiteMeta) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(m.slug), sql_text(m.title), sql_text(m.description), sql_text(m.agent_id),
+        sql_text(m.entry_file), sql_int(m.file_count), sql_int(m.total_bytes),
+        sql_int(m.version), sql_int(m.created_ms), sql_int(m.updated_ms),
+    ]
+    let _ = db.exec_params("INSERT OR REPLACE INTO bb_sites (${OUT_SITE_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", params)?
+}
+
+pub fn publish_site_in(
+    mut db: bsqlite.Database, data_dir: str, slug: str, title: str, description: str, agent_id: str, entries: [SiteEntry], now: i64,
+) -> Result<SiteMeta, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let sl = slug.trim()
+    if !is_valid_site_slug(sl) { return .Err("slug must be 1..48 chars of lowercase letters, digits, and hyphens") }
+    if out_site_serve_meta(mut db, sl)?.is_some() { return .Err("Site '${sl}' already exists; use replace_site to update it") }
+    let sites_root = std.path.join(data_dir, "sites")
+    let (stage_dir, fcount, tbytes, entry_file) = match out_stage_entries(sites_root, sl, entries) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let live_dir = std.path.join(sites_root, sl)
+    if file_exists_quiet(live_dir) { let _rm_orphan = try std.sys.Fs.remove_tree(live_dir) }
+    let moved: Result<bool, str> = try { std.sys.Fs.rename(stage_dir, live_dir)?; .Ok(true) } catch { std.sys.IoError { .. } => .Err("Failed to activate site directory") }
+    if moved is .Err(e) { let _ = try std.sys.Fs.remove_tree(stage_dir); return .Err(e) }
+    let meta = SiteMeta {
+        slug: sl.clone(), title: if title.trim().is_empty() { sl.clone() } else { title.trim() },
+        description: description.trim(), agent_id: agent_id.trim(), entry_file: entry_file,
+        url: "/sites/${sl}/", file_count: fcount, total_bytes: tbytes, version: 1,
+        created_ms: now, updated_ms: now,
+    }
+    let _ok = try { out_save_site_row(mut db, meta)?; true } catch { e => { let _ = try std.sys.Fs.remove_tree(live_dir); fail e } }
+    .Ok(meta)
+}
+
+priv fn out_swap_site_dirs(live_dir: str, stage_dir: str, backup_dir: str) -> Result<bool, str> needs { std.sys.Fs } {
+    let had_live = file_exists_quiet(live_dir)
+    if had_live {
+        let bk: Result<bool, str> = try { std.sys.Fs.rename(live_dir, backup_dir)?; .Ok(true) } catch { std.sys.IoError { .. } => .Err("Failed to stage site replacement") }
+        if bk is .Err(e) { let _ = try std.sys.Fs.remove_tree(stage_dir); return .Err(e) }
+    }
+    let swapped: Result<bool, str> = try { std.sys.Fs.rename(stage_dir, live_dir)?; .Ok(true) } catch { std.sys.IoError { .. } => .Err("Failed to activate replaced site") }
+    if swapped is .Err(e) {
+        if had_live { let _ = try std.sys.Fs.rename(backup_dir, live_dir) }
+        let _ = try std.sys.Fs.remove_tree(stage_dir)
+        return .Err(e)
+    }
+    .Ok(had_live)
+}
+
+pub fn replace_site_in(
+    mut db: bsqlite.Database, data_dir: str, slug: str, title_opt: Option<str>, desc_opt: Option<str>, agent_opt: Option<str>, entries: [SiteEntry], now: i64,
+) -> Result<SiteMeta, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let sl = slug.trim()
+    if !is_valid_site_slug(sl) { return .Err("slug must be 1..48 chars of lowercase letters, digits, and hyphens") }
+    let .Some(old) = get_site(mut db, sl)? else { return .Err("Site '${sl}' not found; use publish_site to create it") }
+    let sites_root = std.path.join(data_dir, "sites")
+    let (stage_dir, fcount, tbytes, entry_file) = match out_stage_entries(sites_root, sl, entries) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let live_dir = std.path.join(sites_root, sl)
+    let backup_dir = std.path.join(sites_root, ".old-${sl}-${make_id("bk")}")
+    let had_live = match out_swap_site_dirs(live_dir, stage_dir, backup_dir) { .Ok(h) => h, .Err(e) => return .Err(e) }
+    let next_title = match title_opt { .Some(v) => if v.trim().is_empty() { old.title.clone() } else { v.trim() }, .None => old.title.clone() }
+    let next_desc = match desc_opt { .Some(v) => v.trim(), .None => old.description.clone() }
+    let next_agent = match agent_opt { .Some(v) => v.trim(), .None => old.agent_id.clone() }
+    let meta = SiteMeta {
+        slug: sl.clone(), title: next_title, description: next_desc, agent_id: next_agent,
+        entry_file: entry_file, url: "/sites/${sl}/", file_count: fcount, total_bytes: tbytes,
+        version: old.version + 1, created_ms: old.created_ms, updated_ms: now,
+    }
+    let _ok = try { out_save_site_row(mut db, meta)?; true } catch {
+        e => { let _ = try std.sys.Fs.remove_tree(live_dir); if had_live { let _ = try std.sys.Fs.rename(backup_dir, live_dir) }; fail e }
+    }
+    if had_live { let _ = try std.sys.Fs.remove_tree(backup_dir) }
+    .Ok(meta)
+}
+
+pub fn delete_site_in(mut db: bsqlite.Database, data_dir: str, slug: str) -> Result<SiteDeleteResult, str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sl = slug.trim()
+    if !is_valid_site_slug(sl) { return .Err("Invalid site slug: ${sl}") }
+    let n = db.exec_params("DELETE FROM bb_sites WHERE slug = ?", [sql_text(sl)])?
+    let sites_root = std.path.join(data_dir, "sites")
+    let site_dir = std.path.join(sites_root, sl)
+    if file_exists_quiet(site_dir) {
+        let real_root = try { std.sys.Fs.resolve(sites_root)? } catch { std.sys.IoError { .. } => "" }
+        let real_site = try { std.sys.Fs.resolve(site_dir)? } catch { std.sys.IoError { .. } => "" }
+        if !real_root.is_empty() && is_path_within_workspace(real_root, real_site) && real_site != real_root {
+            let _ = try std.sys.Fs.remove_tree(real_site)
+        }
+    }
+    .Ok(SiteDeleteResult { deleted: n > 0i64, slug: sl })
+}
+
+// ---------------------------------------------------------------------------
+// Static Site HTTP Serving (/sites/:slug and /sites/:slug/*)
+// ---------------------------------------------------------------------------
+
+priv fn out_resolve_site_file(data_dir: str, slug: str, safe_rel: str) -> Result<(str, u64), HttpResponse> needs { std.sys.Fs } {
+    let site_dir = std.path.join(std.path.join(data_dir, "sites"), slug)
+    let real_site = try { std.sys.Fs.resolve(site_dir)? } catch { std.sys.IoError { .. } => return .Err(http_error(404u16, "Site directory missing")) }
+    let real_file = try { std.sys.Fs.resolve(std.path.join(real_site, safe_rel))? } catch { std.sys.IoError { .. } => return .Err(http_error(404u16, "Site file not found: ${safe_rel}")) }
+    if !is_path_within_workspace(real_site, real_file) { return .Err(http_error(403u16, "Forbidden: path escapes site root")) }
+    let st = try { std.sys.Fs.stat(real_file)? } catch { std.sys.IoError { .. } => return .Err(http_error(404u16, "Site file not found")) }
+    if !(st.kind is .File) { return .Err(http_error(404u16, "Site path is not a file")) }
+    .Ok((real_file, st.len))
+}
+
+priv fn out_site_serve_meta(mut db: bsqlite.Database, slug: str) -> Option<(str, i64)> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query_params("SELECT entry_file, version FROM bb_sites WHERE slug = ? LIMIT 1", [sql_text(slug)])?
+    if rs.rows.is_empty() { .None } else { .Some((row_str(rs.rows[0u64], 0u64), row_i64(rs.rows[0u64], 1u64))) }
+}
+
+pub fn serve_site_asset_in(
+    mut db: bsqlite.Database, data_dir: str, slug: str, rel_path: str, if_none_match: str,
+) -> HttpResponse needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !is_valid_site_slug(slug) { return http_error(400u16, "Invalid site slug") }
+    let .Some((entry_file, version)) = out_site_serve_meta(mut db, slug)? else { return http_error(404u16, "Site not found: ${slug}") }
+    let want = if rel_path.is_empty() { entry_file } else if rel_path.ends_with("/") { "${rel_path}index.html" } else { rel_path.clone() }
+    let safe_rel = match validate_site_rel_path(want) { .Ok(p) => p, .Err(e) => return http_error(400u16, e) }
+    let (real_file, sz) = match out_resolve_site_file(data_dir, slug, safe_rel) { .Ok(v) => v, .Err(r) => return r }
+    let ctype = site_content_type(safe_rel)
+    let tag = "\"s-${slug}-v${version}-${sz}\""
+    if etag_matches(if_none_match, tag) {
+        return HttpResponse { status: 304u16, status_text: "Not Modified", content_type: ctype, etag: tag, extra_headers: OUT_SITE_SEC_HEADERS.clone() }
+    }
+    let data = try { std.sys.Fs.read(real_file)? } catch { std.sys.IoError { .. } => return http_error(404u16, "Failed to read site file") }
+    HttpResponse { status: 200u16, status_text: "OK", content_type: ctype, body_bytes: data, etag: tag, extra_headers: OUT_SITE_SEC_HEADERS.clone() }
+}

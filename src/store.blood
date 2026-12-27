@@ -72,8 +72,8 @@ pub fn open_store_ro(db_path: str) -> bsqlite.Database needs { std.sys.Fs } fail
             .Ok(db) => {
                 // An older file (no extra_json on bb_agents) falls through to
                 // open_store, which migrates it once.
-                let probe = try db.query("SELECT COUNT(*) FROM sqlite_master WHERE (type = 'table' AND name IN ('bb_reactions', 'bb_waits')) OR (type = 'index' AND name = 'idx_bb_active_runs_started') OR (type = 'table' AND name = 'bb_agents' AND sql LIKE '%extra_json%')")
-                if probe is .Ok(rs) && !rs.rows.is_empty() && row_i64(rs.rows[0u64], 0u64) >= 4i64 {
+                let probe = try db.query("SELECT COUNT(*) FROM sqlite_master WHERE (type = 'table' AND name IN ('bb_reactions', 'bb_waits', 'bb_dashboards', 'bb_sites')) OR (type = 'index' AND name = 'idx_bb_active_runs_started') OR (type = 'table' AND name = 'bb_agents' AND sql LIKE '%extra_json%')")
+                if probe is .Ok(rs) && !rs.rows.is_empty() && row_i64(rs.rows[0u64], 0u64) >= 6i64 {
                     return db
                 }
                 bsqlite.Database.close(move db)
@@ -87,8 +87,8 @@ pub fn open_store_ro(db_path: str) -> bsqlite.Database needs { std.sys.Fs } fail
 pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
     // Probe the newest tables and the newest index: an older database missing
     // any of them gets the whole (IF NOT EXISTS) schema pass again.
-    let probe = db.query("SELECT COUNT(*) FROM sqlite_master WHERE (type = 'table' AND name IN ('bb_reactions', 'bb_library', 'bb_library_folders', 'bb_sections', 'bb_settings', 'bb_waits')) OR (type = 'index' AND name = 'idx_bb_active_runs_started') OR (type = 'table' AND name = 'bb_agents' AND sql LIKE '%extra_json%')")?
-    if !probe.rows.is_empty() && row_i64(probe.rows[0u64], 0u64) >= 8i64 {
+    let probe = db.query("SELECT COUNT(*) FROM sqlite_master WHERE (type = 'table' AND name IN ('bb_reactions', 'bb_library', 'bb_library_folders', 'bb_sections', 'bb_settings', 'bb_waits', 'bb_dashboards', 'bb_sites')) OR (type = 'index' AND name = 'idx_bb_active_runs_started') OR (type = 'table' AND name = 'bb_agents' AND sql LIKE '%extra_json%')")?
+    if !probe.rows.is_empty() && row_i64(probe.rows[0u64], 0u64) >= 10i64 {
         return
     }
     let ddl = """
@@ -256,6 +256,7 @@ pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlit
     ensure_sections_table(mut db)?
     ensure_settings_table(mut db)?
     ensure_waits_table(mut db)?
+    ensure_outputs_tables(mut db)?
 }
 
 // ---------------------------------------------------------------------------
