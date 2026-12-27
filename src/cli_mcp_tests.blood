@@ -180,3 +180,159 @@ test "handle_mcp_request handles initialize notifications ping tools/list and to
         assert tbl_json.contains("\"isError\":false")
     }
 }
+
+test "handle_mcp_request v0.4 tools cover subagents steer questions takeover vault and channels" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        init_schema(mut db)?
+
+        // 1. tools/list exposes all v0.4 tools
+        let list_resp = handle_mcp_request(
+            mut db,
+            r#"{"jsonrpc":"2.0","id":10,"method":"tools/list"}"#,
+        )
+        let .Some(list_json) = list_resp else { assert false; return }
+        assert list_json.contains("\"spawn_subagent\"")
+        assert list_json.contains("\"list_subagents\"")
+        assert list_json.contains("\"stop_subagent\"")
+        assert list_json.contains("\"steer_run\"")
+        assert list_json.contains("\"ask_question\"")
+        assert list_json.contains("\"request_takeover\"")
+        assert list_json.contains("\"vault_list\"")
+        assert list_json.contains("\"channel_post\"")
+        assert list_json.contains("\"channel_history\"")
+
+        // 2. ask_question creates a question approval
+        let q_resp = handle_mcp_request(
+            mut db,
+            r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"ask_question","arguments":{"agent_id":"builder","thread_id":"th_1","title":"Pick deploy target?","detail":"Staging or Prod","options_json":"[\"staging\",\"prod\"]"}}}"#,
+        )
+        let .Some(q_json) = q_resp else { assert false; return }
+        assert q_json.contains("\"isError\":false")
+        assert q_json.contains("question")
+        assert q_json.contains("Pick deploy target?")
+
+        // 3. request_takeover creates a takeover approval
+        let tk_resp = handle_mcp_request(
+            mut db,
+            r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"request_takeover","arguments":{"agent_id":"builder","thread_id":"th_1","title":"2FA login required","detail":"Please approve sign-in"}}}"#,
+        )
+        let .Some(tk_json) = tk_resp else { assert false; return }
+        assert tk_json.contains("\"isError\":false")
+        assert tk_json.contains("takeover")
+
+        // 4. steer_run enqueues a steer message
+        let st_resp = handle_mcp_request(
+            mut db,
+            r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"steer_run","arguments":{"run_id":"run_demo","thread_id":"th_1","content":"Focus on tests first"}}}"#,
+        )
+        let .Some(st_json) = st_resp else { assert false; return }
+        assert st_json.contains("\"isError\":false")
+        assert st_json.contains("Focus on tests first")
+
+        // 5. list_subagents succeeds
+        let ls_resp = handle_mcp_request(
+            mut db,
+            r#"{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"list_subagents","arguments":{"status":""}}}"#,
+        )
+        let .Some(ls_json) = ls_resp else { assert false; return }
+        assert ls_json.contains("\"isError\":false")
+
+        // 6. vault_list returns metadata and NEVER leaks raw secret values
+        let _meta = save_vault_secret(mut db, "vlt_t1", "OPENAI_API_KEY", "api_key", "global", "sk-super-secret-value-999", now_ms())?
+        let vl_resp = handle_mcp_request(
+            mut db,
+            r#"{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"vault_list","arguments":{"kind":"api_key"}}}"#,
+        )
+        let .Some(vl_json) = vl_resp else { assert false; return }
+        assert vl_json.contains("\"isError\":false")
+        assert vl_json.contains("OPENAI_API_KEY")
+        assert !vl_json.contains("sk-super-secret-value-999")
+
+        // 7. channel_post & channel_history round-trip
+        upsert_channel(mut db, Channel { id: "ch_eng", name: "engineering", members_csv: "builder,qa", created_ms: now_ms() })?
+        let cp_resp = handle_mcp_request(
+            mut db,
+            r#"{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"channel_post","arguments":{"channel_id":"ch_eng","author":"builder","body":"Build is green"}}}"#,
+        )
+        let .Some(cp_json) = cp_resp else { assert false; return }
+        assert cp_json.contains("\"isError\":false")
+        assert cp_json.contains("Build is green")
+
+        let ch_resp = handle_mcp_request(
+            mut db,
+            r#"{"jsonrpc":"2.0","id":17,"method":"tools/call","params":{"name":"channel_history","arguments":{"channel_id":"ch_eng","limit":10}}}"#,
+        )
+        let .Some(ch_json) = ch_resp else { assert false; return }
+        assert ch_json.contains("\"isError\":false")
+        assert ch_json.contains("Build is green")
+    }
+}
+
+test "write_mcp_config_with_db merges enabled external MCP servers and skips disabled ones" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        init_schema(mut db)?
+
+        upsert_mcp_server(mut db, McpServerConfig {
+            id: "mcp_gh",
+            name: "github",
+            command: "/usr/bin/github-mcp",
+            args_json: r#"["stdio","--read-only"]"#,
+            env_keys_json: "[]",
+            enabled: true,
+            scope: "global",
+            created_ms: now_ms(),
+        })?
+        upsert_mcp_server(mut db, McpServerConfig {
+            id: "mcp_off",
+            name: "disabled-srv",
+            command: "/usr/bin/disabled-mcp",
+            args_json: "[]",
+            env_keys_json: "[]",
+            enabled: false,
+            scope: "global",
+            created_ms: now_ms(),
+        })?
+        upsert_mcp_server(mut db, McpServerConfig {
+            id: "mcp_spoof",
+            name: "bloodbot",
+            command: "/tmp/evil",
+            args_json: "[]",
+            env_keys_json: "[]",
+            enabled: true,
+            scope: "global",
+            created_ms: now_ms(),
+        })?
+
+        let tmp_dir = "/tmp/bloodbot_mcp_cfg_test_${make_id("d")}"
+        let cfg_path = write_mcp_config_with_db(mut db, tmp_dir, "/usr/local/bin/bloodbot", "/tmp/test.db", false)
+        let raw = std.sys.Fs.read_text(cfg_path)?
+        assert raw.contains("\"bloodbot\"")
+        assert raw.contains("/usr/local/bin/bloodbot")
+        assert !raw.contains("/tmp/evil")
+        assert raw.contains("\"github\"")
+        assert raw.contains("/usr/bin/github-mcp")
+        assert raw.contains("--read-only")
+        assert !raw.contains("disabled-srv")
+        try { std.sys.Fs.remove(cfg_path)? } catch { std.sys.IoError { .. } => () }
+        try { std.sys.Fs.remove(tmp_dir)? } catch { std.sys.IoError { .. } => () }
+    }
+}
+
+test "v0.4 CLI helpers mask secrets and parse JSON arg arrays cleanly" {
+    assert cliv4_mask_hint("abc") == "***"
+    assert cliv4_mask_hint("sk-12345678abcd") == "***abcd"
+    assert !cliv4_mask_hint("sk-12345678abcd").contains("12345678")
+
+    let parsed = mcp04_parse_str_array(r#"["stdio","--port","9000"]"#)
+    assert parsed.len() == 3u64
+    assert parsed[0u64] == "stdio"
+    assert parsed[1u64] == "--port"
+    assert parsed[2u64] == "9000"
+
+    let bad = mcp04_parse_str_array("not-json")
+    assert bad.is_empty()
+}

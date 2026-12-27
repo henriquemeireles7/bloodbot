@@ -1,12 +1,16 @@
 namespace bloodbot
 
 const MAX_HTTP_HEADER_BYTES: u64 = 65_536u64
-const MAX_HTTP_BODY_BYTES: u64 = 2_097_152u64
+const MAX_HTTP_BODY_BYTES: u64 = 8_388_608u64
 
 pub struct HttpRequest {
     pub method: str
     pub path: str
     pub query: str
+    pub auth_header: str = ""
+    pub host_header: str = ""
+    pub origin_header: str = ""
+    pub fetch_site: str = ""
     pub content_length: u64 = 0
     pub body: str = ""
 }
@@ -16,6 +20,7 @@ pub struct HttpResponse {
     pub status_text: str = "OK"
     pub content_type: str = "application/json; charset=utf-8"
     pub body: str = ""
+    pub body_bytes: Vec<u8> = []
     pub is_sse: bool = false
 }
 
@@ -50,29 +55,34 @@ pub fn http_html(body: str) -> HttpResponse {
 }
 
 pub fn http_error(status: u16, msg: str) -> HttpResponse {
-    let text = match status {
-        400u16 => "Bad Request"
-        404u16 => "Not Found"
-        405u16 => "Method Not Allowed"
-        _ => "Internal Server Error"
-    }
+    let text = match status { 400u16 => "Bad Request", 401u16 => "Unauthorized", 403u16 => "Forbidden", 404u16 => "Not Found", 405u16 => "Method Not Allowed", _ => "Internal Server Error" }
     http_json(status, text, std.json.encode(ErrorPayload { ok: false, error: msg.clone() }))
 }
 
-priv fn ok_json<T: std.Json>(val: T) -> HttpResponse {
-    http_json(200u16, "OK", std.json.encode(val))
-}
+priv fn ok_json<T: std.Json>(val: T) -> HttpResponse { http_json(200u16, "OK", std.json.encode(val)) }
 
 priv fn http_sse(event_name: str, data_json: str) -> HttpResponse {
     HttpResponse { status: 200u16, status_text: "OK", content_type: "text/event-stream; charset=utf-8", body: "retry: 3000\nevent: ${event_name}\ndata: ${data_json}\n\n", is_sse: true }
 }
 
-priv fn format_http_response(res: HttpResponse) -> str {
+const SEC_HEADERS: str = "X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'\r\n"
+
+priv fn send_http_response(conn: std.os.Fd, res: HttpResponse) needs { std.sys.Net } fails { std.sys.IoError } {
     if res.is_sse {
-        return "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n${res.body}"
+        let hdr = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\n${SEC_HEADERS}Connection: close\r\n\r\n")
+        let body = std.bytes.of_str(res.body)
+        let _ = std.sys.Net.send_vectored2(conn, hdr.view_of(), body.view_of())?
+        return
     }
-    let clen = res.body.len()
-    "HTTP/1.1 ${res.status} ${res.status_text}\r\nContent-Type: ${res.content_type}\r\nContent-Length: ${clen}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n${res.body}"
+    let use_bin = !res.body_bytes.is_empty()
+    let clen = if use_bin { res.body_bytes.len() } else { res.body.len() }
+    let hdr = std.bytes.of_str("HTTP/1.1 ${res.status} ${res.status_text}\r\nContent-Type: ${res.content_type}\r\nContent-Length: ${clen}\r\n${SEC_HEADERS}Cache-Control: no-cache\r\nConnection: close\r\n\r\n")
+    if use_bin {
+        let _ = std.sys.Net.send_vectored2(conn, hdr.view_of(), res.body_bytes.view_of())?
+    } else {
+        let body = std.bytes.of_str(res.body)
+        let _ = std.sys.Net.send_vectored2(conn, hdr.view_of(), body.view_of())?
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -81,9 +91,7 @@ priv fn format_http_response(res: HttpResponse) -> str {
 
 pub fn parse_ipv4(host: str) -> std.sys.Ipv4Addr {
     let h = host.trim()
-    if h.is_empty() || h == "localhost" || h == "127.0.0.1" {
-        return std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }
-    }
+    if h.is_empty() || h == "localhost" || h == "127.0.0.1" { return std.sys.Ipv4Addr { addr: 0x7f00_0001u32 } }
     if h == "0.0.0.0" { return std.sys.Ipv4Addr { addr: 0u32 } }
     let parts = h.split(".")
     if parts.len() != 4u64 { return std.sys.Ipv4Addr { addr: 0x7f00_0001u32 } }
@@ -109,43 +117,26 @@ pub fn url_decode(s: str) -> str {
     let n = s.len()
     while i < n {
         let b = s.byte(i)
-        if b == '+' {
-            out.push_byte(' ')
-            i += 1u64
-        } else if b == '%' && i + 2u64 < n {
+        if b == '+' { out.push_byte(' '); i += 1u64 }
+        else if b == '%' && i + 2u64 < n {
             let decoded = false
             if hex_nibble(s.byte(i + 1u64)) is .Some(h) {
-                if hex_nibble(s.byte(i + 2u64)) is .Some(l) {
-                    out.push_byte((h << 4u8) | l)
-                    i += 3u64
-                    decoded = true
-                }
+                if hex_nibble(s.byte(i + 2u64)) is .Some(l) { out.push_byte((h << 4u8) | l); i += 3u64; decoded = true }
             }
-            if !decoded {
-                out.push_byte('%')
-                i += 1u64
-            }
-        } else {
-            out.push_byte(b)
-            i += 1u64
-        }
+            if !decoded { out.push_byte('%'); i += 1u64 }
+        } else { out.push_byte(b); i += 1u64 }
     }
     std.text.from_utf8_lossy(out.view_of())
 }
 
 pub fn query_param(query: str, key: str) -> str {
     if query.is_empty() || key.is_empty() { return "" }
-    let pairs = query.split("&")
-    for pair in pairs {
+    for pair in query.split("&") {
         if pair.is_empty() { continue }
         let eq_opt: Option<u64> = try { .Some(pair.find("=")?) } catch { NotFound { .. } => .None }
         if eq_opt is .Some(eq) {
-            if url_decode(pair[0u64..eq].clone()) == key {
-                return url_decode(pair[(eq + 1u64)..pair.len()].clone())
-            }
-        } else if url_decode(pair) == key {
-            return "1"
-        }
+            if url_decode(pair[0u64..eq].clone()) == key { return url_decode(pair[(eq + 1u64)..pair.len()].clone()) }
+        } else if url_decode(pair) == key { return "1" }
     }
     ""
 }
@@ -156,24 +147,48 @@ priv fn ascii_lower_str(s: str) -> str {
     std.text.from_utf8_lossy(out.view_of())
 }
 
-priv fn parse_content_length_from_headers(hdr_block: str) -> u64 {
+priv struct HeaderMeta {
+    clen: u64 = 0u64
+    auth: str = ""
+    host: str = ""
+    origin: str = ""
+    fetch_site: str = ""
+}
+
+priv fn parse_headers_meta(hdr_block: str) -> HeaderMeta {
+    let clen: u64 = 0u64
+    let auth = ""
+    let host = ""
+    let origin = ""
+    let fetch_site = ""
     let lines = hdr_block.lines()
     for i in 1u64..lines.len() {
         let line = lines[i].trim()
-        if ascii_lower_str(line).starts_with("content-length:") {
+        let lower = ascii_lower_str(line)
+        if lower.starts_with("content-length:") {
             let parsed = try { std.num.parse_u64(line[15u64..line.len()].trim())? } catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
-            return if parsed > MAX_HTTP_BODY_BYTES { MAX_HTTP_BODY_BYTES } else { parsed }
+            clen = if parsed > MAX_HTTP_BODY_BYTES { MAX_HTTP_BODY_BYTES } else { parsed }
+        } else if lower.starts_with("authorization:") {
+            auth = line[14u64..line.len()].trim()
+        } else if lower.starts_with("host:") {
+            host = lower[5u64..lower.len()].trim()
+        } else if lower.starts_with("origin:") {
+            origin = lower[7u64..lower.len()].trim()
+        } else if lower.starts_with("sec-fetch-site:") {
+            fetch_site = lower[15u64..lower.len()].trim()
         }
     }
-    0u64
+    HeaderMeta { clen: clen, auth: auth, host: host, origin: origin, fetch_site: fetch_site }
+}
+
+priv fn parse_content_length_from_headers(hdr_block: str) -> u64 {
+    parse_headers_meta(hdr_block).clen
 }
 
 pub fn parse_http_request(raw: str) -> Option<HttpRequest> {
     if raw.is_empty() { return .None }
     let sep_len: u64 = 4u64
-    let sep_pos: u64 = try {
-        raw.find("\r\n\r\n")?
-    } catch {
+    let sep_pos: u64 = try { raw.find("\r\n\r\n")? } catch {
         NotFound { .. } => {
             sep_len = 2u64
             try { raw.find("\n\n")? } catch { NotFound { .. } => return .None }
@@ -189,16 +204,15 @@ pub fn parse_http_request(raw: str) -> Option<HttpRequest> {
     let q_opt: Option<u64> = try { .Some(target.find("?")?) } catch { NotFound { .. } => .None }
     let raw_path = if q_opt is .Some(qi) { target[0u64..qi].clone() } else { target.clone() }
     let query = if q_opt is .Some(qi) { target[(qi + 1u64)..target.len()].clone() } else { "" }
-    let clen = parse_content_length_from_headers(hdr_block)
+    let meta = parse_headers_meta(hdr_block)
+    let clen = meta.clen
     let body_start = sep_pos + sep_len
     let body = if body_start < raw.len() {
         let rem = raw.len() - body_start
         let take = if clen > 0u64 && rem > clen { clen } else { rem }
         raw[body_start..raw.floor_char_boundary(body_start + take)].clone()
-    } else {
-        ""
-    }
-    .Some(HttpRequest { method: method, path: url_decode(raw_path), query: query, content_length: clen, body: body })
+    } else { "" }
+    .Some(HttpRequest { method: method, path: url_decode(raw_path), query: query, auth_header: meta.auth, host_header: meta.host, origin_header: meta.origin, fetch_site: meta.fetch_site, content_length: clen, body: body })
 }
 
 priv fn read_http_request(fd: std.os.Fd) -> Option<HttpRequest> needs { std.sys.Net } {
@@ -207,11 +221,10 @@ priv fn read_http_request(fd: std.os.Fd) -> Option<HttpRequest> needs { std.sys.
     let content_len: u64 = 0u64
     let have_headers = false
     let max_total = MAX_HTTP_HEADER_BYTES + MAX_HTTP_BODY_BYTES
-
     loop {
         if buf.len() >= max_total { break }
         let space = max_total - buf.len()
-        let chunk = if space > 16_384u64 { 16_384u64 } else { space }
+        let chunk = if space > 32_768u64 { 32_768u64 } else { space }
         let n = try { std.sys.Net.recv_upto(fd, mut buf, chunk)? } catch { std.sys.IoError { .. } => 0u64 }
         if n == 0u64 { break }
         if !have_headers {
@@ -221,9 +234,7 @@ priv fn read_http_request(fd: std.os.Fd) -> Option<HttpRequest> needs { std.sys.
                 have_headers = true
                 hdr_end = pos + 4u64
                 content_len = parse_content_length_from_headers(preview[0u64..pos].clone())
-            } else if buf.len() >= MAX_HTTP_HEADER_BYTES {
-                break
-            }
+            } else if buf.len() >= MAX_HTTP_HEADER_BYTES { break }
         }
         if have_headers && buf.len() >= hdr_end + content_len { break }
     }
@@ -232,16 +243,11 @@ priv fn read_http_request(fd: std.os.Fd) -> Option<HttpRequest> needs { std.sys.
 }
 
 // ---------------------------------------------------------------------------
-// Path & JSON Parsing Helpers
+// Path & JSON Helpers
 // ---------------------------------------------------------------------------
 
-priv fn strip_prefix_opt(s: str, prefix: str) -> Option<str> {
-    try { .Some(s.strip_prefix(prefix)?) } catch { NotFound { .. } => .None }
-}
-
-priv fn strip_suffix_opt(s: str, suffix: str) -> Option<str> {
-    try { .Some(s.strip_suffix(suffix)?) } catch { NotFound { .. } => .None }
-}
+priv fn strip_prefix_opt(s: str, prefix: str) -> Option<str> { try { .Some(s.strip_prefix(prefix)?) } catch { NotFound { .. } => .None } }
+priv fn strip_suffix_opt(s: str, suffix: str) -> Option<str> { try { .Some(s.strip_suffix(suffix)?) } catch { NotFound { .. } => .None } }
 
 priv fn seg_after(s: str, prefix: str) -> Option<str> {
     if strip_prefix_opt(s, prefix) is .Some(rest) {
@@ -262,22 +268,19 @@ priv fn seg_between(s: str, prefix: str, suffix: str) -> Option<str> {
 priv fn json_str(body: str, key: str, fallback: str) -> str {
     if body.is_empty() { return fallback.clone() }
     let raw = std.bytes.of_str(body)
-    let cur = std.json.Cursor.new(raw.view_of())
-    try { cur.str_or(key, fallback)? } catch { std.json.Bad { .. } => fallback.clone() }
+    try { std.json.Cursor.new(raw.view_of()).str_or(key, fallback)? } catch { std.json.Bad { .. } => fallback.clone() }
 }
 
 priv fn json_i64(body: str, key: str, fallback: i64) -> i64 {
     if body.is_empty() { return fallback }
     let raw = std.bytes.of_str(body)
-    let cur = std.json.Cursor.new(raw.view_of())
-    try { cur.i64_or(key, fallback)? } catch { std.json.Bad { .. } => fallback }
+    try { std.json.Cursor.new(raw.view_of()).i64_or(key, fallback)? } catch { std.json.Bad { .. } => fallback }
 }
 
 priv fn json_bool(body: str, key: str, fallback: bool) -> bool {
     if body.is_empty() { return fallback }
     let raw = std.bytes.of_str(body)
-    let cur = std.json.Cursor.new(raw.view_of())
-    try { cur.bool_or(key, fallback)? } catch { std.json.Bad { .. } => fallback }
+    try { std.json.Cursor.new(raw.view_of()).bool_or(key, fallback)? } catch { std.json.Bad { .. } => fallback }
 }
 
 priv fn srv_parse_i64_or(s: str, fallback: i64) -> i64 {
@@ -286,13 +289,8 @@ priv fn srv_parse_i64_or(s: str, fallback: i64) -> i64 {
 }
 
 priv fn serve_index_html(repo_dir: str) -> HttpResponse needs { std.sys.Fs } {
-    let idx_path = if repo_dir.is_empty() { "web/index.html" } else { std.path.join(repo_dir, "web/index.html") }
-    let html = try {
-        std.sys.Fs.read_text(idx_path)?
-    } catch {
-        std.sys.IoError { .. } | std.Malformed { .. } => "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>BloodBot</title></head><body style=\"background:#090a0f;color:#eef0f6;font-family:sans-serif;padding:32px\"><h1>BloodBot v${VERSION}</h1><p>API live at <code>/api/health</code>. Missing UI: <code>${idx_path}</code>.</p></body></html>"
-    }
-    http_html(html)
+    let fb = "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>BloodBot</title></head><body style=\"background:#090a0f;color:#eef0f6;font-family:sans-serif;padding:32px\"><h1>BloodBot v${VERSION}</h1><p>API live at <code>/api/health</code>.</p></body></html>"
+    serve_static_asset(repo_dir, "web/index.html", "text/html; charset=utf-8", fb)
 }
 
 // ---------------------------------------------------------------------------
@@ -302,9 +300,7 @@ priv fn serve_index_html(repo_dir: str) -> HttpResponse needs { std.sys.Fs } {
 priv fn handle_agents_chat_route(
     mut db: bsqlite.Database, req: HttpRequest, db_path: str, repo_dir: str,
 ) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random } fails { bsqlite.Error } {
-    if req.method == "GET" && req.path == "/api/agents" {
-        return .Some(ok_json(list_agents(mut db)?))
-    }
+    if req.method == "GET" && req.path == "/api/agents" { return .Some(ok_json(list_agents(mut db)?)) }
     if req.method == "POST" && req.path == "/api/agents" {
         let ts = now_ms()
         let raw_id = json_str(req.body, "id", "")
@@ -314,24 +310,20 @@ priv fn handle_agents_chat_route(
         let existing = get_agent(mut db, id)?
         let created = if existing is .Some(old) { old.created_ms } else { ts }
         let agent = Agent {
-            id: id, name: name, title: json_str(req.body, "title", ""),
-            description: json_str(req.body, "description", ""), provider: json_str(req.body, "provider", "claude"),
-            model: json_str(req.body, "model", ""), workspace: json_str(req.body, "workspace", "."),
-            instructions: json_str(req.body, "instructions", ""), section: json_str(req.body, "section", "general"),
-            paused: json_bool(req.body, "paused", false), skills_csv: json_str(req.body, "skills_csv", ""),
-            browser_enabled: json_bool(req.body, "browser_enabled", true), created_ms: created, updated_ms: ts,
+            id: id, name: name, title: json_str(req.body, "title", ""), description: json_str(req.body, "description", ""),
+            provider: json_str(req.body, "provider", "claude"), model: json_str(req.body, "model", ""),
+            workspace: json_str(req.body, "workspace", "."), instructions: json_str(req.body, "instructions", ""),
+            section: json_str(req.body, "section", "general"), paused: json_bool(req.body, "paused", false),
+            skills_csv: json_str(req.body, "skills_csv", ""), browser_enabled: json_bool(req.body, "browser_enabled", true),
+            created_ms: created, updated_ms: ts,
         }
         upsert_agent(mut db, agent)?
         return .Some(ok_json(agent))
     }
     if req.method == "DELETE" {
-        if seg_after(req.path, "/api/agents/") is .Some(id) {
-            return .Some(ok_json(DeletePayload { ok: true, deleted: delete_agent(mut db, id)? }))
-        }
+        if seg_after(req.path, "/api/agents/") is .Some(id) { return .Some(ok_json(DeletePayload { ok: true, deleted: delete_agent(mut db, id)? })) }
     }
-    if req.method == "GET" && req.path == "/api/threads" {
-        return .Some(ok_json(list_threads(mut db, query_param(req.query, "agent_id"))?))
-    }
+    if req.method == "GET" && req.path == "/api/threads" { return .Some(ok_json(list_threads(mut db, query_param(req.query, "agent_id"))?)) }
     if req.method == "POST" && req.path == "/api/threads" {
         let ts = now_ms()
         let aid = json_str(req.body, "agent_id", "")
@@ -342,13 +334,8 @@ priv fn handle_agents_chat_route(
         return .Some(ok_json(th))
     }
     if req.method == "GET" {
-        if seg_between(req.path, "/api/threads/", "/messages") is .Some(tid) {
-            return .Some(ok_json(list_messages(mut db, tid)?))
-        }
-        if req.path == "/api/messages/search" {
-            let lim = srv_parse_i64_or(query_param(req.query, "limit"), 50)
-            return .Some(ok_json(search_messages(mut db, query_param(req.query, "q"), lim)?))
-        }
+        if seg_between(req.path, "/api/threads/", "/messages") is .Some(tid) { return .Some(ok_json(list_messages(mut db, tid)?)) }
+        if req.path == "/api/messages/search" { return .Some(ok_json(search_messages(mut db, query_param(req.query, "q"), srv_parse_i64_or(query_param(req.query, "limit"), 50))?)) }
     }
     if req.method == "POST" && req.path == "/api/chat/send" {
         let aid = json_str(req.body, "agent_id", "")
@@ -360,16 +347,17 @@ priv fn handle_agents_chat_route(
         let resolved_id = aid.clone()
         let browser_on = true
         let skills_csv = ""
-        if ag_found is .Some(a) {
-            resolved_id = a.id.clone()
-            browser_on = a.browser_enabled
-            skills_csv = a.skills_csv.clone()
+        if ag_found is .Some(a) { resolved_id = a.id.clone(); browser_on = a.browser_enabled; skills_csv = a.skills_csv.clone() }
+        let self_bin = resolve_self_bin()
+        if json_bool(req.body, "async", false) {
+            return match move start_async_run(mut db, self_bin, db_path, resolved_id, tid, prompt, json_str(req.body, "parent_run_id", ""), json_str(req.body, "role", "agent")) {
+                .Ok(run) => .Some(http_json(200u16, "OK", "{\"ok\":true,\"async\":true,\"run\":${std.json.encode(run)}}"))
+                .Err(msg) => .Some(http_error(400u16, msg))
+            }
         }
-        let self_bin = std.sys.Env.arg(0u64) ?? "bloodbot"
-        let mcp_path = write_mcp_config_file(default_data_dir(), self_bin, db_path, browser_on)
+        let mcp_path = write_mcp_config_with_db(mut db, default_data_dir(), self_bin, db_path, browser_on)
         let skills = discover_skill_headers(repo_dir)
-        let extra_sys = render_skills_prompt(skills.view_of(), skills_csv)
-        return .Some(ok_json(run_agent_turn(mut db, resolved_id, tid, prompt, mcp_path, extra_sys)))
+        return .Some(ok_json(run_agent_turn(mut db, resolved_id, tid, prompt, mcp_path, render_skills_prompt(skills.view_of(), skills_csv))))
     }
     .None
 }
@@ -381,8 +369,7 @@ priv fn handle_board_route(
         return .Some(ok_json(board_list(mut db, query_param(req.query, "status"), query_param(req.query, "owner"), query_param(req.query, "tag"))?))
     }
     if req.method == "GET" && req.path == "/api/board/search" {
-        let lim = srv_parse_i64_or(query_param(req.query, "limit"), 50)
-        return .Some(ok_json(board_search(mut db, query_param(req.query, "q"), lim)?))
+        return .Some(ok_json(board_search(mut db, query_param(req.query, "q"), srv_parse_i64_or(query_param(req.query, "limit"), 50))?))
     }
     if req.method == "POST" && req.path == "/api/board" {
         let title = json_str(req.body, "title", "")
@@ -400,8 +387,7 @@ priv fn handle_board_route(
     }
     if req.method == "POST" {
         if seg_between(req.path, "/api/board/", "/claim") is .Some(tid) {
-            let ok = board_claim(mut db, tid, json_str(req.body, "owner", "founder"), now_ms())?
-            return .Some(ok_json(OkPayload { ok: ok, id: tid.clone() }))
+            return .Some(ok_json(OkPayload { ok: board_claim(mut db, tid, json_str(req.body, "owner", "founder"), now_ms())?, id: tid.clone() }))
         }
         if seg_between(req.path, "/api/board/", "/done") is .Some(tid) {
             let res = board_done(
@@ -409,16 +395,11 @@ priv fn handle_board_route(
                 json_str(req.body, "what_changed", ""), json_str(req.body, "unchecked", ""),
                 json_str(req.body, "lesson", ""), json_str(req.body, "speed_note", ""), now_ms(),
             )?
-            return match res {
-                .Ok(closed) => .Some(ok_json(OkPayload { ok: closed, id: tid.clone() }))
-                .Err(msg) => .Some(http_error(400u16, msg))
-            }
+            return match res { .Ok(closed) => .Some(ok_json(OkPayload { ok: closed, id: tid.clone() })), .Err(msg) => .Some(http_error(400u16, msg)) }
         }
     }
     if req.method == "GET" {
-        if seg_between(req.path, "/api/board/", "/tree") is .Some(tid) {
-            return .Some(ok_json(board_tree(mut db, tid)?))
-        }
+        if seg_between(req.path, "/api/board/", "/tree") is .Some(tid) { return .Some(ok_json(board_tree(mut db, tid)?)) }
     }
     .None
 }
@@ -430,12 +411,8 @@ priv fn handle_data_ops_route(
         let sq = query_param(req.query, "system")
         return .Some(ok_json(list_user_tables(mut db, sq == "1" || sq == "true")?))
     }
-    if req.method == "POST" && req.path == "/api/tables/query" {
-        return .Some(ok_json(query_table_sql(mut db, json_str(req.body, "sql", ""))))
-    }
-    if req.method == "POST" && req.path == "/api/tables/exec" {
-        return .Some(ok_json(execute_table_sql(mut db, json_str(req.body, "sql", ""))))
-    }
+    if req.method == "POST" && req.path == "/api/tables/query" { return .Some(ok_json(query_table_sql(mut db, json_str(req.body, "sql", "")))) }
+    if req.method == "POST" && req.path == "/api/tables/exec" { return .Some(ok_json(execute_table_sql(mut db, json_str(req.body, "sql", "")))) }
     if req.method == "DELETE" {
         if seg_after(req.path, "/api/tables/") is .Some(name) { return .Some(ok_json(delete_user_table(mut db, name))) }
         if seg_after(req.path, "/api/memories/") is .Some(mid) { return .Some(ok_json(DeletePayload { ok: true, deleted: delete_memory(mut db, mid)? })) }
@@ -471,13 +448,11 @@ priv fn handle_data_ops_route(
         return .Some(ok_json(r))
     }
     if req.method == "POST" && req.path == "/api/routines/run-due" {
-        let self_bin = std.sys.Env.arg(0u64) ?? "bloodbot"
-        let mcp_path = write_mcp_config_file(default_data_dir(), self_bin, db_path, true)
+        let self_bin = resolve_self_bin()
+        let mcp_path = write_mcp_config_with_db(mut db, default_data_dir(), self_bin, db_path, true)
         return .Some(ok_json(RunDuePayload { ok: true, ran: run_due_routines(mut db, mcp_path) }))
     }
-    if req.method == "GET" && req.path == "/api/approvals" {
-        return .Some(ok_json(list_approvals(mut db, query_param(req.query, "status"))?))
-    }
+    if req.method == "GET" && req.path == "/api/approvals" { return .Some(ok_json(list_approvals(mut db, query_param(req.query, "status"))?)) }
     if req.method == "POST" && req.path == "/api/approvals" {
         let title = json_str(req.body, "title", "")
         if title.is_empty() { return .Some(http_error(400u16, "title is required")) }
@@ -485,7 +460,8 @@ priv fn handle_data_ops_route(
             id: make_id("apr"), agent_id: json_str(req.body, "agent_id", ""), thread_id: json_str(req.body, "thread_id", ""),
             task_id: json_str(req.body, "task_id", ""), kind: json_str(req.body, "kind", "action"),
             title: title, detail: json_str(req.body, "detail", ""), risk: json_str(req.body, "risk", "medium"),
-            status: "pending", blocked_count: json_i64(req.body, "blocked_count", 1), created_ms: now_ms(),
+            options_json: json_str(req.body, "options_json", "[]"), status: "pending",
+            blocked_count: json_i64(req.body, "blocked_count", 1), created_ms: now_ms(),
         }
         create_approval(mut db, a)?
         return .Some(ok_json(a))
@@ -524,48 +500,104 @@ priv fn handle_data_ops_route(
 
 priv fn route_api_inner(
     mut db: bsqlite.Database, req: HttpRequest, db_path: str, repo_dir: str,
-) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random } fails { bsqlite.Error } {
-    if req.method == "OPTIONS" {
-        return HttpResponse { status: 204u16, status_text: "No Content", content_type: "text/plain", body: "", is_sse: false }
-    }
+) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } fails { bsqlite.Error } {
+    if req.method == "OPTIONS" { return HttpResponse { status: 204u16, status_text: "No Content", content_type: "text/plain", body: "", is_sse: false } }
     if req.method == "GET" && (req.path == "/" || req.path == "/index.html") { return serve_index_html(repo_dir) }
     if req.method == "GET" && req.path == "/favicon.ico" {
-        return HttpResponse {
-            status: 200u16, status_text: "OK", content_type: "image/svg+xml",
-            body: r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="8" fill="#dc1f3a"/><text x="16" y="23" text-anchor="middle" fill="#fff" font-family="sans-serif" font-weight="800" font-size="20">B</text></svg>"##,
-            is_sse: false,
-        }
+        return HttpResponse { status: 200u16, status_text: "OK", content_type: "image/svg+xml", body: r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="8" fill="#dc1f3a"/><text x="16" y="23" text-anchor="middle" fill="#fff" font-family="sans-serif" font-weight="800" font-size="20">B</text></svg>"##, is_sse: false }
     }
     if req.method == "GET" && req.path == "/api/health" { return ok_json(HealthPayload { ok: true, version: VERSION, ts: now_ms() }) }
     if req.method == "GET" && req.path == "/api/doctor" { return ok_json(build_doctor_report(mut db, db_path, repo_dir)) }
     if req.method == "GET" && req.path == "/api/pulse" { return ok_json(build_pulse(mut db, now_ms())?) }
     if req.method == "GET" && req.path == "/api/events" { return http_sse("pulse", std.json.encode(build_pulse(mut db, now_ms())?)) }
-    if req.method == "GET" && req.path == "/api/usage" {
-        return ok_json(UsagePayload { summary: summarize_usage(mut db)?, events: list_usage(mut db, 100)? })
-    }
+    if req.method == "GET" && req.path == "/api/usage" { return ok_json(UsagePayload { summary: summarize_usage(mut db)?, events: list_usage(mut db, 100)? }) }
     if req.method == "GET" && req.path == "/api/traces" {
-        let lim = srv_parse_i64_or(query_param(req.query, "limit"), 200)
-        return ok_json(list_traces(mut db, query_param(req.query, "trace_id"), query_param(req.query, "agent_id"), lim)?)
+        return ok_json(list_traces(mut db, query_param(req.query, "trace_id"), query_param(req.query, "agent_id"), srv_parse_i64_or(query_param(req.query, "limit"), 200))?)
     }
     match move handle_agents_chat_route(mut db, req, db_path, repo_dir)? { .Some(r) => return r, .None => {} }
     match move handle_board_route(mut db, req)? { .Some(r) => return r, .None => {} }
     match move handle_data_ops_route(mut db, req, db_path, repo_dir)? { .Some(r) => return r, .None => {} }
+    match move handle_v04_route(mut db, req, db_path, repo_dir)? { .Some(r) => return r, .None => {} }
     http_error(404u16, "Route not found: ${req.method} ${req.path}")
 }
 
 pub fn route_api(
     mut db: bsqlite.Database, req: HttpRequest, db_path: str, repo_dir: str,
-) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random } {
+) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
     try { route_api_inner(mut db, req, db_path, repo_dir)? } catch { e => http_error(500u16, "Database error: ${e}") }
 }
 
+// Browser-origin guard. Without it, any web page the user visits could POST to
+// the loopback API (CSRF: start tool-using agent turns, run companion commands),
+// and a DNS-rebinding page could also read the replies. A request is trusted when
+// it carries the API token, or when its Host names this server and any Origin /
+// Sec-Fetch-Site header says it came from this server's own page.
+pub fn api_host_allowed(host_header: str, port: u16, bind_host: str, extra_csv: str) -> bool {
+    if host_header.is_empty() { return true }
+    let h = host_header.trim()
+    let names: Vec<str> = ["127.0.0.1", "localhost", "[::1]"]
+    let b = bind_host.trim()
+    if !b.is_empty() && b != "0.0.0.0" { names.push(ascii_lower_str(b)) }
+    for e in extra_csv.split(",") {
+        let t = e.trim()
+        if !t.is_empty() { names.push(ascii_lower_str(t)) }
+    }
+    for n in names {
+        if h == n || h == "${n}:${port}" { return true }
+    }
+    false
+}
+
+pub fn api_request_trusted(req: HttpRequest, port: u16, bind_host: str, api_tok: str, extra_hosts_csv: str) -> bool {
+    if !api_tok.is_empty() && comp_check_bearer(req.auth_header, api_tok) { return true }
+    if !api_host_allowed(req.host_header, port, bind_host, extra_hosts_csv) { return false }
+    if req.fetch_site == "cross-site" || req.fetch_site == "same-site" { return false }
+    if req.origin_header.is_empty() { return true }
+    let o = req.origin_header
+    if !o.starts_with("http://") { return false }
+    api_host_allowed(o[7u64..o.len()], port, bind_host, extra_hosts_csv)
+}
+
 priv struct ServerCache {
+    port: u16 = 0u16
+    bind_host: str = ""
     index_html: str = ""
+    app_js: str = ""
+    manifest_json: str = ""
+    sw_js: str = ""
     doctor_json: str = ""
     doctor_at_ms: i64 = 0
     tables_user_json: str = ""
     tables_all_json: str = ""
     tables_at_ms: i64 = 0
+    skills_json: str = ""
+    skills_at_ms: i64 = 0
+    agents_json: str = ""
+    agents_at_ms: i64 = 0
+    pulse_json: str = ""
+    pulse_at_ms: i64 = 0
+    usage_json: str = ""
+    usage_at_ms: i64 = 0
+    traces_json: str = ""
+    traces_at_ms: i64 = 0
+    last_routine_check_ms: i64 = 0
+}
+
+priv fn srv_invalidate_caches(mut cache: ServerCache, req: HttpRequest) {
+    if req.method == "GET" || req.method == "OPTIONS" { return }
+    cache.pulse_json = ""
+    cache.pulse_at_ms = 0
+    cache.usage_json = ""
+    cache.usage_at_ms = 0
+    cache.traces_json = ""
+    cache.traces_at_ms = 0
+    if req.path == "/api/tables/exec" || req.path.starts_with("/api/tables/") || req.path == "/api/migrate-openbot" {
+        cache.tables_user_json = ""; cache.tables_all_json = ""; cache.tables_at_ms = 0
+    }
+    if req.path == "/api/migrate-openbot" { cache.skills_json = ""; cache.skills_at_ms = 0 }
+    if req.path.starts_with("/api/agents") || req.path == "/api/templates/apply" || req.path == "/api/migrate-openbot" {
+        cache.agents_json = ""; cache.agents_at_ms = 0; cache.doctor_at_ms = 0
+    }
 }
 
 priv fn handle_connection(
@@ -574,8 +606,21 @@ priv fn handle_connection(
     defer std.sys.Net.close_quiet(move conn)
     let res = match move read_http_request(conn) {
         .Some(req) => {
-            if req.method == "GET" && (req.path == "/" || req.path == "/index.html") && !cache.index_html.is_empty() {
+            let api_tok = std.sys.Env.var("BLOODBOT_API_TOKEN") ?? ""
+            let needs_auth = !api_tok.is_empty() && req.path.starts_with("/api/") && !(req.method == "GET" && req.path == "/api/health")
+            let extra_hosts = std.sys.Env.var("BLOODBOT_ALLOWED_HOSTS") ?? ""
+            if needs_auth && !comp_check_bearer(req.auth_header, api_tok) {
+                http_error(401u16, "Unauthorized: valid Bearer token required")
+            } else if req.path.starts_with("/api/") && !api_request_trusted(req, cache.port, cache.bind_host, api_tok, extra_hosts) {
+                http_error(403u16, "Forbidden: cross-origin request to the bloodbot API")
+            } else if req.method == "GET" && (req.path == "/" || req.path == "/index.html") && !cache.index_html.is_empty() {
                 http_html(cache.index_html.clone())
+            } else if req.method == "GET" && req.path == "/app.js" && !cache.app_js.is_empty() {
+                HttpResponse { status: 200u16, status_text: "OK", content_type: "application/javascript; charset=utf-8", body: cache.app_js.clone(), is_sse: false }
+            } else if req.method == "GET" && req.path == "/manifest.webmanifest" && !cache.manifest_json.is_empty() {
+                HttpResponse { status: 200u16, status_text: "OK", content_type: "application/manifest+json; charset=utf-8", body: cache.manifest_json.clone(), is_sse: false }
+            } else if req.method == "GET" && req.path == "/sw.js" && !cache.sw_js.is_empty() {
+                HttpResponse { status: 200u16, status_text: "OK", content_type: "application/javascript; charset=utf-8", body: cache.sw_js.clone(), is_sse: false }
             } else if req.method == "GET" && req.path == "/api/doctor" && query_param(req.query, "refresh") != "1" {
                 let now = now_ms()
                 if cache.doctor_json.is_empty() || (now - cache.doctor_at_ms) > 60_000 {
@@ -583,6 +628,41 @@ priv fn handle_connection(
                     cache.doctor_at_ms = now
                 }
                 http_json(200u16, "OK", cache.doctor_json.clone())
+            } else if req.method == "GET" && req.path == "/api/skills" && query_param(req.query, "refresh") != "1" {
+                let now = now_ms()
+                if cache.skills_json.is_empty() || (now - cache.skills_at_ms) > 30_000 {
+                    cache.skills_json = std.json.encode(discover_skills(repo_dir))
+                    cache.skills_at_ms = now
+                }
+                http_json(200u16, "OK", cache.skills_json.clone())
+            } else if req.method == "GET" && req.path == "/api/agents" {
+                let now = now_ms()
+                if cache.agents_json.is_empty() || (now - cache.agents_at_ms) > 3_000 {
+                    let out = route_api(mut db, req, db_path, repo_dir)
+                    if out.status == 200u16 { cache.agents_json = out.body.clone(); cache.agents_at_ms = now }
+                    out
+                } else { http_json(200u16, "OK", cache.agents_json.clone()) }
+            } else if req.method == "GET" && req.path == "/api/pulse" {
+                let now = now_ms()
+                if cache.pulse_json.is_empty() || (now - cache.pulse_at_ms) > 1_500 {
+                    let out = route_api(mut db, req, db_path, repo_dir)
+                    if out.status == 200u16 { cache.pulse_json = out.body.clone(); cache.pulse_at_ms = now }
+                    out
+                } else { http_json(200u16, "OK", cache.pulse_json.clone()) }
+            } else if req.method == "GET" && req.path == "/api/usage" {
+                let now = now_ms()
+                if cache.usage_json.is_empty() || (now - cache.usage_at_ms) > 2_000 {
+                    let out = route_api(mut db, req, db_path, repo_dir)
+                    if out.status == 200u16 { cache.usage_json = out.body.clone(); cache.usage_at_ms = now }
+                    out
+                } else { http_json(200u16, "OK", cache.usage_json.clone()) }
+            } else if req.method == "GET" && req.path == "/api/traces" && req.query.is_empty() {
+                let now = now_ms()
+                if cache.traces_json.is_empty() || (now - cache.traces_at_ms) > 1_500 {
+                    let out = route_api(mut db, req, db_path, repo_dir)
+                    if out.status == 200u16 { cache.traces_json = out.body.clone(); cache.traces_at_ms = now }
+                    out
+                } else { http_json(200u16, "OK", cache.traces_json.clone()) }
             } else if req.method == "GET" && req.path == "/api/tables" {
                 let now = now_ms()
                 let inc_sys = query_param(req.query, "system") == "1" || query_param(req.query, "system") == "true"
@@ -592,82 +672,64 @@ priv fn handle_connection(
                         let out = route_api(mut db, req, db_path, repo_dir)
                         if out.status == 200u16 { cache.tables_all_json = out.body.clone(); cache.tables_at_ms = now }
                         out
-                    } else {
-                        http_json(200u16, "OK", cache.tables_all_json.clone())
-                    }
+                    } else { http_json(200u16, "OK", cache.tables_all_json.clone()) }
                 } else {
                     if cache.tables_user_json.is_empty() || stale {
                         let out = route_api(mut db, req, db_path, repo_dir)
                         if out.status == 200u16 { cache.tables_user_json = out.body.clone(); cache.tables_at_ms = now }
                         out
-                    } else {
-                        http_json(200u16, "OK", cache.tables_user_json.clone())
-                    }
+                    } else { http_json(200u16, "OK", cache.tables_user_json.clone()) }
                 }
             } else {
-                if req.path == "/api/tables/exec" || req.path.starts_with("/api/tables/") || req.path == "/api/migrate-openbot" {
-                    cache.tables_user_json = ""
-                    cache.tables_all_json = ""
-                    cache.tables_at_ms = 0
-                }
+                srv_invalidate_caches(mut cache, req)
                 route_api(mut db, req, db_path, repo_dir)
             }
         }
         .None => http_error(400u16, "Malformed HTTP request")
     }
-    let wire = std.bytes.of_str(format_http_response(res))
-    try {
-        std.sys.Net.send(conn, wire.view_of())?
-        std.sys.Net.shutdown_write(conn)?
-    } catch {
-        std.sys.IoError { .. } => ()
-    }
+    try { send_http_response(conn, res)?; std.sys.Net.shutdown_write(conn)? } catch { std.sys.IoError { .. } => () }
 }
-
-// ---------------------------------------------------------------------------
-// Pure-Blood HTTP/1.1 + SSE Server Entrypoint
-// ---------------------------------------------------------------------------
 
 pub fn start_http_server(
     host: str, port: u16, db_path: str, repo_dir: str,
 ) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
-    let db = try {
-        open_store(db_path)?
-    } catch {
-        e => {
-            write_stderr("bloodbot: failed to open database ${db_path}: ${e}")
-            return 1u8
-        }
+    let h_trim = host.trim()
+    let is_loopback = h_trim.is_empty() || h_trim == "127.0.0.1" || h_trim == "localhost"
+    let api_tok = std.sys.Env.var("BLOODBOT_API_TOKEN") ?? ""
+    if !is_loopback && api_tok.trim().is_empty() {
+        write_stderr("bloodbot: refusing to bind non-loopback host '${h_trim}' without BLOODBOT_API_TOKEN set")
+        return 2u8
     }
+    let db = try { open_store(db_path)? } catch { e => { write_stderr("bloodbot: failed to open database ${db_path}: ${e}"); return 1u8 } }
     defer bsqlite.Database.close(move db)
     let listener = try {
         std.sys.Net.listen(std.sys.SocketAddr.V4 { ip: parse_ipv4(host), port: port }, std.sys.ListenOptions {})?
-    } catch {
-        std.sys.IoError { path, .. } => {
-            write_stderr("bloodbot: failed to listen on ${host}:${port} (${path})")
-            return 1u8
-        }
-    }
+    } catch { std.sys.IoError { path, .. } => { write_stderr("bloodbot: failed to listen on ${host}:${port} (${path})"); return 1u8 } }
     defer std.sys.Net.close_quiet(move listener)
 
     let idx = serve_index_html(repo_dir)
-    let cache = ServerCache { index_html: idx.body, doctor_json: "", doctor_at_ms: 0 }
+    let js = serve_static_asset(repo_dir, "web/app.js", "application/javascript; charset=utf-8", "")
+    let man = serve_static_asset(repo_dir, "web/manifest.webmanifest", "application/manifest+json; charset=utf-8", "")
+    let sw = serve_static_asset(repo_dir, "web/sw.js", "application/javascript; charset=utf-8", "")
+    let cache = ServerCache { port: port, bind_host: host.trim(), index_html: idx.body, app_js: js.body, manifest_json: man.body, sw_js: sw.body, last_routine_check_ms: now_ms() }
 
     let display_host = if host.trim().is_empty() { "127.0.0.1" } else { host.trim() }
     write_stdout("BloodBot v${VERSION} Mission Control listening on http://${display_host}:${port}\n")
 
     let running = true
     while running {
-        let accepted: Option<std.os.Fd> = try {
-            .Some(std.sys.Net.accept(listener)?)
-        } catch {
-            std.sys.IoError { kind, .. } => {
-                if kind is .Invalid { running = false }
-                .None
-            }
+        let accepted: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch {
+            std.sys.IoError { kind, .. } => { if kind is .Invalid { running = false }; .None }
         }
         match move accepted {
-            .Some(conn) => handle_connection(mut db, mut cache, move conn, db_path, repo_dir)
+            .Some(conn) => {
+                handle_connection(mut db, mut cache, move conn, db_path, repo_dir)
+                let now = now_ms()
+                if now - cache.last_routine_check_ms >= 60_000 {
+                    cache.last_routine_check_ms = now
+                    let _ran = tick_due_routines_async(mut db, db_path)
+                }
+            }
             .None => {}
         }
     }

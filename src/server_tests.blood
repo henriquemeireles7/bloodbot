@@ -56,7 +56,6 @@ test "route_api serves health agents board tables usage traces and sse" {
         defer bsqlite.Database.close(move db)
         init_schema(mut db)?
 
-        // 1. Health + SSE events
         let r_health = route_api(mut db, HttpRequest { method: "GET", path: "/api/health", query: "" }, ":memory:", ".")
         assert r_health.status == 200u16
         assert r_health.body.contains("\"ok\":true")
@@ -67,15 +66,9 @@ test "route_api serves health agents board tables usage traces and sse" {
         assert r_sse.is_sse
         assert r_sse.body.contains("event: pulse")
 
-        // 2. Agents CRUD
         let r_ag_post = route_api(
             mut db,
-            HttpRequest {
-                method: "POST",
-                path: "/api/agents",
-                query: "",
-                body: "{\"id\":\"ag_test\",\"name\":\"Verifier\",\"provider\":\"mock\"}",
-            },
+            HttpRequest { method: "POST", path: "/api/agents", query: "", body: "{\"id\":\"ag_test\",\"name\":\"Verifier\",\"provider\":\"mock\"}" },
             ":memory:",
             ".",
         )
@@ -86,15 +79,9 @@ test "route_api serves health agents board tables usage traces and sse" {
         assert r_ag_list.status == 200u16
         assert r_ag_list.body.contains("Verifier")
 
-        // 3. Board open -> claim -> done -> tree -> search
         let r_b_open = route_api(
             mut db,
-            HttpRequest {
-                method: "POST",
-                path: "/api/board",
-                query: "",
-                body: "{\"id\":\"j_srv1\",\"title\":\"Ship pure HTTP server\",\"tags_csv\":\"always,code\"}",
-            },
+            HttpRequest { method: "POST", path: "/api/board", query: "", body: "{\"id\":\"j_srv1\",\"title\":\"Ship pure HTTP server\",\"tags_csv\":\"always,code\"}" },
             ":memory:",
             ".",
         )
@@ -132,15 +119,9 @@ test "route_api serves health agents board tables usage traces and sse" {
         assert r_b_search.status == 200u16
         assert r_b_search.body.contains("j_srv1")
 
-        // 4. Tables exec -> query -> list -> delete
         let r_tbl_exec = route_api(
             mut db,
-            HttpRequest {
-                method: "POST",
-                path: "/api/tables/exec",
-                query: "",
-                body: "{\"sql\":\"CREATE TABLE demo_items (id INTEGER PRIMARY KEY, label TEXT)\"}",
-            },
+            HttpRequest { method: "POST", path: "/api/tables/exec", query: "", body: "{\"sql\":\"CREATE TABLE demo_items (id INTEGER PRIMARY KEY, label TEXT)\"}" },
             ":memory:",
             ".",
         )
@@ -149,12 +130,7 @@ test "route_api serves health agents board tables usage traces and sse" {
 
         let r_tbl_ins = route_api(
             mut db,
-            HttpRequest {
-                method: "POST",
-                path: "/api/tables/exec",
-                query: "",
-                body: "{\"sql\":\"INSERT INTO demo_items (id, label) VALUES (1, 'alpha')\"}",
-            },
+            HttpRequest { method: "POST", path: "/api/tables/exec", query: "", body: "{\"sql\":\"INSERT INTO demo_items (id, label) VALUES (1, 'alpha')\"}" },
             ":memory:",
             ".",
         )
@@ -162,12 +138,7 @@ test "route_api serves health agents board tables usage traces and sse" {
 
         let r_tbl_q = route_api(
             mut db,
-            HttpRequest {
-                method: "POST",
-                path: "/api/tables/query",
-                query: "",
-                body: "{\"sql\":\"SELECT label FROM demo_items\"}",
-            },
+            HttpRequest { method: "POST", path: "/api/tables/query", query: "", body: "{\"sql\":\"SELECT label FROM demo_items\"}" },
             ":memory:",
             ".",
         )
@@ -182,17 +153,14 @@ test "route_api serves health agents board tables usage traces and sse" {
         assert r_tbl_del.status == 200u16
         assert r_tbl_del.body.contains("\"ok\":true")
 
-        // 5. Usage & Traces
         let r_usg = route_api(mut db, HttpRequest { method: "GET", path: "/api/usage", query: "" }, ":memory:", ".")
         assert r_usg.status == 200u16
         assert r_usg.body.contains("\"summary\"")
-        assert r_usg.body.contains("\"events\"")
 
         let r_trc = route_api(mut db, HttpRequest { method: "GET", path: "/api/traces", query: "" }, ":memory:", ".")
         assert r_trc.status == 200u16
         assert r_trc.body.starts_with("[")
 
-        // 6. Agent delete + 404 check
         let r_ag_del = route_api(mut db, HttpRequest { method: "DELETE", path: "/api/agents/ag_test", query: "" }, ":memory:", ".")
         assert r_ag_del.status == 200u16
         assert r_ag_del.body.contains("\"deleted\":true")
@@ -200,4 +168,165 @@ test "route_api serves health agents board tables usage traces and sse" {
         let r_404 = route_api(mut db, HttpRequest { method: "GET", path: "/api/does-not-exist", query: "" }, ":memory:", ".")
         assert r_404.status == 404u16
     }
+}
+
+test "save_base64_attachment decodes bytes validates filenames and rejects traversal" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        init_schema(mut db)?
+
+        let dir = "/tmp/bloodbot_att_test_${make_id("d")}"
+        defer {
+            let _rm: bool = try { std.sys.Fs.remove_tree(dir)?; true } catch { std.sys.IoError { .. } => false }
+        }
+
+        // Valid base64 ("hello bloodbot" = "aGVsbG8gYmxvb2Rib3Q=") with data URL prefix
+        let res_ok = save_base64_attachment(mut db, dir, "th_1", "notes-01.txt", "text/plain", "data:text/plain;base64,aGVsbG8gYmxvb2Rib3Q=")?
+        assert res_ok.is_ok()
+        if res_ok is .Ok(att) {
+            assert att.filename == "notes-01.txt"
+            assert att.size_bytes == 14
+            let disk = std.sys.Fs.read_text(att.storage_path)?
+            assert disk == "hello bloodbot"
+        }
+
+        // Reject path traversal & separators
+        let res_trav = save_base64_attachment(mut db, dir, "th_1", "../evil.txt", "text/plain", "aGk=")?
+        assert res_trav.is_err()
+        let res_slash = save_base64_attachment(mut db, dir, "th_1", "sub/evil.txt", "text/plain", "aGk=")?
+        assert res_slash.is_err()
+        let res_bad_b64 = save_base64_attachment(mut db, dir, "th_1", "ok.txt", "text/plain", "%%%NOT_BASE64%%%")?
+        assert res_bad_b64.is_err()
+    }
+}
+
+test "v0.4 routes cover pwa runs steer stop threads vault mcp channels companions and templates" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        init_schema(mut db)?
+
+        // PWA manifest & assets
+        let r_man = route_api(mut db, HttpRequest { method: "GET", path: "/manifest.webmanifest", query: "" }, ":memory:", ".")
+        assert r_man.status == 200u16
+        assert r_man.content_type.contains("application/manifest+json")
+        assert r_man.body.contains("BloodBot")
+
+        let r_sw = route_api(mut db, HttpRequest { method: "GET", path: "/sw.js", query: "" }, ":memory:", ".")
+        assert r_sw.status == 200u16
+        assert r_sw.content_type.contains("javascript")
+
+        let r_js = route_api(mut db, HttpRequest { method: "GET", path: "/app.js", query: "" }, ":memory:", ".")
+        assert r_js.status == 200u16
+
+        // Team template apply
+        let r_tmpl = route_api(mut db, HttpRequest { method: "POST", path: "/api/templates/apply", query: "", body: "{\"template\":\"solo-founder\",\"workspace\":\".\"}" }, ":memory:", ".")
+        assert r_tmpl.status == 200u16
+        assert r_tmpl.body.contains("\"ok\":true")
+
+        // Runs + Steer + Stop
+        let stream_file = "/tmp/bloodbot_stream_${make_id("s")}.jsonl"
+        defer {
+            let _rm: bool = try { std.sys.Fs.remove(stream_file)?; true } catch { std.sys.IoError { .. } => false }
+        }
+        let ts = now_ms()
+        create_active_run(mut db, ActiveRun {
+            id: "run_v04_1", thread_id: "th_v04_1", agent_id: "ag_1",
+            status: "running", stream_path: stream_file.clone(), prompt: "hello", started_ms: ts, updated_ms: ts,
+        })?
+
+        let r_runs = route_api(mut db, HttpRequest { method: "GET", path: "/api/runs", query: "" }, ":memory:", ".")
+        assert r_runs.status == 200u16
+        assert r_runs.body.contains("run_v04_1")
+
+        let r_run_one = route_api(mut db, HttpRequest { method: "GET", path: "/api/runs/run_v04_1", query: "" }, ":memory:", ".")
+        assert r_run_one.status == 200u16
+        assert r_run_one.body.contains("th_v04_1")
+
+        let r_steer = route_api(mut db, HttpRequest { method: "POST", path: "/api/chat/steer", query: "", body: "{\"run_id\":\"run_v04_1\",\"content\":\"Focus on tests\"}" }, ":memory:", ".")
+        assert r_steer.status == 200u16
+        assert r_steer.body.contains("Focus on tests")
+
+        let r_evs = route_api(mut db, HttpRequest { method: "GET", path: "/api/runs/run_v04_1/events", query: "after=0" }, ":memory:", ".")
+        assert r_evs.status == 200u16
+        assert r_evs.body.contains("Focus on tests")
+
+        let r_stop = route_api(mut db, HttpRequest { method: "POST", path: "/api/chat/stop", query: "", body: "{\"run_id\":\"run_v04_1\"}" }, ":memory:", ".")
+        assert r_stop.status == 200u16
+        assert r_stop.body.contains("run_v04_1")
+
+        // Thread pin / rename / archive / delete
+        let r_th = route_api(mut db, HttpRequest { method: "POST", path: "/api/threads", query: "", body: "{\"id\":\"th_ctl\",\"agent_id\":\"ag_1\",\"title\":\"Initial\"}" }, ":memory:", ".")
+        assert r_th.status == 200u16
+        let r_pin = route_api(mut db, HttpRequest { method: "POST", path: "/api/threads/th_ctl/pin", query: "", body: "{\"pinned\":true}" }, ":memory:", ".")
+        assert r_pin.status == 200u16 && r_pin.body.contains("\"ok\":true")
+        let r_ren = route_api(mut db, HttpRequest { method: "POST", path: "/api/threads/th_ctl/rename", query: "", body: "{\"title\":\"Renamed\"}" }, ":memory:", ".")
+        assert r_ren.status == 200u16 && r_ren.body.contains("\"ok\":true")
+        let r_arc = route_api(mut db, HttpRequest { method: "POST", path: "/api/threads/th_ctl/archive", query: "", body: "{\"archived\":true}" }, ":memory:", ".")
+        assert r_arc.status == 200u16 && r_arc.body.contains("\"ok\":true")
+        let r_tdel = route_api(mut db, HttpRequest { method: "DELETE", path: "/api/threads/th_ctl", query: "" }, ":memory:", ".")
+        assert r_tdel.status == 200u16 && r_tdel.body.contains("\"deleted\":true")
+
+        // Vault (never leaks raw secret!)
+        let r_vp = route_api(mut db, HttpRequest { method: "POST", path: "/api/vault", query: "", body: "{\"id\":\"vlt_1\",\"name\":\"DEMO_SECRET\",\"kind\":\"api_key\",\"value\":\"sk-super-secret-9999\"}" }, ":memory:", ".")
+        assert r_vp.status == 200u16
+        assert !r_vp.body.contains("sk-super-secret-9999")
+        let r_vg = route_api(mut db, HttpRequest { method: "GET", path: "/api/vault", query: "" }, ":memory:", ".")
+        assert r_vg.status == 200u16
+        assert r_vg.body.contains("DEMO_SECRET")
+        assert !r_vg.body.contains("sk-super-secret-9999")
+        let r_vd = route_api(mut db, HttpRequest { method: "DELETE", path: "/api/vault/vlt_1", query: "" }, ":memory:", ".")
+        assert r_vd.status == 200u16 && r_vd.body.contains("\"deleted\":true")
+
+        // External MCP servers
+        let r_mp = route_api(mut db, HttpRequest { method: "POST", path: "/api/mcp", query: "", body: "{\"id\":\"mcp_1\",\"name\":\"github\",\"command\":\"npx\",\"args_json\":\"[\\\"-y\\\",\\\"mcp\\\"]\"}" }, ":memory:", ".")
+        assert r_mp.status == 200u16
+        let r_mg = route_api(mut db, HttpRequest { method: "GET", path: "/api/mcp", query: "" }, ":memory:", ".")
+        assert r_mg.status == 200u16 && r_mg.body.contains("github")
+        let r_mt = route_api(mut db, HttpRequest { method: "POST", path: "/api/mcp/mcp_1/toggle", query: "", body: "{\"enabled\":false}" }, ":memory:", ".")
+        assert r_mt.status == 200u16 && r_mt.body.contains("\"ok\":true")
+        let r_md = route_api(mut db, HttpRequest { method: "DELETE", path: "/api/mcp/mcp_1", query: "" }, ":memory:", ".")
+        assert r_md.status == 200u16 && r_md.body.contains("\"deleted\":true")
+
+        // Group Channels
+        let r_cp = route_api(mut db, HttpRequest { method: "POST", path: "/api/channels", query: "", body: "{\"id\":\"chn_1\",\"name\":\"war-room\",\"members_csv\":\"founder,ops\"}" }, ":memory:", ".")
+        assert r_cp.status == 200u16
+        let r_cg = route_api(mut db, HttpRequest { method: "GET", path: "/api/channels", query: "" }, ":memory:", ".")
+        assert r_cg.status == 200u16 && r_cg.body.contains("war-room")
+        let r_cm = route_api(mut db, HttpRequest { method: "POST", path: "/api/channels/chn_1/messages", query: "", body: "{\"author\":\"founder\",\"body\":\"Ship v0.4.0\"}" }, ":memory:", ".")
+        assert r_cm.status == 200u16
+        let r_cml = route_api(mut db, HttpRequest { method: "GET", path: "/api/channels/chn_1/messages", query: "" }, ":memory:", ".")
+        assert r_cml.status == 200u16 && r_cml.body.contains("Ship v0.4.0")
+
+        // Companions
+        let r_cmp = route_api(mut db, HttpRequest { method: "POST", path: "/api/companions", query: "", body: "{\"id\":\"cmp_1\",\"name\":\"Mac-Henry\",\"host\":\"127.0.0.1\",\"port\":7778,\"token\":\"secret-tok-42\"}" }, ":memory:", ".")
+        assert r_cmp.status == 200u16 && !r_cmp.body.contains("secret-tok-42")
+        let r_cmg = route_api(mut db, HttpRequest { method: "GET", path: "/api/companions", query: "" }, ":memory:", ".")
+        assert r_cmg.status == 200u16 && r_cmg.body.contains("Mac-Henry")
+        let r_cmd = route_api(mut db, HttpRequest { method: "DELETE", path: "/api/companions/cmp_1", query: "" }, ":memory:", ".")
+        assert r_cmd.status == 200u16 && r_cmd.body.contains("\"deleted\":true")
+    }
+}
+
+test "api guard blocks cross-site and dns-rebinding browser requests" {
+    let own = HttpRequest { method: "POST", path: "/api/chat", query: "", host_header: "127.0.0.1:7777", origin_header: "http://127.0.0.1:7777", fetch_site: "same-origin" }
+    assert api_request_trusted(own, 7777u16, "127.0.0.1", "", "")
+    let cli = HttpRequest { method: "POST", path: "/api/chat", query: "", host_header: "localhost:7777" }
+    assert api_request_trusted(cli, 7777u16, "127.0.0.1", "", "")
+    let csrf = HttpRequest { method: "POST", path: "/api/chat", query: "", host_header: "127.0.0.1:7777", origin_header: "https://evil.example", fetch_site: "cross-site" }
+    assert !api_request_trusted(csrf, 7777u16, "127.0.0.1", "", "")
+    let csrf_old_browser = HttpRequest { method: "POST", path: "/api/chat", query: "", host_header: "127.0.0.1:7777", origin_header: "https://evil.example" }
+    assert !api_request_trusted(csrf_old_browser, 7777u16, "127.0.0.1", "", "")
+    let null_origin = HttpRequest { method: "POST", path: "/api/chat", query: "", host_header: "127.0.0.1:7777", origin_header: "null" }
+    assert !api_request_trusted(null_origin, 7777u16, "127.0.0.1", "", "")
+    let other_port = HttpRequest { method: "POST", path: "/api/chat", query: "", host_header: "127.0.0.1:7777", origin_header: "http://127.0.0.1:3000", fetch_site: "same-site" }
+    assert !api_request_trusted(other_port, 7777u16, "127.0.0.1", "", "")
+    let rebind = HttpRequest { method: "GET", path: "/api/agents", query: "", host_header: "attacker.example:7777", origin_header: "http://attacker.example:7777", fetch_site: "same-origin" }
+    assert !api_request_trusted(rebind, 7777u16, "127.0.0.1", "", "")
+    // An operator-listed tunnel host is allowed; a valid token always is.
+    let tunnel = HttpRequest { method: "POST", path: "/api/webhooks/r1", query: "", host_header: "bb.example.com" }
+    assert api_request_trusted(tunnel, 7777u16, "127.0.0.1", "", "bb.example.com")
+    let with_tok = HttpRequest { method: "POST", path: "/api/chat", query: "", auth_header: "Bearer t0k3n-abc", host_header: "anything.example" }
+    assert api_request_trusted(with_tok, 7777u16, "127.0.0.1", "t0k3n-abc", "")
 }

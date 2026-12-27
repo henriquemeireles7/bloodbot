@@ -1,13 +1,14 @@
 namespace bloodbot
 
-priv struct CliOpts {
-    db_path: str
-    json: bool
-    dry_run: bool
-    host: str
-    port: u16
-    repo_dir: str
-    rest: Vec<str>
+pub struct CliOpts {
+    pub db_path: str
+    pub json: bool
+    pub dry_run: bool
+    pub host: str
+    pub port: u16
+    pub port_set: bool = false
+    pub repo_dir: str
+    pub rest: Vec<str>
 }
 
 priv fn parse_u16_or(raw: str, fallback: u16) -> u16 {
@@ -42,6 +43,7 @@ priv fn parse_cli_opts(args: [str]) -> CliOpts needs { std.sys.Env } {
     let dry_run = false
     let host: str = "127.0.0.1"
     let port: u16 = DEFAULT_PORT
+    let port_set = false
     let repo_dir: str = "."
     let rest: Vec<str> = []
 
@@ -62,6 +64,7 @@ priv fn parse_cli_opts(args: [str]) -> CliOpts needs { std.sys.Env } {
             i += 2u64
         } else if a == "--port" && i + 1u64 < args.len() {
             port = parse_u16_or(args[i + 1u64], DEFAULT_PORT)
+            port_set = true
             i += 2u64
         } else if a == "--repo" && i + 1u64 < args.len() {
             repo_dir = args[i + 1u64].clone()
@@ -78,6 +81,7 @@ priv fn parse_cli_opts(args: [str]) -> CliOpts needs { std.sys.Env } {
         dry_run: dry_run,
         host: host,
         port: port,
+        port_set: port_set,
         repo_dir: repo_dir,
         rest: rest,
     }
@@ -120,7 +124,7 @@ priv fn positional_args(args: [str], start: u64) -> Vec<str> {
     out
 }
 
-priv fn resolve_self_bin() -> str needs { std.sys.Process } {
+pub fn resolve_self_bin() -> str needs { std.sys.Process } {
     try {
         std.sys.Process.self_path()?
     } catch {
@@ -129,28 +133,7 @@ priv fn resolve_self_bin() -> str needs { std.sys.Process } {
 }
 
 priv fn open_ready_db(db_path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
-    let parent = try {
-        std.path.parent(db_path)?
-    } catch {
-        NotFound {} => ""
-    }
-    if !parent.is_empty() && parent != "." {
-        try {
-            std.sys.Fs.make_dir_all(parent)?
-        } catch {
-            std.sys.IoError { .. } => ()
-        }
-    }
-    let db = open_store(db_path)?
-    try {
-        init_schema(mut db)?
-    } catch {
-        e => {
-            bsqlite.Database.close(move db)
-            fail e
-        }
-    }
-    db
+    open_store(db_path)?
 }
 
 priv fn find_agent_any(
@@ -211,12 +194,14 @@ GLOBAL FLAGS:
 COMMANDS:
   version                               Show version
   help                                  Show this help
-  init                                  Initialize DB, default agent, and mcp-config.json
+  init [--template <name>]              Initialize DB, optional team template, and mcp-config.json
   doctor                                Inspect Claude/Codex/Gemini, blood-browser, bloodgate, skills, DB
   serve [--host H] [--port P]           Start Mission Control HTTP/SSE server
   agent list|add|show|pause|resume|delete
-  thread list|new|show|search
+  thread list|new|show|search|pin|unpin|archive|rename
   chat <agent> <prompt> [--thread ID]   Run a live agent turn with skills + MCP tools
+  spawn <agent> <prompt> [--role R] [--parent ID] [--thread ID]
+  runs list|show|stream|stop|steer      Inspect and control background subagent runs
   board|jobs open|claim|next|done|list|show|search|tree|pulse|outcome|gate
   usage [--limit N]                     Show token/turn usage summary & recent events
   traces [--trace ID] [--agent ID] [--limit N]
@@ -226,6 +211,11 @@ COMMANDS:
   routines list|add|run-due             Manage scheduled routines
   approvals list|approve|deny           Review human-in-the-loop approvals
   mailbox list|send|read                Inter-agent mailbox messages
+  channel list|create|post|history      Shared multi-agent group channels
+  vault list|save|delete                Encrypted secrets vault (never echoes raw secrets)
+  mcp list|add|enable|disable|delete    Manage external MCP servers merged into mcp-config.json
+  companion serve|list|add|delete|run   Remote companion node daemon and command runner
+  template list|apply <name>            Apply starter team templates (solo-founder|app-studio|repo-maintainer)
   browser status|fetch <url>            Check blood-browser or fetch markdown
   mcp-bridge                            Run stdio JSON-RPC 2.0 MCP server
   migrate-openbot [--openbot-dir D] [--openbot-config C] [--apply]
@@ -236,9 +226,17 @@ COMMANDS:
 
 priv fn cmd_init(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Process } {
     let data_dir = default_data_dir()
+    let tpl = flag_str(opts.rest, "--template", "")
+    let ws = flag_str(opts.rest, "--workspace", ".")
     if opts.dry_run {
-        let preview = "{\"dry_run\":true,\"db_path\":\"${opts.db_path}\",\"data_dir\":\"${data_dir}\"}"
-        write_stdout("${preview}\n")
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("dry_run", true)
+        w.field_str("db_path", opts.db_path)
+        w.field_str("data_dir", data_dir)
+        if !tpl.is_empty() { w.field_str("template", tpl) }
+        w.end_object()
+        write_stdout("${w.finish()}\n")
         return 0u8
     }
     let db = try {
@@ -250,6 +248,19 @@ priv fn cmd_init(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.S
         }
     }
     defer bsqlite.Database.close(move db)
+
+    let template_items: Vec<str> = []
+    if !tpl.is_empty() {
+        template_items = try {
+            apply_team_template(mut db, tpl, ws, now_ms())?
+        } catch {
+            e => { write_stderr("init failed applying template '${tpl}': ${e}"); return 1u8 }
+        }
+        if template_items.is_empty() {
+            write_stderr("init failed: unknown template '${tpl}' (choose solo-founder, app-studio, or repo-maintainer)")
+            return 1u8
+        }
+    }
 
     let agents = try {
         list_agents(mut db)?
@@ -290,7 +301,7 @@ priv fn cmd_init(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.S
     }
 
     let self_bin = resolve_self_bin()
-    let mcp_path = write_mcp_config_file(data_dir, self_bin, opts.db_path, true)
+    let mcp_path = write_mcp_config_with_db(mut db, data_dir, self_bin, opts.db_path, true)
 
     if opts.json {
         let w = std.json.Writer.new()
@@ -299,12 +310,19 @@ priv fn cmd_init(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.S
         w.field_str("db_path", opts.db_path)
         w.field_str("mcp_config", mcp_path)
         w.field_bool("seeded_builder", seeded)
+        if !tpl.is_empty() {
+            w.field_str("template", tpl)
+            w.field_i64("template_items", template_items.len().to_i64())
+        }
         w.end_object()
         write_stdout("${w.finish()}\n")
     } else {
         write_stdout("Initialized bloodbot\n")
         write_stdout("  db:         ${opts.db_path}\n")
         write_stdout("  mcp-config: ${mcp_path}\n")
+        if !tpl.is_empty() {
+            write_stdout("  template:   ${tpl} (${std.text.show(template_items.len().to_i64())} items)\n")
+        }
         if seeded {
             write_stdout("  agent:      seeded default 'builder' agent\n")
         }
@@ -463,16 +481,20 @@ priv fn cmd_agent(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sy
 
 priv fn cmd_thread(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
     if opts.rest.len() < 2u64 {
-        write_stderr("usage: bloodbot thread <list|new|show|search> ...")
+        write_stderr("usage: bloodbot thread <list|new|show|search|pin|unpin|archive|rename> ...")
         return 2u8
     }
-    let sub = opts.rest[1u64]
+    let sub = opts.rest[1u64].clone()
     let db = try {
         open_ready_db(opts.db_path)?
     } catch {
         e => { write_stderr("db error: ${e}"); return 1u8 }
     }
     defer bsqlite.Database.close(move db)
+
+    if cliv4_thread_ctl(mut db, sub, opts) is .Some(code) {
+        return code
+    }
 
     if sub == "list" {
         let agent_id = flag_str(opts.rest, "--agent", "")
@@ -574,7 +596,7 @@ priv fn cmd_chat(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.S
     let skills = discover_skill_headers(opts.repo_dir)
     let skills_prompt = render_skills_prompt(skills, ag.skills_csv)
     let self_bin = resolve_self_bin()
-    let mcp_cfg = write_mcp_config_file(default_data_dir(), self_bin, opts.db_path, ag.browser_enabled)
+    let mcp_cfg = write_mcp_config_with_db(mut db, default_data_dir(), self_bin, opts.db_path, ag.browser_enabled)
 
     if opts.dry_run {
         let w = std.json.Writer.new()
@@ -606,7 +628,7 @@ pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio
         print_help()
         return 0u8
     }
-    let cmd = opts.rest[0u64]
+    let cmd = opts.rest[0u64].clone()
     if cmd == "help" || cmd == "--help" || cmd == "-h" {
         print_help()
         return 0u8
@@ -642,6 +664,7 @@ pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio
     if cmd == "mcp-bridge" { return run_mcp_bridge(opts.db_path) }
     if cmd == "migrate-openbot" { return cmd_migrate_openbot(opts) }
     if cmd == "hooks" { return cmd_hooks(opts) }
+    if cmd_v04_dispatch(cmd, opts) is .Some(code) { return code }
 
     write_stderr("unknown command: ${cmd} (run `bloodbot help`)")
     2u8

@@ -1,0 +1,358 @@
+namespace bloodbot
+
+// ---------------------------------------------------------------------------
+// Active Runs, Steer Queue, Attachments, Thread Controls & NDJSON Stream Log
+// ---------------------------------------------------------------------------
+
+priv const RUNS_ACTIVE_COLS: str = "id, thread_id, agent_id, parent_run_id, trace_id, role, prompt, status, pid, stream_path, reply_preview, error_msg, started_ms, updated_ms, ended_ms"
+priv const RUNS_STEER_COLS: str = "id, run_id, thread_id, content, delivered, created_ms"
+priv const RUNS_ATTACH_COLS: str = "id, thread_id, filename, mime_type, size_bytes, storage_path, created_ms"
+
+priv fn runs_decode_active(row: bsqlite.OutRow) -> ActiveRun {
+    ActiveRun {
+        id: row_str(row, 0u64),
+        thread_id: row_str(row, 1u64),
+        agent_id: row_str(row, 2u64),
+        parent_run_id: row_str(row, 3u64),
+        trace_id: row_str(row, 4u64),
+        role: row_str(row, 5u64),
+        prompt: row_str(row, 6u64),
+        status: row_str(row, 7u64),
+        pid: row_i64(row, 8u64),
+        stream_path: row_str(row, 9u64),
+        reply_preview: row_str(row, 10u64),
+        error_msg: row_str(row, 11u64),
+        started_ms: row_i64(row, 12u64),
+        updated_ms: row_i64(row, 13u64),
+        ended_ms: row_i64(row, 14u64),
+    }
+}
+
+priv fn runs_decode_steer(row: bsqlite.OutRow) -> SteerMessage {
+    SteerMessage {
+        id: row_str(row, 0u64),
+        run_id: row_str(row, 1u64),
+        thread_id: row_str(row, 2u64),
+        content: row_str(row, 3u64),
+        delivered: row_bool(row, 4u64),
+        created_ms: row_i64(row, 5u64),
+    }
+}
+
+priv fn runs_decode_attachment(row: bsqlite.OutRow) -> Attachment {
+    Attachment {
+        id: row_str(row, 0u64),
+        thread_id: row_str(row, 1u64),
+        filename: row_str(row, 2u64),
+        mime_type: row_str(row, 3u64),
+        size_bytes: row_i64(row, 4u64),
+        storage_path: row_str(row, 5u64),
+        created_ms: row_i64(row, 6u64),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Active Runs
+// ---------------------------------------------------------------------------
+
+pub fn create_active_run(mut db: bsqlite.Database, r: ActiveRun) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sql = "INSERT OR REPLACE INTO bb_active_runs (${RUNS_ACTIVE_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(r.id),
+        sql_text(r.thread_id),
+        sql_text(r.agent_id),
+        sql_text(r.parent_run_id),
+        sql_text(r.trace_id),
+        sql_text(r.role),
+        sql_text(r.prompt),
+        sql_text(r.status),
+        sql_int(r.pid),
+        sql_text(r.stream_path),
+        sql_text(r.reply_preview),
+        sql_text(r.error_msg),
+        sql_int(r.started_ms),
+        sql_int(r.updated_ms),
+        sql_int(r.ended_ms),
+    ]
+    let _ = db.exec_params(sql, params)?
+}
+
+pub fn update_active_run_pid(mut db: bsqlite.Database, run_id: str, pid: i64, updated_ms: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_int(pid), sql_int(updated_ms), sql_text(run_id)]
+    let _ = db.exec_params("UPDATE bb_active_runs SET pid = ?, updated_ms = ? WHERE id = ?", params)?
+}
+
+pub fn update_active_run_state(mut db: bsqlite.Database, run_id: str, status: str, trace_id: str, reply_preview: str, error_msg: str, updated_ms: i64, ended_ms: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sql = "UPDATE bb_active_runs SET status = ?, trace_id = CASE WHEN ? != '' THEN ? ELSE trace_id END, reply_preview = CASE WHEN ? != '' THEN ? ELSE reply_preview END, error_msg = ?, updated_ms = ?, ended_ms = CASE WHEN ? > 0 THEN ? ELSE ended_ms END WHERE id = ?"
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(status),
+        sql_text(trace_id),
+        sql_text(trace_id),
+        sql_text(reply_preview),
+        sql_text(reply_preview),
+        sql_text(error_msg),
+        sql_int(updated_ms),
+        sql_int(ended_ms),
+        sql_int(ended_ms),
+        sql_text(run_id),
+    ]
+    let _ = db.exec_params(sql, params)?
+}
+
+pub fn get_active_run(mut db: bsqlite.Database, run_id: str) -> Option<ActiveRun> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(run_id)]
+    let rs = db.query_params("SELECT ${RUNS_ACTIVE_COLS} FROM bb_active_runs WHERE id = ? LIMIT 1", params)?
+    if rs.rows.is_empty() { return .None }
+    .Some(runs_decode_active(rs.rows[0u64]))
+}
+
+pub fn list_active_runs(mut db: bsqlite.Database, status: str, parent_run_id: str, limit: i64) -> Vec<ActiveRun> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let lim = if limit <= 0i64 { 50i64 } else { limit }
+    let has_status = !status.is_empty() && status != "all"
+    let has_parent = !parent_run_id.is_empty()
+    let rs = if has_status && has_parent {
+        let params: Vec<bsqlite.OwnedVal> = [sql_text(status), sql_text(parent_run_id), sql_int(lim)]
+        db.query_params("SELECT ${RUNS_ACTIVE_COLS} FROM bb_active_runs WHERE status = ? AND parent_run_id = ? ORDER BY started_ms DESC, updated_ms DESC, id DESC LIMIT ?", params)?
+    } else if has_status {
+        let params: Vec<bsqlite.OwnedVal> = [sql_text(status), sql_int(lim)]
+        db.query_params("SELECT ${RUNS_ACTIVE_COLS} FROM bb_active_runs WHERE status = ? ORDER BY started_ms DESC, updated_ms DESC, id DESC LIMIT ?", params)?
+    } else if has_parent {
+        let params: Vec<bsqlite.OwnedVal> = [sql_text(parent_run_id), sql_int(lim)]
+        db.query_params("SELECT ${RUNS_ACTIVE_COLS} FROM bb_active_runs WHERE parent_run_id = ? ORDER BY started_ms DESC, updated_ms DESC, id DESC LIMIT ?", params)?
+    } else {
+        let params: Vec<bsqlite.OwnedVal> = [sql_int(lim)]
+        db.query_params("SELECT ${RUNS_ACTIVE_COLS} FROM bb_active_runs ORDER BY started_ms DESC, updated_ms DESC, id DESC LIMIT ?", params)?
+    }
+    let out: Vec<ActiveRun> = []
+    for row in rs.rows { out.push(runs_decode_active(row)) }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Steer Queue
+// ---------------------------------------------------------------------------
+
+pub fn enqueue_steer(mut db: bsqlite.Database, m: SteerMessage) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sql = "INSERT OR REPLACE INTO bb_steer_queue (${RUNS_STEER_COLS}) VALUES (?, ?, ?, ?, ?, ?)"
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(m.id),
+        sql_text(m.run_id),
+        sql_text(m.thread_id),
+        sql_text(m.content),
+        sql_bool(m.delivered),
+        sql_int(m.created_ms),
+    ]
+    let _ = db.exec_params(sql, params)?
+}
+
+pub fn pop_pending_steers(mut db: bsqlite.Database, run_id: str, thread_id: str) -> Vec<SteerMessage> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let has_run = !run_id.is_empty()
+    let has_thread = !thread_id.is_empty()
+    if !has_run && !has_thread {
+        return []
+    }
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> Vec<SteerMessage> {
+        let rs = if has_run && has_thread {
+            let params: Vec<bsqlite.OwnedVal> = [sql_text(run_id), sql_text(thread_id)]
+            tx.query_params("SELECT ${RUNS_STEER_COLS} FROM bb_steer_queue WHERE delivered = 0 AND (run_id = ? OR thread_id = ?) ORDER BY created_ms ASC, id ASC", params)?
+        } else if has_run {
+            let params: Vec<bsqlite.OwnedVal> = [sql_text(run_id)]
+            tx.query_params("SELECT ${RUNS_STEER_COLS} FROM bb_steer_queue WHERE delivered = 0 AND run_id = ? ORDER BY created_ms ASC, id ASC", params)?
+        } else {
+            let params: Vec<bsqlite.OwnedVal> = [sql_text(thread_id)]
+            tx.query_params("SELECT ${RUNS_STEER_COLS} FROM bb_steer_queue WHERE delivered = 0 AND thread_id = ? ORDER BY created_ms ASC, id ASC", params)?
+        }
+        let out: Vec<SteerMessage> = []
+        for row in rs.rows {
+            let m = runs_decode_steer(row)
+            let upd_params: Vec<bsqlite.OwnedVal> = [sql_text(m.id)]
+            let _ = tx.exec_params("UPDATE bb_steer_queue SET delivered = 1 WHERE id = ?", upd_params)?
+            out.push(m)
+        }
+        out
+    })?
+}
+
+pub fn list_steers(mut db: bsqlite.Database, thread_id: str) -> Vec<SteerMessage> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = if thread_id.is_empty() {
+        db.query("SELECT ${RUNS_STEER_COLS} FROM bb_steer_queue ORDER BY created_ms ASC, id ASC")?
+    } else {
+        let params: Vec<bsqlite.OwnedVal> = [sql_text(thread_id)]
+        db.query_params("SELECT ${RUNS_STEER_COLS} FROM bb_steer_queue WHERE thread_id = ? ORDER BY created_ms ASC, id ASC", params)?
+    }
+    let out: Vec<SteerMessage> = []
+    for row in rs.rows { out.push(runs_decode_steer(row)) }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Attachments
+// ---------------------------------------------------------------------------
+
+pub fn create_attachment(mut db: bsqlite.Database, a: Attachment) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sql = "INSERT OR REPLACE INTO bb_attachments (${RUNS_ATTACH_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?)"
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(a.id),
+        sql_text(a.thread_id),
+        sql_text(a.filename),
+        sql_text(a.mime_type),
+        sql_int(a.size_bytes),
+        sql_text(a.storage_path),
+        sql_int(a.created_ms),
+    ]
+    let _ = db.exec_params(sql, params)?
+}
+
+pub fn get_attachment(mut db: bsqlite.Database, id: str) -> Option<Attachment> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(id)]
+    let rs = db.query_params("SELECT ${RUNS_ATTACH_COLS} FROM bb_attachments WHERE id = ? LIMIT 1", params)?
+    if rs.rows.is_empty() { return .None }
+    .Some(runs_decode_attachment(rs.rows[0u64]))
+}
+
+pub fn list_attachments(mut db: bsqlite.Database, thread_id: str) -> Vec<Attachment> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = if thread_id.is_empty() {
+        db.query("SELECT ${RUNS_ATTACH_COLS} FROM bb_attachments ORDER BY created_ms DESC, id DESC")?
+    } else {
+        let params: Vec<bsqlite.OwnedVal> = [sql_text(thread_id)]
+        db.query_params("SELECT ${RUNS_ATTACH_COLS} FROM bb_attachments WHERE thread_id = ? ORDER BY created_ms DESC, id DESC", params)?
+    }
+    let out: Vec<Attachment> = []
+    for row in rs.rows { out.push(runs_decode_attachment(row)) }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Thread Controls
+// ---------------------------------------------------------------------------
+
+pub fn set_thread_pinned(mut db: bsqlite.Database, thread_id: str, pinned: bool, updated_ms: i64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_bool(pinned), sql_int(updated_ms), sql_text(thread_id)]
+    let n = db.exec_params("UPDATE bb_threads SET pinned = ?, updated_ms = ? WHERE id = ?", params)?
+    n > 0i64
+}
+
+pub fn set_thread_archived(mut db: bsqlite.Database, thread_id: str, archived: bool, updated_ms: i64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_bool(archived), sql_int(updated_ms), sql_text(thread_id)]
+    let n = db.exec_params("UPDATE bb_threads SET archived = ?, updated_ms = ? WHERE id = ?", params)?
+    n > 0i64
+}
+
+pub fn rename_thread(mut db: bsqlite.Database, thread_id: str, title: str, updated_ms: i64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(title), sql_int(updated_ms), sql_text(thread_id)]
+    let n = db.exec_params("UPDATE bb_threads SET title = ?, updated_ms = ? WHERE id = ?", params)?
+    n > 0i64
+}
+
+pub fn delete_thread(mut db: bsqlite.Database, thread_id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p_msg: Vec<bsqlite.OwnedVal> = [sql_text(thread_id)]
+    let _ = db.exec_params("DELETE FROM bb_messages WHERE thread_id = ?", p_msg)?
+    let p_steer: Vec<bsqlite.OwnedVal> = [sql_text(thread_id)]
+    let _ = db.exec_params("DELETE FROM bb_steer_queue WHERE thread_id = ?", p_steer)?
+    let p_att: Vec<bsqlite.OwnedVal> = [sql_text(thread_id)]
+    let _ = db.exec_params("DELETE FROM bb_attachments WHERE thread_id = ?", p_att)?
+    let p_th: Vec<bsqlite.OwnedVal> = [sql_text(thread_id)]
+    let n = db.exec_params("DELETE FROM bb_threads WHERE id = ?", p_th)?
+    n > 0i64
+}
+
+// ---------------------------------------------------------------------------
+// Streaming NDJSON Event Log
+// ---------------------------------------------------------------------------
+
+priv fn runs_ensure_parent_dir(path: str) needs { std.sys.Fs } {
+    let _ok: bool = try {
+        let dir = std.path.parent(path)?
+        if !dir.is_empty() && dir != "." {
+            std.sys.Fs.make_dir_all(dir)?
+        }
+        true
+    } catch {
+        std.NotFound { .. } | std.sys.IoError { .. } => false
+    }
+}
+
+pub fn append_stream_event(stream_path: str, ev: StreamEvent) needs { std.sys.Fs } {
+    if stream_path.is_empty() { return }
+    runs_ensure_parent_dir(stream_path)
+    let line = std.json.encode(ev)
+    let entry = "${line}\n"
+    let appended: bool = try {
+        let fd = std.sys.Fs.open(stream_path, std.sys.OpenHow.Append)?
+        let w_res = try std.sys.Fs.write_all(fd, std.bytes.of_str(entry).view_of())
+        std.sys.Fs.close_quiet(move fd)
+        w_res.is_ok()
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if appended { return }
+    let existing: str = try {
+        std.sys.Fs.read_text(stream_path)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => ""
+    }
+    let combined = "${existing}${entry}"
+    let _w: bool = try {
+        std.sys.write_text(stream_path, combined)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn runs_fast_seq(line: str) -> Option<i64> {
+    let key = r#""seq":"#
+    let start_pos: u64 = try {
+        line.find(key)? + key.len()
+    } catch {
+        std.NotFound { .. } => return .None
+    }
+    let n = line.len()
+    let i = start_pos
+    while i < n && line.byte(i) == ' ' { i += 1u64 }
+    let neg = false
+    if i < n && line.byte(i) == '-' {
+        neg = true
+        i += 1u64
+    }
+    let acc: i64 = 0i64
+    let digits = 0u64
+    while i < n {
+        let b = line.byte(i)
+        if b >= '0' && b <= '9' {
+            acc = acc * 10i64 + (b - '0').to_i64()
+            digits += 1u64
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    if digits == 0u64 { return .None }
+    .Some(if neg { -acc } else { acc })
+}
+
+pub fn read_stream_events(stream_path: str, after_seq: i64) -> Vec<StreamEvent> needs { std.sys.Fs } {
+    let out: Vec<StreamEvent> = []
+    if stream_path.is_empty() { return out }
+    let content: str = try {
+        std.sys.Fs.read_text(stream_path)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return out
+    }
+    for raw_line in content.lines() {
+        let t = raw_line.trim()
+        if t.is_empty() { continue }
+        if after_seq > 0i64 {
+            if runs_fast_seq(t) is .Some(seq_val) {
+                if seq_val <= after_seq { continue }
+            }
+        }
+        let dec = try std.json.decode<StreamEvent>(t)
+        if dec is .Ok(ev) {
+            if ev.seq > after_seq {
+                out.push(ev)
+            }
+        }
+    }
+    out
+}

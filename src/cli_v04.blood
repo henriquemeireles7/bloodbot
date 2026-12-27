@@ -1,0 +1,709 @@
+namespace bloodbot
+
+priv fn cliv4_join_from(xs: [str], start: u64) -> str {
+    let parts: Vec<str> = []
+    for i in start..xs.len() {
+        parts.push(xs[i].clone())
+    }
+    std.text.join(parts, " ")
+}
+
+priv fn cliv4_mask_hint(secret: str) -> str {
+    if secret.len() <= 4u64 { return "***" }
+    let start = secret.floor_char_boundary(secret.len() - 4u64)
+    let tail = secret[start..secret.len()].clone()
+    "***${tail}"
+}
+
+priv fn cliv4_json_flag(key: str, ok: bool, id_key: str, id_val: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool(key, ok)
+    w.field_str(id_key, id_val)
+    w.end_object()
+    w.finish()
+}
+
+priv fn cliv4_thread_ctl(
+    mut db: bsqlite.Database,
+    sub: str,
+    opts: CliOpts,
+) -> Option<u8> needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    if sub != "pin" && sub != "unpin" && sub != "archive" && sub != "rename" {
+        return .None
+    }
+    let pos = positional_args(opts.rest, 2u64)
+    if pos.is_empty() {
+        write_stderr("usage: bloodbot thread ${sub} <thread_id>${if sub == "rename" { " <new_title>" } else { "" }}")
+        return .Some(2u8)
+    }
+    let tid = pos[0u64].clone()
+    let ts = now_ms()
+    if sub == "rename" {
+        let title = if pos.len() >= 2u64 { cliv4_join_from(pos.view_of(), 1u64) } else { flag_str(opts.rest, "--title", "") }
+        if title.trim().is_empty() {
+            write_stderr("usage: bloodbot thread rename <thread_id> <new_title>")
+            return .Some(2u8)
+        }
+        if opts.dry_run {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_bool("dry_run", true)
+            w.field_str("thread_id", tid)
+            w.field_str("title", title)
+            w.end_object()
+            write_stdout("${w.finish()}\n")
+            return .Some(0u8)
+        }
+        let ok = try { rename_thread(mut db, tid, title, ts)? } catch { e => { write_stderr("db error: ${e}"); return .Some(1u8) } }
+        if opts.json { write_stdout("${cliv4_json_flag("renamed", ok, "id", tid)}\n") }
+        else if ok { write_stdout("Renamed thread ${tid} to '${title}'\n") }
+        else { write_stderr("thread not found: ${tid}") }
+        return .Some(if ok { 0u8 } else { 1u8 })
+    }
+    if opts.dry_run {
+        write_stdout("${cliv4_json_flag("dry_run", true, sub, tid)}\n")
+        return .Some(0u8)
+    }
+    let ok = try {
+        if sub == "pin" { set_thread_pinned(mut db, tid, true, ts)? }
+        else if sub == "unpin" { set_thread_pinned(mut db, tid, false, ts)? }
+        else { set_thread_archived(mut db, tid, true, ts)? }
+    } catch {
+        e => { write_stderr("db error: ${e}"); return .Some(1u8) }
+    }
+    if opts.json { write_stdout("${cliv4_json_flag("ok", ok, "id", tid)}\n") }
+    else if ok { write_stdout("Updated thread ${tid} (${sub})\n") }
+    else { write_stderr("thread not found: ${tid}") }
+    .Some(if ok { 0u8 } else { 1u8 })
+}
+
+priv fn cliv4_exec_run(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let run_id = flag_str(opts.rest, "--run-id", "")
+    if run_id.trim().is_empty() {
+        let pos = positional_args(opts.rest, 1u64)
+        if !pos.is_empty() { run_id = pos[0u64].clone() }
+    }
+    if run_id.trim().is_empty() {
+        write_stderr("usage: bloodbot _exec-run --run-id <id>")
+        return 2u8
+    }
+    exec_run_worker(opts.db_path, run_id, opts.repo_dir)
+}
+
+priv fn cliv4_spawn(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    let pos = positional_args(opts.rest, 1u64)
+    if pos.len() < 2u64 {
+        write_stderr("usage: bloodbot spawn <agent> <prompt> [--role R] [--parent ID] [--thread ID]")
+        return 2u8
+    }
+    let agent_key = pos[0u64].clone()
+    let prompt = cliv4_join_from(pos.view_of(), 1u64)
+    let role = flag_str(opts.rest, "--role", "subagent")
+    let parent = flag_str(opts.rest, "--parent", "")
+    let thread_id = flag_str(opts.rest, "--thread", "")
+
+    let db = try { open_ready_db(opts.db_path)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+    defer bsqlite.Database.close(move db)
+
+    let found = try { find_agent_any(mut db, agent_key)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+    let .Some(ag) = found else {
+        write_stderr("agent not found: ${agent_key}")
+        return 1u8
+    }
+    if opts.dry_run {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("dry_run", true)
+        w.field_str("agent_id", ag.id)
+        w.field_str("role", role)
+        w.field_str("parent_run_id", parent)
+        w.field_str("thread_id", thread_id)
+        w.field_str("prompt", prompt)
+        w.end_object()
+        write_stdout("${w.finish()}\n")
+        return 0u8
+    }
+    let res = start_async_run(mut db, resolve_self_bin(), opts.db_path, ag.id, thread_id, prompt, parent, role)
+    match res {
+        .Ok(run) => {
+            if opts.json { write_stdout("${std.json.encode(run)}\n") }
+            else { write_stdout("Spawned run ${run.id} (agent=${run.agent_id}, thread=${run.thread_id}, status=${run.status})\n") }
+            0u8
+        }
+        .Err(msg) => {
+            write_stderr("spawn failed: ${msg}")
+            1u8
+        }
+    }
+}
+
+priv fn cliv4_runs(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    if opts.rest.len() < 2u64 {
+        write_stderr("usage: bloodbot runs <list|show|stream|stop|steer> ...")
+        return 2u8
+    }
+    let sub = opts.rest[1u64]
+    let db = try { open_ready_db(opts.db_path)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+    defer bsqlite.Database.close(move db)
+
+    if sub == "list" {
+        let status = flag_str(opts.rest, "--status", "")
+        let parent = flag_str(opts.rest, "--parent", "")
+        let limit = parse_i64_or(flag_str(opts.rest, "--limit", "50"), 50)
+        let rows = try { list_active_runs(mut db, status, parent, limit)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+        if opts.json {
+            write_stdout("${std.json.encode(rows)}\n")
+        } else if rows.is_empty() {
+            write_stdout("No runs found.\n")
+        } else {
+            for r in rows {
+                write_stdout("${r.id}\t${r.agent_id}\t${r.status}\t${r.role}\t${r.thread_id}\t${truncate_preview(r.prompt, 80u64)}\n")
+            }
+        }
+        return 0u8
+    }
+
+    let pos = positional_args(opts.rest, 2u64)
+    if pos.is_empty() {
+        write_stderr("usage: bloodbot runs ${sub} <run_id> ...")
+        return 2u8
+    }
+    let rid = pos[0u64].clone()
+
+    if sub == "show" {
+        let found = try { get_active_run(mut db, rid)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+        let .Some(r) = found else { write_stderr("run not found: ${rid}"); return 1u8 }
+        if opts.json {
+            write_stdout("${std.json.encode(r)}\n")
+        } else {
+            write_stdout("id:           ${r.id}\nagent_id:     ${r.agent_id}\nthread_id:    ${r.thread_id}\nparent_run:   ${r.parent_run_id}\nrole:         ${r.role}\nstatus:       ${r.status}\npid:          ${std.text.show(r.pid)}\ntrace_id:     ${r.trace_id}\nstream_path:  ${r.stream_path}\nprompt:       ${r.prompt}\nreply:        ${r.reply_preview}\nerror:        ${r.error_msg}\n")
+        }
+        return 0u8
+    }
+
+    if sub == "stream" {
+        let found = try { get_active_run(mut db, rid)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+        let .Some(r) = found else { write_stderr("run not found: ${rid}"); return 1u8 }
+        let after = parse_i64_or(flag_str(opts.rest, "--after", "0"), 0)
+        let evs = read_stream_events(r.stream_path, after)
+        if opts.json {
+            write_stdout("${std.json.encode(evs)}\n")
+        } else {
+            for ev in evs {
+                write_stdout("[${std.text.show(ev.seq)}] ${ev.kind}: ${ev.text}\n")
+            }
+        }
+        return 0u8
+    }
+
+    if sub == "stop" {
+        if opts.dry_run {
+            write_stdout("${cliv4_json_flag("dry_run", true, "stop_run", rid)}\n")
+            return 0u8
+        }
+        let ok = stop_active_run(mut db, rid)
+        if opts.json { write_stdout("${cliv4_json_flag("stopped", ok, "run_id", rid)}\n") }
+        else if ok { write_stdout("Stopped run ${rid}\n") }
+        else { write_stderr("could not stop run: ${rid}") }
+        return if ok { 0u8 } else { 1u8 }
+    }
+
+    if sub == "steer" {
+        if pos.len() < 2u64 {
+            write_stderr("usage: bloodbot runs steer <run_id> <content>")
+            return 2u8
+        }
+        let content = cliv4_join_from(pos.view_of(), 1u64)
+        let tid = flag_str(opts.rest, "--thread", "")
+        if tid.is_empty() {
+            let found = try { get_active_run(mut db, rid)? } catch { _ => .None }
+            if found is .Some(r) { tid = r.thread_id }
+        }
+        let m = SteerMessage {
+            id: make_id("str"),
+            run_id: rid,
+            thread_id: tid,
+            content: content,
+            delivered: false,
+            created_ms: now_ms(),
+        }
+        if opts.dry_run {
+            write_stdout("${std.json.encode(m)}\n")
+            return 0u8
+        }
+        let encoded = std.json.encode(m)
+        let mid = m.id.clone()
+        let target_run = m.run_id.clone()
+        try { enqueue_steer(mut db, m)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+        if opts.json { write_stdout("${encoded}\n") } else { write_stdout("Queued steer ${mid} for run ${target_run}\n") }
+        return 0u8
+    }
+
+    write_stderr("unknown runs subcommand: ${sub}")
+    2u8
+}
+
+priv fn cliv4_companion(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
+    if opts.rest.len() < 2u64 {
+        write_stderr("usage: bloodbot companion <serve|list|add|delete|run> ...")
+        return 2u8
+    }
+    let sub = opts.rest[1u64]
+    let port_u16: u16 = if opts.port_set { opts.port } else { 7778u16 }
+
+    if sub == "serve" {
+        let token = flag_str(opts.rest, "--token", "")
+        if token.is_empty() {
+            token = std.sys.Env.var("BLOODBOT_COMPANION_TOKEN") ?? ""
+        }
+        if token.is_empty() {
+            write_stderr("usage: bloodbot companion serve [--host 127.0.0.1] [--port 7778] --token <tok> [--workspace <dir>]")
+            return 2u8
+        }
+        let ws = flag_str(opts.rest, "--workspace", ".")
+        if opts.dry_run {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_bool("dry_run", true)
+            w.field_str("host", opts.host)
+            w.field_i64("port", port_u16.to_i64())
+            w.field_str("workspace", ws)
+            w.end_object()
+            write_stdout("${w.finish()}\n")
+            return 0u8
+        }
+        return start_companion_server(opts.host, port_u16, token, ws)
+    }
+
+    let db = try { open_ready_db(opts.db_path)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+    defer bsqlite.Database.close(move db)
+
+    if sub == "list" {
+        let rows = try { list_companions(mut db)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+        if opts.json {
+            write_stdout("${std.json.encode(rows)}\n")
+        } else if rows.is_empty() {
+            write_stdout("No companion nodes registered.\n")
+        } else {
+            for c in rows {
+                write_stdout("${c.id}\t${c.name}\t${c.host}:${std.text.show(c.port)}\t${c.os_name}\t${c.status}\t${c.token_hint}\n")
+            }
+        }
+        return 0u8
+    }
+
+    let pos = positional_args(opts.rest, 2u64)
+    if sub == "add" {
+        let name = if !pos.is_empty() { pos[0u64].clone() } else { flag_str(opts.rest, "--name", "") }
+        let token = flag_str(opts.rest, "--token", "")
+        if name.trim().is_empty() || token.is_empty() {
+            write_stderr("usage: bloodbot companion add <name> [--host H] [--port 7778] --token <tok> [--os macos|linux|windows]")
+            return 2u8
+        }
+        let node = CompanionNode {
+            id: flag_str(opts.rest, "--id", make_id("cmp")),
+            name: name,
+            host: opts.host.clone(),
+            port: port_u16.to_i64(),
+            token_hint: cliv4_mask_hint(token),
+            os_name: flag_str(opts.rest, "--os", "macos"),
+            status: "registered",
+            created_ms: now_ms(),
+        }
+        if opts.dry_run {
+            write_stdout("${std.json.encode(node)}\n")
+            return 0u8
+        }
+        let encoded = std.json.encode(node)
+        let cid = node.id.clone()
+        try { upsert_companion(mut db, node, token)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+        if opts.json { write_stdout("${encoded}\n") } else { write_stdout("Saved companion ${cid}\n") }
+        return 0u8
+    }
+
+    if sub == "delete" {
+        if pos.is_empty() { write_stderr("usage: bloodbot companion delete <id>"); return 2u8 }
+        let cid = pos[0u64].clone()
+        if opts.dry_run {
+            write_stdout("${cliv4_json_flag("dry_run", true, "delete_companion", cid)}\n")
+            return 0u8
+        }
+        let ok = try { delete_companion(mut db, cid)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+        if opts.json { write_stdout("${cliv4_json_flag("deleted", ok, "id", cid)}\n") }
+        else if ok { write_stdout("Deleted companion ${cid}\n") }
+        else { write_stderr("companion not found: ${cid}") }
+        return if ok { 0u8 } else { 1u8 }
+    }
+
+    if sub == "run" {
+        if pos.len() < 2u64 {
+            write_stderr("usage: bloodbot companion run <id> <command> [--action exec]")
+            return 2u8
+        }
+        let cid = pos[0u64].clone()
+        let cmd_str = cliv4_join_from(pos.view_of(), 1u64)
+        let action = flag_str(opts.rest, "--action", "exec")
+        let found = try { get_companion_secret(mut db, cid)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+        let .Some(pair) = found else { write_stderr("companion not found: ${cid}"); return 1u8 }
+        let node = pair.0
+        let tok = pair.1
+        let pw = std.json.Writer.new()
+        pw.begin_object()
+        pw.field_str("command", cmd_str)
+        pw.end_object()
+        let payload = pw.finish()
+        if opts.dry_run {
+            let dw = std.json.Writer.new()
+            dw.begin_object()
+            dw.field_bool("dry_run", true)
+            dw.field_str("companion_id", node.id)
+            dw.field_str("host", node.host)
+            dw.field_i64("port", node.port)
+            dw.field_str("action", action)
+            dw.end_object()
+            write_stdout("${dw.finish()}\n")
+            return 0u8
+        }
+        let res = companion_exec_remote(node.host, node.port.to_u16(), tok, action, payload)
+        if opts.json {
+            let rw = std.json.Writer.new()
+            rw.begin_object()
+            rw.field_bool("ok", res.0)
+            rw.field_str("id", node.id)
+            rw.field_str("output", res.1)
+            rw.end_object()
+            write_stdout("${rw.finish()}\n")
+        } else if res.0 {
+            write_stdout("${res.1}\n")
+        } else {
+            write_stderr("companion run failed: ${res.1}")
+        }
+        return if res.0 { 0u8 } else { 1u8 }
+    }
+
+    write_stderr("unknown companion subcommand: ${sub}")
+    2u8
+}
+
+priv fn cliv4_vault(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    if opts.rest.len() < 2u64 {
+        write_stderr("usage: bloodbot vault <list|save|delete> ...")
+        return 2u8
+    }
+    let sub = opts.rest[1u64]
+    let db = try { open_ready_db(opts.db_path)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+    defer bsqlite.Database.close(move db)
+
+    if sub == "list" {
+        let kind = flag_str(opts.rest, "--kind", "")
+        let rows = try { list_vault_meta(mut db, kind)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+        if opts.json {
+            write_stdout("${std.json.encode(rows)}\n")
+        } else if rows.is_empty() {
+            write_stdout("Vault is empty.\n")
+        } else {
+            for v in rows {
+                write_stdout("${v.id}\t${v.name}\t${v.kind}\t${v.scope}\t${v.hint}\n")
+            }
+        }
+        return 0u8
+    }
+
+    let pos = positional_args(opts.rest, 2u64)
+    if sub == "save" {
+        if pos.len() < 2u64 {
+            write_stderr("usage: bloodbot vault save <name> <value> [--kind api_key|login] [--scope global]")
+            return 2u8
+        }
+        let name = pos[0u64].clone()
+        let val = pos[1u64].clone()
+        let kind = flag_str(opts.rest, "--kind", "api_key")
+        let scope = flag_str(opts.rest, "--scope", "global")
+        let id = flag_str(opts.rest, "--id", make_id("vlt"))
+        if opts.dry_run {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_bool("dry_run", true)
+            w.field_str("id", id)
+            w.field_str("name", name)
+            w.field_str("kind", kind)
+            w.field_str("scope", scope)
+            w.end_object()
+            write_stdout("${w.finish()}\n")
+            return 0u8
+        }
+        let meta = try { save_vault_secret(mut db, id, name, kind, scope, val, now_ms())? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+        if opts.json {
+            write_stdout("${std.json.encode(meta)}\n")
+        } else {
+            write_stdout("Saved vault secret '${meta.name}' (${meta.id}, kind=${meta.kind}, scope=${meta.scope}, hint=${meta.hint})\n")
+        }
+        return 0u8
+    }
+
+    if sub == "delete" {
+        if pos.is_empty() { write_stderr("usage: bloodbot vault delete <id>"); return 2u8 }
+        let vid = pos[0u64].clone()
+        if opts.dry_run {
+            write_stdout("${cliv4_json_flag("dry_run", true, "delete_vault", vid)}\n")
+            return 0u8
+        }
+        let ok = try { delete_vault_secret(mut db, vid)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+        if opts.json { write_stdout("${cliv4_json_flag("deleted", ok, "id", vid)}\n") }
+        else if ok { write_stdout("Deleted vault secret ${vid}\n") }
+        else { write_stderr("vault item not found: ${vid}") }
+        return if ok { 0u8 } else { 1u8 }
+    }
+
+    write_stderr("unknown vault subcommand: ${sub}")
+    2u8
+}
+
+priv fn cliv4_mcp(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    if opts.rest.len() < 2u64 {
+        write_stderr("usage: bloodbot mcp <list|add|enable|disable|delete> ...")
+        return 2u8
+    }
+    let sub = opts.rest[1u64]
+    let db = try { open_ready_db(opts.db_path)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+    defer bsqlite.Database.close(move db)
+
+    if sub == "list" {
+        let rows = try { list_mcp_servers(mut db, false)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+        if opts.json {
+            write_stdout("${std.json.encode(rows)}\n")
+        } else if rows.is_empty() {
+            write_stdout("No external MCP servers configured.\n")
+        } else {
+            for s in rows {
+                let st = if s.enabled { "enabled" } else { "disabled" }
+                write_stdout("${s.id}\t${s.name}\t${st}\t${s.command}\t${s.args_json}\n")
+            }
+        }
+        return 0u8
+    }
+
+    let pos = positional_args(opts.rest, 2u64)
+    if sub == "add" {
+        if pos.len() < 2u64 {
+            write_stderr("usage: bloodbot mcp add <name> <command> [--args '[]'] [--env-keys '[]'] [--scope global]")
+            return 2u8
+        }
+        let cfg = McpServerConfig {
+            id: flag_str(opts.rest, "--id", make_id("mcp")),
+            name: pos[0u64].clone(),
+            command: pos[1u64].clone(),
+            args_json: flag_str(opts.rest, "--args", "[]"),
+            env_keys_json: flag_str(opts.rest, "--env-keys", "[]"),
+            enabled: true,
+            scope: flag_str(opts.rest, "--scope", "global"),
+            created_ms: now_ms(),
+        }
+        if opts.dry_run {
+            write_stdout("${std.json.encode(cfg)}\n")
+            return 0u8
+        }
+        let encoded = std.json.encode(cfg)
+        let mid = cfg.id.clone()
+        let mname = cfg.name.clone()
+        try { upsert_mcp_server(mut db, cfg)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+        if opts.json { write_stdout("${encoded}\n") } else { write_stdout("Saved MCP server ${mid} (${mname})\n") }
+        return 0u8
+    }
+
+    if sub == "enable" || sub == "disable" {
+        if pos.is_empty() { write_stderr("usage: bloodbot mcp ${sub} <id>"); return 2u8 }
+        let mid = pos[0u64].clone()
+        let en = sub == "enable"
+        if opts.dry_run {
+            write_stdout("${cliv4_json_flag("dry_run", true, sub, mid)}\n")
+            return 0u8
+        }
+        let ok = try { toggle_mcp_server(mut db, mid, en)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+        if opts.json { write_stdout("${cliv4_json_flag("updated", ok, "id", mid)}\n") }
+        else if ok { write_stdout("MCP server ${mid} enabled=${std.text.show(en)}\n") }
+        else { write_stderr("MCP server not found: ${mid}") }
+        return if ok { 0u8 } else { 1u8 }
+    }
+
+    if sub == "delete" {
+        if pos.is_empty() { write_stderr("usage: bloodbot mcp delete <id>"); return 2u8 }
+        let mid = pos[0u64].clone()
+        if opts.dry_run {
+            write_stdout("${cliv4_json_flag("dry_run", true, "delete_mcp", mid)}\n")
+            return 0u8
+        }
+        let ok = try { delete_mcp_server(mut db, mid)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+        if opts.json { write_stdout("${cliv4_json_flag("deleted", ok, "id", mid)}\n") }
+        else if ok { write_stdout("Deleted MCP server ${mid}\n") }
+        else { write_stderr("MCP server not found: ${mid}") }
+        return if ok { 0u8 } else { 1u8 }
+    }
+
+    write_stderr("unknown mcp subcommand: ${sub}")
+    2u8
+}
+
+priv fn cliv4_channel(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    if opts.rest.len() < 2u64 {
+        write_stderr("usage: bloodbot channel <list|create|post|history> ...")
+        return 2u8
+    }
+    let sub = opts.rest[1u64]
+    let db = try { open_ready_db(opts.db_path)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+    defer bsqlite.Database.close(move db)
+
+    if sub == "list" {
+        let rows = try { list_channels(mut db)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+        if opts.json {
+            write_stdout("${std.json.encode(rows)}\n")
+        } else if rows.is_empty() {
+            write_stdout("No channels configured.\n")
+        } else {
+            for ch in rows {
+                write_stdout("${ch.id}\t#${ch.name}\t[${ch.members_csv}]\t${ch.description}\n")
+            }
+        }
+        return 0u8
+    }
+
+    let pos = positional_args(opts.rest, 2u64)
+    if sub == "create" {
+        let name = if !pos.is_empty() { pos[0u64].clone() } else { flag_str(opts.rest, "--name", "") }
+        if name.trim().is_empty() {
+            write_stderr("usage: bloodbot channel create <name> [--members a,b] [--description D]")
+            return 2u8
+        }
+        let ch = Channel {
+            id: flag_str(opts.rest, "--id", make_id("ch")),
+            name: name,
+            description: flag_str(opts.rest, "--description", ""),
+            members_csv: flag_str(opts.rest, "--members", ""),
+            section: flag_str(opts.rest, "--section", "channels"),
+            created_ms: now_ms(),
+        }
+        if opts.dry_run {
+            write_stdout("${std.json.encode(ch)}\n")
+            return 0u8
+        }
+        let encoded = std.json.encode(ch)
+        let cid = ch.id.clone()
+        let cname = ch.name.clone()
+        try { upsert_channel(mut db, ch)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+        if opts.json { write_stdout("${encoded}\n") } else { write_stdout("Created channel #${cname} (${cid})\n") }
+        return 0u8
+    }
+
+    if sub == "post" {
+        if pos.len() < 3u64 {
+            write_stderr("usage: bloodbot channel post <channel_id> <author> <body>")
+            return 2u8
+        }
+        let m = ChannelMessage {
+            id: make_id("chm"),
+            channel_id: pos[0u64].clone(),
+            author: pos[1u64].clone(),
+            body: cliv4_join_from(pos.view_of(), 2u64),
+            created_ms: now_ms(),
+        }
+        if opts.dry_run {
+            write_stdout("${std.json.encode(m)}\n")
+            return 0u8
+        }
+        let encoded = std.json.encode(m)
+        let mid = m.id.clone()
+        let ch_id = m.channel_id.clone()
+        try { post_channel_message(mut db, m)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+        if opts.json { write_stdout("${encoded}\n") } else { write_stdout("Posted ${mid} to ${ch_id}\n") }
+        return 0u8
+    }
+
+    if sub == "history" {
+        if pos.is_empty() { write_stderr("usage: bloodbot channel history <channel_id> [--limit N]"); return 2u8 }
+        let ch_id = pos[0u64].clone()
+        let limit = parse_i64_or(flag_str(opts.rest, "--limit", "50"), 50)
+        let rows = try { list_channel_messages(mut db, ch_id, limit)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+        if opts.json {
+            write_stdout("${std.json.encode(rows)}\n")
+        } else {
+            for m in rows {
+                write_stdout("[${m.author}] ${m.body}\n")
+            }
+        }
+        return 0u8
+    }
+
+    write_stderr("unknown channel subcommand: ${sub}")
+    2u8
+}
+
+priv fn cliv4_template(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    if opts.rest.len() < 2u64 {
+        write_stderr("usage: bloodbot template <list|apply> ...")
+        return 2u8
+    }
+    let sub = opts.rest[1u64]
+    if sub == "list" {
+        if opts.json {
+            write_stdout("[{\"name\":\"solo-founder\",\"description\":\"Lean founder team: builder, researcher, operator\"},{\"name\":\"app-studio\",\"description\":\"Multi-app studio: product, engineering, growth, QA\"},{\"name\":\"repo-maintainer\",\"description\":\"Open-source maintainer: triage, coder, reviewer\"}]\n")
+        } else {
+            write_stdout("solo-founder\tLean founder team: builder, researcher, operator\n")
+            write_stdout("app-studio\tMulti-app studio: product, engineering, growth, QA\n")
+            write_stdout("repo-maintainer\tOpen-source maintainer: triage, coder, reviewer\n")
+        }
+        return 0u8
+    }
+    if sub == "apply" {
+        let pos = positional_args(opts.rest, 2u64)
+        if pos.is_empty() {
+            write_stderr("usage: bloodbot template apply <solo-founder|app-studio|repo-maintainer> [--workspace <dir>]")
+            return 2u8
+        }
+        let tpl = pos[0u64].clone()
+        let ws = flag_str(opts.rest, "--workspace", ".")
+        if opts.dry_run {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_bool("dry_run", true)
+            w.field_str("template", tpl)
+            w.field_str("workspace", ws)
+            w.end_object()
+            write_stdout("${w.finish()}\n")
+            return 0u8
+        }
+        let db = try { open_ready_db(opts.db_path)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+        defer bsqlite.Database.close(move db)
+        let created = try { apply_team_template(mut db, tpl, ws, now_ms())? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+        if created.is_empty() {
+            write_stderr("unknown template: ${tpl} (choose solo-founder, app-studio, or repo-maintainer)")
+            return 1u8
+        }
+        if opts.json {
+            write_stdout("${std.json.encode(created)}\n")
+        } else {
+            write_stdout("Applied template '${tpl}' (${std.text.show(created.len().to_i64())} items):\n")
+            for item in created {
+                write_stdout("  - ${item}\n")
+            }
+        }
+        return 0u8
+    }
+    write_stderr("unknown template subcommand: ${sub}")
+    2u8
+}
+
+pub fn cmd_v04_dispatch(
+    cmd: str,
+    opts: CliOpts,
+) -> Option<u8> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
+    if cmd == "_exec-run" { return .Some(cliv4_exec_run(opts)) }
+    if cmd == "spawn" { return .Some(cliv4_spawn(opts)) }
+    if cmd == "runs" { return .Some(cliv4_runs(opts)) }
+    if cmd == "companion" { return .Some(cliv4_companion(opts)) }
+    if cmd == "vault" { return .Some(cliv4_vault(opts)) }
+    if cmd == "mcp" { return .Some(cliv4_mcp(opts)) }
+    if cmd == "channel" { return .Some(cliv4_channel(opts)) }
+    if cmd == "template" { return .Some(cliv4_template(opts)) }
+    .None
+}

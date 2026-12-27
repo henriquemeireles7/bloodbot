@@ -12,7 +12,15 @@ priv struct MigMdHeader {
 
 priv fn mig_is_sensitive_table(name: str) -> bool {
     let lo = tbl_ascii_lower(name)
-    lo.contains("secret") || lo.contains("token") || lo.contains("key") || lo.contains("vault") || lo.contains("credential") || lo.contains("password")
+    lo.contains("secret") || lo.contains("token") || lo.contains("key") || lo.contains("vault") || lo.contains("credential") || lo.contains("password") || lo.contains("cookie") || lo.contains("oauth") || lo.contains("auth") || lo.contains("jwt") || lo.contains("bearer") || lo.contains("private")
+}
+
+priv fn mig_looks_secret_text(label: str, content: str) -> bool {
+    let lo_l = tbl_ascii_lower(label)
+    if lo_l.contains("secret") || lo_l.contains("token") || lo_l.contains("password") || lo_l.contains("cookie") || lo_l.contains("credential") || lo_l.contains("api_key") || lo_l.contains("apikey") || lo_l.contains("bearer") {
+        return true
+    }
+    content.contains("BEGIN PRIVATE KEY") || content.contains("sk-ant-") || content.contains("ghp_")
 }
 
 priv fn mig_extract_header(md: str, fallback: str) -> MigMdHeader {
@@ -265,6 +273,228 @@ priv fn mig_legacy_db(mut db: bsqlite.Database, openbot_dir: str, dry_run: bool,
     }
 }
 
+priv fn mig_col_idx(cols: Vec<str>, candidates: [str]) -> Option<u64> {
+    for cand in candidates {
+        for i in 0u64..cols.len() {
+            if cols[i] == cand {
+                return .Some(i)
+            }
+        }
+    }
+    .None
+}
+
+priv fn mig_row_opt_str(row: bsqlite.OutRow, idx: Option<u64>, fallback: str) -> str {
+    match idx {
+        .Some(i) => {
+            let v = row_str(row, i)
+            if v.is_empty() { fallback.clone() } else { v }
+        }
+        .None => fallback.clone()
+    }
+}
+
+priv fn mig_row_opt_i64(row: bsqlite.OutRow, idx: Option<u64>, fallback: i64) -> i64 {
+    match idx {
+        .Some(i) => {
+            let v = row_i64(row, i)
+            if v == 0i64 { fallback } else { v }
+        }
+        .None => fallback
+    }
+}
+
+priv fn mig_row_opt_bool(row: bsqlite.OutRow, idx: Option<u64>, fallback: bool) -> bool {
+    match idx {
+        .Some(i) => row_bool(row, i)
+        .None => fallback
+    }
+}
+
+priv fn mig_openbot_memories(mut dst: bsqlite.Database, mut src: bsqlite.Database, tname: str, dry_run: bool, ts: i64, mut report: MigrationReport) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let qname = tbl_quote_ident(tname)
+    let rs = src.query("SELECT * FROM ${qname}")?
+    let cols: Vec<str> = []
+    for c in rs.columns { cols.push(tbl_ascii_lower(c.name)) }
+
+    let i_id = mig_col_idx(cols, ["id", "memory_id"])
+    let i_ag = mig_col_idx(cols, ["agent_id", "agentid", "owner"])
+    let i_sc = mig_col_idx(cols, ["scope"])
+    let i_inc = mig_col_idx(cols, ["inclusion", "mode"])
+    let i_lbl = mig_col_idx(cols, ["label", "title", "name", "topic"])
+    let i_cnt = mig_col_idx(cols, ["content", "text", "body", "value"])
+    let i_cr = mig_col_idx(cols, ["created_ms", "created_at"])
+    let i_up = mig_col_idx(cols, ["updated_ms", "updated_at"])
+
+    let found: i64 = 0i64
+    let imported: i64 = 0i64
+    let idx: i64 = 0i64
+    for row in rs.rows {
+        idx += 1i64
+        let content = mig_row_opt_str(row, i_cnt, "")
+        let label = mig_row_opt_str(row, i_lbl, "")
+        if content.trim().is_empty() || mig_looks_secret_text(label, content) { continue }
+        found += 1i64
+        if dry_run { continue }
+        let mem = Memory {
+            id: mig_row_opt_str(row, i_id, "ob_mem_${idx}"),
+            agent_id: mig_row_opt_str(row, i_ag, "default"),
+            scope: mig_row_opt_str(row, i_sc, "agent"),
+            inclusion: mig_row_opt_str(row, i_inc, "searchable"),
+            label: label,
+            content: truncate_preview(content, 16384u64),
+            created_ms: mig_row_opt_i64(row, i_cr, ts),
+            updated_ms: mig_row_opt_i64(row, i_up, ts),
+        }
+        let res = try add_memory(mut dst, mem)
+        if res.is_ok() { imported += 1i64 }
+    }
+    if dry_run {
+        report.notes.push("found openbot.db memories (${tname}): ${found} safe rows")
+    } else {
+        report.notes.push("imported openbot.db memories (${tname}): ${imported}/${found} safe rows")
+    }
+}
+
+priv fn mig_openbot_routines(mut dst: bsqlite.Database, mut src: bsqlite.Database, tname: str, dry_run: bool, ts: i64, mut report: MigrationReport) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let qname = tbl_quote_ident(tname)
+    let rs = src.query("SELECT * FROM ${qname}")?
+    let cols: Vec<str> = []
+    for c in rs.columns { cols.push(tbl_ascii_lower(c.name)) }
+
+    let i_id = mig_col_idx(cols, ["id", "routine_id"])
+    let i_ag = mig_col_idx(cols, ["agent_id", "agentid"])
+    let i_nm = mig_col_idx(cols, ["name", "title"])
+    let i_sc = mig_col_idx(cols, ["schedule", "cron", "cron_expr"])
+    let i_pr = mig_col_idx(cols, ["prompt", "instructions", "task"])
+    let i_en = mig_col_idx(cols, ["enabled", "active"])
+    let i_cr = mig_col_idx(cols, ["created_ms", "created_at"])
+
+    let found: i64 = 0i64
+    let imported: i64 = 0i64
+    let idx: i64 = 0i64
+    for row in rs.rows {
+        idx += 1i64
+        let name = mig_row_opt_str(row, i_nm, "")
+        let prompt = mig_row_opt_str(row, i_pr, "")
+        if name.trim().is_empty() && prompt.trim().is_empty() { continue }
+        if mig_looks_secret_text(name, prompt) { continue }
+        found += 1i64
+        if dry_run { continue }
+        let r = Routine {
+            id: mig_row_opt_str(row, i_id, "ob_rt_${idx}"),
+            agent_id: mig_row_opt_str(row, i_ag, "default"),
+            name: if name.is_empty() { "Routine ${idx}" } else { name },
+            schedule: mig_row_opt_str(row, i_sc, "0 9 * * *"),
+            prompt: truncate_preview(prompt, 16384u64),
+            gate_cmd: "",
+            enabled: mig_row_opt_bool(row, i_en, true),
+            last_run_ms: 0i64,
+            last_status: "never",
+            run_count: 0i64,
+            created_ms: mig_row_opt_i64(row, i_cr, ts),
+        }
+        let res = try upsert_routine(mut dst, r)
+        if res.is_ok() { imported += 1i64 }
+    }
+    if dry_run {
+        report.notes.push("found openbot.db routines (${tname}): ${found} rows")
+    } else {
+        report.notes.push("imported openbot.db routines (${tname}): ${imported}/${found} rows")
+    }
+}
+
+priv fn mig_openbot_threads(mut dst: bsqlite.Database, mut src: bsqlite.Database, tname: str, dry_run: bool, ts: i64, mut report: MigrationReport) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let qname = tbl_quote_ident(tname)
+    let rs = src.query("SELECT * FROM ${qname}")?
+    let cols: Vec<str> = []
+    for c in rs.columns { cols.push(tbl_ascii_lower(c.name)) }
+
+    let i_id = mig_col_idx(cols, ["id", "thread_id", "conversation_id"])
+    let i_ag = mig_col_idx(cols, ["agent_id", "agentid"])
+    let i_ti = mig_col_idx(cols, ["title", "name", "subject"])
+    let i_st = mig_col_idx(cols, ["status"])
+    let i_pn = mig_col_idx(cols, ["pinned"])
+    let i_ar = mig_col_idx(cols, ["archived"])
+    let i_cr = mig_col_idx(cols, ["created_ms", "created_at"])
+    let i_up = mig_col_idx(cols, ["updated_ms", "updated_at"])
+
+    let found: i64 = 0i64
+    let imported: i64 = 0i64
+    let idx: i64 = 0i64
+    for row in rs.rows {
+        idx += 1i64
+        let id = mig_row_opt_str(row, i_id, "ob_th_${idx}")
+        let title = mig_row_opt_str(row, i_ti, "Migrated thread")
+        if mig_looks_secret_text(title, "") { continue }
+        found += 1i64
+        if dry_run { continue }
+        let th = Thread {
+            id: id,
+            agent_id: mig_row_opt_str(row, i_ag, "default"),
+            title: truncate_preview(title, 256u64),
+            provider_session_id: "",
+            status: mig_row_opt_str(row, i_st, "idle"),
+            pinned: mig_row_opt_bool(row, i_pn, false),
+            archived: mig_row_opt_bool(row, i_ar, false),
+            created_ms: mig_row_opt_i64(row, i_cr, ts),
+            updated_ms: mig_row_opt_i64(row, i_up, ts),
+        }
+        let res = try create_thread(mut dst, th)
+        if res.is_ok() { imported += 1i64 }
+    }
+    if dry_run {
+        report.notes.push("found openbot.db threads (${tname}): ${found} rows")
+    } else {
+        report.notes.push("imported openbot.db threads (${tname}): ${imported}/${found} rows")
+    }
+}
+
+priv fn mig_run_openbot_db(mut db: bsqlite.Database, ob_path: str, dry_run: bool, ts: i64, mut report: MigrationReport) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let src_db = bsqlite.Database.open(ob_path)?
+    let res = try {
+        let rs = src_db.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name ASC")?
+        for row in rs.rows {
+            let tname = row_str(row, 0u64)
+            if !tbl_is_safe_ident(tname) { continue }
+            if mig_is_sensitive_table(tname) {
+                report.notes.push("skipped sensitive openbot.db table: ${tname}")
+                continue
+            }
+            let lo = tbl_ascii_lower(tname)
+            if lo == "memories" || lo == "agent_memories" {
+                mig_openbot_memories(mut db, mut src_db, tname, dry_run, ts, mut report)?
+            } else if lo == "routines" || lo == "cron_jobs" {
+                mig_openbot_routines(mut db, mut src_db, tname, dry_run, ts, mut report)?
+            } else if lo == "threads" || lo == "conversations" {
+                mig_openbot_threads(mut db, mut src_db, tname, dry_run, ts, mut report)?
+            }
+        }
+    }
+    bsqlite.Database.close(move src_db)
+    if res is .Err(e) {
+        fail e
+    }
+}
+
+priv fn mig_openbot_db(mut db: bsqlite.Database, openbot_config: str, dry_run: bool, ts: i64, mut report: MigrationReport) needs { std.sys.Fs } {
+    let ob_path = std.path.join(openbot_config, "openbot.db")
+    let has_db: bool = try {
+        std.sys.Fs.exists(ob_path)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !has_db {
+        report.notes.push("openbot.db not present: ${ob_path}")
+        return
+    }
+    let run_res = try mig_run_openbot_db(mut db, ob_path, dry_run, ts, mut report)
+    if run_res is .Err(e) {
+        let msg = bsqlite.error_text(e)
+        report.notes.push("openbot.db error: ${msg}")
+    }
+}
+
 pub fn migrate_from_openbot(mut db: bsqlite.Database, openbot_dir: str, openbot_config: str, dry_run: bool) -> MigrationReport needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } {
     let ts = now_ms()
     let report = MigrationReport {
@@ -282,5 +512,6 @@ pub fn migrate_from_openbot(mut db: bsqlite.Database, openbot_dir: str, openbot_
     mig_agents(mut db, openbot_dir, dry_run, ts, mut report)
     mig_skills(openbot_dir, openbot_config, dry_run, mut report)
     mig_legacy_db(mut db, openbot_dir, dry_run, mut report)
+    mig_openbot_db(mut db, openbot_config, dry_run, ts, mut report)
     report
 }

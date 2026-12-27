@@ -2,99 +2,131 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#dc1f3a">
+<meta name="apple-mobile-web-app-capable" content="yes">
 <title>BloodBot — Mission Control</title>
+<link rel="manifest" href="/manifest.webmanifest">
 <style>
-:root{--bg:#090a0f;--bg2:#11131b;--bg3:#181b26;--bg4:#202433;--bd:rgba(255,255,255,.08);--bd2:rgba(255,255,255,.14);--tx:#eef0f6;--tx2:#969db2;--tx3:#666d84;--ac:#dc1f3a;--ac2:#f13552;--acg:rgba(220,31,58,.15);--ok:#22c55e;--okg:rgba(34,197,94,.14);--wr:#f59e0b;--wrg:rgba(245,158,11,.15);--in:#38bdf8;--ing:rgba(56,189,248,.14);--r:12px;--mono:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;--sans:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Roboto,sans-serif}
+:root{--bg:#090a0f;--bg2:#11131b;--bg3:#181b26;--bg4:#202433;--bd:rgba(255,255,255,.08);--bd2:rgba(255,255,255,.15);--tx:#eef0f6;--tx2:#969db2;--tx3:#666d84;--ac:#dc1f3a;--ac2:#f13552;--acg:rgba(220,31,58,.15);--ok:#22c55e;--okg:rgba(34,197,94,.14);--wr:#f59e0b;--wrg:rgba(245,158,11,.15);--in:#38bdf8;--ing:rgba(56,189,248,.14);--r:12px;--mono:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;--sans:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Roboto,sans-serif}
 *{box-sizing:border-box;margin:0;padding:0}
-body{background:var(--bg);color:var(--tx);font-family:var(--sans);font-size:14px;line-height:1.45;display:flex;min-height:100vh;overflow-x:hidden}
+html,body{max-width:100vw;overflow-x:hidden;background:var(--bg);color:var(--tx);font-family:var(--sans);font-size:14px;line-height:1.45}
+body{display:flex;min-height:100vh}
 button,input,select,textarea{font:inherit;color:inherit}
-button{cursor:pointer;border:1px solid var(--bd);background:var(--bg3);padding:7px 12px;border-radius:8px;transition:.15s;display:inline-flex;align-items:center;gap:6px;font-weight:500}
+button{cursor:pointer;border:1px solid var(--bd);background:var(--bg3);padding:7px 12px;border-radius:8px;transition:.15s;display:inline-flex;align-items:center;gap:6px;font-weight:500;max-width:100%}
 button:hover{background:var(--bg4);border-color:var(--bd2)}
+button:disabled{opacity:.55;cursor:not-allowed}
 button.pri{background:var(--ac);border-color:var(--ac);color:#fff}
 button.pri:hover{background:var(--ac2)}
 button.ok{background:var(--okg);border-color:rgba(34,197,94,.35);color:#86efac}
-button.bad{background:var(--acg);border-color:rgba(220,31,58,.4);color:#fda4af}
+button.bad{background:var(--acg);border-color:rgba(220,31,58,.45);color:#fda4af}
+button.wr{background:var(--wrg);border-color:rgba(245,158,11,.4);color:#fcd34d}
 button.sm{padding:4px 9px;font-size:12px;border-radius:7px}
-input,select,textarea{background:var(--bg);border:1px solid var(--bd);border-radius:8px;padding:8px 10px;width:100%;outline:none}
+button.xs{padding:2px 6px;font-size:11px;border-radius:6px}
+input,select,textarea{background:var(--bg);border:1px solid var(--bd);border-radius:8px;padding:8px 10px;width:100%;min-width:0;outline:none}
 input:focus,select:focus,textarea:focus{border-color:var(--ac)}
 textarea{resize:vertical;min-height:74px;font-family:var(--mono);font-size:12.5px}
-.side{width:236px;flex:0 0 236px;background:var(--bg2);border-right:1px solid var(--bd);display:flex;flex-direction:column;padding:16px 12px;gap:6px;position:sticky;top:0;height:100vh}
-.logo{display:flex;align-items:center;gap:10px;padding:6px 8px 14px;border-bottom:1px solid var(--bd);margin-bottom:6px}
-.mark{width:30px;height:30px;border-radius:9px;background:linear-gradient(135deg,var(--ac),#7f0c20);display:grid;place-items:center;font-weight:800;font-size:15px;box-shadow:0 0 22px var(--acg)}
+.side{width:244px;flex:0 0 244px;background:var(--bg2);border-right:1px solid var(--bd);display:flex;flex-direction:column;padding:14px 10px;gap:6px;position:sticky;top:0;height:100vh}
+.logo{display:flex;align-items:center;gap:10px;padding:6px 8px 12px;border-bottom:1px solid var(--bd);margin-bottom:4px}
+.mark{width:30px;height:30px;border-radius:9px;background:linear-gradient(135deg,var(--ac),#7f0c20);display:grid;place-items:center;font-weight:800;font-size:15px;box-shadow:0 0 22px var(--acg);flex:0 0 30px}
 .logo h1{font-size:15px;font-weight:700;letter-spacing:-.01em}
 .logo small{display:block;color:var(--tx3);font-size:11px;font-family:var(--mono)}
-.nav{display:flex;flex-direction:column;gap:3px;flex:1;overflow-y:auto}
-.nav button{justify-content:space-between;background:transparent;border:1px solid transparent;padding:9px 10px;color:var(--tx2);font-size:13.5px}
+.nav{display:flex;flex-direction:column;gap:2px;flex:1;overflow-y:auto}
+.nav button{justify-content:space-between;background:transparent;border:1px solid transparent;padding:8px 10px;color:var(--tx2);font-size:13px;width:100%}
 .nav button:hover{background:var(--bg3);color:var(--tx)}
-.nav button.on{background:var(--acg);border-color:rgba(220,31,58,.35);color:#fff}
-.badge{font-size:11px;font-family:var(--mono);padding:1px 7px;border-radius:99px;background:var(--bg4);color:var(--tx2)}
-.badge.red{background:var(--ac);color:#fff}
-.badge.ok{background:var(--okg);color:#86efac}
-.badge.wr{background:var(--wrg);color:#fcd34d}
-.badge.in{background:var(--ing);color:#7dd3fc}
-.sse{padding:10px;border-top:1px solid var(--bd);font-size:12px;color:var(--tx2);display:flex;align-items:center;gap:8px}
+.nav button.on{background:var(--acg);border-color:rgba(220,31,58,.38);color:#fff}
+.badge{font-size:11px;font-family:var(--mono);padding:1px 7px;border-radius:99px;background:var(--bg4);color:var(--tx2);white-space:nowrap}
+.badge.red{background:var(--ac);color:#fff}.badge.ok{background:var(--okg);color:#86efac}.badge.wr{background:var(--wrg);color:#fcd34d}.badge.in{background:var(--ing);color:#7dd3fc}
+.sse{padding:9px 8px;border-top:1px solid var(--bd);font-size:12px;color:var(--tx2);display:flex;align-items:center;gap:8px}
 .dot{width:8px;height:8px;border-radius:50%;background:var(--wr);flex:0 0 8px}
 .dot.live{background:var(--ok);box-shadow:0 0 8px var(--ok)}
-.main{flex:1;min-width:0;display:flex;flex-direction:column}
-.top{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 22px;border-bottom:1px solid var(--bd);background:rgba(17,19,27,.82);backdrop-filter:blur(10px);position:sticky;top:0;z-index:10}
+.main{flex:1;min-width:0;display:flex;flex-direction:column;max-width:100%}
+.top{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:12px 18px;border-bottom:1px solid var(--bd);background:rgba(17,19,27,.86);backdrop-filter:blur(10px);position:sticky;top:0;z-index:10;flex-wrap:wrap}
 .top h2{font-size:16px;font-weight:650}
 .mob{display:none}
-.view{padding:20px 22px;display:none;flex-direction:column;gap:18px;max-width:1420px;width:100%}
+.view{padding:18px;display:none;flex-direction:column;gap:16px;max-width:1440px;width:100%;min-width:0}
 .view.on{display:flex}
-.grid{display:grid;gap:14px}
-.g5{grid-template-columns:repeat(auto-fit,minmax(175px,1fr))}
-.g3{grid-template-columns:repeat(auto-fit,minmax(290px,1fr))}
-.g2{grid-template-columns:repeat(auto-fit,minmax(360px,1fr))}
-.card{background:var(--bg2);border:1px solid var(--bd);border-radius:var(--r);padding:16px;display:flex;flex-direction:column;gap:12px}
-.card h3{font-size:13.5px;font-weight:650;color:var(--tx);display:flex;align-items:center;justify-content:space-between;gap:8px}
-.kpi .val{font-size:28px;font-weight:750;letter-spacing:-.02em;font-family:var(--mono)}
+.grid{display:grid;gap:14px;min-width:0}
+.g5{grid-template-columns:repeat(auto-fit,minmax(min(165px,100%),1fr))}
+.g3{grid-template-columns:repeat(auto-fit,minmax(min(270px,100%),1fr))}
+.g2{grid-template-columns:repeat(auto-fit,minmax(min(330px,100%),1fr))}
+.card{background:var(--bg2);border:1px solid var(--bd);border-radius:var(--r);padding:15px;display:flex;flex-direction:column;gap:11px;min-width:0}
+.card h3{font-size:13.5px;font-weight:650;color:var(--tx);display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.kpi .val{font-size:26px;font-weight:750;letter-spacing:-.02em;font-family:var(--mono)}
 .kpi .sub{font-size:12px;color:var(--tx2)}
-.row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}
 .row.sp{justify-content:space-between}
-.col{display:flex;flex-direction:column;gap:8px}
-.item{background:var(--bg3);border:1px solid var(--bd);border-radius:10px;padding:12px;display:flex;flex-direction:column;gap:7px}
+.row.nw{flex-wrap:nowrap}
+.col{display:flex;flex-direction:column;gap:8px;min-width:0}
+.item{background:var(--bg3);border:1px solid var(--bd);border-radius:10px;padding:11px;display:flex;flex-direction:column;gap:6px;min-width:0}
 .muted{color:var(--tx2);font-size:12.5px}
-.mono{font-family:var(--mono);font-size:12px}
-.split{display:grid;grid-template-columns:280px 1fr;gap:14px;min-height:70vh}
-.chatbox{display:flex;flex-direction:column;height:74vh}
-.msgs{flex:1;overflow-y:auto;display:flex;flex-direction:column;gap:10px;padding-right:4px}
-.msg{padding:11px 13px;border-radius:11px;border:1px solid var(--bd);background:var(--bg3);max-width:88%;white-space:pre-wrap;word-break:break-word}
-.msg.user{align-self:flex-end;background:var(--acg);border-color:rgba(220,31,58,.35)}
-.msg .meta{font-size:11px;color:var(--tx3);margin-bottom:4px;display:flex;gap:8px;align-items:center}
-.tblwrap{overflow:auto;border:1px solid var(--bd);border-radius:10px;max-height:420px}
+.mono{font-family:var(--mono);font-size:12px;word-break:break-word}
+.split{display:grid;grid-template-columns:minmax(250px,290px) minmax(0,1fr);gap:14px;min-height:70vh}
+.chatbox{display:flex;flex-direction:column;height:75vh;min-width:0}
+.msgs{flex:1;overflow-y:auto;display:flex;flex-direction:column;gap:10px;padding-right:4px;min-width:0}
+.msg{padding:11px 13px;border-radius:11px;border:1px solid var(--bd);background:var(--bg3);max-width:92%;word-break:break-word;overflow-wrap:anywhere}
+.msg.user{align-self:flex-end;background:var(--acg);border-color:rgba(220,31,58,.38)}
+.msg.stream{border-color:var(--in);box-shadow:0 0 0 1px rgba(56,189,248,.18)}
+.msg .meta{font-size:11px;color:var(--tx3);margin-bottom:5px;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.stream-dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--ac);animation:pulse 1s infinite}
+@keyframes pulse{0%,100%{opacity:1}50%{opacity:.25}}
+.inline-card{background:var(--bg2);border:1px solid rgba(245,158,11,.45);border-left:3px solid var(--wr);border-radius:10px;padding:11px;display:flex;flex-direction:column;gap:7px}
+.inline-card.takeover{border-color:rgba(220,31,58,.5);border-left-color:var(--ac)}
+.att-row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.att-chip{background:var(--bg3);border:1px solid var(--bd);border-radius:8px;padding:5px 8px;font-size:12px;display:inline-flex;align-items:center;gap:6px;max-width:100%}
+.att-img{max-width:180px;max-height:120px;border-radius:8px;border:1px solid var(--bd2);display:block;object-fit:cover}
+.md h1,.md h2,.md h3,.md h4{margin:6px 0 4px;font-weight:700;line-height:1.25}
+.md h1{font-size:16px}.md h2{font-size:15px}.md h3{font-size:14px}
+.md p{margin:4px 0}.md ul,.md ol{padding-left:18px;margin:4px 0}
+.md blockquote{border-left:3px solid var(--ac);padding-left:10px;color:var(--tx2);margin:6px 0}
+.md code{background:var(--bg);padding:1px 5px;border-radius:5px;font-family:var(--mono);font-size:12px}
+.md a{color:var(--in);text-decoration:underline}
+.codeblk{background:var(--bg);border:1px solid var(--bd);border-radius:9px;margin:7px 0;overflow:hidden}
+.codehdr{display:flex;justify-content:space-between;align-items:center;padding:5px 9px;background:rgba(255,255,255,.03);border-bottom:1px solid var(--bd);font-size:11px;font-family:var(--mono);color:var(--tx2)}
+.codeblk pre{padding:9px;overflow-x:auto;font-family:var(--mono);font-size:12px;line-height:1.45;margin:0}
+.codeblk pre code{background:none;padding:0}
+.md-chart{background:var(--bg);border:1px solid var(--bd);border-radius:9px;padding:9px;margin:7px 0}
+.tblwrap{overflow:auto;border:1px solid var(--bd);border-radius:10px;max-height:420px;max-width:100%}
 table{width:100%;border-collapse:collapse;font-size:12.5px}
-th,td{padding:8px 10px;border-bottom:1px solid var(--bd);text-align:left;vertical-align:top}
+th,td{padding:7px 9px;border-bottom:1px solid var(--bd);text-align:left;vertical-align:top}
 th{background:var(--bg3);color:var(--tx2);font-weight:600;position:sticky;top:0}
 tr:hover td{background:rgba(255,255,255,.02)}
-.barwrap{height:16px;background:var(--bg);border-radius:5px;overflow:hidden;position:relative;min-width:140px}
+.barwrap{height:16px;background:var(--bg);border-radius:5px;overflow:hidden;position:relative;min-width:120px}
 .bar{position:absolute;top:2px;bottom:2px;border-radius:4px;min-width:4px}
 .bar.turn{background:var(--ac)}.bar.provider{background:var(--in)}.bar.tool{background:var(--ok)}.bar.err{background:var(--wr)}
-.modalbg{position:fixed;inset:0;background:rgba(0,0,0,.68);display:none;place-items:center;padding:16px;z-index:50}
+.modalbg{position:fixed;inset:0;background:rgba(0,0,0,.7);display:none;place-items:center;padding:16px;z-index:50}
 .modalbg.on{display:grid}
-.modal{background:var(--bg2);border:1px solid var(--bd2);border-radius:14px;max-width:580px;width:100%;padding:20px;display:flex;flex-direction:column;gap:12px;max-height:90vh;overflow-y:auto}
-pre.code{background:var(--bg);border:1px solid var(--bd);border-radius:8px;padding:10px;overflow:auto;font-family:var(--mono);font-size:12px;white-space:pre-wrap;word-break:break-word;max-height:320px}
+.modal{background:var(--bg2);border:1px solid var(--bd2);border-radius:14px;max-width:580px;width:100%;padding:18px;display:flex;flex-direction:column;gap:12px;max-height:90vh;overflow-y:auto}
+pre.code{background:var(--bg);border:1px solid var(--bd);border-radius:8px;padding:10px;overflow:auto;font-family:var(--mono);font-size:12px;white-space:pre-wrap;word-break:break-word;max-height:300px}
 .pillbtn{display:flex;gap:6px;flex-wrap:wrap}
 .pillbtn button.on{background:var(--acg);border-color:var(--ac);color:#fff}
-.toast{position:fixed;right:18px;bottom:18px;background:var(--bg3);border:1px solid var(--bd2);padding:10px 14px;border-radius:10px;font-size:13px;z-index:60;display:none}
+.sec-hdr{font-size:11.5px;text-transform:uppercase;letter-spacing:.08em;color:var(--tx3);font-weight:700;padding:4px 2px}
+.toast{position:fixed;right:16px;bottom:16px;background:var(--bg3);border:1px solid var(--bd2);padding:10px 14px;border-radius:10px;font-size:13px;z-index:60;display:none;max-width:calc(100vw - 32px)}
 .toast.on{display:block}
+.backdrop{display:none;position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:35}
+.backdrop.on{display:block}
 @media(max-width:860px){
-  .side{position:fixed;left:-250px;z-index:40;transition:.2s}
+  .side{position:fixed;left:-260px;z-index:40;transition:.2s}
   .side.open{left:0}
   .mob{display:inline-flex}
-  .split{grid-template-columns:1fr}
+  .split{grid-template-columns:1fr;min-height:auto}
+  .chatbox{height:68vh}
+  .view{padding:12px}
+  .top{padding:10px 12px}
 }
 </style>
 </head>
 <body>
+<div class="backdrop" id="backdrop" onclick="toggleSide(false)"></div>
 <aside class="side" id="side">
   <div class="logo">
     <div class="mark">B</div>
-    <div><h1>BloodBot</h1><small id="ver">pure blood · v0.1.0</small></div>
+    <div><h1>BloodBot</h1><small id="ver">pure blood · v0.4.0</small></div>
   </div>
   <nav class="nav" id="nav">
     <button class="on" data-tab="mission"><span>Mission Control</span><span class="badge red" id="b-apr">0</span></button>
     <button data-tab="chat"><span>Chat &amp; Threads</span><span class="badge" id="b-thr">0</span></button>
+    <button data-tab="channels"><span>Channels</span><span class="badge" id="b-chn">0</span></button>
     <button data-tab="agents"><span>Agents</span><span class="badge" id="b-ag">0</span></button>
     <button data-tab="board"><span>Work Board</span><span class="badge" id="b-brd">0</span></button>
     <button data-tab="usage"><span>Usage</span><span class="badge" id="b-usg">0</span></button>
@@ -102,6 +134,7 @@ pre.code{background:var(--bg);border:1px solid var(--bd);border-radius:8px;paddi
     <button data-tab="tables"><span>Tables</span><span class="badge" id="b-tbl">0</span></button>
     <button data-tab="skills"><span>Skills</span><span class="badge" id="b-skl">0</span></button>
     <button data-tab="routines"><span>Routines &amp; Browser</span><span class="badge" id="b-rtn">0</span></button>
+    <button data-tab="vault"><span>Vault, MCP &amp; Nodes</span><span class="badge" id="b-vlt">0</span></button>
   </nav>
   <div class="sse"><span class="dot" id="sse-dot"></span><span id="sse-txt">Connecting SSE…</span></div>
 </aside>
@@ -109,11 +142,12 @@ pre.code{background:var(--bg);border:1px solid var(--bd);border-radius:8px;paddi
 <div class="main">
   <header class="top">
     <div class="row">
-      <button class="mob sm" onclick="el('side').classList.toggle('open')">☰</button>
+      <button class="mob sm" onclick="toggleSide()">☰</button>
       <h2 id="title">Mission Control</h2>
     </div>
     <div class="row">
-      <button class="sm" onclick="openMigrate()">Migrate from OpenBot</button>
+      <button class="sm" onclick="openTemplateModal()">+ Team Template</button>
+      <button class="sm" onclick="openMigrate()">Migrate OpenBot</button>
       <button class="sm pri" onclick="refreshAll()">↻ Refresh</button>
     </div>
   </header>
@@ -121,9 +155,13 @@ pre.code{background:var(--bg);border:1px solid var(--bd);border-radius:8px;paddi
   <!-- 1. MISSION CONTROL -->
   <section class="view on" id="v-mission">
     <div class="grid g5" id="kpis"></div>
+    <div class="card">
+      <h3><span>Live Active Runs &amp; Subagents</span><div class="row"><button class="sm pri" onclick="openSubagentModal()">+ Spawn Subagent</button><button class="sm" onclick="loadRuns()">Refresh Runs</button></div></h3>
+      <div class="col" id="m-runs"><div class="muted">Loading active runs…</div></div>
+    </div>
     <div class="grid g2">
       <div class="card">
-        <h3><span>Needs You — Pending Approvals</span><button class="sm" onclick="openAprModal()">+ Request</button></h3>
+        <h3><span>Needs You — Approvals, Questions &amp; Takeovers</span><button class="sm" onclick="openAprModal()">+ Request</button></h3>
         <div class="col" id="m-aprs"></div>
       </div>
       <div class="card">
@@ -143,30 +181,60 @@ pre.code{background:var(--bg);border:1px solid var(--bd);border-radius:8px;paddi
       <div class="card">
         <h3><span>Threads</span><button class="sm pri" onclick="newThread()">+ New</button></h3>
         <select id="c-agent" onchange="loadThreads()"></select>
-        <div class="row"><input id="c-q" placeholder="Search all messages…" onkeydown="if(event.key==='Enter')searchMsgs()"><button class="sm" onclick="searchMsgs()">Go</button></div>
-        <div class="col" id="c-list" style="overflow-y:auto;max-height:56vh"></div>
+        <div class="row nw"><input id="c-q" placeholder="Search messages…" onkeydown="if(event.key==='Enter')searchMsgs()"><button class="sm" onclick="searchMsgs()">Go</button></div>
+        <label class="row muted" style="font-size:12px"><input type="checkbox" id="c-arch" onchange="loadThreads()" style="width:auto"> Show archived</label>
+        <div class="col" id="c-list" style="overflow-y:auto;max-height:54vh"></div>
       </div>
       <div class="card chatbox">
         <div class="row sp">
-          <div><strong id="c-head">Select or create a thread</strong> <span class="badge in" id="c-prov">—</span></div>
-          <button class="sm" id="c-tracebtn" style="display:none" onclick="jumpTrace(S.lastTrace)">Inspect Trace →</button>
+          <div class="row"><strong id="c-head">Select or create a thread</strong><span class="badge in" id="c-prov">—</span></div>
+          <div class="row">
+            <button class="sm bad" id="c-stop" style="display:none" onclick="stopActiveChatRun()">■ Stop Run</button>
+            <button class="sm" id="c-tracebtn" style="display:none" onclick="jumpTrace(S.lastTrace)">Inspect Trace →</button>
+          </div>
         </div>
-        <div class="msgs" id="c-msgs"><div class="muted">Pick an agent and start chatting. Every turn is stored in SQLite with full trace &amp; token telemetry.</div></div>
-        <div class="row">
-          <input id="c-in" placeholder="Message agent… (Enter to send)" onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();sendChat()}">
-          <button class="pri" id="c-send" onclick="sendChat()">Send</button>
+        <div class="msgs" id="c-msgs"><div class="muted">Pick an agent and start chatting. Streaming runs, mid-run steering, inline approvals, markdown tables, SVG charts, and attachments all live here.</div></div>
+        <div class="att-row" id="c-atts"></div>
+        <div class="row nw">
+          <input type="file" id="c-file" style="display:none" onchange="uploadAttachment(this)">
+          <button class="sm" title="Attach file or image" onclick="el('c-file').click()">📎</button>
+          <input id="c-in" placeholder="Message agent… (Enter to stream)" onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();sendOrSteer()}">
+          <button class="pri" id="c-send" onclick="sendOrSteer()">Send</button>
         </div>
       </div>
     </div>
   </section>
 
-  <!-- 3. AGENTS -->
+  <!-- 3. CHANNELS -->
+  <section class="view" id="v-channels">
+    <div class="split">
+      <div class="card">
+        <h3><span>Group Channels</span><button class="sm pri" onclick="openChannelModal()">+ New</button></h3>
+        <div class="col" id="ch-list"></div>
+      </div>
+      <div class="card chatbox">
+        <div class="row sp">
+          <div><strong id="ch-head">Select a channel</strong> <span class="muted mono" id="ch-members"></span></div>
+          <button class="sm" onclick="loadChannelMsgs()">↻</button>
+        </div>
+        <div class="msgs" id="ch-msgs"><div class="muted">Create or select a group channel so multiple agents and founders can collaborate in one shared feed.</div></div>
+        <div class="row nw">
+          <select id="ch-author" style="max-width:165px"></select>
+          <input id="ch-in" placeholder="Post to channel… (Markdown supported)" onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();postChannelMsg()}">
+          <button class="pri" onclick="postChannelMsg()">Post</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 4. AGENTS -->
   <section class="view" id="v-agents">
     <div class="card">
       <h3><span>Create / Update Agent</span><button class="sm" onclick="el('ag-form').style.display=el('ag-form').style.display==='none'?'grid':'none'">Toggle Form</button></h3>
       <div class="grid g3" id="ag-form">
         <input id="af-name" placeholder="Name (e.g. Ops Agent)">
         <input id="af-title" placeholder="Title / Role">
+        <input id="af-sec" placeholder="Section (e.g. general, engineering, founders)" value="general">
         <select id="af-prov"><option value="claude">claude (Claude Code sub)</option><option value="codex">codex (Codex CLI sub)</option><option value="gemini">gemini (Gemini CLI sub)</option><option value="mock">mock (local deterministic)</option></select>
         <input id="af-model" placeholder="Model override (optional)">
         <input id="af-ws" placeholder="Workspace path" value=".">
@@ -175,10 +243,10 @@ pre.code{background:var(--bg);border:1px solid var(--bd);border-radius:8px;paddi
         <div class="row" style="grid-column:1/-1"><button class="pri" onclick="saveAgent()">Save Agent</button></div>
       </div>
     </div>
-    <div class="grid g3" id="ag-grid"></div>
+    <div class="col" id="ag-grid"></div>
   </section>
 
-  <!-- 4. WORK BOARD -->
+  <!-- 5. WORK BOARD -->
   <section class="view" id="v-board">
     <div class="card">
       <div class="row sp">
@@ -189,7 +257,7 @@ pre.code{background:var(--bg);border:1px solid var(--bd);border-radius:8px;paddi
           <button class="sm" onclick="setBoardFilter('done',this)">Done</button>
         </div>
         <div class="row">
-          <input id="b-q" placeholder="Search tasks…" style="width:200px" onkeydown="if(event.key==='Enter')searchBoard()">
+          <input id="b-q" placeholder="Search tasks…" style="width:190px" onkeydown="if(event.key==='Enter')searchBoard()">
           <button class="sm" onclick="searchBoard()">Search</button>
           <button class="sm pri" onclick="el('b-open-card').style.display=el('b-open-card').style.display==='none'?'flex':'none'">+ Open Task</button>
         </div>
@@ -212,7 +280,7 @@ pre.code{background:var(--bg);border:1px solid var(--bd);border-radius:8px;paddi
     <div class="col" id="b-list"></div>
   </section>
 
-  <!-- 5. USAGE -->
+  <!-- 6. USAGE -->
   <section class="view" id="v-usage">
     <div class="grid g5" id="u-kpis"></div>
     <div class="grid g2">
@@ -225,23 +293,23 @@ pre.code{background:var(--bg);border:1px solid var(--bd);border-radius:8px;paddi
     </div>
   </section>
 
-  <!-- 6. TRACES -->
+  <!-- 7. TRACES -->
   <section class="view" id="v-traces">
     <div class="card">
       <div class="row">
-        <input id="t-tid" placeholder="Filter by trace_id…" style="max-width:260px">
-        <input id="t-aid" placeholder="Filter by agent_id…" style="max-width:220px">
+        <input id="t-tid" placeholder="Filter by trace_id…" style="max-width:250px">
+        <input id="t-aid" placeholder="Filter by agent_id…" style="max-width:210px">
         <button class="sm pri" onclick="loadTraces()">Filter</button>
         <button class="sm" onclick="el('t-tid').value='';el('t-aid').value='';loadTraces()">Clear</button>
       </div>
     </div>
     <div class="grid g2">
       <div class="col" id="t-list"></div>
-      <div class="card" id="t-detail"><h3>Span Inspector</h3><div class="muted">Click any span bar in the waterfall to inspect input/output previews and errors.</div></div>
+      <div class="card" id="t-detail"><h3>Span Inspector</h3><div class="muted">Click any span bar to inspect input/output previews and errors.</div></div>
     </div>
   </section>
 
-  <!-- 7. TABLES -->
+  <!-- 8. TABLES -->
   <section class="view" id="v-tables">
     <div class="split">
       <div class="card">
@@ -262,7 +330,7 @@ pre.code{background:var(--bg);border:1px solid var(--bd);border-radius:8px;paddi
     </div>
   </section>
 
-  <!-- 8. SKILLS -->
+  <!-- 9. SKILLS -->
   <section class="view" id="v-skills">
     <div class="split">
       <div class="col" id="sk-list"></div>
@@ -270,26 +338,23 @@ pre.code{background:var(--bg);border:1px solid var(--bd);border-radius:8px;paddi
     </div>
   </section>
 
-  <!-- 9. ROUTINES & BROWSER -->
+  <!-- 10. ROUTINES & BROWSER -->
   <section class="view" id="v-routines">
     <div class="grid g2">
       <div class="card">
-        <h3><span>Cron Routines</span><button class="sm pri" onclick="runDueRoutines()">▶ Run Due Now</button></h3>
+        <h3><span>Cron Routines &amp; Webhooks</span><button class="sm pri" onclick="runDueRoutines()">▶ Run Due Now</button></h3>
         <div class="grid g2">
           <input id="rf-name" placeholder="Routine name">
           <select id="rf-ag"></select>
           <input id="rf-sched" placeholder="Cron (e.g. */15 * * * *)" value="*/30 * * * *">
-          <input id="rf-gate" placeholder="$0 gate command (optional)">
-          <textarea id="rf-prompt" placeholder="Prompt when due…" style="grid-column:1/-1"></textarea>
+          <input id="rf-gate" placeholder="$0 gate (board or shell cmd)">
+          <textarea id="rf-prompt" placeholder="Prompt when due or webhook triggered…" style="grid-column:1/-1"></textarea>
           <div class="row"><button class="sm pri" onclick="saveRoutine()">+ Add Routine</button></div>
         </div>
         <div class="col" id="r-list"></div>
       </div>
       <div class="col">
-        <div class="card">
-          <h3>blood-browser MCP &amp; bloodgate</h3>
-          <div id="r-browser" class="col"></div>
-        </div>
+        <div class="card"><h3>blood-browser MCP &amp; bloodgate</h3><div id="r-browser" class="col"></div></div>
         <div class="card">
           <h3><span>Agent Mailbox</span><button class="sm" onclick="loadMailbox()">Refresh</button></h3>
           <div class="grid g2">
@@ -304,346 +369,51 @@ pre.code{background:var(--bg);border:1px solid var(--bd);border-radius:8px;paddi
       </div>
     </div>
   </section>
+
+  <!-- 11. VAULT, MCP & COMPANIONS -->
+  <section class="view" id="v-vault">
+    <div class="grid g2">
+      <div class="card">
+        <h3><span>Encrypted Local Vault</span><span class="badge ok">metadata-only GET</span></h3>
+        <div class="grid g2">
+          <input id="vl-name" placeholder="Secret name (e.g. STRIPE_KEY)">
+          <select id="vl-kind"><option value="api_key">api_key</option><option value="token">token</option><option value="password">password</option><option value="webhook">webhook</option></select>
+          <input id="vl-scope" placeholder="Scope (global or agent_id)" value="global">
+          <input id="vl-val" type="password" placeholder="Secret value (encrypted at rest)">
+        </div>
+        <div class="row"><button class="sm pri" onclick="saveVault()">+ Store Secret</button></div>
+        <div class="col" id="vl-list"></div>
+      </div>
+      <div class="card">
+        <h3><span>External MCP Servers</span><span class="badge in">auto-injected</span></h3>
+        <div class="grid g2">
+          <input id="mc-name" placeholder="Server name (e.g. github)">
+          <input id="mc-cmd" placeholder="Command (e.g. npx)">
+          <input id="mc-args" placeholder='Args JSON (e.g. ["-y","@mcp/server"])' value="[]">
+          <input id="mc-env" placeholder='Vault env keys JSON (e.g. ["GITHUB_TOKEN"])' value="[]">
+        </div>
+        <div class="row"><button class="sm pri" onclick="saveMcp()">+ Add MCP Server</button></div>
+        <div class="col" id="mc-list"></div>
+      </div>
+    </div>
+    <div class="card">
+      <h3><span>Paired Companion Nodes</span><span class="muted">Remote execution (e.g. Mac-Henry)</span></h3>
+      <div class="grid g3">
+        <input id="cm-name" placeholder="Node name (e.g. Mac-Henry)">
+        <input id="cm-host" placeholder="Host / Tailscale IP (e.g. 100.64.0.12)">
+        <input id="cm-port" type="number" value="7778" placeholder="Port">
+        <input id="cm-tok" type="password" placeholder="Shared pairing token">
+        <select id="cm-os"><option value="macos">macos</option><option value="linux">linux</option><option value="windows">windows</option></select>
+        <button class="pri" onclick="saveCompanion()">+ Pair Node</button>
+      </div>
+      <div class="grid g2" id="cm-list"></div>
+    </div>
+  </section>
 </div>
 
-<!-- MODAL -->
-<div class="modalbg" id="modalbg" onclick="if(event.target===this)closeModal()">
-  <div class="modal" id="modal"></div>
-</div>
+<div class="modalbg" id="modalbg" onclick="if(event.target===this)closeModal()"><div class="modal" id="modal"></div></div>
 <div class="toast" id="toast"></div>
-
-<script>
-const S={tab:'mission',agents:[],threads:[],curThread:'',curAgent:'',boardStatus:'',selTable:'',skills:[],lastTrace:'',traces:[]};
-const el=id=>document.getElementById(id);
-const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const fmtT=ms=>ms?new Date(ms).toLocaleTimeString():'—';
-const fmtN=n=>Number(n||0).toLocaleString();
-function toast(m){const t=el('toast');t.textContent=m;t.classList.add('on');clearTimeout(t._t);t._t=setTimeout(()=>t.classList.remove('on'),3200);}
-async function api(p,opt){
-  const r=await fetch(p,opt?{headers:{'Content-Type':'application/json'},...opt}:undefined);
-  const txt=await r.text();
-  try{return JSON.parse(txt);}catch{return {ok:false,error:txt};}
-}
-function showModal(html){el('modal').innerHTML=html;el('modalbg').classList.add('on');}
-function closeModal(){el('modalbg').classList.remove('on');}
-
-const TITLES={mission:'Mission Control',chat:'Chat & Threads',agents:'Agents Fleet',board:'Unified Work Board',usage:'Subscription Usage',traces:'Execution Traces',tables:'Shared SQLite Tables',skills:'Discovered Skills',routines:'Routines & Browser'};
-function go(tab){
-  S.tab=tab;
-  el('title').textContent=TITLES[tab]||tab;
-  el('side').classList.remove('open');
-  document.querySelectorAll('.nav button').forEach(b=>b.classList.toggle('on',b.dataset.tab===tab));
-  document.querySelectorAll('.view').forEach(v=>v.classList.toggle('on',v.id==='v-'+tab));
-  if(tab==='mission')loadMission();
-  if(tab==='chat')loadChatTab();
-  if(tab==='agents')loadAgents();
-  if(tab==='board')loadBoard();
-  if(tab==='usage')loadUsage();
-  if(tab==='traces')loadTraces();
-  if(tab==='tables')loadTables();
-  if(tab==='skills')loadSkills();
-  if(tab==='routines')loadRoutinesTab();
-}
-document.querySelectorAll('.nav button').forEach(b=>b.onclick=()=>go(b.dataset.tab));
-
-function renderPulse(p){
-  el('b-apr').textContent=p.pending_approvals||0;
-  el('b-ag').textContent=p.agents_total||0;
-  el('b-brd').textContent=(p.open_tasks||0)+(p.in_progress_tasks||0);
-  el('b-usg').textContent=p.total_turns||0;
-  el('kpis').innerHTML=[
-    ['Agents',`${p.agents_active||0} / ${p.agents_total||0}`,'active / fleet'],
-    ['Board Tasks',`${p.open_tasks||0} / ${p.in_progress_tasks||0}`,`${p.done_tasks||0} done`],
-    ['Needs You',p.pending_approvals||0,'pending approvals'],
-    ['Total Turns',fmtN(p.total_turns),'provider runs'],
-    ['Total Tokens',fmtN(p.total_tokens),'subscription tokens']
-  ].map(([l,v,s])=>`<div class="card kpi"><div class="muted">${l}</div><div class="val">${esc(v)}</div><div class="sub">${esc(s)}</div></div>`).join('');
-  const aprs=p.pending_approval_items||[];
-  el('m-aprs').innerHTML=aprs.length?aprs.map(a=>`<div class="item"><div class="row sp"><strong>${esc(a.title)}</strong><span class="badge ${a.risk==='high'?'red':'wr'}">${esc(a.risk)}</span></div><div class="muted">${esc(a.detail||'No extra detail')}</div><div class="row sp"><span class="mono muted">${esc(a.agent_id)} · ${fmtT(a.created_ms)}</span><div class="row"><button class="sm ok" onclick="decideApr('${esc(a.id)}','approved')">Approve</button><button class="sm bad" onclick="decideApr('${esc(a.id)}','denied')">Deny</button></div></div></div>`).join(''):'<div class="muted">All clear — no approvals waiting on you.</div>';
-  const tasks=p.active_tasks||[];
-  el('m-tasks').innerHTML=tasks.length?tasks.map(t=>`<div class="item"><div class="row sp"><strong>${esc(t.title)}</strong><span class="badge ${t.status==='in_progress'?'in':'wr'}">${esc(t.status)}</span></div><div class="row sp muted mono"><span>${esc(t.id)} · owner: ${esc(t.owner||'unclaimed')}</span><span>${esc(t.tags_csv)}</span></div></div>`).join(''):'<div class="muted">No active board tasks yet.</div>';
-}
-
-async function loadMission(){
-  const [p,doc]=await Promise.all([api('/api/pulse'),api('/api/doctor')]);
-  renderPulse(p);
-  el('ver').textContent='pure blood · v'+(doc.version||'0.1.0');
-  el('m-db').textContent=doc.db_path||'';
-  const provs=doc.providers||[];
-  let html=provs.map(pr=>`<div class="item" style="min-width:180px;flex:1;overflow:hidden"><div class="row sp"><strong>${esc(pr.name)}</strong><span class="badge ${pr.available?'ok':'red'}">${pr.available?(pr.auth_detected?'ready':'cli only'):'missing'}</span></div><div class="muted mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(pr.binary_path||pr.note||'')}">${esc(pr.version||pr.binary_path||pr.note||'not found')}</div></div>`).join('');
-  html+=`<div class="item" style="min-width:180px;flex:1;overflow:hidden"><div class="row sp"><strong>blood-browser</strong><span class="badge ${doc.blood_browser_ok?'ok':'wr'}">${doc.blood_browser_ok?'ready':'not found'}</span></div><div class="muted mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(doc.blood_browser_path||'')}">${esc((doc.blood_browser_path||'install blood-browser').split('/').pop())}</div></div>`;
-  html+=`<div class="item" style="min-width:180px;flex:1;overflow:hidden"><div class="row sp"><strong>bloodgate</strong><span class="badge ${doc.bloodgate_ok?'ok':'wr'}">${doc.bloodgate_ok?'ready':'not found'}</span></div><div class="muted mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(doc.bloodgate_path||'')}">${esc((doc.bloodgate_path||'install bloodgate').split('/').pop())}</div></div>`;
-  el('m-providers').innerHTML=html;
-  el('r-browser').innerHTML=html;
-}
-
-async function decideApr(id,status){
-  await api(`/api/approvals/${encodeURIComponent(id)}/decide`,{method:'POST',body:JSON.stringify({status,note:'Decided from Mission Control'})});
-  toast(`Approval ${status}`);
-  loadMission();
-}
-function openAprModal(){
-  showModal(`<h3>Create Approval Request</h3><input id="ap-ag" placeholder="Agent ID" value="${esc(S.agents[0]?.id||'ops')}"><input id="ap-ti" placeholder="Title (e.g. Raise daily ad cap to $60)"><textarea id="ap-dt" placeholder="Details / blast radius"></textarea><select id="ap-rk"><option>low</option><option selected>medium</option><option>high</option></select><div class="row sp"><button onclick="closeModal()">Cancel</button><button class="pri" onclick="submitApr()">Submit</button></div>`);
-}
-async function submitApr(){
-  await api('/api/approvals',{method:'POST',body:JSON.stringify({agent_id:el('ap-ag').value,title:el('ap-ti').value,detail:el('ap-dt').value,risk:el('ap-rk').value})});
-  closeModal();toast('Approval created');loadMission();
-}
-
-function openMigrate(){
-  showModal(`<h3>Migrate from OpenBot</h3><div class="muted">Import existing OpenBot agents, skills, and shared SQLite user tables into BloodBot. Run a dry run first.</div><input id="mg-dir" placeholder="OpenBot directory (default ~/OpenBot)"><input id="mg-cfg" placeholder="OpenBot config dir (default ~/.config/OpenBot)"><div class="row"><button onclick="runMigrate(true)">Dry Run</button><button class="pri" onclick="runMigrate(false)">Import Now</button><button onclick="closeModal()">Close</button></div><pre class="code" id="mg-out">Ready.</pre>`);
-}
-async function runMigrate(dry){
-  el('mg-out').textContent=dry?'Scanning OpenBot…':'Importing…';
-  const r=await api('/api/migrate-openbot',{method:'POST',body:JSON.stringify({openbot_dir:el('mg-dir').value,openbot_config:el('mg-cfg').value,dry_run:dry})});
-  el('mg-out').textContent=JSON.stringify(r,null,2);
-  if(!dry){toast('Migration complete');refreshAll();}
-}
-
-// 2. CHAT
-async function loadChatTab(){
-  S.agents=await api('/api/agents');
-  const sel=el('c-agent');
-  sel.innerHTML='<option value="">All agents</option>'+(S.agents.length?S.agents.map(a=>`<option value="${esc(a.id)}">${esc(a.name)} (${esc(a.provider)})</option>`).join(''):'');
-  if(S.curAgent&&S.agents.some(a=>a.id===S.curAgent))sel.value=S.curAgent;
-  else sel.value='';
-  S.curAgent=sel.value;
-  await loadThreads();
-}
-async function loadThreads(){
-  S.curAgent=el('c-agent').value;
-  const q=S.curAgent?`?agent_id=${encodeURIComponent(S.curAgent)}`:'';
-  S.threads=await api('/api/threads'+q);
-  el('b-thr').textContent=S.threads.length;
-  el('c-list').innerHTML=S.threads.length?S.threads.map(t=>`<div class="item" style="cursor:pointer;border-color:${t.id===S.curThread?'var(--ac)':'var(--bd)'}" onclick="openThread('${esc(t.id)}')"><strong>${esc(t.title)}</strong><span class="mono muted">${esc(t.id)} · ${fmtT(t.updated_ms)}</span></div>`).join(''):'<div class="muted">No threads yet. Click + New.</div>';
-  if(S.curThread&&S.threads.some(t=>t.id===S.curThread))openThread(S.curThread);
-  else if(S.threads[0])openThread(S.threads[0].id);
-}
-async function newThread(){
-  const ag=el('c-agent').value;
-  if(!ag){toast('Create an agent first');go('agents');return;}
-  const t=await api('/api/threads',{method:'POST',body:JSON.stringify({agent_id:ag,title:'Thread '+new Date().toLocaleTimeString()})});
-  S.curThread=t.id;await loadThreads();openThread(t.id);
-}
-async function openThread(id){
-  S.curThread=id;
-  const th=S.threads.find(x=>x.id===id);
-  const ag=S.agents.find(x=>x.id===(th?.agent_id||S.curAgent));
-  el('c-head').textContent=th?th.title:id;
-  el('c-prov').textContent=ag?`${ag.provider}${ag.model?' · '+ag.model:''}`:'—';
-  const msgs=await api(`/api/threads/${encodeURIComponent(id)}/messages`);
-  const last=[...msgs].reverse().find(m=>m.trace_id);
-  S.lastTrace=last?last.trace_id:'';
-  el('c-tracebtn').style.display=S.lastTrace?'inline-flex':'none';
-  el('c-msgs').innerHTML=msgs.length?msgs.map(m=>`<div class="msg ${m.role==='user'?'user':''}"><div class="meta"><strong>${esc(m.role)}</strong><span>${fmtT(m.created_ms)}</span>${m.trace_id?`<a href="#" style="color:var(--in)" onclick="event.preventDefault();jumpTrace('${esc(m.trace_id)}')">trace:${esc(m.trace_id)}</a>`:''}</div>${esc(m.content)}</div>`).join(''):'<div class="muted">Empty thread — send the first message below.</div>';
-  el('c-msgs').scrollTop=el('c-msgs').scrollHeight;
-}
-async function searchMsgs(){
-  const q=el('c-q').value.trim();if(!q)return loadThreads();
-  const hits=await api(`/api/messages/search?q=${encodeURIComponent(q)}`);
-  el('c-list').innerHTML=hits.length?hits.map(m=>`<div class="item" style="cursor:pointer" onclick="openThread('${esc(m.thread_id)}')"><strong>${esc(m.role)}</strong><div class="muted">${esc(m.content.slice(0,120))}</div></div>`).join(''):'<div class="muted">No matching messages.</div>';
-}
-async function sendChat(){
-  const prompt=el('c-in').value.trim();if(!prompt)return;
-  const ag=el('c-agent').value;if(!ag){toast('Select an agent');return;}
-  if(!S.curThread)await newThread();
-  el('c-in').value='';el('c-send').disabled=true;el('c-send').textContent='Running…';
-  const r=await api('/api/chat/send',{method:'POST',body:JSON.stringify({agent_id:ag,thread_id:S.curThread,prompt})});
-  el('c-send').disabled=false;el('c-send').textContent='Send';
-  if(r.ok===false)toast('Turn error: '+(r.error||'failed'));
-  if(r.thread_id)S.curThread=r.thread_id;
-  await loadThreads();
-}
-
-// 3. AGENTS
-async function loadAgents(){
-  S.agents=await api('/api/agents');
-  el('b-ag').textContent=S.agents.length;
-  el('ag-grid').innerHTML=S.agents.length?S.agents.map(a=>`<div class="card"><div class="row sp"><strong>${esc(a.name)}</strong><span class="badge ${a.paused?'wr':'ok'}">${a.paused?'paused':esc(a.provider)}</span></div><div class="muted">${esc(a.title||'General Agent')}</div><div class="mono muted">id: ${esc(a.id)}<br>ws: ${esc(a.workspace)}<br>browser: ${a.browser_enabled?'on':'off'}</div><div class="row"><button class="sm" onclick="togglePause('${esc(a.id)}')">${a.paused?'Resume':'Pause'}</button><button class="sm" onclick="openMemories('${esc(a.id)}')">Memories</button><button class="sm bad" onclick="delAgent('${esc(a.id)}')">Delete</button></div></div>`).join(''):'<div class="muted">No agents configured yet. Create your first agent above.</div>';
-}
-async function saveAgent(){
-  const name=el('af-name').value.trim();if(!name){toast('Agent name required');return;}
-  await api('/api/agents',{method:'POST',body:JSON.stringify({name,title:el('af-title').value,provider:el('af-prov').value,model:el('af-model').value,workspace:el('af-ws').value||'.',instructions:el('af-inst').value,browser_enabled:el('af-br').checked})});
-  el('af-name').value='';el('af-title').value='';el('af-inst').value='';
-  toast('Agent saved');loadAgents();
-}
-async function togglePause(id){
-  const a=S.agents.find(x=>x.id===id);if(!a)return;
-  await api('/api/agents',{method:'POST',body:JSON.stringify({...a,paused:!a.paused})});
-  toast(a.paused?'Agent resumed':'Agent paused');loadAgents();
-}
-async function delAgent(id){
-  await api(`/api/agents/${encodeURIComponent(id)}`,{method:'DELETE'});
-  toast('Agent deleted');loadAgents();
-}
-async function openMemories(aid){
-  const mems=await api(`/api/memories?agent_id=${encodeURIComponent(aid)}`);
-  showModal(`<h3>Memories — ${esc(aid)}</h3><div class="row"><input id="mm-lbl" placeholder="Label" style="max-width:140px"><input id="mm-txt" placeholder="Remember fact…"><button class="sm pri" onclick="addMem('${esc(aid)}')">Add</button></div><div class="col">${mems.length?mems.map(m=>`<div class="item"><div class="row sp"><strong>${esc(m.label||m.scope)}</strong><button class="sm bad" onclick="delMem('${esc(aid)}','${esc(m.id)}')">×</button></div><div>${esc(m.content)}</div></div>`).join(''):'<div class="muted">No memories yet.</div>'}</div><button onclick="closeModal()">Close</button>`);
-}
-async function addMem(aid){
-  await api('/api/memories',{method:'POST',body:JSON.stringify({agent_id:aid,label:el('mm-lbl').value,content:el('mm-txt').value})});
-  openMemories(aid);
-}
-async function delMem(aid,id){await api(`/api/memories/${encodeURIComponent(id)}`,{method:'DELETE'});openMemories(aid);}
-
-// 4. BOARD
-function setBoardFilter(st,btn){
-  S.boardStatus=st;
-  el('b-filters').querySelectorAll('button').forEach(b=>b.classList.remove('on'));
-  if(btn)btn.classList.add('on');
-  loadBoard();
-}
-async function loadBoard(){
-  const q=S.boardStatus?`?status=${encodeURIComponent(S.boardStatus)}`:'';
-  renderBoard(await api('/api/board'+q));
-}
-async function searchBoard(){
-  const q=el('b-q').value.trim();if(!q)return loadBoard();
-  renderBoard(await api(`/api/board/search?q=${encodeURIComponent(q)}`));
-}
-function renderBoard(tasks){
-  el('b-brd').textContent=tasks.filter(t=>t.status!=='done').length;
-  el('b-list').innerHTML=tasks.length?tasks.map(t=>`<div class="card"><div class="row sp"><div><strong>${esc(t.title)}</strong> <span class="mono muted">${esc(t.id)}</span></div><span class="badge ${t.status==='done'?'ok':t.status==='in_progress'?'in':'wr'}">${esc(t.status)}</span></div><div class="muted">${esc(t.why||t.proof_plan||'')}</div><div class="row sp"><span class="mono muted">owner: ${esc(t.owner||'—')} · project: ${esc(t.project)} · tags: ${esc(t.tags_csv)} · P${t.priority}</span><div class="row">${t.status==='open'?`<button class="sm" onclick="claimTask('${esc(t.id)}')">Claim</button>`:''}${t.status!=='done'?`<button class="sm ok" onclick="openDoneModal('${esc(t.id)}')">Complete</button>`:''}<button class="sm" onclick="showTree('${esc(t.id)}')">Lineage</button></div></div>${t.result?`<div class="mono muted">Result: ${esc(t.result)} · Proof: ${esc(t.proof_ref)}</div>`:''}</div>`).join(''):'<div class="card muted">No tasks match this filter.</div>';
-}
-async function openTask(){
-  const title=el('bt-title').value.trim();if(!title){toast('Title required');return;}
-  await api('/api/board',{method:'POST',body:JSON.stringify({title,owner:el('bt-owner').value,project:el('bt-proj').value||'default',tags_csv:el('bt-tags').value||'always',priority:Number(el('bt-prio').value||50),parent_id:el('bt-parent').value,why:el('bt-why').value,proof_plan:el('bt-proof').value})});
-  el('bt-title').value='';el('b-open-card').style.display='none';toast('Task opened');loadBoard();
-}
-async function claimTask(id){
-  const owner=prompt('Claim as owner:',S.agents[0]?.id||'founder');if(!owner)return;
-  await api(`/api/board/${encodeURIComponent(id)}/claim`,{method:'POST',body:JSON.stringify({owner})});
-  toast('Task claimed');loadBoard();
-}
-function openDoneModal(id){
-  showModal(`<h3>Complete Task ${esc(id)}</h3><input id="dn-res" placeholder="Result summary *"><input id="dn-prf" placeholder="Proof ref (commit / test / URL) *"><input id="dn-chg" placeholder="What changed *"><input id="dn-unc" placeholder="Unchecked (or none) *"><input id="dn-les" placeholder="Lesson learned *"><input id="dn-spd" placeholder="Speed note (optional)"><div class="row sp"><button onclick="closeModal()">Cancel</button><button class="pri" onclick="submitDone('${esc(id)}')">Mark Done</button></div>`);
-}
-async function submitDone(id){
-  const r=await api(`/api/board/${encodeURIComponent(id)}/done`,{method:'POST',body:JSON.stringify({result:el('dn-res').value,proof_ref:el('dn-prf').value,what_changed:el('dn-chg').value,unchecked:el('dn-unc').value,lesson:el('dn-les').value,speed_note:el('dn-spd').value})});
-  if(!r.ok){toast(r.error||'Missing required proof fields');return;}
-  closeModal();toast('Task completed');loadBoard();
-}
-async function showTree(id){
-  const nodes=await api(`/api/board/${encodeURIComponent(id)}/tree`);
-  showModal(`<h3>Task Lineage — ${esc(id)}</h3><div class="col">${nodes.map(n=>`<div class="item"><div class="row sp"><strong>${esc(n.title)}</strong><span class="badge">${esc(n.status)}</span></div><div class="mono muted">${esc(n.id)} ${n.parent_id?'← '+esc(n.parent_id):'(root)'}</div></div>`).join('')}</div><button onclick="closeModal()">Close</button>`);
-}
-
-// 5. USAGE
-function svgBars(items,labelFn,valFn,subFn){
-  if(!items.length)return '<div class="muted">No usage recorded yet.</div>';
-  const max=Math.max(1,...items.map(valFn));
-  const h=items.length*38+8;
-  return `<svg width="100%" viewBox="0 0 520 ${h}" style="display:block">${items.map((it,i)=>{const y=i*38+4;const w=Math.max(6,Math.round((valFn(it)/max)*280));return `<text x="0" y="${y+15}" fill="#eef0f6" font-size="12" font-family="sans-serif">${esc(labelFn(it))}</text><rect x="130" y="${y+4}" width="280" height="14" rx="4" fill="#090a0f"/><rect x="130" y="${y+4}" width="${w}" height="14" rx="4" fill="#dc1f3a"/><text x="418" y="${y+15}" fill="#969db2" font-size="11" font-family="monospace">${esc(subFn(it))}</text>`;}).join('')}</svg>`;
-}
-async function loadUsage(){
-  const d=await api('/api/usage');
-  const s=d.summary||{};const ev=d.events||[];
-  el('b-usg').textContent=s.total_turns||0;
-  el('u-kpis').innerHTML=[
-    ['Turns',fmtN(s.total_turns)],['Input Tokens',fmtN(s.total_input_tokens)],['Cached Tokens',fmtN(s.total_cached_tokens)],['Output Tokens',fmtN(s.total_output_tokens)],['Total Time',`${Math.round((s.total_duration_ms||0)/1000)}s`]
-  ].map(([l,v])=>`<div class="card kpi"><div class="muted">${l}</div><div class="val">${v}</div></div>`).join('');
-  el('u-prov-svg').innerHTML=svgBars(s.by_provider||[],x=>x.provider,x=>x.input_tokens+x.output_tokens,x=>`${fmtN(x.input_tokens+x.output_tokens)} · ${x.turns}t`);
-  el('u-ag-svg').innerHTML=svgBars(s.by_agent||[],x=>x.agent_name||x.agent_id,x=>x.input_tokens+x.output_tokens,x=>`${fmtN(x.input_tokens+x.output_tokens)} · ${x.turns}t`);
-  el('u-rows').innerHTML=ev.map(e=>`<tr><td class="mono">${fmtT(e.created_ms)}</td><td>${esc(e.agent_id)}</td><td><span class="badge in">${esc(e.provider)}</span></td><td class="mono">${esc(e.model||'—')}</td><td class="mono">${fmtN(e.input_tokens)} / ${fmtN(e.cached_tokens)} / ${fmtN(e.output_tokens)}</td><td class="mono">${e.duration_ms}ms</td><td><span class="badge ${e.status==='ok'?'ok':'red'}">${esc(e.status)}</span></td></tr>`).join('')||'<tr><td colspan="7" class="muted">No events yet.</td></tr>';
-}
-
-// 6. TRACES
-function jumpTrace(tid){go('traces');el('t-tid').value=tid;loadTraces();}
-async function loadTraces(){
-  const p=new URLSearchParams();
-  if(el('t-tid').value.trim())p.set('trace_id',el('t-tid').value.trim());
-  if(el('t-aid').value.trim())p.set('agent_id',el('t-aid').value.trim());
-  const spans=await api('/api/traces'+(p.toString()?'?'+p:''));
-  S.traces=spans;el('b-trc').textContent=spans.length;
-  const grp={};spans.forEach(s=>{(grp[s.trace_id]??=[]).push(s);});
-  const ids=Object.keys(grp);
-  el('t-list').innerHTML=ids.length?ids.map(tid=>{
-    const arr=grp[tid];
-    const minT=Math.min(...arr.map(x=>x.started_ms||0));
-    const maxT=Math.max(minT+1,...arr.map(x=>x.ended_ms||(x.started_ms+Math.max(1,x.duration_ms))));
-    const spanT=Math.max(1,maxT-minT);
-    return `<div class="card"><h3><span class="mono">${esc(tid)}</span><span class="muted">${arr.length} spans · ${spanT}ms</span></h3><div class="col">${arr.map(sp=>{const left=((sp.started_ms-minT)/spanT)*100;const w=Math.max(3,(Math.max(1,sp.duration_ms)/spanT)*100);const cls=sp.status!=='ok'?'err':(sp.kind==='provider'?'provider':sp.kind==='tool'?'tool':'turn');return `<div class="item" style="cursor:pointer" onclick="inspectSpan('${esc(sp.id)}')"><div class="row sp"><span><span class="badge ${sp.status==='ok'?'ok':'red'}">${esc(sp.kind)}</span> <strong>${esc(sp.name)}</strong></span><span class="mono muted">${sp.duration_ms}ms</span></div><div class="barwrap"><div class="bar ${cls}" style="left:${left.toFixed(1)}%;width:${Math.min(100-left,w).toFixed(1)}%"></div></div></div>`;}).join('')}</div></div>`;
-  }).join(''):'<div class="card muted">No trace spans found yet.</div>';
-}
-function inspectSpan(id){
-  const s=S.traces.find(x=>x.id===id);if(!s)return;
-  el('t-detail').innerHTML=`<h3><span>${esc(s.name)}</span><span class="badge ${s.status==='ok'?'ok':'red'}">${esc(s.status)}</span></h3><div class="mono muted">span: ${esc(s.id)}<br>trace: ${esc(s.trace_id)}<br>agent: ${esc(s.agent_id)} · duration: ${s.duration_ms}ms</div><strong>Input Preview</strong><pre class="code">${esc(s.input_preview||'—')}</pre><strong>Output Preview</strong><pre class="code">${esc(s.output_preview||'—')}</pre>${s.error_msg?`<strong>Error</strong><pre class="code" style="border-color:var(--ac)">${esc(s.error_msg)}</pre>`:''}`;
-}
-
-// 7. TABLES
-async function loadTables(){
-  const sys=el('tb-sys').checked?'?system=1':'';
-  const tbls=await api('/api/tables'+sys);
-  el('b-tbl').textContent=tbls.length;
-  el('tb-list').innerHTML=tbls.length?tbls.map(t=>`<div class="item" style="cursor:pointer;border-color:${t.name===S.selTable?'var(--ac)':'var(--bd)'}" onclick="pickTable('${esc(t.name)}',${t.is_system})"><div class="row sp"><strong class="mono">${esc(t.name)}</strong><span class="badge">${t.row_count}</span></div><div class="muted mono">${esc((t.columns||[]).slice(0,5).join(', '))}</div></div>`).join(''):'<div class="muted">No user tables yet. Toggle bb_* or run CREATE TABLE.</div>';
-}
-function pickTable(name,isSys){
-  S.selTable=name;el('tb-sel').textContent=name+(isSys?' (system)':' (user)');
-  el('tb-drop').style.display=isSys?'none':'inline-flex';
-  el('tb-sql').value=`SELECT * FROM "${name}" LIMIT 100`;
-  runSql(false);
-}
-async function runSql(exec){
-  const sql=el('tb-sql').value.trim();if(!sql)return;
-  const r=await api(exec?'/api/tables/exec':'/api/tables/query',{method:'POST',body:JSON.stringify({sql})});
-  if(!r.ok){el('tb-msg').textContent='Error: '+r.error;el('tb-res').innerHTML='';return;}
-  if(exec){el('tb-msg').textContent=`Executed OK (${r.changes||0} rows affected)`;loadTables();return;}
-  el('tb-msg').textContent=`${(r.rows||[]).length} rows returned`;
-  const cols=r.columns||[];const rows=r.rows||[];
-  el('tb-res').innerHTML=cols.length?`<table><thead><tr>${cols.map(c=>`<th>${esc(c)}</th>`).join('')}</tr></thead><tbody>${rows.map(rw=>`<tr>${rw.map(v=>`<td class="mono">${esc(v)}</td>`).join('')}</tr>`).join('')}</tbody></table>`:'<div class="muted" style="padding:10px">No columns.</div>';
-}
-async function dropTable(){
-  if(!S.selTable||!confirm('Drop table '+S.selTable+'?'))return;
-  const r=await api(`/api/tables/${encodeURIComponent(S.selTable)}`,{method:'DELETE'});
-  toast(r.ok?'Table dropped':'Error: '+r.error);S.selTable='';el('tb-drop').style.display='none';loadTables();
-}
-
-// 8. SKILLS
-async function loadSkills(){
-  S.skills=await api('/api/skills');
-  el('b-skl').textContent=S.skills.length;
-  el('sk-list').innerHTML=S.skills.length?S.skills.map((s,i)=>`<div class="card" style="cursor:pointer" onclick="pickSkill(${i})"><div class="row sp"><strong>${esc(s.name)}</strong><span class="badge in">${esc(s.scope)}</span></div><div class="muted">${esc(s.description||'No description')}</div><div class="mono muted">${esc(s.source_path)}</div></div>`).join(''):'<div class="card muted">No SKILL.md files discovered yet.</div>';
-  if(S.skills[0])pickSkill(0);
-}
-function pickSkill(i){
-  const s=S.skills[i];if(!s)return;
-  el('sk-name').textContent=s.name;el('sk-scope').textContent=s.scope;el('sk-path').textContent=s.source_path;el('sk-body').textContent=s.body||'(empty)';
-}
-
-// 9. ROUTINES & MAILBOX
-async function loadRoutinesTab(){
-  const [rtns,ags]=await Promise.all([api('/api/routines'),api('/api/agents')]);
-  S.agents=ags;el('b-rtn').textContent=rtns.length;
-  el('rf-ag').innerHTML=ags.map(a=>`<option value="${esc(a.id)}">${esc(a.name)}</option>`).join('')||'<option value="default">default</option>';
-  el('r-list').innerHTML=rtns.length?rtns.map(r=>`<div class="item"><div class="row sp"><strong>${esc(r.name)}</strong><span class="badge ${r.enabled?'ok':'wr'}">${esc(r.schedule)}</span></div><div class="muted">${esc(r.prompt)}</div><div class="mono muted">agent: ${esc(r.agent_id)} · gate: ${esc(r.gate_cmd||'none')} · last: ${esc(r.last_status)} · runs: ${r.run_count}</div></div>`).join(''):'<div class="muted">No cron routines configured yet.</div>';
-  loadMailbox();loadMission();
-}
-async function saveRoutine(){
-  await api('/api/routines',{method:'POST',body:JSON.stringify({name:el('rf-name').value||'Routine',agent_id:el('rf-ag').value,schedule:el('rf-sched').value||'*/30 * * * *',gate_cmd:el('rf-gate').value,prompt:el('rf-prompt').value,enabled:true})});
-  el('rf-name').value='';el('rf-prompt').value='';toast('Routine saved');loadRoutinesTab();
-}
-async function runDueRoutines(){
-  const r=await api('/api/routines/run-due',{method:'POST',body:'{}'});
-  toast(`Checked routines — ${(r.ran||[]).length} ran`);loadRoutinesTab();
-}
-async function loadMailbox(){
-  const msgs=await api('/api/mailbox');
-  el('mb-list').innerHTML=msgs.length?msgs.map(m=>`<div class="item"><div class="row sp"><strong>${esc(m.subject||'(no subject)')}</strong><span class="badge">${esc(m.status)}</span></div><div class="muted">${esc(m.from_agent)} → ${esc(m.to_agent)}</div><div>${esc(m.body)}</div></div>`).join(''):'<div class="muted">Mailbox empty.</div>';
-}
-async function sendMail(){
-  await api('/api/mailbox',{method:'POST',body:JSON.stringify({from_agent:el('mb-from').value||'founder',to_agent:el('mb-to').value,subject:el('mb-sub').value,body:el('mb-body').value})});
-  el('mb-sub').value='';el('mb-body').value='';toast('Mail sent');loadMailbox();
-}
-
-function refreshAll(){go(S.tab);}
-function startSSE(){
-  let lastPulse=0;
-  const es=new EventSource('/api/events');
-  es.onopen=()=>{el('sse-dot').classList.add('live');el('sse-txt').textContent='Live pulse active';};
-  es.addEventListener('pulse',e=>{lastPulse=Date.now();el('sse-dot').classList.add('live');el('sse-txt').textContent='Live pulse active';try{renderPulse(JSON.parse(e.data));}catch{}});
-  es.onerror=()=>{if(Date.now()-lastPulse>10000){el('sse-dot').classList.remove('live');el('sse-txt').textContent='Reconnecting…';}};
-}
-loadMission();startSSE();
-</script>
+<script src="/app.js"></script>
+<script>if('serviceWorker' in navigator){navigator.serviceWorker.register('/sw.js').catch(()=>{});}</script>
 </body>
 </html>

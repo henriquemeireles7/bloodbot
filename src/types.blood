@@ -1,6 +1,6 @@
 namespace bloodbot
 
-pub const VERSION: str = "0.1.0"
+pub const VERSION: str = "0.4.0"
 pub const DEFAULT_PORT: u16 = 7777u16
 
 // ---------------------------------------------------------------------------
@@ -172,6 +172,7 @@ pub struct ApprovalItem {
     pub title: str
     pub detail: str = ""
     pub risk: str = "medium"
+    pub options_json: str = "[]"
     pub status: str = "pending"
     pub decision_note: str = ""
     pub blocked_count: i64 = 1
@@ -304,6 +305,112 @@ pub struct MigrationReport {
     pub tables_found: i64 = 0
     pub tables_imported: i64 = 0
     pub notes: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ActiveRun {
+    pub id: str
+    pub thread_id: str
+    pub agent_id: str
+    pub parent_run_id: str = ""
+    pub trace_id: str = ""
+    pub role: str = "agent"
+    pub prompt: str = ""
+    pub status: str = "queued"
+    pub pid: i64 = 0
+    pub stream_path: str = ""
+    pub reply_preview: str = ""
+    pub error_msg: str = ""
+    pub started_ms: i64 = 0
+    pub updated_ms: i64 = 0
+    pub ended_ms: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SteerMessage {
+    pub id: str
+    pub run_id: str
+    pub thread_id: str
+    pub content: str
+    pub delivered: bool = false
+    pub created_ms: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Attachment {
+    pub id: str
+    pub thread_id: str = ""
+    pub filename: str
+    pub mime_type: str = "application/octet-stream"
+    pub size_bytes: i64 = 0
+    pub storage_path: str = ""
+    pub created_ms: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct StreamEvent {
+    pub seq: i64 = 0
+    pub run_id: str
+    pub thread_id: str = ""
+    pub kind: str
+    pub text: str = ""
+    pub meta: str = ""
+    pub ts_ms: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CompanionNode {
+    pub id: str
+    pub name: str
+    pub host: str
+    pub port: i64 = 7778
+    pub token_hint: str = ""
+    pub os_name: str = "macos"
+    pub status: str = "registered"
+    pub last_seen_ms: i64 = 0
+    pub created_ms: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct VaultItemMeta {
+    pub id: str
+    pub name: str
+    pub kind: str = "api_key"
+    pub scope: str = "global"
+    pub hint: str = ""
+    pub created_ms: i64 = 0
+    pub updated_ms: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct McpServerConfig {
+    pub id: str
+    pub name: str
+    pub command: str
+    pub args_json: str = "[]"
+    pub env_keys_json: str = "[]"
+    pub enabled: bool = true
+    pub scope: str = "global"
+    pub created_ms: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Channel {
+    pub id: str
+    pub name: str
+    pub description: str = ""
+    pub members_csv: str = ""
+    pub section: str = "channels"
+    pub created_ms: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ChannelMessage {
+    pub id: str
+    pub channel_id: str
+    pub author: str
+    pub body: str
+    pub created_ms: i64 = 0
 }
 
 // ---------------------------------------------------------------------------
