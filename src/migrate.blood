@@ -48,7 +48,7 @@ priv fn mig_extract_header(md: str, fallback: str) -> MigMdHeader {
     MigMdHeader { title: heading, desc: desc }
 }
 
-priv fn mig_agents(mut db: bsqlite.Database, openbot_dir: str, dry_run: bool, ts: i64, mut report: MigrationReport) needs { std.sys.Fs } {
+priv fn mig_agents(mut db: bsqlite.Database, openbot_dir: str, dry_run: bool, ts: i64, provider: str, mut report: MigrationReport) needs { std.sys.Fs } {
     let agents_dir = std.path.join(openbot_dir, "Agents")
     let entries: Vec<std.sys.DirEntry> = try {
         std.sys.Fs.list(agents_dir)?
@@ -78,7 +78,7 @@ priv fn mig_agents(mut db: bsqlite.Database, openbot_dir: str, dry_run: bool, ts
                 name: hdr.title.clone(),
                 title: hdr.title.clone(),
                 description: hdr.desc.clone(),
-                provider: "claude",
+                provider: provider.clone(),
                 model: "",
                 workspace: ws_path,
                 instructions: instr,
@@ -496,6 +496,17 @@ priv fn mig_openbot_db(mut db: bsqlite.Database, openbot_config: str, dry_run: b
 }
 
 pub fn migrate_from_openbot(mut db: bsqlite.Database, openbot_dir: str, openbot_config: str, dry_run: bool) -> MigrationReport needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } {
+    migrate_from_openbot_as(mut db, openbot_dir, openbot_config, dry_run, "claude")
+}
+
+/// Provider ids an imported agent may run on; anything else becomes claude.
+pub fn import_provider(raw: str) -> str {
+    let p = raw.trim()
+    if p == "codex" || p == "gemini" || p == "opencode" { p.clone() } else { "claude" }
+}
+
+/// Same import, with imported agents set to run on `provider`.
+pub fn migrate_from_openbot_as(mut db: bsqlite.Database, openbot_dir: str, openbot_config: str, dry_run: bool, provider: str) -> MigrationReport needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } {
     let ts = now_ms()
     let report = MigrationReport {
         dry_run: dry_run,
@@ -509,7 +520,7 @@ pub fn migrate_from_openbot(mut db: bsqlite.Database, openbot_dir: str, openbot_
         tables_imported: 0i64,
         notes: [],
     }
-    mig_agents(mut db, openbot_dir, dry_run, ts, mut report)
+    mig_agents(mut db, openbot_dir, dry_run, ts, import_provider(provider), mut report)
     mig_skills(openbot_dir, openbot_config, dry_run, mut report)
     mig_legacy_db(mut db, openbot_dir, dry_run, mut report)
     mig_openbot_db(mut db, openbot_config, dry_run, ts, mut report)

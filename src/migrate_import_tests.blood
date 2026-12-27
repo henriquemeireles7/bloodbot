@@ -1,0 +1,9 @@
+namespace bloodbot
+
+test "imported agents run on a known provider, else claude" {
+    assert import_provider("opencode") == "opencode"
+    assert import_provider(" codex ") == "codex"
+    assert import_provider("gemini") == "gemini"
+    assert import_provider("") == "claude"
+    assert import_provider("rm -rf") == "claude"
+}

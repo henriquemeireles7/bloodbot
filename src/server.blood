@@ -443,7 +443,7 @@ priv fn srv_migrate_openbot(mut db: bsqlite.Database, req: HttpRequest) -> HttpR
     let raw_cfg = json_str(req.body, "openbot_config", "")
     let ob_dir = if raw_dir.is_empty() { "${home}/OpenBot" } else { raw_dir }
     let ob_cfg = if raw_cfg.is_empty() { "${home}/.config/OpenBot" } else { raw_cfg }
-    ok_json(migrate_from_openbot(mut db, ob_dir, ob_cfg, json_bool(req.body, "dry_run", true)))
+    ok_json(migrate_from_openbot_as(mut db, ob_dir, ob_cfg, json_bool(req.body, "dry_run", true), json_str(req.body, "provider", "claude")))
 }
 
 // Routines, approvals, mailbox and migration routes.

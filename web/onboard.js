@@ -1,6 +1,6 @@
 // BloodBot onboarding: connect a provider, test one turn, create the first agent.
 // Uses app.js globals (el, esc, ja, api, toast, go, pickAgent, S).
-const OB = { step: 'welcome', cards: [], pick: '', models: [], tests: {}, timers: {} };
+const OB = { step: 'welcome', cards: [], pick: '', models: [], tests: {}, timers: {}, ob: null, obDone: null, obBusy: false };
 const OB_DONE_KEY = 'bb_onboarded_v1';
 const isMac = /Mac/i.test(navigator.platform || navigator.userAgent || '');
 
@@ -13,7 +13,7 @@ function obCmd(label, cmd) {
   if (!cmd) return '';
   return `<div class="ob-cmd"><span class="muted">${esc(label)}</span><div class="row nw"><code>${esc(cmd)}</code><button class="sm" onclick="obCopy(${ja(cmd)})">Copy</button></div></div>`;
 }
-function obOpen(step) { OB.step = step || 'welcome'; el('onb').classList.add('on'); obRender(); if (OB.step === 'providers') obLoadCards(); }
+function obOpen(step) { OB.step = step || 'welcome'; el('onb').classList.add('on'); obRender(); if (OB.step === 'providers' || OB.step === 'import') obLoadCards(); if (OB.step === 'import' && !OB.ob) obScan().then(obRender); }
 function obClose(done) {
   if (done) localStorage.setItem(OB_DONE_KEY, String(Date.now()));
   el('onb').classList.remove('on');
@@ -22,7 +22,59 @@ function obClose(done) {
 async function obLoadCards() {
   const r = await api('/api/providers');
   OB.cards = Array.isArray(r) ? r : [];
-  if (OB.step === 'providers') obRender();
+  if (OB.step === 'providers' || OB.step === 'import') obRender();
+}
+
+// OpenBot import. A dry run only lists what it would copy (agents, skills,
+// shared tables); it never reads vaults, passwords, cookies or sign-ins.
+function obNames(notes, prefix) {
+  return (notes || []).filter((n) => n.startsWith(prefix)).map((n) => n.slice(prefix.length).replace(/ \(agent-[^)]*\)$/, '').trim());
+}
+function obN(n, word) { return `${n} ${word}${n === 1 ? "" : "s"}`; }
+// "2 agents, 1 skill and 3 tables", leaving out the zeros.
+function obCounts(a, k, t) { const p = [obN(a, "agent"), obN(k, "skill"), obN(t, "shared table")].filter((x) => !x.startsWith("0 ")); return p.length > 1 ? p.slice(0, -1).join(", ") + " and " + p[p.length - 1] : (p[0] || "nothing"); }
+function obFound(r) { return !!r && (r.agents_found + r.skills_found + r.tables_found) > 0; }
+async function obScan() {
+  const r = await api('/api/migrate-openbot', { method: 'POST', body: JSON.stringify({ dry_run: true }) });
+  OB.ob = r && r.dry_run ? r : null;
+  return OB.ob;
+}
+function obList(title, names, max) {
+  if (!names.length) return '';
+  const more = names.length > max ? ` <span class="muted">and ${names.length - max} more</span>` : '';
+  return `<div><strong>${esc(title)}</strong> <span class="badge">${names.length}</span><div class="muted ob-names">${names.slice(0, max).map(esc).join(' · ')}${more}</div></div>`;
+}
+function obImportHtml() {
+  const r = OB.ob;
+  if (!r) return '<h2>Import from OpenBot</h2><p class="muted">Looking for OpenBot on this computer…</p>';
+  if (!obFound(r)) return `<h2>Import from OpenBot</h2><p class="muted">No OpenBot agents, skills or tables were found in ${esc(r.openbot_dir)}.</p><div class="row sp"><button onclick="obOpen('welcome')">← Back</button><button onclick="obClose(); openMigrate()">Other folder…</button></div>`;
+  if (OB.obDone) {
+    const d = OB.obDone, failed = (d.notes || []).filter((n) => n.startsWith('failed'));
+    return `<h2>Imported from OpenBot</h2>
+      <p>${obCounts(d.agents_imported, d.skills_imported, d.tables_imported)} are now in BloodBot. Agents sit in the <strong>migrated</strong> section.</p>
+      ${failed.length ? `<p class="ob-bad">${failed.length} could not be copied: ${failed.slice(0, 5).map(esc).join('; ')}</p>` : ''}
+      <div class="row sp"><button onclick="obClose(true); go('chat')">Open chats</button><button class="pri" onclick="obOpen('providers')">Connect a provider →</button></div>`;
+  }
+  const ready = OB.cards.filter((c) => c.ready);
+  const opts = (ready.length ? ready : [{ id: 'claude', label: 'Claude' }]).map((c) => `<option value="${esc(c.id)}">${esc(c.label)}${c.ready ? '' : ' (not connected yet)'}</option>`).join('');
+  const skipped = (r.notes || []).filter((n) => n.startsWith('skipped')).length;
+  return `<h2>Import from OpenBot</h2>
+    <p class="muted">Found in ${esc(r.openbot_dir)}. Nothing is copied until you press Import.</p>
+    ${obList('Agents', obNames(r.notes, 'found agent: '), 12)}
+    ${obList('Skills', obNames(r.notes, 'found skill: '), 12)}
+    ${obList('Shared tables', obNames(r.notes, 'found table: '), 12)}
+    <p class="muted">Vaults, passwords, cookies and sign-ins are never read.${skipped ? ` ${skipped} private or system table${skipped > 1 ? 's were' : ' was'} left out.` : ''}</p>
+    <label>Run imported agents on<select id="ob-imp-prov">${opts}</select></label>
+    <div class="row sp"><div class="row"><button onclick="obOpen('welcome')">← Back</button><button onclick="obClose(); openMigrate()">Other folder…</button></div><button class="pri" id="ob-imp-go" onclick="obImport()" ${OB.obBusy ? 'disabled' : ''}>${OB.obBusy ? 'Importing…' : `Import ${obCounts(r.agents_found, r.skills_found, r.tables_found)}`}</button></div>`;
+}
+async function obImport() {
+  if (OB.obBusy) return;
+  OB.obBusy = true; const provider = el('ob-imp-prov')?.value || 'claude'; obRender();
+  const r = await api('/api/migrate-openbot', { method: 'POST', body: JSON.stringify({ dry_run: false, provider }) });
+  OB.obBusy = false;
+  if (!r || r.dry_run !== false) { toast('Import failed: ' + (r?.error || 'unknown error')); obRender(); return; }
+  OB.obDone = r; obRender();
+  if (typeof refreshAll === 'function') refreshAll();
 }
 
 function obCardHtml(c) {
@@ -88,13 +140,16 @@ async function obCreate() {
 
 function obRender() {
   const box = el('onb-box'); if (!box) return;
-  const dots = ['welcome', 'providers', 'agent'].map((s) => `<span class="ob-dot ${s === OB.step ? 'on' : ''}"></span>`).join('');
+  const dots = (obFound(OB.ob) ? ['welcome', 'import', 'providers', 'agent'] : ['welcome', 'providers', 'agent']).map((s) => `<span class="ob-dot ${s === OB.step ? 'on' : ''}"></span>`).join('');
   let h = '';
   if (OB.step === 'welcome') {
     h = `<h2>Welcome to BloodBot</h2>
       <p>Chat with AI agents that run on the subscriptions you already pay for. No API keys.</p>
       <ol class="muted"><li>Connect a provider: Claude, Codex, Gemini or OpenCode (free models included).</li><li>Send one test message.</li><li>Create your first agent and start chatting.</li></ol>
+      ${obFound(OB.ob) ? `<div class="item ob-found"><strong>OpenBot found on this computer</strong><div class="muted">${obCounts(OB.ob.agents_found, OB.ob.skills_found, OB.ob.tables_found)} can come with you.</div><div class="row"><button class="sm" onclick="obOpen('import')">Preview the import →</button></div></div>` : ''}
       <div class="row sp"><button onclick="obClose(true)">Skip for now</button><button class="pri" onclick="obOpen('providers')">Connect a provider →</button></div>`;
+  } else if (OB.step === 'import') {
+    h = obImportHtml();
   } else if (OB.step === 'providers') {
     const ready = OB.cards.filter((c) => c.ready).length;
     h = `<h2>Connect a provider</h2>
@@ -118,11 +173,21 @@ function obRender() {
 
 async function obMaybeStart() {
   if (localStorage.getItem(OB_DONE_KEY)) return;
-  const [agents, cards] = await Promise.all([api('/api/agents'), api('/api/providers')]);
-  OB.cards = Array.isArray(cards) ? cards : [];
-  const ready = new Set(OB.cards.filter((c) => c.ready).map((c) => c.id));
-  const usable = (Array.isArray(agents) ? agents : []).some((a) => ready.has(a.provider));
-  if (!usable) obOpen('welcome');
+  // A fresh install (no agents) opens the welcome at once. The server answers
+  // one request at a time and a cold provider check can take a second, so the
+  // agent list and the OpenBot scan go first and the provider check goes last.
+  const agents = await api('/api/agents');
+  const list = Array.isArray(agents) ? agents : [];
+  if (list.length) {
+    const cards = await api('/api/providers');
+    OB.cards = Array.isArray(cards) ? cards : [];
+    const ready = new Set(OB.cards.filter((c) => c.ready).map((c) => c.id));
+    if (list.some((a) => ready.has(a.provider))) return;
+  }
+  obOpen('welcome');
+  await obScan();
+  if (OB.step === 'welcome' && el('onb').classList.contains('on')) obRender();
+  if (!OB.cards.length) obLoadCards();
 }
 const navSetup = el('nav-setup'); if (navSetup) navSetup.onclick = () => { toggleSide(false); obOpen('providers'); };
 obMaybeStart();

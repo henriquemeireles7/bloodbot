@@ -464,14 +464,14 @@ test "migrate from openbot dry run and live import" {
             assert dry.skills_found == 1i64 && dry.skills_imported == 0i64
             assert dry.tables_found == 1i64 && dry.tables_imported == 0i64
 
-            let live = migrate_from_openbot(mut db, "/ob", "/obcfg", false)
+            let live = migrate_from_openbot_as(mut db, "/ob", "/obcfg", false, "opencode")
             assert !live.dry_run
             assert live.agents_found == 1i64 && live.agents_imported == 1i64
             assert live.skills_found == 1i64 && live.skills_imported == 1i64
             assert live.tables_found == 1i64 && live.tables_imported == 1i64
 
             if get_agent(mut db, "agent-neon")? is .Some(a) {
-                assert a.name == "Neon CEO" && !a.instructions.contains("TOP_SECRET")
+                assert a.name == "Neon CEO" && !a.instructions.contains("TOP_SECRET") && a.provider == "opencode"
             } else {
                 assert false
             }
