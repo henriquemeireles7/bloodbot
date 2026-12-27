@@ -1,7 +1,5 @@
 namespace bloodbot
 
-const FALLBACK_BROWSER_BIN: str = "/home/user/.gemini/antigravity-acp/brain/93c7fb7e-414e-4387-a1ec-73a3de1271a4/scratch/blood-browser-root/bin/blood-browser"
-
 pub fn detect_blood_browser() -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     if std.sys.Env.var("BLOODBOT_BROWSER_BIN") is .Some(env_bin) {
         let p = env_bin.trim()
@@ -18,9 +16,6 @@ pub fn detect_blood_browser() -> (bool, str) needs { std.sys.Fs, std.sys.Env, st
     let local_bin = "${home}/.local/bin/blood-browser"
     if file_exists_quiet(local_bin) {
         return (true, local_bin)
-    }
-    if file_exists_quiet(FALLBACK_BROWSER_BIN) {
-        return (true, FALLBACK_BROWSER_BIN.clone())
     }
     (false, "")
 }
