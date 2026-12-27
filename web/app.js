@@ -25,13 +25,25 @@ function showModal(html) { el('modal').innerHTML = html; el('modalbg').classList
 function closeModal() { el('modalbg').classList.remove('on'); }
 function toggleSide(force) {
   const open = typeof force === 'boolean' ? force : !el('side').classList.contains('open');
-  el('side').classList.toggle('open', open); el('backdrop').classList.toggle('on', open);
+  el('side').classList.toggle('open', open);
+  el('rail')?.classList.toggle('open', open);
+  el('backdrop').classList.toggle('on', open);
 }
 
 // Rich Markdown + Copyable Code Blocks + Tables + Inline SVG Charts
 function copyCode(btn) {
   const code = btn.closest('.codeblk')?.querySelector('code')?.textContent || '';
-  navigator.clipboard?.writeText(code).then(() => toast('Copied code')).catch(() => toast('Copy unavailable'));
+  navigator.clipboard?.writeText(code).then(() => {
+    const orig = btn.textContent;
+    btn.textContent = '✓ Copied';
+    setTimeout(() => { btn.textContent = orig; }, 1400);
+  }).catch(() => toast('Copy unavailable'));
+}
+function previewCode(btn) {
+  const blk = btn.closest('.codeblk');
+  const lang = blk?.querySelector('.codehdr span')?.textContent || 'code';
+  const code = blk?.querySelector('code')?.textContent || '';
+  if (typeof uiOpenPreviewTab === 'function') uiOpenPreviewTab({ id: 'code_' + lang + '_' + code.length, title: `${lang}.txt`, kind: 'text', content: code });
 }
 // Each pass runs only when its marker is present; emitted HTML is stored in
 // placeholder tokens so later passes never rewrite inside tag attributes.
@@ -56,7 +68,7 @@ function renderMarkdownParts(src) {
   const put = (html) => { const idx = blocks.length; blocks.push(html); return `\u0000BLK${idx}\u0000`; };
   const stripped = text.replace(/\r\n/g, '\n').replace(/```([a-zA-Z0-9_+-]*)[^\S\n]*\n([\s\S]*?)```/g, (_, lang, code) =>
     put((typeof renderRichBlock === 'function' && renderRichBlock(lang, code)) ||
-      `<div class="codeblk"><div class="codehdr"><span>${esc(lang || 'code')}</span><button class="xs" onclick="copyCode(this)">Copy</button></div><pre><code>${esc(code.replace(/\n$/, ''))}</code></pre></div>`)
+      `<div class="codeblk"><div class="codehdr"><span>${esc(lang || 'code')}</span><div class="row" style="gap:4px"><button class="xs" onclick="previewCode(this)">Preview</button><button class="xs" onclick="copyCode(this)">Copy</button></div></div><pre><code>${esc(code.replace(/\n$/, ''))}</code></pre></div>`)
   );
   const lines = stripped.split('\n');
   let list = '', inUl = false, inOl = false, i = 0;
@@ -253,8 +265,11 @@ async function runMigrate(dry) {
 // 2. CHAT & THREADS (Streaming, Steer, Stop, Pin/Archive, Attachments, Inline Cards)
 function jumpThread(tid, aid) { S.curThread = tid; if (aid) S.curAgent = aid; go('chat'); }
 async function loadChatTab() {
-  S.agents = await api('/api/agents?lite=1');
-  if (!Array.isArray(S.agents)) S.agents = [];
+  const [ags] = await Promise.all([
+    api('/api/agents?lite=1'),
+    (typeof AG !== 'undefined' && AG.sections === null && typeof agFetchSections === 'function') ? agFetchSections().catch(() => []) : Promise.resolve(),
+  ]);
+  S.agents = Array.isArray(ags) ? ags : [];
   const sel = el('c-agent');
   sel.innerHTML = '<option value="">All agents</option>' + S.agents.map((a) => `<option value="${esc(a.id)}">${esc(a.name)}</option>`).join('');
   // Agent-first, like OpenBot: there is always one agent selected.
@@ -319,9 +334,10 @@ const attIcon = (mime) => mime.startsWith('image/') ? '🖼' : mime.startsWith('
 const IMG_INLINE = /^image\/(png|jpeg|gif|webp)$/;
 function attChip(a, removable) {
   const href = '/api/attachments/' + encodeURIComponent(a.id), mime = a.mime_type || '';
-  const x = removable ? `<button class="att-x" title="Remove" onclick="event.preventDefault();dropPending(${ja(a.id)})">✕</button>` : '';
-  if (IMG_INLINE.test(mime)) return `<a class="att-chip att-pic" href="${href}" target="_blank" title="${esc(a.filename)}"><img class="att-img" loading="lazy" src="${href}" alt="${esc(a.filename)}">${x}</a>`;
-  return `<a class="att-chip" href="${href}" download="${esc(a.filename)}" title="Download ${esc(a.filename)}"><span>${attIcon(mime)}</span><span class="att-name">${esc(a.filename)}</span><span class="muted">${fmtBytes(a.size_bytes || 0)}</span>${x}</a>`;
+  const x = removable ? `<button class="att-x" title="Remove" onclick="event.preventDefault();event.stopPropagation();dropPending(${ja(a.id)})">✕</button>` : '';
+  const openPrev = !removable ? ` onclick="if(typeof uiOpenAttachmentPreview==='function'){event.preventDefault();uiOpenAttachmentPreview(${ja(a.id)},${ja(a.filename)},${ja(mime)});}"` : '';
+  if (IMG_INLINE.test(mime)) return `<a class="att-chip att-pic" href="${href}" target="_blank" title="${esc(a.filename)}"${openPrev}><img class="att-img" loading="lazy" src="${href}" alt="${esc(a.filename)}">${x}</a>`;
+  return `<a class="att-chip" href="${href}" download="${esc(a.filename)}" title="Preview ${esc(a.filename)}"${openPrev}><span>${attIcon(mime)}</span><span class="att-name">${esc(a.filename)}</span><span class="muted">${fmtBytes(a.size_bytes || 0)}</span>${x}</a>`;
 }
 const attChips = (files) => files.length ? `<div class="att-row msg-atts">${files.map((f) => attChip(f, false)).join('')}</div>` : '';
 function msgBody(m) {
@@ -423,9 +439,11 @@ async function openThread(id) {
   S.lastTrace = last ? last.trace_id : ''; el('c-tracebtn').style.display = S.lastTrace ? 'inline-flex' : 'none';
   if (typeof uiRenderTopTabs === 'function') uiRenderTopTabs();
   const inlineAprs = (Array.isArray(aprs) ? aprs : []).filter((a) => a.thread_id === id || (agId && a.agent_id === agId && !a.thread_id));
-  let html = (msgs || []).length ? msgs.map((m) => `<div class="msg ${m.role === 'user' ? 'user' : ''}" data-mid="${esc(m.id)}" data-role="${esc(m.role)}"><div class="meta"><strong>${m.role === 'user' ? 'You' : esc(ag ? ag.name : m.role)}</strong><span>${fmtT(m.created_ms)}</span>${m.trace_id ? `<a href="#" class="muted" title="Inspect trace" onclick="event.preventDefault();jumpTrace(${ja(m.trace_id)})">⋯</a>` : ''}</div>${msgBody(m)}</div>`).join('') : `<div class="msgs-empty">${ag && typeof uiAvatarSvg === 'function' ? uiAvatarSvg(ag, 48) : ''}<strong>${esc(ag ? ag.name : 'BloodBot')}</strong><div class="muted">${esc(ag?.title || 'Send a message below to start.')}</div></div>`;
+  const msgTime = (ms) => (typeof uiFmtChatTime === 'function' ? uiFmtChatTime(ms) : fmtT(ms));
+  let html = (msgs || []).length ? msgs.map((m) => `<div class="msg ${m.role === 'user' ? 'user' : ''}" data-mid="${esc(m.id)}" data-role="${esc(m.role)}"><div class="meta"><strong>${m.role === 'user' ? 'You' : esc(ag ? ag.name : m.role)}</strong><span>${esc(msgTime(m.created_ms))}</span>${m.trace_id ? `<a href="#" class="muted" title="Inspect trace" onclick="event.preventDefault();jumpTrace(${ja(m.trace_id)})">⋯</a>` : ''}</div>${msgBody(m)}</div>`).join('') : `<div class="msgs-empty">${ag && typeof uiAvatarSvg === 'function' ? uiAvatarSvg(ag, 48) : ''}<strong>${esc(ag ? ag.name : 'BloodBot')}</strong><div class="muted">${esc(ag?.title || 'Send a message below to start.')}</div></div>`;
   if (inlineAprs.length) html += inlineAprs.map((a) => renderApprovalCard(a, true)).join('');
   el('c-msgs').innerHTML = html; paintReacts(reacts); el('c-msgs').scrollTop = el('c-msgs').scrollHeight;
+  if (typeof uiUpdateJumpBtn === 'function') uiUpdateJumpBtn();
   if (S.pendingAtts.some((a) => a.thread_id !== id)) { S.pendingAtts = S.pendingAtts.filter((a) => a.thread_id === id); renderPending(); }
 }
 async function searchMsgs() {
@@ -477,20 +495,24 @@ async function sendOrSteer() {
   if (run.thread_id) S.curThread = run.thread_id;
   S.activeRunId = run.id; S.activeRunSeq = 0; S.activeTick = 0; S.activeSegs = []; S.activeSteers = []; setComposerStreaming(true);
   const box = el('c-msgs');
-  box.insertAdjacentHTML('beforeend', `<div class="msg user"><div class="meta"><strong>You</strong><span>${fmtT(Date.now())}</span></div>${prompt ? `<div class="utext">${esc(prompt)}</div>` : ''}${attChips(sent)}</div><div class="msg stream" id="stream-msg"><div class="meta"><span class="stream-dot"></span><strong>${esc(agObj ? agObj.name : 'Agent')}</strong><span class="muted" id="stream-st">working…</span></div><div id="stream-steers" class="row" style="margin-bottom:4px"></div><div id="stream-body" class="muted">Thinking…</div></div>`);
+  const nowStr = typeof uiFmtChatTime === 'function' ? uiFmtChatTime(Date.now()) : fmtT(Date.now());
+  box.insertAdjacentHTML('beforeend', `<div class="msg user"><div class="meta"><strong>You</strong><span>${esc(nowStr)}</span></div>${prompt ? `<div class="utext">${esc(prompt)}</div>` : ''}${attChips(sent)}</div><div class="msg stream" id="stream-msg"><div class="meta"><span class="stream-dot"></span><strong>${esc(agObj ? agObj.name : 'Agent')}</strong><span class="muted" id="stream-st">working…</span></div><div id="stream-steers" class="row" style="margin-bottom:4px"></div><div id="stream-body" class="muted">Thinking…</div></div>`);
   box.scrollTop = box.scrollHeight;
   S.activeRunTimer = setInterval(pollActiveRun, 250);
 }
 // A tool call as a collapsible card: name, input, output and a status dot.
 function toolCard(t) {
+  if (typeof uiToolCardHtml === 'function') return uiToolCardHtml(t);
   const st = t.status === 'error' ? 'error' : t.status === 'running' ? 'running' : 'ok';
   const io = (label, v) => v ? `<div class="tc-lbl">${label}</div><pre>${esc(v)}</pre>` : '';
   return `<details class="toolcard tc-${st}"><summary><span class="tc-dot"></span><strong>${esc(t.name || 'tool')}</strong><span class="tc-in mono">${esc(String(t.input || '').slice(0, 90))}</span><span class="tc-st">${st === 'running' ? 'running…' : st}</span></summary>${io('Input', t.input)}${io('Output', t.output)}</details>`;
 }
-// Saved tool calls of a finished reply, as the same cards the live stream shows.
+// Saved tool calls of a finished reply, grouped cleanly when 2+ steps ran.
 function msgToolCards(m) {
   let calls = []; try { calls = JSON.parse(m.tool_calls_json || '[]'); } catch { calls = []; }
-  return Array.isArray(calls) ? calls.map((t) => toolCard({ name: t.name, input: t.input_preview, output: t.output_preview, status: t.status })).join('') : '';
+  if (!Array.isArray(calls) || !calls.length) return '';
+  const norm = calls.map((t) => ({ name: t.name, input: t.input_preview, output: t.output_preview, status: t.status }));
+  return typeof uiRenderToolGroup === 'function' ? uiRenderToolGroup(norm) : norm.map(toolCard).join('');
 }
 function parseMeta(m) { try { return m ? JSON.parse(m) : {}; } catch { return {}; } }
 // Fold one run event into the live segments (text runs and tool cards, in order).
@@ -527,17 +549,24 @@ function patchMarkdown(node, parts) {
 }
 function renderStreamSegs(body, segs) {
   if (!body.dataset.live) { body.textContent = ''; body.dataset.live = '1'; body.classList.remove('muted'); }
-  segs.forEach((x, i) => {
-    const key = x.t === 'text' ? 'T' + x.s.length : 'C' + x.status + (x.output || '').length;
+  const grouped = [];
+  for (const x of segs) {
+    if (x.t === 'tool' && grouped.length && grouped[grouped.length - 1].t === 'tools') grouped[grouped.length - 1].list.push(x);
+    else if (x.t === 'tool') grouped.push({ t: 'tools', list: [x] });
+    else grouped.push(x);
+  }
+  grouped.forEach((x, i) => {
+    const key = x.t === 'text' ? 'T' + x.s.length : 'G' + x.list.map((c) => c.status + (c.output || '').length).join(',');
     let node = body.children[i];
     if (!node) { node = document.createElement('div'); body.appendChild(node); }
     if (node.dataset.k === key) return;
     node.dataset.k = key;
     if (x.t === 'text') { patchMarkdown(node, renderMarkdownParts(x.s)); return; }
     const wasOpen = !!node.querySelector('details[open]');
-    node.innerHTML = toolCard(x);
+    node.innerHTML = typeof uiRenderToolGroup === 'function' ? uiRenderToolGroup(x.list) : x.list.map(toolCard).join('');
     if (wasOpen) node.querySelector('details').open = true;
   });
+  while (body.children.length > grouped.length) body.lastElementChild.remove();
 }
 async function pollActiveRun() {
   if (!S.activeRunId || S.activePolling) return;
@@ -567,8 +596,10 @@ async function pollActiveRun() {
       // An ask tool returned: drop its answered card.
       if (askDone) { S.askWatch = 0; refreshCards(); }
       const body = el('stream-body');
+      const stick = typeof uiIsNearBottom !== 'function' || uiIsNearBottom();
       if (body && S.activeSegs.length) renderStreamSegs(body, S.activeSegs);
-      el('c-msgs').scrollTop = el('c-msgs').scrollHeight;
+      if (stick) el('c-msgs').scrollTop = el('c-msgs').scrollHeight;
+      else if (typeof uiUpdateJumpBtn === 'function') uiUpdateJumpBtn();
     }
     // An ask tool is running: look for its card each tick until it shows (30 s at most).
     if (S.askWatch) {
@@ -648,19 +679,7 @@ async function showTree(id) {
   showModal(`<h3>Task Lineage — ${esc(id)}</h3><div class="col">${nodes.map((n) => `<div class="item"><div class="row sp"><strong>${esc(n.title)}</strong><span class="badge">${esc(n.status)}</span></div><div class="mono muted">${esc(n.id)} ${n.parent_id ? '← ' + esc(n.parent_id) : '(root)'}</div></div>`).join('')}</div><button onclick="closeModal()">Close</button>`);
 }
 
-function svgBars(items, labelFn, valFn, subFn) {
-  if (!items.length) return '<div class="muted">No usage recorded yet.</div>';
-  const max = Math.max(1, ...items.map(valFn)), h = items.length * 36 + 8;
-  return `<svg width="100%" viewBox="0 0 520 ${h}" style="display:block">${items.map((it, i) => { const y = i * 36 + 4, w = Math.max(6, Math.round((valFn(it) / max) * 280)); return `<text x="0" y="${y + 15}" fill="#ececec" font-size="12" font-family="sans-serif">${esc(labelFn(it))}</text><rect x="130" y="${y + 5}" width="280" height="12" rx="6" fill="#121212"/><rect x="130" y="${y + 5}" width="${w}" height="12" rx="6" fill="#d4d4d4"/><text x="418" y="${y + 15}" fill="#9b9b9b" font-size="11" font-family="monospace">${esc(subFn(it))}</text>`; }).join('')}</svg>`;
-}
-async function loadUsage() {
-  const d = await api('/api/usage'), s = d.summary || {}, ev = d.events || [];
-  el('b-usg').textContent = s.total_turns || 0;
-  el('u-kpis').innerHTML = [['Turns', fmtN(s.total_turns)], ['Input', fmtN(s.total_input_tokens)], ['Cached', fmtN(s.total_cached_tokens)], ['Output', fmtN(s.total_output_tokens)], ['Time', `${Math.round((s.total_duration_ms || 0) / 1000)}s`]].map(([l, v]) => `<div class="card kpi"><div class="muted">${l}</div><div class="val">${v}</div></div>`).join('');
-  el('u-prov-svg').innerHTML = svgBars(s.by_provider || [], (x) => x.provider, (x) => x.input_tokens + x.output_tokens, (x) => `${fmtN(x.input_tokens + x.output_tokens)} · ${x.turns}t`);
-  el('u-ag-svg').innerHTML = svgBars(s.by_agent || [], (x) => x.agent_name || x.agent_id, (x) => x.input_tokens + x.output_tokens, (x) => `${fmtN(x.input_tokens + x.output_tokens)} · ${x.turns}t`);
-  el('u-rows').innerHTML = ev.map((e) => `<tr><td class="mono">${fmtT(e.created_ms)}</td><td>${esc(e.agent_id)}</td><td><span class="badge in">${esc(e.provider)}</span></td><td class="mono">${esc(e.model || '—')}</td><td class="mono">${fmtN(e.input_tokens)} / ${fmtN(e.cached_tokens)} / ${fmtN(e.output_tokens)}</td><td class="mono">${e.duration_ms}ms</td><td><span class="badge ${e.status === 'ok' ? 'ok' : 'red'}">${esc(e.status)}</span></td></tr>`).join('') || '<tr><td colspan="7" class="muted">No events yet.</td></tr>';
-}
+// Usage cockpit rendering lives in ux.js (loadUsage, uiRenderUsageView)
 
 function jumpTrace(tid) { go('traces'); el('t-tid').value = tid; loadTraces(); }
 async function loadTraces() {
@@ -753,6 +772,6 @@ function checkVersion() {
     v.onclick = () => location.reload();
   }).catch(() => { if (!bootVersion) setTimeout(checkVersion, 3000); });
 }
-setTimeout(checkVersion, 1200);
+setTimeout(checkVersion, 5000);
 setInterval(checkVersion, 60000);
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') checkVersion(); });

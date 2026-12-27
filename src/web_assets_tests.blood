@@ -3,7 +3,7 @@ namespace bloodbot
 // Fails when web/ changed but `bun tools/gen-web-assets.ts` was not re-run.
 test "baked web assets match web/ on disk" {
     provide { std.sys.Host } {
-        let names: Vec<str> = ["index.html", "tokens.css", "layout.css", "views.css", "chrome.js", "inspector.js", "app.js", "blocks.js", "library.js", "agents.js", "settings.js", "skills.js", "onboard.js", "notify.js", "sw.js", "manifest.webmanifest"]
+        let names: Vec<str> = ["index.html", "tokens.css", "layout.css", "views.css", "chrome.js", "inspector.js", "ux.js", "app.js", "blocks.js", "library.js", "agents.js", "settings.js", "skills.js", "onboard.js", "notify.js", "sw.js", "manifest.webmanifest"]
         for n in names {
             let rel = "web/${n}"
             let disk = try { std.sys.Fs.read_text(rel)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
@@ -142,4 +142,19 @@ test "openbot 4-pane charcoal shell exposes only agents and usage on the left ra
     assert chrome.contains("uiRenderSidebar") && chrome.contains("uiRenderTopTabs") && chrome.contains("uiRefreshRings")
     assert insp.contains("uiSyncInspector") && insp.contains("uiOpenInspSub")
     assert embedded_web_asset("web/sw.js").contains("'/tokens.css'") && embedded_web_asset("web/sw.js").contains("'/chrome.js'")
+}
+
+test "daily-driver ux polish ships tool grouping, usage cockpit, cmd+k, preview tabs, and real mic guard" {
+    let index = embedded_web_asset("web/index.html")
+    let ux = embedded_web_asset("web/ux.js")
+    let insp = embedded_web_asset("web/inspector.js")
+    let chrome = embedded_web_asset("web/chrome.js")
+    assert index.contains("<script src=\"/ux.js\"></script>")
+    assert index.contains("id=\"cmdk-bg\"") && index.contains("id=\"res-side\"") && index.contains("id=\"res-insp\"")
+    assert index.contains("id=\"chat-jump-btn\"") && index.contains("id=\"u-range\"") && index.contains("id=\"u-spark\"")
+    assert !index.contains("onclick=\"el('c-in').focus()\"")
+    assert ux.contains("uiRenderToolGroup") && ux.contains("uiSetUsageRange") && ux.contains("uiOpenCmdK") && ux.contains("uiInitMic")
+    assert insp.contains("uiOpenPreviewTab") && insp.contains("uiEditInspWorkspace")
+    assert chrome.contains("RING_MARKS") && chrome.contains("uiSyncNavArrows")
+    assert embedded_web_asset("web/sw.js").contains("'/ux.js'")
 }

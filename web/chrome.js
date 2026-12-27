@@ -15,6 +15,7 @@ const UI = {
   providers: [],
   hist: [],
   histIdx: -1,
+  _avSeq: 0,
 };
 
 const AV_PALETTES = [
@@ -53,7 +54,7 @@ function uiPalette(a) {
 
 // Expressive 3D-shaded mascot SVG avatar (matches OpenBot's character blobs).
 function uiAvatarSvg(a, size) {
-  const p = uiPalette(a), sz = size || 36, gid = `g${uiHash((a?.id || 'x') + p.id) % 99999}`;
+  const p = uiPalette(a), sz = size || 36, gid = `g${++UI._avSeq}`;
   const grad = `<defs><radialGradient id="${gid}" cx="35%" cy="28%" r="72%"><stop offset="0%" stop-color="${p.hi}"/><stop offset="48%" stop-color="${p.bg}"/><stop offset="100%" stop-color="${p.dk}"/></radialGradient></defs>`;
   const shapes = {
     tri: `<path d="M24 5 C28.5 5 41 29 41 35 C41 40 35 42.5 24 42.5 C13 42.5 7 40 7 35 C7 29 19.5 5 24 5 Z" fill="url(#${gid})"/>`,
@@ -115,25 +116,51 @@ function uiMatchesSearch(a, q) {
   return hay.includes(q);
 }
 
+function uiIsAgentBusy(agentId) {
+  return (S.runs || []).some((r) => r.agent_id === agentId && (r.status === 'running' || r.status === 'queued'));
+}
+
+function uiComputeUnreads() {
+  const counts = {};
+  for (const a of (S.agents || [])) {
+    if (a.id === S.curAgent) {
+      counts[a.id] = 0;
+      if (!UI.seen[a.id]) UI.seen[a.id] = Date.now();
+      continue;
+    }
+    const seen = Number(UI.seen[a.id] || 0);
+    const ths = UI.threadsByAgent[a.id] || [];
+    if (!seen) {
+      counts[a.id] = UI.unreadByAgent[a.id] || 0;
+    } else {
+      const fresh = ths.filter((t) => (t.updated_ms || 0) > seen).length;
+      counts[a.id] = Math.max(fresh, UI.unreadByAgent[a.id] || 0);
+    }
+  }
+  UI.unreadByAgent = counts;
+}
+
 function uiPinTileHtml(a) {
   const on = a.id === S.curAgent ? ' on' : '', paused = a.paused ? ' paused' : '';
   const u = uiUnreadCount(a.id);
-  const busy = (S.runs || []).some((r) => r.agent_id === a.id && (r.status === 'running' || r.status === 'queued'));
-  const badge = u > 0 ? `<span class="av-unread">${u}</span>` : busy ? '<span class="av-live">⋯</span>' : '';
-  return `<div class="pin-tile${on}${paused}" draggable="true" data-ag="${esc(a.id)}" title="${esc(a.name)}${a.title ? ' — ' + a.title : ''}"><div class="pin-av-wrap">${uiAvatarSvg(a, 44)}${badge}</div><div class="pin-name">${esc(a.name)}</div><div class="pin-sub">${esc(a.title || a.provider)}</div></div>`;
+  const busy = uiIsAgentBusy(a.id);
+  const badge = busy ? '<span class="av-live" title="Working…"><i></i><i></i><i></i></span>' : u > 0 ? `<span class="av-unread">${u}</span>` : '';
+  return `<div class="pin-tile${on}${paused}${busy ? ' busy' : ''}" draggable="true" data-ag="${esc(a.id)}" title="${esc(a.name)}${a.title ? ' — ' + a.title : ''}"><div class="pin-av-wrap">${uiAvatarSvg(a, 44)}${badge}</div><div class="pin-name">${esc(a.name)}</div><div class="pin-sub">${esc(a.title || a.provider)}</div></div>`;
 }
 
 function uiAgentRowHtml(a) {
   const on = a.id === S.curAgent ? ' on' : '', paused = a.paused ? ' paused' : '';
   const u = uiUnreadCount(a.id), prev = uiAgentPreview(a);
-  const badge = u > 0 ? `<span class="av-unread">${u}</span>` : '';
+  const busy = uiIsAgentBusy(a.id);
+  const badge = busy ? '<span class="av-live" title="Working…"><i></i><i></i><i></i></span>' : u > 0 ? `<span class="av-unread">${u}</span>` : '';
   const role = a.title ? `<span class="ag-row-role">${esc(a.title)}</span>` : '';
-  return `<div class="ag-row${on}${paused}" draggable="true" data-ag="${esc(a.id)}"><div class="ag-row-av">${uiAvatarSvg(a, 34)}${badge}</div><div class="ag-row-body"><div class="ag-row-top"><div class="ag-row-title"><span class="ag-row-name">${esc(a.name)}</span>${role}</div><span class="ag-row-time">${esc(uiFmtShortTime(prev.ms))}</span></div><div class="ag-row-prev">${esc(prev.text)}</div></div></div>`;
+  return `<div class="ag-row${on}${paused}${u > 0 ? ' has-unread' : ''}${busy ? ' busy' : ''}" draggable="true" data-ag="${esc(a.id)}"><div class="ag-row-av">${uiAvatarSvg(a, 34)}${badge}</div><div class="ag-row-body"><div class="ag-row-top"><div class="ag-row-title"><span class="ag-row-name">${esc(a.name)}</span>${role}</div><span class="ag-row-time">${esc(uiFmtShortTime(prev.ms))}</span></div><div class="ag-row-prev">${esc(busy ? 'Working…' : prev.text)}</div></div></div>`;
 }
 
 const FOLDER_SVG = '<svg class="sec-folder" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35"><path d="M2 4.5C2 3.7 2.7 3 3.5 3H6.2L7.5 4.4H12.5C13.3 4.4 14 5.1 14 5.9V11.5C14 12.3 13.3 13 12.5 13H3.5C2.7 13 2 12.3 2 11.5V4.5Z"/></svg>';
 
 function uiRenderSidebar(box, bySec) {
+  uiComputeUnreads();
   const q = UI.search.trim().toLowerCase();
   const all = (S.agents || []).filter((a) => uiMatchesSearch(a, q));
   const totalUnread = (S.agents || []).reduce((n, a) => n + uiUnreadCount(a.id), 0);
@@ -142,7 +169,8 @@ function uiRenderSidebar(box, bySec) {
   const rb = el('rail-ag-badge');
   if (rb) { rb.textContent = totalUnread > 99 ? '99+' : String(totalUnread); rb.classList.toggle('show', totalUnread > 0); }
 
-  const sig = `${S.curAgent}|${UI.filter}|${q}|${totalUnread}|${[...UI.collapsed].join(',')}|${[...UI.pinned].join(',')}|${all.map((a) => `${a.id}:${a.name}:${a.section}:${a.paused}:${UI.colors[a.id] || ''}:${uiAgentPreview(a).ms}`).join(',')}`;
+  const busyIds = (S.runs || []).filter((r) => r.status === 'running' || r.status === 'queued').map((r) => r.agent_id).join(',');
+  const sig = `${S.curAgent}|${UI.filter}|${q}|${totalUnread}|${busyIds}|${[...UI.collapsed].join(',')}|${[...UI.pinned].join(',')}|${all.map((a) => `${a.id}:${a.name}:${a.section}:${a.paused}:${UI.colors[a.id] || ''}:${uiUnreadCount(a.id)}:${uiAgentPreview(a).ms}`).join(',')}`;
   if (box._uiSig === sig) return;
   box._uiSig = sig;
   const list = UI.filter === 'unread' ? all.filter((a) => uiUnreadCount(a.id) > 0) : all;
@@ -161,8 +189,9 @@ function uiRenderSidebar(box, bySec) {
 
   const secNames = Object.keys(bySec);
   for (const sec of secNames) {
-    const items = (bySec[sec] || []).filter((a) => !pinIds.has(a.id) && uiMatchesSearch(a, q) && (UI.filter !== 'unread' || uiUnreadCount(a.id) > 0));
-    if (!items.length && (q || UI.filter === 'unread')) continue;
+    const rawItems = bySec[sec] || [];
+    const items = rawItems.filter((a) => !pinIds.has(a.id) && uiMatchesSearch(a, q) && (UI.filter !== 'unread' || uiUnreadCount(a.id) > 0));
+    if (!items.length && (q || UI.filter === 'unread' || rawItems.length > 0 || sec.toLowerCase() === 'pinned')) continue;
     const isCol = UI.collapsed.has(sec);
     const secUnread = items.reduce((n, a) => n + uiUnreadCount(a.id), 0);
     html += `<div class="sec-row" data-sec="${esc(sec)}" data-sec-toggle="${esc(sec)}"><div class="sec-left"><span>${esc(sec)}</span>${isCol ? `<span class="sec-cnt">(${items.length})</span>` : ''}</div><div class="sec-right">${secUnread > 0 ? `<span class="sec-unread">${secUnread}</span>` : ''}${FOLDER_SVG}</div></div>`;
@@ -192,12 +221,18 @@ function uiRenderTopTabs() {
     const active = ths.find((t) => t.id === S.curThread);
     if (active) shown[shown.length - 1] = active;
   }
+  let activeIsNew = false;
   for (const t of shown) {
     const on = t.id === S.curThread ? ' on' : '';
+    const title = t.title || 'New thread';
+    if (on && /^new (thread|chat)$/i.test(title.trim())) activeIsNew = true;
     const ico = t.pinned ? '📌' : '⎇';
-    html += `<button class="tb-tab${on}" onclick="openThread(${ja(t.id)})" title="${esc(t.title)}"><span style="opacity:.55;font-size:11px">${ico}</span><span class="tb-lbl">${esc(t.title || 'New thread')}</span><span class="tb-x" title="Delete thread" onclick="event.stopPropagation();deleteThreadUI(${ja(t.id)})">×</span></button>`;
+    html += `<button class="tb-tab${on}" onclick="openThread(${ja(t.id)})" title="${esc(title)}"><span style="opacity:.55;font-size:11px">${ico}</span><span class="tb-lbl">${esc(title)}</span><span class="tb-x" title="Delete thread" onclick="event.stopPropagation();deleteThreadUI(${ja(t.id)})">×</span></button>`;
   }
-  html += `<button class="tb-tab tb-pin tb-new-btn" onclick="newThread()" title="New thread"><span style="opacity:.65">✎</span><span class="tb-lbl">New thread</span></button>`;
+  html += '<span class="tb-sep" aria-hidden="true"></span>';
+  if (!activeIsNew) {
+    html += `<button class="tb-tab tb-pin tb-new-btn" onclick="newThread()" title="New thread"><span style="opacity:.65">✎</span><span class="tb-lbl">New thread</span></button>`;
+  }
   html += `<button class="icon-btn" onclick="newThread()" title="New thread">+</button>`;
   if (ths.length) {
     html += `<button class="tb-tab tb-pin" id="tb-more-btn" onclick="uiToggleThreadsMenu(this)" title="All threads"><span>▾ ${ths.length}<span class="tb-more-word"> thread${ths.length === 1 ? '' : 's'}</span></span></button>`;
@@ -207,6 +242,13 @@ function uiRenderTopTabs() {
   if (sub) sub.classList.toggle('show', !!S.activeRunId);
   const trBtn = el('tb-trace-btn');
   if (trBtn) trBtn.style.display = S.lastTrace ? 'inline-flex' : 'none';
+  uiSyncNavArrows();
+}
+
+function uiSyncNavArrows() {
+  const back = el('tb-back'), fwd = el('tb-fwd');
+  if (back) back.disabled = UI.histIdx <= 0;
+  if (fwd) fwd.disabled = UI.histIdx < 0 || UI.histIdx >= UI.hist.length - 1;
 }
 
 function uiToggleThreadsMenu(btn) {
@@ -220,17 +262,31 @@ function uiToggleThreadsMenu(btn) {
 }
 
 // Provider Usage Rings in Far-Left Slim Rail + Usage Workspace Header
-const RING_COLORS = { claude: '#f97316', codex: '#34d399', gemini: '#60a5fa', opencode: '#c084fc', mock: '#a3a3a3' };
-const RING_GLYPHS = { claude: 'C', codex: 'O', gemini: '✦', opencode: 'E', mock: 'M' };
+const RING_COLORS = { claude: '#f97316', codex: '#34d399', gemini: '#60a5fa', opencode: '#c084fc', mock: '#8b93a7' };
+const RING_MARKS = {
+  claude: '<g stroke="#ececec" stroke-width="1.35" stroke-linecap="round"><path d="M14 8.8v10.4M8.8 14h10.4M10.3 10.3l7.4 7.4M17.7 10.3l-7.4 7.4"/></g>',
+  codex: '<g fill="none" stroke="#ececec" stroke-width="1.25"><circle cx="14" cy="14" r="4.1"/><path d="M14 9.9c2 0 3.4 1.6 3.1 3.7M17.5 16c-1 1.7-3.1 2.2-4.8 1.2M10.5 16c-1-1.7-.4-3.8 1.3-4.8"/></g>',
+  gemini: '<path d="M14 8.2L15.6 12.4L19.8 14L15.6 15.6L14 19.8L12.4 15.6L8.2 14L12.4 12.4Z" fill="#ececec"/>',
+  opencode: '<g fill="none" stroke="#ececec" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M10.4 11.4l2.7 2.6-2.7 2.6M14.4 16.6h3.2"/></g>',
+  mock: '<circle cx="14" cy="14" r="3.2" fill="none" stroke="#cfcfcf" stroke-width="1.4"/>',
+};
 
-function uiRingSvg(color, pct, glyph) {
-  const c = 2 * Math.PI * 11, off = c * (1 - Math.max(0.08, Math.min(1, pct)));
-  return `<svg viewBox="0 0 28 28" aria-hidden="true"><circle cx="14" cy="14" r="11" fill="none" stroke="rgba(255,255,255,0.10)" stroke-width="2.2"/><circle cx="14" cy="14" r="11" fill="none" stroke="${color}" stroke-width="2.2" stroke-linecap="round" stroke-dasharray="${c.toFixed(1)}" stroke-dashoffset="${off.toFixed(1)}" transform="rotate(-90 14 14)"/><text x="14" y="17.5" text-anchor="middle" fill="#e5e5e5" font-size="9.5" font-weight="700" font-family="sans-serif">${esc(glyph)}</text></svg>`;
+function uiRingSvg(color, pct, id, sz) {
+  const c = 2 * Math.PI * 11.2, clamped = Math.max(0, Math.min(1, pct));
+  const arc = clamped > 0
+    ? `<circle cx="14" cy="14" r="11.2" fill="none" stroke="${color}" stroke-width="2.1" stroke-linecap="round" stroke-dasharray="${c.toFixed(1)}" stroke-dashoffset="${(c * (1 - Math.max(0.06, clamped))).toFixed(1)}" transform="rotate(-90 14 14)"/>`
+    : '';
+  const mark = RING_MARKS[id] || `<text x="14" y="17.5" text-anchor="middle" fill="#e5e5e5" font-size="9" font-weight="700" font-family="sans-serif">${esc(String(id || '?').slice(0, 1).toUpperCase())}</text>`;
+  const wh = sz ? ` width="${sz}" height="${sz}"` : '';
+  return `<svg viewBox="0 0 28 28"${wh} aria-hidden="true"><circle cx="14" cy="14" r="11.2" fill="rgba(255,255,255,0.03)" stroke="rgba(255,255,255,0.10)" stroke-width="2.1"/>${arc}${mark}</svg>`;
 }
 
 async function uiRefreshRings() {
   const u = await api('/api/usage').catch(() => null);
-  if (u && u.summary) UI.usage = u.summary;
+  if (u) {
+    if (u.summary) UI.usage = u.summary;
+    if (typeof UX !== 'undefined') { UX.usageData = u; UX.usageTs = Date.now(); }
+  }
   const box = el('rail-rings');
   if (!box) return;
   const byP = {};
@@ -238,19 +294,20 @@ async function uiRefreshRings() {
   const seen = new Set(['claude', 'codex', 'gemini', 'opencode']);
   Object.keys(byP).forEach((k) => { if (k !== 'mock') seen.add(k); });
   const shown = [...seen].slice(0, 4);
+  const totTok = ((UI.usage && UI.usage.total_input_tokens) || 0) + ((UI.usage && UI.usage.total_output_tokens) || 0);
   const maxTok = Math.max(1000, ...Object.values(byP).map((x) => (x.input_tokens || 0) + (x.output_tokens || 0)));
   let html = '';
   for (const id of shown) {
     const row = byP[id] || { input_tokens: 0, output_tokens: 0, turns: 0 };
     const tok = (row.input_tokens || 0) + (row.output_tokens || 0);
-    const pct = tok > 0 ? Math.min(0.96, Math.max(0.14, tok / maxTok)) : 0.12;
-    const tip = `${id}: ${fmtN(tok)} tokens · ${row.turns || 0} turns`;
-    html += `<button class="ring-btn" onclick="go('usage')" title="${esc(tip)}">${uiRingSvg(RING_COLORS[id] || '#a3a3a3', pct, RING_GLYPHS[id] || id.slice(0, 1).toUpperCase())}</button>`;
+    const pct = tok > 0 ? Math.min(0.96, Math.max(0.12, tok / maxTok)) : 0;
+    const share = totTok > 0 && tok > 0 ? ` (${Math.round((tok / totTok) * 100)}%)` : '';
+    const tip = `${id[0].toUpperCase() + id.slice(1)}: ${fmtN(tok)} tokens${share} · ${row.turns || 0} turns`;
+    html += `<button class="ring-btn" onclick="go('usage')" title="${esc(tip)}">${uiRingSvg(RING_COLORS[id] || '#8b93a7', pct, id)}</button>`;
   }
   const turns = (UI.usage && UI.usage.total_turns) || 0;
-  const totTok = ((UI.usage && UI.usage.total_input_tokens) || 0) + ((UI.usage && UI.usage.total_output_tokens) || 0);
   const pillLbl = totTok >= 1000000 ? (totTok / 1000000).toFixed(1) + 'M' : totTok >= 1000 ? (totTok / 1000).toFixed(1) + 'k' : String(turns);
-  html += `<button class="ring-pill" onclick="go('usage')" title="Total usage">${esc(pillLbl)}</button>`;
+  html += `<button class="ring-pill" onclick="go('usage')" title="Total: ${fmtN(totTok)} tokens · ${turns} turns">${esc(pillLbl)}</button>`;
   box.innerHTML = html;
   uiRenderUsageRingCards(shown, byP, maxTok);
 }
@@ -258,11 +315,14 @@ async function uiRefreshRings() {
 function uiRenderUsageRingCards(shown, byP, maxTok) {
   const host = el('u-rings');
   if (!host) return;
+  const sumTok = Object.values(byP).reduce((a, x) => a + (x.input_tokens || 0) + (x.output_tokens || 0), 0) || 0;
   host.innerHTML = shown.map((id) => {
-    const row = byP[id] || { input_tokens: 0, output_tokens: 0, turns: 0 };
+    const row = byP[id] || { input_tokens: 0, output_tokens: 0, cached_tokens: 0, turns: 0 };
     const tok = (row.input_tokens || 0) + (row.output_tokens || 0);
-    const pct = tok > 0 ? Math.min(0.96, Math.max(0.12, tok / maxTok)) : 0.08;
-    return `<div class="usage-ring-card"><div style="width:40px;height:40px;flex:0 0 40px">${uiRingSvg(RING_COLORS[id] || '#a3a3a3', pct, RING_GLYPHS[id] || id[0].toUpperCase()).replace('width="28" height="28"', 'width="40" height="40"')}</div><div class="col" style="gap:2px"><strong style="text-transform:capitalize">${esc(id)}</strong><span class="mono muted">${fmtN(tok)} tokens</span><span class="muted">${row.turns || 0} turns</span></div></div>`;
+    const pct = tok > 0 ? Math.min(0.96, Math.max(0.10, tok / maxTok)) : 0;
+    const share = sumTok > 0 && tok > 0 ? `${Math.round((tok / sumTok) * 100)}% of total` : 'idle';
+    const sub = row.turns > 0 ? `${row.turns} turn${row.turns === 1 ? '' : 's'} · ${share}` : 'No usage yet';
+    return `<div class="usage-ring-card"><div style="width:40px;height:40px;flex:0 0 40px">${uiRingSvg(RING_COLORS[id] || '#8b93a7', pct, id, 40)}</div><div class="col" style="gap:2px"><strong style="text-transform:capitalize">${esc(id)}</strong><span class="mono" style="font-size:12.5px">${fmtN(tok)} <span class="muted">tokens</span></span><span class="muted" style="font-size:11.5px">${esc(sub)}</span></div></div>`;
   }).join('');
 }
 
@@ -333,10 +393,11 @@ async function uiCreateAgentModal() {
 
 function uiPushHist(entry) {
   const cur = UI.hist[UI.histIdx];
-  if (cur && cur.tab === entry.tab && cur.agent === entry.agent) return;
+  if (cur && cur.tab === entry.tab && cur.agent === entry.agent) { uiSyncNavArrows(); return; }
   UI.hist = UI.hist.slice(0, UI.histIdx + 1);
   UI.hist.push(entry);
   UI.histIdx = UI.hist.length - 1;
+  uiSyncNavArrows();
 }
 
 function uiNavHist(delta) {
@@ -346,6 +407,7 @@ function uiNavHist(delta) {
   const h = UI.hist[next];
   if (h.agent) S.curAgent = h.agent;
   go(h.tab);
+  uiSyncNavArrows();
 }
 
 function uiSyncShellMode(tab) {
@@ -385,7 +447,7 @@ function uiWireChrome() {
       toast(UI.pinned.has(row.dataset.ag) ? 'Pinned to top grid' : 'Unpinned from top grid');
     });
   }
-  setTimeout(() => { uiRefreshRings(); uiRefreshAllThreads(); }, 120);
+  setTimeout(() => { uiRefreshRings(); uiRefreshAllThreads(); }, 40);
   setInterval(uiRefreshRings, 45000);
 }
 
