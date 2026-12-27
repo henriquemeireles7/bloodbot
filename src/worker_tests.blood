@@ -335,3 +335,28 @@ test "reap_dead_runs fails runs whose worker died and keeps live or fresh ones" 
         assert reap_dead_runs(mut db) == 0
     }
 }
+
+test "open_store_retry opens a fresh file, reopens it, and fails fast on a non-busy error" {
+    provide { std.sys.Host } {
+        let path = "/tmp/bloodbot_oretry_${make_id("db")}.db"
+        let first: bool = try {
+            let db = open_store_retry(path)?
+            defer bsqlite.Database.close(move db)
+            let _ = get_agent(mut db, "missing")?
+            true
+        } catch { _ => false }
+        assert first
+        let again: bool = try {
+            let db2 = open_store_retry(path)?
+            bsqlite.Database.close(move db2)
+            true
+        } catch { _ => false }
+        assert again
+        // A directory is not a database: the error comes back at once, no retries.
+        let t0 = now_ms()
+        let bad = try { let d = open_store_retry("/tmp")?; bsqlite.Database.close(move d); true } catch { _ => false }
+        assert !bad
+        assert now_ms() - t0 < 1000
+        let _rm = try { std.sys.Fs.remove(path)?; true } catch { _ => false }
+    }
+}

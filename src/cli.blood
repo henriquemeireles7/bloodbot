@@ -132,8 +132,8 @@ pub fn resolve_self_bin() -> str needs { std.sys.Process } {
     }
 }
 
-priv fn open_ready_db(db_path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
-    open_store(db_path)?
+priv fn open_ready_db(db_path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    open_store_retry(db_path)?
 }
 
 priv fn find_agent_any(
@@ -330,7 +330,7 @@ priv fn cmd_init(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.S
     0u8
 }
 
-priv fn cmd_doctor(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
+priv fn cmd_doctor(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
     let db = try {
         open_ready_db(opts.db_path)?
     } catch {

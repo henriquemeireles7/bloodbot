@@ -31,6 +31,32 @@ pub fn open_store(db_path: str) -> bsqlite.Database needs { std.sys.Fs } fails {
     db
 }
 
+// bsqlite refuses a contended write lock at once instead of waiting, so
+// opens and short bookkeeping writes back off and retry (about 1.8 s at most).
+pub const STORE_BUSY_TRIES: i64 = 40
+
+pub fn store_busy_backoff(attempt: i64) needs { std.sys.Clock } {
+    // 1, 2, 4 ... 32 ms, then 50 ms: a lock holder usually lets go within a
+    // millisecond or two, so the first retries are short.
+    let ms = if attempt < 6 { 1i64 << attempt } else { 50 }
+    std.time.sleep(std.time.millis(ms))
+}
+
+// open_store, retrying while another process holds the write lock (the
+// schema check and WAL switch on open can need it).
+pub fn open_store_retry(db_path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let attempt: i64 = 0
+    while attempt < STORE_BUSY_TRIES {
+        match move try open_store(db_path) {
+            .Ok(db) => { return move db }
+            .Err(.Busy) => store_busy_backoff(attempt)
+            .Err(e) => { fail e }
+        }
+        attempt = attempt + 1
+    }
+    open_store(db_path)?
+}
+
 priv fn enable_wal(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
     // Setting the mode takes the write lock; reading it does not. Once a file
     // is in WAL mode it stays there, so most opens skip the locking statement.

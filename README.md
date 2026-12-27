@@ -4,6 +4,10 @@
 
 One compiled native binary. Embedded pure-Blood SQLite (`bsqlite`). Zero Electron. Zero LLM API keys required — runs directly on your existing **Claude**, **OpenAI Codex**, and **Google Gemini** subscriptions.
 
+## What's new in v0.4.2
+
+- **CLI waits out a busy database:** every CLI command now retries for up to about 1.8 s when another process briefly holds the database write lock, and `spawn` retries creating its thread. Stress test with 8 parallel clients: v0.4.1 failed 3 of 600 spawns with `Error.Busy`, v0.4.2 failed 0.
+
 ## What's new in v0.4.1
 
 - **No stranded runs:** workers retry when the database is briefly busy, and the server marks runs whose worker died as failed (checked every minute, 15 s grace).

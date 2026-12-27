@@ -223,14 +223,7 @@ pub fn start_async_run(
         .None
     }
     match existing_th {
-        .Some(t) => {
-            let _upd: bool = try {
-                update_thread_session(mut db, t.id, t.provider_session_id, "running", now)?
-                true
-            } catch {
-                _ => false
-            }
-        }
+        .Some(t) => wrk_touch_thread(mut db, t, now)
         .None => {
             let new_thread = Thread {
                 id: eff_tid.clone(),
@@ -243,13 +236,7 @@ pub fn start_async_run(
                 created_ms: now,
                 updated_ms: now,
             }
-            let created: bool = try {
-                create_thread(mut db, new_thread)?
-                true
-            } catch {
-                _ => false
-            }
-            if !created {
+            if !wrk_create_thread(mut db, new_thread) {
                 return .Err("database error creating thread")
             }
         }
@@ -363,16 +350,37 @@ priv fn wrk_read_launch_pid(mut child: std.sys.IoChild) -> str {
     std.text.from_utf8_lossy(buf.view_of())
 }
 
-// bsqlite refuses a contended write lock at once instead of waiting, so the
-// run's own bookkeeping backs off and retries (about 1.8 s at most). Without
-// this a run could strand in "running" when another process held the lock.
-const WRK_BUSY_TRIES: i64 = 40
+// The run's own bookkeeping retries a busy write lock (see store_busy_backoff).
+// Without this a run could strand in "running" when another process held the lock.
+const WRK_BUSY_TRIES: i64 = STORE_BUSY_TRIES
 
 priv fn wrk_backoff(attempt: i64) needs { std.sys.Clock } {
-    // 1, 2, 4 ... 32 ms, then 50 ms: a lock holder usually lets go within a
-    // millisecond or two, so the first retries are short.
-    let ms = if attempt < 6 { 1i64 << attempt } else { 50 }
-    std.time.sleep(std.time.millis(ms))
+    store_busy_backoff(attempt)
+}
+
+priv fn wrk_create_thread(mut db: bsqlite.Database, th: Thread) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let attempt: i64 = 0
+    while attempt <= WRK_BUSY_TRIES {
+        match try create_thread(mut db, th.clone()) {
+            .Ok(_) => { return true }
+            .Err(.Busy) => wrk_backoff(attempt)
+            .Err(_) => { return false }
+        }
+        attempt = attempt + 1
+    }
+    false
+}
+
+priv fn wrk_touch_thread(mut db: bsqlite.Database, t: Thread, now: i64) needs { std.sys.Fs, std.sys.Clock } {
+    let attempt: i64 = 0
+    while attempt <= WRK_BUSY_TRIES {
+        match try update_thread_session(mut db, t.id, t.provider_session_id, "running", now) {
+            .Ok(_) => { return }
+            .Err(.Busy) => wrk_backoff(attempt)
+            .Err(_) => { return }
+        }
+        attempt = attempt + 1
+    }
 }
 
 priv fn wrk_create_run(mut db: bsqlite.Database, run: ActiveRun) -> bool needs { std.sys.Fs, std.sys.Clock } {
@@ -402,15 +410,10 @@ priv fn wrk_save_pid(mut db: bsqlite.Database, run_id: str, pid: i64) needs { st
 
 priv fn wrk_open(db_path: str) -> Result<bsqlite.Database, str> needs { std.sys.Fs, std.sys.Clock } {
     let attempt: i64 = 0
-    while attempt <= WRK_BUSY_TRIES {
-        match move try open_store(db_path) {
-            .Ok(db) => { return .Ok(move db) }
-            .Err(.Busy) => wrk_backoff(attempt)
-            .Err(e) => { return .Err("${e}") }
-        }
-        attempt = attempt + 1
+    match move try open_store_retry(db_path) {
+        .Ok(db) => .Ok(move db)
+        .Err(e) => .Err("${e}")
     }
-    .Err("database busy")
 }
 
 // ---------------------------------------------------------------------------

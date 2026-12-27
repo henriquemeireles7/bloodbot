@@ -308,7 +308,7 @@ priv fn cmd_traces(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     0u8
 }
 
-priv fn cmd_tables(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+priv fn cmd_tables(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     if opts.rest.len() < 2u64 {
         write_stderr("usage: bloodbot tables <list|query|exec|delete> ...")
         return 2u8
