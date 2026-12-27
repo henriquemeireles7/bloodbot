@@ -1,0 +1,155 @@
+namespace bloodbot
+
+// Files in chat: user uploads reach the agent, agent files reach the user.
+
+priv fn atest_att(id: str, tid: str, name: str, path: str, created: i64) -> Attachment {
+    Attachment { id: id.clone(), thread_id: tid.clone(), filename: name.clone(), mime_type: "text/plain", size_bytes: 5, storage_path: path.clone(), created_ms: created }
+}
+
+priv fn atest_rm_tree(path: str) needs { std.sys.Fs } {
+    let _rm = try std.sys.Fs.remove_tree(path)
+}
+
+test "attachment ids parse from the chat body and tolerate junk" {
+    let ids = json_str_list(r#"{"prompt":"hi","attachment_ids":["att_1","att_2",3,null]}"#, "attachment_ids")
+    assert ids.len() == 2u64
+    assert ids[0] == "att_1" && ids[1] == "att_2"
+    assert json_str_list(r#"{"attachment_ids":"att_1"}"#, "attachment_ids").is_empty()
+    assert json_str_list(r#"{"other":[1]}"#, "attachment_ids").is_empty()
+    assert json_str_list("not json", "attachment_ids").is_empty()
+    assert json_str_list("", "attachment_ids").is_empty()
+}
+
+test "the agent gets the user's files as paths, never files from another chat" {
+    provide { std.sys.Host } {
+        let base = "/tmp/bloodbot_atest_${make_id("d")}"
+        std.sys.Fs.make_dir_all(base)?
+        defer atest_rm_tree(base)
+        let db = open_store("${base}/a.db")?
+        defer bsqlite.Database.close(move db)
+        create_attachment(mut db, atest_att("att_a", "th_1", "notes.txt", "/data/att_a_notes.txt", 10))?
+        create_attachment(mut db, atest_att("att_b", "th_2", "other.txt", "/data/att_b_other.txt", 11))?
+
+        assert prompt_with_attachments(mut db, "hello", "th_1", [])? == .Ok("hello")
+        let .Ok(p) = prompt_with_attachments(mut db, "read this", "th_1", ["att_a", "att_a"])? else { assert false; return }
+        assert p.starts_with("read this\n\n<attachments>\n")
+        assert p.contains("- [att_a] notes.txt (text/plain, 5 bytes): /data/att_a_notes.txt")
+        assert p.ends_with("</attachments>")
+        // Each file once, even when the id is sent twice.
+        let first = p.find("[att_a]")?
+        assert !p[first + 7u64..p.len()].contains("[att_a]")
+
+        let .Ok(dflt) = prompt_with_attachments(mut db, "  ", "th_1", ["att_a"])? else { assert false; return }
+        assert dflt.starts_with("Please look at the attached file(s).")
+        assert prompt_with_attachments(mut db, "x", "th_1", ["att_b"])? is .Err(_)
+        assert prompt_with_attachments(mut db, "x", "th_1", ["att_missing"])? is .Err(_)
+    }
+}
+
+test "agent files copy into the chat, with mime types, and secrets stay out" {
+    provide { std.sys.Host } {
+        let base = "/tmp/bloodbot_atest_${make_id("d")}"
+        std.sys.Fs.make_dir_all("${base}/src")?
+        defer atest_rm_tree(base)
+        std.sys.write_text("${base}/src/report.md", "# Done\n")?
+        std.sys.write_text("${base}/src/.env", "TOKEN=x\n")?
+        std.sys.write_text("${base}/src/server.pem", "k\n")?
+        let db = open_store("${base}/a.db")?
+        defer bsqlite.Database.close(move db)
+
+        let .Ok(att) = attach_agent_file(mut db, "${base}/data", "th_9", "${base}/src/report.md")? else { assert false; return }
+        assert att.id.starts_with("agf_")
+        assert att.thread_id == "th_9" && att.filename == "report.md"
+        assert att.mime_type == "text/markdown" && att.size_bytes == 7
+        assert att.storage_path.starts_with("${base}/data/attachments/agf_")
+        assert std.sys.Fs.read_text(att.storage_path)? == "# Done\n"
+        assert get_attachment(mut db, att.id)? is .Some(_)
+
+        assert attach_agent_file(mut db, "${base}/data", "th_9", "report.md")? is .Err(_)
+        assert attach_agent_file(mut db, "${base}/data", "th_9", "${base}/src/missing.txt")? is .Err(_)
+        assert attach_agent_file(mut db, "${base}/data", "th_9", "${base}/src")? is .Err(_)
+        assert attach_agent_file(mut db, "${base}/data", "th_9", "${base}/src/.env")? is .Err(_)
+        assert attach_agent_file(mut db, "${base}/data", "th_9", "${base}/src/server.pem")? is .Err(_)
+        assert attach_agent_file(mut db, "${base}/data", "th_9", "/home/x/.bloodbot/.vault.key")? is .Err(_)
+    }
+}
+
+test "mime types come from the file extension" {
+    assert mime_for_name("a.PNG") == "image/png"
+    assert mime_for_name("chart.svg") == "image/svg+xml"
+    assert mime_for_name("doc.pdf") == "application/pdf"
+    assert mime_for_name("data.csv") == "text/csv"
+    assert mime_for_name("noext") == "application/octet-stream"
+    assert mime_for_name("weird.p=ng") == "application/octet-stream"
+    assert mime_for_name("x.unknown") == "application/octet-stream"
+}
+
+test "a reply lists only the agent files of this turn" {
+    provide { std.sys.Host } {
+        let base = "/tmp/bloodbot_atest_${make_id("d")}"
+        std.sys.Fs.make_dir_all(base)?
+        defer atest_rm_tree(base)
+        let db = open_store("${base}/a.db")?
+        defer bsqlite.Database.close(move db)
+        create_attachment(mut db, atest_att("agf_old", "th_1", "old.txt", "/d/old", 50))?
+        create_attachment(mut db, atest_att("agf_new1", "th_1", "one.txt", "/d/one", 150))?
+        create_attachment(mut db, atest_att("agf_new2", "th_1", "two.txt", "/d/two", 160))?
+        create_attachment(mut db, atest_att("att_user", "th_1", "up.txt", "/d/up", 170))?
+        create_attachment(mut db, atest_att("agf_else", "th_2", "x.txt", "/d/x", 170))?
+
+        let block = agent_files_block(mut db, "th_1", 100)
+        assert block.contains("[agf_new1]") && block.contains("[agf_new2]")
+        assert !block.contains("agf_old") && !block.contains("att_user") && !block.contains("agf_else")
+        assert block.find("agf_new1")? < block.find("agf_new2")?
+        assert agent_files_block(mut db, "th_1", 999) == ""
+        assert agent_files_block(mut db, "", 0) == ""
+
+        assert reply_with_agent_files("Done.", "") == "Done."
+        assert reply_with_agent_files("Done.", block) == "Done.\n\n${block}"
+        assert reply_with_agent_files("  ", block) == block
+    }
+}
+
+test "the attach tool needs files and a chat" {
+    provide { std.sys.Host } {
+        let base = "/tmp/bloodbot_atest_${make_id("d")}"
+        std.sys.Fs.make_dir_all(base)?
+        defer atest_rm_tree(base)
+        let db = open_store("${base}/a.db")?
+        defer bsqlite.Database.close(move db)
+        let raw = std.bytes.of_str(r#"{"thread_id":"th_1","paths":[]}"#)
+        let res = att_t_attach(mut db, .Some(std.json.Cursor.new(raw.view_of())))
+        assert !res.0
+        assert res.1.contains("paths")
+    }
+}
+
+test "a run's MCP config names its run and chat for the bridge" {
+    provide { std.sys.Host } {
+        let base = "/tmp/bloodbot_atest_${make_id("d")}"
+        std.sys.Fs.make_dir_all(base)?
+        defer atest_rm_tree(base)
+        let empty: Vec<McpServerConfig> = []
+        let path = mcp04_write_config_run(empty.view_of(), base, "bloodbot", "/tmp/x.db", false, "run_7", "th_7")
+        assert path == "${base}/mcp-runs/run_7.json"
+        let body = std.sys.Fs.read_text(path)?
+        assert body.contains("\"BLOODBOT_RUN_ID\": \"run_7\"") || body.contains("\"BLOODBOT_RUN_ID\":\"run_7\"")
+        assert body.contains("th_7")
+        let shared = mcp04_write_config_run(empty.view_of(), base, "bloodbot", "/tmp/x.db", false, "", "")
+        assert shared == "${base}/mcp-config-nobrowser.json"
+        assert !std.sys.Fs.read_text(shared)?.contains("BLOODBOT_RUN_ID")
+    }
+}
+
+test "uploads decode fast when clean and still accept wrapped or unpadded base64" {
+    let clean = s04_base64_decode("aGVsbG8gd29ybGQ=")
+    assert clean is .Ok(v) && v.len() == 11u64 && v[0] == 'h'
+    let data_url = s04_base64_decode("data:text/plain;base64,aGk=")
+    assert data_url is .Ok(v2) && v2.len() == 2u64
+    let wrapped = s04_base64_decode("aGVsbG8g\r\nd29y bGQ=")
+    assert wrapped is .Ok(v3) && v3.len() == 11u64 && v3[10] == 'd'
+    let unpadded = s04_base64_decode("aGk")
+    assert unpadded is .Ok(v4) && v4.len() == 2u64
+    assert s04_base64_decode("a!b=") is .Err(_)
+    assert s04_base64_decode("aGk=aGk=") is .Err(_)
+}

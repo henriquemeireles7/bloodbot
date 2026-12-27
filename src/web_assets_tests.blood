@@ -40,3 +40,15 @@ test "html blocks stay sandboxed and rich blocks load no remote code" {
         assert r.body.contains("renderRichBlock")
     }
 }
+
+test "chat sends picked, pasted and dropped files and draws them as chips" {
+    let app = embedded_web_asset("web/app.js")
+    assert app.contains("attachment_ids: sent.map(")
+    assert app.contains("addEventListener('paste'")
+    assert app.contains("addEventListener('drop'")
+    // The server's <attachments> block is parsed into chips, never shown raw.
+    assert app.contains("ATT_BLOCK_RE")
+    assert app.contains("$${msgBody(m)}")
+    let index = embedded_web_asset("web/index.html")
+    assert index.contains("id=\"c-file\" multiple")
+}

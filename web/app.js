@@ -3,7 +3,7 @@ const S = {
   tab: 'chat', agents: [], threads: [], curThread: '', curAgent: '', boardStatus: '',
   selTable: '', skills: [], lastTrace: '', traces: [], approvals: [], runs: [],
   channels: [], curChannel: '', activeRunId: '', activeRunSeq: 0, activeRunTimer: null,
-  activeSegs: [], activePolling: false, activeSteers: [], attImgCache: {},
+  activeSegs: [], activePolling: false, activeSteers: [], pendingAtts: [], uploading: 0,
 };
 const el = (id) => document.getElementById(id);
 const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }, ESC_RE = /[&<>"']/;
@@ -242,35 +242,67 @@ async function newThread() {
   const t = await api('/api/threads', { method: 'POST', body: JSON.stringify({ agent_id: ag, title: 'New chat' }) });
   S.curThread = t.id; await loadThreads(); openThread(t.id);
 }
-async function loadThreadAttachments(tid) {
-  const box = el('c-atts'); if (!tid) { box.innerHTML = ''; return; }
-  const atts = await api(`/api/attachments?thread_id=${encodeURIComponent(tid)}`);
-  if (!Array.isArray(atts) || !atts.length) { box.innerHTML = ''; return; }
-  box.innerHTML = atts.map((a) => {
-    if ((a.mime_type || '').startsWith('image/')) {
-      if (!S.attImgCache[a.id]) {
-        api(`/api/attachments/${encodeURIComponent(a.id)}/json`).then((d) => {
-          if (d && d.data_base64) { S.attImgCache[a.id] = `data:${d.mime_type};base64,${d.data_base64}`; const img = el('att-img-' + a.id); if (img) img.src = S.attImgCache[a.id]; }
-        });
-      }
-      return `<div class="att-chip"><img id="att-img-${esc(a.id)}" class="att-img" src="${esc(S.attImgCache[a.id] || '')}" alt="${esc(a.filename)}"><span class="mono">${esc(a.filename)}</span></div>`;
-    }
-    return `<a class="att-chip" href="/api/attachments/${encodeURIComponent(a.id)}" target="_blank">📄 ${esc(a.filename)} (${fmtN(a.size_bytes)} B)</a>`;
-  }).join('');
+// Files in chat. Picked, pasted or dropped files upload at once and wait as
+// chips above the composer; Send passes their ids, and the server adds them to
+// the prompt as an <attachments> block (paths the agent can read). Saved
+// messages keep that block; it is drawn here as file chips, never as text.
+const ATT_MAX = 5 * 1024 * 1024, ATT_DEFAULT_PROMPT = 'Please look at the attached file(s).', ATT_BLOCK_RE = /\n*<attachments>\n([\s\S]*?)\n<\/attachments>\s*$/, ATT_LINE_RE = /^- \[([A-Za-z0-9_]+)\] (.*) \(([^,()]*), (\d+) bytes\): /;
+function splitAtts(content) {
+  const src = String(content || ''); if (!src.includes('<attachments>')) return { text: src, files: [] };
+  const m = ATT_BLOCK_RE.exec(src); if (!m) return { text: src, files: [] };
+  const files = [];
+  for (const line of m[1].split('\n')) { const f = ATT_LINE_RE.exec(line); if (f) files.push({ id: f[1], filename: f[2], mime_type: f[3], size_bytes: Number(f[4]) }); }
+  return { text: src.slice(0, m.index), files };
 }
-async function uploadAttachment(input) {
-  const file = input.files?.[0]; input.value = ''; if (!file) return;
+const fmtBytes = (n) => n >= 1048576 ? (n / 1048576).toFixed(1) + ' MB' : n >= 1024 ? Math.round(n / 1024) + ' KB' : n + ' B';
+const attIcon = (mime) => mime.startsWith('image/') ? '🖼' : mime.startsWith('video/') ? '🎬' : mime.startsWith('audio/') ? '🎵' : mime === 'application/pdf' ? '📕' : /zip|tar|gzip/.test(mime) ? '🗜' : '📄';
+const IMG_INLINE = /^image\/(png|jpeg|gif|webp)$/;
+function attChip(a, removable) {
+  const href = '/api/attachments/' + encodeURIComponent(a.id), mime = a.mime_type || '';
+  const x = removable ? `<button class="att-x" title="Remove" onclick="event.preventDefault();dropPending(${ja(a.id)})">✕</button>` : '';
+  if (IMG_INLINE.test(mime)) return `<a class="att-chip att-pic" href="${href}" target="_blank" title="${esc(a.filename)}"><img class="att-img" loading="lazy" src="${href}" alt="${esc(a.filename)}">${x}</a>`;
+  return `<a class="att-chip" href="${href}" download="${esc(a.filename)}" title="Download ${esc(a.filename)}"><span>${attIcon(mime)}</span><span class="att-name">${esc(a.filename)}</span><span class="muted">${fmtBytes(a.size_bytes || 0)}</span>${x}</a>`;
+}
+const attChips = (files) => files.length ? `<div class="att-row msg-atts">${files.map((f) => attChip(f, false)).join('')}</div>` : '';
+function msgBody(m) {
+  const { text: raw, files } = splitAtts(m.content);
+  // A files-only message carries the server's stock prompt: show just the files.
+  const text = files.length && raw === ATT_DEFAULT_PROMPT ? '' : raw;
+  return m.role === 'user' ? (text ? `<div class="utext">${esc(text)}</div>` : '') + attChips(files) : msgToolCards(m) + renderMarkdown(text) + attChips(files);
+}
+function renderPending() {
+  const box = el('c-atts'); const up = S.uploading ? `<span class="att-chip muted">Uploading ${S.uploading}…</span>` : '';
+  box.innerHTML = S.pendingAtts.map((a) => attChip(a, true)).join('') + up;
+}
+function dropPending(id) { S.pendingAtts = S.pendingAtts.filter((a) => a.id !== id); renderPending(); }
+function readB64(file) {
+  return new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(String(r.result || '')); r.onerror = () => rej(r.error); r.readAsDataURL(file); });
+}
+async function uploadOne(file) {
+  if (file.size > ATT_MAX) { toast(`${file.name}: larger than 5 MB`); return; }
+  const data = await readB64(file), name = (file.name || 'pasted.png').replace(/[^a-zA-Z0-9._-]/g, '_');
+  const r = await api('/api/attachments', { method: 'POST', body: JSON.stringify({ thread_id: S.curThread, filename: name, mime_type: file.type || 'application/octet-stream', data_base64: data }) });
+  if (r.ok === false || !r.id) { toast(`${name}: ${r.error || 'upload failed'}`); return; }
+  S.pendingAtts.push(r);
+}
+async function uploadFiles(list) {
+  const files = [...(list || [])]; if (!files.length) return;
   if (!S.curThread) await newThread();
   if (!S.curThread) return;
-  if (file.size > 5 * 1024 * 1024) { toast('File exceeds 5 MB limit'); return; }
-  const reader = new FileReader();
-  reader.onload = async () => {
-    const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
-    const r = await api('/api/attachments', { method: 'POST', body: JSON.stringify({ thread_id: S.curThread, filename: safeName, mime_type: file.type || 'application/octet-stream', data_base64: String(reader.result || '') }) });
-    if (r.ok === false) { toast(r.error || 'Upload failed'); return; }
-    toast('Attached ' + r.filename); loadThreadAttachments(S.curThread);
-  };
-  reader.readAsDataURL(file);
+  S.uploading = (S.uploading || 0) + files.length; renderPending();
+  for (const f of files) { try { await uploadOne(f); } catch { toast(`${f.name}: could not read the file`); } S.uploading--; renderPending(); }
+  el('c-in').focus();
+}
+function uploadAttachment(input) { const fs = [...(input.files || [])]; input.value = ''; uploadFiles(fs); }
+function wireComposerFiles() {
+  const box = document.querySelector('.chatbox'); if (!box || box._files) return; box._files = true;
+  el('c-in').addEventListener('paste', (e) => { const fs = e.clipboardData?.files; if (fs && fs.length) { e.preventDefault(); uploadFiles(fs); } });
+  let depth = 0;
+  const has = (e) => [...(e.dataTransfer?.types || [])].includes('Files');
+  box.addEventListener('dragenter', (e) => { if (!has(e)) return; e.preventDefault(); depth++; box.classList.add('dropping'); });
+  box.addEventListener('dragover', (e) => { if (has(e)) e.preventDefault(); });
+  box.addEventListener('dragleave', () => { if (--depth <= 0) { depth = 0; box.classList.remove('dropping'); } });
+  box.addEventListener('drop', (e) => { if (!has(e)) return; e.preventDefault(); depth = 0; box.classList.remove('dropping'); uploadFiles(e.dataTransfer.files); });
 }
 async function openThread(id) {
   S.curThread = id;
@@ -281,10 +313,10 @@ async function openThread(id) {
   const last = [...(msgs || [])].reverse().find((m) => m.trace_id);
   S.lastTrace = last ? last.trace_id : ''; el('c-tracebtn').style.display = S.lastTrace ? 'inline-flex' : 'none';
   const inlineAprs = (Array.isArray(aprs) ? aprs : []).filter((a) => a.thread_id === id || (agId && a.agent_id === agId && !a.thread_id));
-  let html = (msgs || []).length ? msgs.map((m) => `<div class="msg ${m.role === 'user' ? 'user' : ''}"><div class="meta"><strong>${m.role === 'user' ? 'You' : esc(ag ? ag.name : m.role)}</strong><span>${fmtT(m.created_ms)}</span>${m.trace_id ? `<a href="#" class="muted" title="Inspect trace" onclick="event.preventDefault();jumpTrace(${ja(m.trace_id)})">⋯</a>` : ''}</div>${m.role === 'user' ? esc(m.content) : msgToolCards(m) + renderMarkdown(m.content)}</div>`).join('') : '<div class="muted">Empty thread — send the first message below.</div>';
+  let html = (msgs || []).length ? msgs.map((m) => `<div class="msg ${m.role === 'user' ? 'user' : ''}"><div class="meta"><strong>${m.role === 'user' ? 'You' : esc(ag ? ag.name : m.role)}</strong><span>${fmtT(m.created_ms)}</span>${m.trace_id ? `<a href="#" class="muted" title="Inspect trace" onclick="event.preventDefault();jumpTrace(${ja(m.trace_id)})">⋯</a>` : ''}</div>${msgBody(m)}</div>`).join('') : '<div class="muted">Empty thread — send the first message below.</div>';
   if (inlineAprs.length) html += inlineAprs.map((a) => renderApprovalCard(a, true)).join('');
   el('c-msgs').innerHTML = html; el('c-msgs').scrollTop = el('c-msgs').scrollHeight;
-  loadThreadAttachments(id);
+  if (S.pendingAtts.some((a) => a.thread_id !== id)) { S.pendingAtts = S.pendingAtts.filter((a) => a.thread_id === id); renderPending(); }
 }
 async function searchMsgs() {
   const q = el('c-q').value.trim(); if (!q) return loadThreads();
@@ -302,7 +334,8 @@ function finishActiveStream() {
 }
 async function stopActiveChatRun() { if (!S.activeRunId) return; await stopRunById(S.activeRunId); if (S.curThread) openThread(S.curThread); }
 async function sendOrSteer() {
-  const prompt = el('c-in').value.trim(); if (!prompt) return;
+  const prompt = el('c-in').value.trim(); if (!prompt && (S.activeRunId || !S.pendingAtts.length)) return;
+  if (S.uploading && !S.activeRunId) { toast('Wait for the upload to finish'); return; }
   if (S.activeRunId) {
     el('c-in').value = '';
     const r = await api('/api/chat/steer', { method: 'POST', body: JSON.stringify({ run_id: S.activeRunId, thread_id: S.curThread, content: prompt }) });
@@ -318,17 +351,19 @@ async function sendOrSteer() {
   // Name a fresh chat after its first message, as OpenBot does.
   const cur = S.threads.find((x) => x.id === S.curThread);
   if (S.curThread && (!cur || cur.title === 'New chat' || /^Thread \d/.test(cur.title || ''))) {
-    const title = prompt.replace(/[*_`#>~]/g, '').replace(/\s+/g, ' ').trim().slice(0, 60) + (prompt.length > 60 ? '…' : '');
+    const title = (prompt || S.pendingAtts[0]?.filename || 'Files').replace(/[*_`#>~]/g, '').replace(/\s+/g, ' ').trim().slice(0, 60) + (prompt.length > 60 ? '…' : '');
     api(`/api/threads/${encodeURIComponent(S.curThread)}/rename`, { method: 'POST', body: JSON.stringify({ title }) }).then(() => { el('c-head').textContent = title; });
   }
   const agObj = S.agents.find((x) => x.id === ag);
-  const r = await api('/api/chat/send', { method: 'POST', body: JSON.stringify({ agent_id: ag, thread_id: S.curThread, prompt, async: true }) });
-  if (r.ok === false) { toast('Run error: ' + (r.error || 'failed')); return; }
+  const sent = S.pendingAtts.filter((a) => a.thread_id === S.curThread);
+  const r = await api('/api/chat/send', { method: 'POST', body: JSON.stringify({ agent_id: ag, thread_id: S.curThread, prompt, attachment_ids: sent.map((a) => a.id), async: true }) });
+  if (r.ok === false) { el('c-in').value = prompt; toast('Run error: ' + (r.error || 'failed')); return; }
+  S.pendingAtts = []; renderPending();
   const run = r.run; if (!run || !run.id) { await loadThreads(); return; }
   if (run.thread_id) S.curThread = run.thread_id;
   S.activeRunId = run.id; S.activeRunSeq = 0; S.activeTick = 0; S.activeSegs = []; S.activeSteers = []; setComposerStreaming(true);
   const box = el('c-msgs');
-  box.insertAdjacentHTML('beforeend', `<div class="msg user"><div class="meta"><strong>You</strong><span>${fmtT(Date.now())}</span></div>${esc(prompt)}</div><div class="msg stream" id="stream-msg"><div class="meta"><span class="stream-dot"></span><strong>${esc(agObj ? agObj.name : 'Agent')}</strong><span class="muted" id="stream-st">working…</span></div><div id="stream-steers" class="row" style="margin-bottom:4px"></div><div id="stream-body" class="muted">Thinking…</div></div>`);
+  box.insertAdjacentHTML('beforeend', `<div class="msg user"><div class="meta"><strong>You</strong><span>${fmtT(Date.now())}</span></div>${prompt ? `<div class="utext">${esc(prompt)}</div>` : ''}${attChips(sent)}</div><div class="msg stream" id="stream-msg"><div class="meta"><span class="stream-dot"></span><strong>${esc(agObj ? agObj.name : 'Agent')}</strong><span class="muted" id="stream-st">working…</span></div><div id="stream-steers" class="row" style="margin-bottom:4px"></div><div id="stream-body" class="muted">Thinking…</div></div>`);
   box.scrollTop = box.scrollHeight;
   S.activeRunTimer = setInterval(pollActiveRun, 250);
 }
@@ -619,5 +654,6 @@ function startSSE() {
   es.onerror = () => { if (Date.now() - lastPulse > 10000) { el('sse-dot').classList.remove('live'); el('sse-txt').textContent = 'Reconnecting…'; } };
 }
 loadChatTab();
+wireComposerFiles();
 startSSE();
 api('/api/health').then((h) => { if (h && h.version) el('ver').textContent = 'pure blood · v' + h.version; }).catch(() => {});

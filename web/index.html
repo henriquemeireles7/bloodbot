@@ -62,7 +62,7 @@ textarea{resize:vertical;min-height:74px;font-family:var(--mono);font-size:12.5p
 .muted{color:var(--tx2);font-size:12.5px}
 .mono{font-family:var(--mono);font-size:12px;word-break:break-word}
 .split{display:grid;grid-template-columns:minmax(250px,290px) minmax(0,1fr);gap:14px;min-height:70vh}
-.chatbox{display:flex;flex-direction:column;height:calc(100vh - 110px);min-width:0}
+.chatbox{position:relative;display:flex;flex-direction:column;height:calc(100vh - 110px);min-width:0}
 .agentlist{gap:4px;max-height:34vh;overflow-y:auto}
 .agentlist .sec{font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--mu,#8a8f98);margin:6px 2px 2px}
 .agentrow{display:flex;align-items:center;gap:8px;padding:7px 9px;border-radius:9px;cursor:pointer;border:1px solid transparent}
@@ -95,6 +95,13 @@ textarea{resize:vertical;min-height:74px;font-family:var(--mono);font-size:12.5p
 .att-row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
 .att-chip{background:var(--bg3);border:1px solid var(--bd);border-radius:8px;padding:5px 8px;font-size:12px;display:inline-flex;align-items:center;gap:6px;max-width:100%}
 .att-img{max-width:180px;max-height:120px;border-radius:8px;border:1px solid var(--bd2);display:block;object-fit:cover}
+.att-chip{color:inherit;text-decoration:none;position:relative}.att-chip:hover{border-color:var(--bd2)}
+.att-pic{padding:3px}.att-name{max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.att-x{border:0;background:var(--bg2);color:var(--tx2);border-radius:50%;width:18px;height:18px;padding:0;font-size:10px;line-height:18px;cursor:pointer}
+.att-pic .att-x{position:absolute;top:4px;right:4px}
+.msg-atts{margin-top:6px}.utext{white-space:pre-wrap}
+.chatbox.dropping{outline:2px dashed var(--ac);outline-offset:-6px}
+.chatbox.dropping::after{content:"Drop files to attach";position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-weight:600;background:rgba(0,0,0,.35);border-radius:inherit;pointer-events:none}
 .md h1,.md h2,.md h3,.md h4{margin:6px 0 4px;font-weight:700;line-height:1.25}
 .md h1{font-size:16px}.md h2{font-size:15px}.md h3{font-size:14px}
 .md p{margin:4px 0}.md ul,.md ol{padding-left:18px;margin:4px 0}
@@ -237,8 +244,8 @@ pre.code{background:var(--bg);border:1px solid var(--bd);border-radius:8px;paddi
         <div class="msgs" id="c-msgs"><div class="muted">Pick an agent on the left and say hello.</div></div>
         <div class="att-row" id="c-atts"></div>
         <div class="row nw">
-          <input type="file" id="c-file" style="display:none" onchange="uploadAttachment(this)">
-          <button class="sm" title="Attach file or image" onclick="el('c-file').click()">📎</button>
+          <input type="file" id="c-file" multiple style="display:none" onchange="uploadAttachment(this)">
+          <button class="sm" title="Attach files (or paste / drop them here)" onclick="el('c-file').click()">📎</button>
           <input id="c-in" placeholder="Message… (Enter to send, Shift+Enter for a new line)" onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();sendOrSteer()}">
           <button class="pri" id="c-send" onclick="sendOrSteer()">Send</button>
         </div>

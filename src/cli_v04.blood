@@ -186,7 +186,7 @@ priv fn cliv4_runs_stream(mut db: bsqlite.Database, rid: str, opts: CliOpts) -> 
     0u8
 }
 
-priv fn cliv4_runs_stop(mut db: bsqlite.Database, rid: str, opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+priv fn cliv4_runs_stop(mut db: bsqlite.Database, rid: str, opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
     if opts.dry_run { return cliv4_dry("stop_run", rid) }
     let ok = stop_active_run(mut db, rid)
     if opts.json { write_stdout("${cliv4_json_flag("stopped", ok, "run_id", rid)}\n") }
@@ -223,7 +223,7 @@ priv fn cliv4_runs_steer(mut db: bsqlite.Database, pos: Vec<str>, opts: CliOpts)
     0u8
 }
 
-priv fn cliv4_runs(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random } {
+priv fn cliv4_runs(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random } {
     if opts.rest.len() < 2u64 {
         write_stderr("usage: bloodbot runs <list|show|stream|stop|steer> ...")
         return 2u8

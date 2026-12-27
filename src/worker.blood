@@ -593,12 +593,14 @@ priv fn exec_run_worker_inner(
         return 1u8
     }
 
-    let mcp_cfg = write_mcp_config_with_db(mut db, default_data_dir(), wrk_self_bin(""), db_path, agent.browser_enabled)
+    let mcp_cfg = write_mcp_config_for_run(mut db, default_data_dir(), wrk_self_bin(""), db_path, agent.browser_enabled, run.id, run.thread_id)
     let skills_prompt = render_skills_prompt(discover_skills(repo_dir), agent.skills_csv)
     wrk_emit(run.stream_path, mut seq, run.id, run.thread_id, "status", "Starting ${agent.provider} turn...", agent.model)
 
     let res = wrk_steer_loop(mut db, run, agent, mut seq, mcp_cfg, skills_prompt)
-    wrk_finish(mut db, run, mut seq, res)
+    let code = wrk_finish(mut db, run, mut seq, res)
+    wrk_drop_run_mcp(run.id)
+    code
 }
 
 // ---------------------------------------------------------------------------
@@ -619,7 +621,12 @@ priv fn wrk_pid_alive(pid: i64) -> bool needs { std.sys.Process } {
     }
 }
 
-pub fn reap_dead_runs(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+// A run's MCP config can hold env values of external servers: it goes when the run does.
+priv fn wrk_drop_run_mcp(run_id: str) needs { std.sys.Fs, std.sys.Env } {
+    let _rm = try std.sys.Fs.remove(std.path.join(std.path.join(default_data_dir(), "mcp-runs"), "${run_id}.json"))
+}
+
+pub fn reap_dead_runs(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let runs: Vec<ActiveRun> = try { list_active_runs(mut db, "running", "", 200)? } catch { _ => [] }
     let now = now_ms()
     let reaped: i64 = 0
@@ -629,6 +636,7 @@ pub fn reap_dead_runs(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs, std.s
         wrk_set_state(mut db, r.id, "failed", r.trace_id, r.reply_preview, msg, true)
         let seq = wrk_last_stream_seq(r.stream_path)
         wrk_emit(r.stream_path, mut seq, r.id, r.thread_id, "error", msg, "")
+        wrk_drop_run_mcp(r.id)
         reaped = reaped + 1
     }
     reaped
@@ -637,7 +645,7 @@ pub fn reap_dead_runs(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs, std.s
 pub fn stop_active_run(
     mut db: bsqlite.Database,
     run_id: str,
-) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let run_opt: Option<ActiveRun> = try {
         get_active_run(mut db, run_id)?
     } catch {
@@ -671,6 +679,7 @@ pub fn stop_active_run(
     wrk_emit(run.stream_path, mut seq, run.id, run.thread_id, "cancelled", "Stopped by user", "")
 
     if run.pid > 0 { wrk_terminate(run.pid) }
+    wrk_drop_run_mcp(run.id)
     true
 }
 

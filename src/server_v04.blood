@@ -126,6 +126,17 @@ priv fn s04_base64_decode(input: str) -> Result<Vec<u8>, str> {
             src = src[(pos + 8u64)..src.len()].clone()
         }
     }
+    // Fast path: the browser's FileReader sends clean, padded base64 (3x faster).
+    let fast: Option<Vec<u8>> = try { .Some(std.enc.base64_decode_vec(std.bytes.of_str(src).view_of(), std.enc.Base64.Standard)?) } catch { std.Malformed { .. } => .None }
+    if fast is .Some(v) {
+        if v.len() > S04_MAX_ATTACH_BYTES { return .Err("Attachment exceeds 5 MB decoded limit") }
+        return .Ok(v)
+    }
+    s04_base64_decode_slow(src)
+}
+
+// Line breaks, spaces or missing padding: the byte-at-a-time decoder.
+priv fn s04_base64_decode_slow(src: str) -> Result<Vec<u8>, str> {
     let out: Vec<u8> = []
     let acc: u32 = 0u32
     let bits: u32 = 0u32
@@ -154,6 +165,15 @@ priv fn s04_base64_decode(input: str) -> Result<Vec<u8>, str> {
         return .Err("Truncated base64 quantum")
     }
     .Ok(out)
+}
+
+// curl and other HTTP clients send `Expect: 100-continue` with big bodies and
+// wait a full second for this line before they send the body.
+priv fn s04_send_continue(fd: std.os.Fd, head: str, more: bool) needs { std.sys.Net } {
+    if !more { return }
+    let lower = std.text.ascii_lower_str(head)
+    if !lower.contains("\r\nexpect:") || !lower.contains("100-continue") { return }
+    let _sent = try std.sys.Net.send(fd, std.bytes.of_str("HTTP/1.1 100 Continue\r\n\r\n").view_of())
 }
 
 priv fn s04_is_safe_name_byte(b: u8) -> bool {
@@ -344,7 +364,7 @@ priv fn s04_steer(mut db: bsqlite.Database, req: HttpRequest) -> HttpResponse ne
     s04_ok_json(sm)
 }
 
-priv fn s04_stop(mut db: bsqlite.Database, req: HttpRequest) -> HttpResponse needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+priv fn s04_stop(mut db: bsqlite.Database, req: HttpRequest) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
     let rid = s04_json_str(req.body, "run_id", "")
     if rid.is_empty() { return http_error(400u16, "run_id is required") }
     let stopped = stop_active_run(mut db, rid)

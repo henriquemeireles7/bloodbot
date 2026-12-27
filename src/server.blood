@@ -236,6 +236,7 @@ priv fn read_http_request(fd: std.os.Fd) -> Option<HttpRequest> needs { std.sys.
                 have_headers = true
                 hdr_end = pos + 4u64
                 content_len = parse_content_length_from_headers(preview[0u64..pos].clone())
+                s04_send_continue(fd, preview[0u64..pos].clone(), buf.len() < hdr_end + content_len)
             } else if buf.len() >= MAX_HTTP_HEADER_BYTES { break }
         }
         if have_headers && buf.len() >= hdr_end + content_len { break }
@@ -332,8 +333,12 @@ priv fn srv_post_thread(mut db: bsqlite.Database, req: HttpRequest) -> HttpRespo
 priv fn srv_chat_send(mut db: bsqlite.Database, req: HttpRequest, db_path: str, repo_dir: str) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random } fails { bsqlite.Error } {
     let aid = json_str(req.body, "agent_id", "")
     let tid = json_str(req.body, "thread_id", "")
-    let prompt = json_str(req.body, "prompt", "")
-    if aid.is_empty() || prompt.is_empty() { return http_error(400u16, "agent_id and prompt are required") }
+    let att_ids = json_str_list(req.body, "attachment_ids")
+    let prompt = match prompt_with_attachments(mut db, json_str(req.body, "prompt", ""), tid, att_ids.view_of())? {
+        .Ok(p) => p
+        .Err(msg) => return http_error(400u16, msg)
+    }
+    if aid.is_empty() || prompt.trim().is_empty() { return http_error(400u16, "agent_id and prompt are required") }
     let ag_opt = get_agent(mut db, aid)?
     let ag_found = if ag_opt.is_some() { ag_opt } else { find_agent_by_name(mut db, aid)? }
     let resolved_id = aid.clone()

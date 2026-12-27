@@ -1,0 +1,241 @@
+namespace bloodbot
+
+// Files in chat, both ways. The user's uploads reach the agent as an
+// <attachments> block after the prompt: one line per file with its absolute
+// path, so claude or codex can read it. Files an agent attaches with the
+// `attach_files_to_response` tool come back the same way at the end of its
+// reply. The block is saved in the message, so history, resume and search
+// keep it, and the web UI draws it as file chips.
+
+const ATT_OPEN: str = "<attachments>"
+const ATT_CLOSE: str = "</attachments>"
+const ATT_DEFAULT_PROMPT: str = "Please look at the attached file(s)."
+const ATT_MAX_PER_TURN: u64 = 20u64
+// Agent files are copied, so a runaway agent can't fill the disk in one call.
+const ATT_MAX_AGENT_BYTES: u64 = 52_428_800u64
+pub const AGENT_FILE_PREFIX: str = "agf"
+
+// A JSON string array field (`{"ids":["a","b"]}`); anything else is empty.
+pub fn json_str_list(body: str, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if body.is_empty() { return out }
+    let raw = std.bytes.of_str(body)
+    let root = std.json.Cursor.new(raw.view_of())
+    let _ok: bool = try {
+        let .Some(arr) = root.get_field(key)? else { return out }
+        att_push_strs(mut out, arr)?
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    out
+}
+
+priv fn att_push_strs(mut out: Vec<str>, arr: std.json.Cursor) fails { std.json.Bad } {
+    if !(arr.kind()? is .Array) { return }
+    let it = arr
+    while it.next_elem()? is .Some(el) {
+        if el.kind()? is .Str { out.push(el.as_str()?) }
+    }
+}
+
+priv fn att_line(a: Attachment) -> str {
+    "- [${a.id}] ${a.filename} (${a.mime_type}, ${a.size_bytes} bytes): ${a.storage_path}"
+}
+
+pub fn attachments_block(atts: [Attachment]) -> str {
+    if atts.is_empty() { return "" }
+    let lines: Vec<str> = [ATT_OPEN.clone()]
+    for a in atts { lines.push(att_line(a)) }
+    lines.push(ATT_CLOSE.clone())
+    std.text.join(lines, "\n")
+}
+
+priv fn att_has(ids: [str], id: str) -> bool {
+    for x in ids { if x == id { return true } }
+    false
+}
+
+// The prompt the agent gets: the user's text plus the files they attached to
+// this chat. An attachment from another chat is refused, never leaked.
+pub fn prompt_with_attachments(
+    mut db: bsqlite.Database, prompt: str, thread_id: str, ids: [str],
+) -> Result<str, str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if ids.is_empty() { return .Ok(prompt.clone()) }
+    if ids.len() > ATT_MAX_PER_TURN { return .Err("Too many attachments (at most ${ATT_MAX_PER_TURN} per message)") }
+    let seen: Vec<str> = []
+    let atts: Vec<Attachment> = []
+    for raw_id in ids {
+        let aid = raw_id.trim()
+        if aid.is_empty() || att_has(seen.view_of(), aid) { continue }
+        seen.push(aid.clone())
+        let .Some(att) = get_attachment(mut db, aid)? else { return .Err("Attachment not found: ${aid}") }
+        if att.thread_id != thread_id { return .Err("Attachment ${aid} belongs to another chat") }
+        atts.push(att)
+    }
+    let text = if prompt.trim().is_empty() { ATT_DEFAULT_PROMPT } else { prompt.clone() }
+    if atts.is_empty() { return .Ok(text) }
+    .Ok("${text}\n\n${attachments_block(atts.view_of())}")
+}
+
+// Files the agent attached during this turn, as a block for its reply.
+pub fn agent_files_block(mut db: bsqlite.Database, thread_id: str, since_ms: i64) -> str needs { std.sys.Fs } {
+    if thread_id.is_empty() { return "" }
+    let all: Vec<Attachment> = try { list_attachments(mut db, thread_id)? } catch { _ => [] }
+    let mine: Vec<Attachment> = []
+    // list_attachments is newest first; the reply lists them oldest first.
+    let n = all.len()
+    for k in 0u64..n {
+        let a = all[n - 1u64 - k].clone()
+        if a.id.starts_with("${AGENT_FILE_PREFIX}_") && a.created_ms >= since_ms { mine.push(a) }
+    }
+    attachments_block(mine.view_of())
+}
+
+pub fn reply_with_agent_files(reply: str, files_block: str) -> str {
+    if files_block.is_empty() { return reply.clone() }
+    if reply.trim().is_empty() { return files_block.clone() }
+    "${reply}\n\n${files_block}"
+}
+
+// ---------------------------------------------------------------------------
+// attach_files_to_response (MCP tool)
+// ---------------------------------------------------------------------------
+
+// " ext=mime " pairs, looked up by one substring search.
+const ATT_MIME_TABLE: str = " png=image/png jpg=image/jpeg jpeg=image/jpeg gif=image/gif webp=image/webp svg=image/svg+xml pdf=application/pdf txt=text/plain md=text/markdown csv=text/csv json=application/json html=text/html zip=application/zip mp4=video/mp4 mp3=audio/mpeg wav=audio/wav "
+
+priv fn att_base(p: str) -> str {
+    match try std.path.file_name(p) {
+        .Ok(n) => n
+        .Err(_) => ""
+    }
+}
+
+pub fn mime_for_name(name: str) -> str {
+    let ext = match try std.path.extension(name) {
+        .Ok(e) => std.text.ascii_lower_str(e)
+        .Err(_) => ""
+    }
+    if ext.is_empty() || ext.contains(" ") || ext.contains("=") { return "application/octet-stream" }
+    let key = " ${ext}="
+    try {
+        let from = ATT_MIME_TABLE.find(key)? + key.len()
+        let to = ATT_MIME_TABLE.find_from(" ", from)?
+        ATT_MIME_TABLE[from..to].clone()
+    } catch {
+        NotFound { .. } => "application/octet-stream"
+    }
+}
+
+// Secrets never leave through a chat file: the vault key, keys and env files.
+priv fn att_secret_path(p: str) -> bool {
+    let lower = std.text.ascii_lower_str(att_base(p))
+    lower.starts_with(".vault") || lower.starts_with(".env") || lower.starts_with("id_rsa") || lower.starts_with("id_ed25519")
+        || lower.ends_with(".pem") || lower.ends_with(".key") || p.contains("/.ssh/") || p.contains("/.gnupg/")
+}
+
+priv fn att_check_source(p: str) -> Result<u64, str> needs { std.sys.Fs } {
+    if !p.starts_with("/") { return .Err("${p}: use an absolute path") }
+    if att_secret_path(p) { return .Err("${p}: secret files can't be attached") }
+    let st = match try std.sys.Fs.stat(p) {
+        .Ok(s) => s
+        .Err(_) => return .Err("${p}: file not found")
+    }
+    if !(st.kind is .File) { return .Err("${p}: not a regular file") }
+    if st.len > ATT_MAX_AGENT_BYTES { return .Err("${p}: larger than 50 MB") }
+    .Ok(st.len)
+}
+
+pub fn attach_agent_file(
+    mut db: bsqlite.Database, data_dir: str, thread_id: str, src_path: str,
+) -> Result<Attachment, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let p = src_path.trim()
+    let size = match att_check_source(p) {
+        .Ok(n) => n
+        .Err(msg) => return .Err(msg)
+    }
+    let safe_name = match s04_sanitize_filename(att_base(p)) {
+        .Ok(n) => n
+        .Err(e) => return .Err("${p}: ${e}")
+    }
+    let attach_dir = std.path.join(data_dir, "attachments")
+    let id = make_id(AGENT_FILE_PREFIX)
+    let dest = std.path.join(attach_dir, "${id}_${safe_name}")
+    let copied: Result<bool, str> = try {
+        std.sys.Fs.make_dir_all(attach_dir)?
+        std.sys.Fs.copy_file(p, dest)?
+        .Ok(true)
+    } catch {
+        std.sys.IoError { .. } => .Err("${p}: copy failed")
+    }
+    if copied is .Err(msg) { return .Err(msg) }
+    let att = Attachment {
+        id: id, thread_id: thread_id.clone(), filename: safe_name.clone(), mime_type: mime_for_name(safe_name),
+        size_bytes: size.to_i64(), storage_path: dest, created_ms: now_ms(),
+    }
+    create_attachment(mut db, att)?
+    .Ok(att)
+}
+
+priv fn att_tool_paths(args: Option<std.json.Cursor>) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(c) = args else { return out }
+    let _ok: bool = try {
+        if c.get_field("paths")? is .Some(arr) { att_push_strs(mut out, arr)? }
+        if c.opt_str("path")? is .Some(one) { out.push(one) }
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    out
+}
+
+// The chat comes from the run (BLOODBOT_THREAD_ID in this bridge's per-run MCP
+// config), so an agent attaches only to the chat it is answering.
+priv fn att_tool_thread(args: Option<std.json.Cursor>) -> str needs { std.sys.Env } {
+    let env_tid = (std.sys.Env.var("BLOODBOT_THREAD_ID") ?? "").trim()
+    if !env_tid.is_empty() { return env_tid }
+    arg_str(args, "thread_id", "").trim()
+}
+
+priv fn att_tool_result(added: [Attachment], errors: [str]) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", errors.is_empty())
+    w.key("attached")
+    w.begin_array()
+    for a in added {
+        w.begin_object()
+        w.field_str("id", a.id)
+        w.field_str("filename", a.filename)
+        w.field_i64("size_bytes", a.size_bytes)
+        w.end_object()
+    }
+    w.end_array()
+    w.key("errors")
+    w.begin_array()
+    for e in errors { w.str(e) }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+pub fn att_t_attach(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let tid = att_tool_thread(args)
+    if tid.is_empty() { return (false, "No chat to attach to: pass thread_id") }
+    let paths = att_tool_paths(args)
+    if paths.is_empty() { return (false, "Pass paths: a list of absolute file paths") }
+    if paths.len() > ATT_MAX_PER_TURN { return (false, "At most ${ATT_MAX_PER_TURN} files per call") }
+    let added: Vec<Attachment> = []
+    let errors: Vec<str> = []
+    let data_dir = default_data_dir()
+    for p in paths {
+        let res: Result<Attachment, str> = try { attach_agent_file(mut db, data_dir, tid, p)? } catch { e => .Err("${p}: db error: ${e}") }
+        match move res {
+            .Ok(a) => added.push(a)
+            .Err(msg) => errors.push(msg)
+        }
+    }
+    (!added.is_empty(), att_tool_result(added.view_of(), errors.view_of()))
+}

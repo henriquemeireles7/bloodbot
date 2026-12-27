@@ -20,6 +20,14 @@ pub fn detect_blood_browser() -> (bool, str) needs { std.sys.Fs, std.sys.Env, st
     (false, "")
 }
 
+// A run's own config: the bridge knows the run and chat it serves.
+pub fn write_mcp_config_for_run(
+    mut db: bsqlite.Database, data_dir: str, self_bin: str, db_path: str, browser_enabled: bool, run_id: str, thread_id: str,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let servers: Vec<McpServerConfig> = try { list_mcp_servers(mut db, true)? } catch { _ => [] }
+    mcp04_write_config_run(servers.view_of(), data_dir, self_bin, db_path, browser_enabled, run_id, thread_id)
+}
+
 pub fn write_mcp_config_file(
     data_dir: str,
     self_bin: str,
