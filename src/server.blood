@@ -11,6 +11,7 @@ pub struct HttpRequest {
     pub host_header: str = ""
     pub origin_header: str = ""
     pub fetch_site: str = ""
+    pub if_none_match: str = ""
     pub content_length: u64 = 0
     pub body: str = ""
 }
@@ -21,6 +22,7 @@ pub struct HttpResponse {
     pub content_type: str = "application/json; charset=utf-8"
     pub body: str = ""
     pub body_bytes: Vec<u8> = []
+    pub etag: str = ""
     pub is_sse: bool = false
 }
 
@@ -50,10 +52,6 @@ pub fn http_json(status: u16, status_text: str, body: str) -> HttpResponse {
     HttpResponse { status: status, status_text: status_text.clone(), content_type: "application/json; charset=utf-8", body: body.clone(), is_sse: false }
 }
 
-pub fn http_html(body: str) -> HttpResponse {
-    HttpResponse { status: 200u16, status_text: "OK", content_type: "text/html; charset=utf-8", body: body.clone(), is_sse: false }
-}
-
 pub fn http_error(status: u16, msg: str) -> HttpResponse {
     let text = match status { 400u16 => "Bad Request", 401u16 => "Unauthorized", 403u16 => "Forbidden", 404u16 => "Not Found", 405u16 => "Method Not Allowed", _ => "Internal Server Error" }
     http_json(status, text, std.json.encode(ErrorPayload { ok: false, error: msg.clone() }))
@@ -76,7 +74,7 @@ priv fn send_http_response(conn: std.os.Fd, res: HttpResponse) needs { std.sys.N
     }
     let use_bin = !res.body_bytes.is_empty()
     let clen = if use_bin { res.body_bytes.len() } else { res.body.len() }
-    let hdr = std.bytes.of_str("HTTP/1.1 ${res.status} ${res.status_text}\r\nContent-Type: ${res.content_type}\r\nContent-Length: ${clen}\r\n${SEC_HEADERS}Cache-Control: no-cache\r\nConnection: close\r\n\r\n")
+    let hdr = std.bytes.of_str("HTTP/1.1 ${res.status} ${res.status_text}\r\nContent-Type: ${res.content_type}\r\nContent-Length: ${clen}\r\n${etag_header(res.etag)}${SEC_HEADERS}Cache-Control: no-cache\r\nConnection: close\r\n\r\n")
     if use_bin {
         let _ = std.sys.Net.send_vectored2(conn, hdr.view_of(), res.body_bytes.view_of())?
     } else {
@@ -153,6 +151,7 @@ priv struct HeaderMeta {
     host: str = ""
     origin: str = ""
     fetch_site: str = ""
+    inm: str = ""
 }
 
 priv fn parse_headers_meta(hdr_block: str) -> HeaderMeta {
@@ -161,6 +160,7 @@ priv fn parse_headers_meta(hdr_block: str) -> HeaderMeta {
     let host = ""
     let origin = ""
     let fetch_site = ""
+    let inm = ""
     let lines = hdr_block.lines()
     for i in 1u64..lines.len() {
         let line = lines[i].trim()
@@ -176,9 +176,11 @@ priv fn parse_headers_meta(hdr_block: str) -> HeaderMeta {
             origin = lower[7u64..lower.len()].trim()
         } else if lower.starts_with("sec-fetch-site:") {
             fetch_site = lower[15u64..lower.len()].trim()
+        } else if lower.starts_with("if-none-match:") {
+            inm = line[14u64..line.len()].trim()
         }
     }
-    HeaderMeta { clen: clen, auth: auth, host: host, origin: origin, fetch_site: fetch_site }
+    HeaderMeta { clen: clen, auth: auth, host: host, origin: origin, fetch_site: fetch_site, inm: inm }
 }
 
 priv fn parse_content_length_from_headers(hdr_block: str) -> u64 {
@@ -212,7 +214,7 @@ pub fn parse_http_request(raw: str) -> Option<HttpRequest> {
         let take = if clen > 0u64 && rem > clen { clen } else { rem }
         raw[body_start..raw.floor_char_boundary(body_start + take)].clone()
     } else { "" }
-    .Some(HttpRequest { method: method, path: url_decode(raw_path), query: query, auth_header: meta.auth, host_header: meta.host, origin_header: meta.origin, fetch_site: meta.fetch_site, content_length: clen, body: body })
+    .Some(HttpRequest { method: method, path: url_decode(raw_path), query: query, auth_header: meta.auth, host_header: meta.host, origin_header: meta.origin, fetch_site: meta.fetch_site, if_none_match: meta.inm, content_length: clen, body: body })
 }
 
 priv fn read_http_request(fd: std.os.Fd) -> Option<HttpRequest> needs { std.sys.Net } {
@@ -585,10 +587,7 @@ pub fn api_request_trusted(req: HttpRequest, port: u16, bind_host: str, api_tok:
 priv struct ServerCache {
     port: u16 = 0u16
     bind_host: str = ""
-    index_html: str = ""
-    app_js: str = ""
-    manifest_json: str = ""
-    sw_js: str = ""
+    assets: Vec<StaticAsset> = []
     doctor_json: str = ""
     doctor_at_ms: i64 = 0
     tables_user_json: str = ""
@@ -633,16 +632,6 @@ priv fn srv_guard(req: HttpRequest, port: u16, bind_host: str) -> Option<HttpRes
     if req.path.starts_with("/api/") && !api_request_trusted(req, port, bind_host, api_tok, extra_hosts) {
         return .Some(http_error(403u16, "Forbidden: cross-origin request to the bloodbot API"))
     }
-    .None
-}
-
-// Static web assets preloaded at startup.
-priv fn srv_static(mut cache: ServerCache, req: HttpRequest) -> Option<HttpResponse> {
-    if req.method != "GET" { return .None }
-    if (req.path == "/" || req.path == "/index.html") && !cache.index_html.is_empty() { return .Some(http_html(cache.index_html.clone())) }
-    if req.path == "/app.js" && !cache.app_js.is_empty() { return .Some(HttpResponse { status: 200u16, status_text: "OK", content_type: "application/javascript; charset=utf-8", body: cache.app_js.clone(), is_sse: false }) }
-    if req.path == "/manifest.webmanifest" && !cache.manifest_json.is_empty() { return .Some(HttpResponse { status: 200u16, status_text: "OK", content_type: "application/manifest+json; charset=utf-8", body: cache.manifest_json.clone(), is_sse: false }) }
-    if req.path == "/sw.js" && !cache.sw_js.is_empty() { return .Some(HttpResponse { status: 200u16, status_text: "OK", content_type: "application/javascript; charset=utf-8", body: cache.sw_js.clone(), is_sse: false }) }
     .None
 }
 
@@ -761,11 +750,7 @@ pub fn start_http_server(
     } catch { std.sys.IoError { path, .. } => { write_stderr("bloodbot: failed to listen on ${host}:${port} (${path})"); return 1u8 } }
     defer std.sys.Net.close_quiet(move listener)
 
-    let idx = serve_index_html(repo_dir)
-    let js = serve_static_asset(repo_dir, "web/app.js", "application/javascript; charset=utf-8", "")
-    let man = serve_static_asset(repo_dir, "web/manifest.webmanifest", "application/manifest+json; charset=utf-8", "")
-    let sw = serve_static_asset(repo_dir, "web/sw.js", "application/javascript; charset=utf-8", "")
-    let cache = ServerCache { port: port, bind_host: host.trim(), index_html: idx.body, app_js: js.body, manifest_json: man.body, sw_js: sw.body, last_routine_check_ms: now_ms() }
+    let cache = ServerCache { port: port, bind_host: host.trim(), assets: load_static_assets(repo_dir), last_routine_check_ms: now_ms() }
 
     let display_host = if host.trim().is_empty() { "127.0.0.1" } else { host.trim() }
     write_stdout("BloodBot v${VERSION} Mission Control listening on http://${display_host}:${port}\n")

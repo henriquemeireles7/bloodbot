@@ -11,7 +11,7 @@ import { existsSync, mkdirSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 
 // Picked in the speed rounds; see docs/BENCHMARKS.md.
-const BUILD_FLAGS = ["--release"];
+const BUILD_FLAGS = ["--release", "--opt", "z"];
 
 const args = Bun.argv.slice(2);
 const cmd = args[0] ?? "build";

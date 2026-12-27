@@ -276,17 +276,7 @@ priv fn spawn_detached_serve(port: u16) -> bool needs { std.sys.Env, std.sys.Pro
     std.sys.arg(mut cmd, "--port")
     std.sys.arg(mut cmd, "${port}")
     std.sys.in_dir(mut cmd, default_data_dir())
-    let opts = std.sys.SpawnOptions {
-        stdin: std.sys.StdinMode.Null, stdout: std.sys.Stream.Null, stderr: std.sys.Stream.Null,
-        own_group: true, reset_sigpipe: true, detached: true,
-    }
-    try {
-        let child = std.sys.spawn_io(cmd, opts)?
-        match move std.sys.IoChild.detach(move child) {
-            .Ok(_) => true
-            .Err(std.sys.IoDetachError { child: c, .. }) => { std.sys.IoChild.abort(move c); false }
-        }
-    } catch { std.sys.IoError { .. } => false }
+    spawn_detached_cmd(cmd)
 }
 
 /// `bloodbot open`: make sure the server answers, then open it in the browser.

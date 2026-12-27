@@ -1,0 +1,74 @@
+namespace bloodbot
+
+// The web UI files, loaded once at startup and served from memory. Each one
+// carries an ETag, so a browser reload that already has the file gets a tiny
+// 304 reply instead of the whole file again.
+
+priv struct StaticAsset {
+    path: str = ""
+    ctype: str = ""
+    body: str = ""
+    etag: str = ""
+}
+
+/// A strong ETag for `body`: the version plus a fast content hash, quoted.
+pub fn asset_etag(body: str) -> str {
+    let b: [u8] = body
+    "\"bb${VERSION}-${std.hash.xxh64(b, 0u64)}\""
+}
+
+/// True when an `If-None-Match` header names `etag` (or is `*`).
+pub fn etag_matches(header: str, etag: str) -> bool {
+    let h = header.trim()
+    if h.is_empty() || etag.is_empty() { return false }
+    if h == "*" { return true }
+    for part in h.split(",") {
+        let p = part.trim()
+        let tag = if p.starts_with("W/") { p[2u64..p.len()].clone() } else { p.clone() }
+        if tag == etag { return true }
+    }
+    false
+}
+
+priv fn etag_header(etag: str) -> str {
+    if etag.is_empty() { "" } else { "ETag: ${etag}\r\n" }
+}
+
+priv fn static_asset(path: str, res: HttpResponse) -> StaticAsset {
+    let tag = if res.body.is_empty() { "" } else { asset_etag(res.body) }
+    StaticAsset { path: path.clone(), ctype: res.content_type.clone(), body: res.body.clone(), etag: tag }
+}
+
+priv fn load_static_assets(repo_dir: str) -> Vec<StaticAsset> needs { std.sys.Fs } {
+    let js = "application/javascript; charset=utf-8"
+    let out: Vec<StaticAsset> = []
+    out.push(static_asset("/", serve_index_html(repo_dir)))
+    out.push(static_asset("/app.js", serve_static_asset(repo_dir, "web/app.js", js, "")))
+    out.push(static_asset("/onboard.js", serve_static_asset(repo_dir, "web/onboard.js", js, "")))
+    out.push(static_asset("/sw.js", serve_static_asset(repo_dir, "web/sw.js", js, "")))
+    out.push(static_asset("/manifest.webmanifest", serve_static_asset(repo_dir, "web/manifest.webmanifest", "application/manifest+json; charset=utf-8", "")))
+    out
+}
+
+/// The reply for one in-memory asset: 304 when the browser's copy is current.
+priv fn static_reply(a: StaticAsset, if_none_match: str) -> HttpResponse {
+    if etag_matches(if_none_match, a.etag) {
+        return HttpResponse { status: 304u16, status_text: "Not Modified", content_type: a.ctype.clone(), body: "", etag: a.etag.clone(), is_sse: false }
+    }
+    HttpResponse { status: 200u16, status_text: "OK", content_type: a.ctype.clone(), body: a.body.clone(), etag: a.etag.clone(), is_sse: false }
+}
+
+priv fn find_static(assets: Vec<StaticAsset>, method: str, path: str, if_none_match: str) -> Option<HttpResponse> {
+    if method != "GET" { return .None }
+    let want = if path == "/index.html" { "/" } else { path.clone() }
+    for i in 0u64..assets.len() {
+        let a = assets[i]
+        if a.path == want && !a.body.is_empty() { return .Some(static_reply(a, if_none_match)) }
+    }
+    .None
+}
+
+// Static web assets preloaded at startup.
+priv fn srv_static(mut cache: ServerCache, req: HttpRequest) -> Option<HttpResponse> {
+    find_static(cache.assets, req.method, req.path, req.if_none_match)
+}

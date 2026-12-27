@@ -641,32 +641,35 @@ priv fn cmd_chat(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.S
 }
 
 priv fn run_cli_command(cmd: str, opts: CliOpts) -> Option<u8> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.tasks.Tasks } {
-    if cmd == "init" { return .Some(cmd_init(opts)) }
-    if cmd == "doctor" { return .Some(cmd_doctor(opts)) }
-    if cmd == "serve" { return .Some(start_http_server(opts.host, opts.port, opts.db_path, opts.repo_dir)) }
-    if cmd == "service" { return .Some(cmd_service(opts)) }
-    if cmd == "open" { return .Some(cmd_open(opts)) }
-    if cmd == "app" { return .Some(cmd_app(opts)) }
-    if cmd == "update" { return .Some(cmd_update(opts)) }
-    if cmd == "agent" { return .Some(cmd_agent(opts)) }
-    if cmd == "thread" { return .Some(cmd_thread(opts)) }
-    if cmd == "chat" { return .Some(cmd_chat(opts)) }
-    if cmd == "board" || cmd == "jobs" { return .Some(cmd_board(opts)) }
-    if cmd == "usage" { return .Some(cmd_usage(opts)) }
-    if cmd == "traces" { return .Some(cmd_traces(opts)) }
-    if cmd == "tables" { return .Some(cmd_tables(opts)) }
-    if cmd == "memories" { return .Some(cmd_memories(opts)) }
-    if cmd == "skills" { return .Some(cmd_skills(opts)) }
-    if cmd == "routines" { return .Some(cmd_routines(opts)) }
-    if cmd == "approvals" { return .Some(cmd_approvals(opts)) }
-    if cmd == "mailbox" { return .Some(cmd_mailbox(opts)) }
-    if cmd == "browser" { return .Some(cmd_browser(opts)) }
-    if cmd == "gate" { return .Some(cmd_gate(opts)) }
-    if cmd == "policy" { return .Some(cmd_policy(opts)) }
-    if cmd == "mcp-bridge" { return .Some(run_mcp_bridge(opts.db_path)) }
-    if cmd == "migrate-openbot" { return .Some(cmd_migrate_openbot(opts)) }
-    if cmd == "hooks" { return .Some(cmd_hooks(opts)) }
-    .None
+    match cmd {
+        "init" => .Some(cmd_init(opts))
+        "doctor" => .Some(cmd_doctor(opts))
+        "serve" => .Some(start_http_server(opts.host, opts.port, opts.db_path, opts.repo_dir))
+        "service" => .Some(cmd_service(opts))
+        "open" => .Some(cmd_open(opts))
+        "app" => .Some(cmd_app(opts))
+        "update" => .Some(cmd_update(opts))
+        "agent" => .Some(cmd_agent(opts))
+        "thread" => .Some(cmd_thread(opts))
+        "chat" => .Some(cmd_chat(opts))
+        "board" => .Some(cmd_board(opts))
+        "jobs" => .Some(cmd_board(opts))
+        "usage" => .Some(cmd_usage(opts))
+        "traces" => .Some(cmd_traces(opts))
+        "tables" => .Some(cmd_tables(opts))
+        "memories" => .Some(cmd_memories(opts))
+        "skills" => .Some(cmd_skills(opts))
+        "routines" => .Some(cmd_routines(opts))
+        "approvals" => .Some(cmd_approvals(opts))
+        "mailbox" => .Some(cmd_mailbox(opts))
+        "browser" => .Some(cmd_browser(opts))
+        "gate" => .Some(cmd_gate(opts))
+        "policy" => .Some(cmd_policy(opts))
+        "mcp-bridge" => .Some(run_mcp_bridge(opts.db_path))
+        "migrate-openbot" => .Some(cmd_migrate_openbot(opts))
+        "hooks" => .Some(cmd_hooks(opts))
+        _ => .None
+    }
 }
 
 pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.tasks.Tasks } {

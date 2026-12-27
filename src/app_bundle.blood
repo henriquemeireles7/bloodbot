@@ -201,7 +201,11 @@ pub fn app_window_browsers(mac: bool, home: str) -> Vec<str> {
 }
 
 priv fn spawn_detached_argv(argv: Vec<str>) -> bool needs { std.sys.Process } {
-    let cmd = std.sys.argv_command(argv)
+    spawn_detached_cmd(std.sys.argv_command(argv))
+}
+
+// Start `cmd` in its own group with no stdio, and let it outlive us.
+priv fn spawn_detached_cmd(cmd: std.sys.Command) -> bool needs { std.sys.Process } {
     let opts = std.sys.SpawnOptions {
         stdin: std.sys.StdinMode.Null, stdout: std.sys.Stream.Null, stderr: std.sys.Stream.Null,
         own_group: true, reset_sigpipe: true, detached: true,

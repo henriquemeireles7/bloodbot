@@ -1,0 +1,39 @@
+namespace bloodbot
+
+test "asset ETags are quoted, stable and change with the content" {
+    let a = asset_etag("hello")
+    assert a.starts_with("\"bb")
+    assert a.ends_with("\"")
+    assert a == asset_etag("hello")
+    assert a != asset_etag("hello!")
+}
+
+test "If-None-Match matches lists, weak tags and star" {
+    let tag = asset_etag("x")
+    assert etag_matches(tag, tag)
+    assert etag_matches("\"other\", ${tag}", tag)
+    assert etag_matches("W/${tag}", tag)
+    assert etag_matches("*", tag)
+    assert !etag_matches("", tag)
+    assert !etag_matches("\"other\"", tag)
+    assert !etag_matches("*", "")
+}
+
+test "static assets answer 304 when the browser copy is current" {
+    let assets: Vec<StaticAsset> = [StaticAsset { path: "/app.js", ctype: "application/javascript", body: "console.log(1)", etag: asset_etag("console.log(1)") }]
+    let full = find_static(assets, "GET", "/app.js", "") ?? HttpResponse {}
+    assert full.status == 200u16
+    assert full.body == "console.log(1)"
+    assert full.etag == asset_etag("console.log(1)")
+    let again = find_static(assets, "GET", "/app.js", full.etag) ?? HttpResponse {}
+    assert again.status == 304u16
+    assert again.body.is_empty()
+    assert find_static(assets, "POST", "/app.js", "") is .None
+    assert find_static(assets, "GET", "/nope.js", "") is .None
+}
+
+test "requests carry If-None-Match through the parser" {
+    let raw = "GET /app.js HTTP/1.1\r\nHost: 127.0.0.1:7777\r\nIf-None-Match: \"bbX-1\"\r\n\r\n"
+    let req = parse_http_request(raw) ?? HttpRequest { method: "", path: "", query: "" }
+    assert req.if_none_match == "\"bbX-1\""
+}
