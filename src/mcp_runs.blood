@@ -1,0 +1,30 @@
+namespace bloodbot
+
+// A turn that is killed (crash, SIGKILL, `timeout`) never reaches
+// wrk_drop_run_mcp, so its mcp-runs/<run>.json stays behind. Those files can
+// hold env values of external MCP servers, so the server sweeps them.
+
+// Twice the longest turn: a file this old belongs to no live turn.
+const MCP_RUN_FILE_MAX_AGE_MS: i64 = 1_200_000
+
+pub fn mcp_run_file_stale(name: str, is_file: bool, modified_ms: i64, now: i64) -> bool {
+    is_file && name.ends_with(".json") && modified_ms > 0 && now - modified_ms > MCP_RUN_FILE_MAX_AGE_MS
+}
+
+pub fn sweep_stale_run_mcp(now: i64) -> i64 needs { std.sys.Fs, std.sys.Env } {
+    let dir = std.path.join(default_data_dir(), "mcp-runs")
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return 0 }
+    let removed: i64 = 0
+    for e in entries {
+        let path = std.path.join(dir, e.name)
+        let st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(path)?) } catch { std.sys.IoError { .. } => .None }
+        let .Some(s) = st else { continue }
+        if !mcp_run_file_stale(e.name, s.kind == std.sys.FileKind.File, s.modified.ns / 1_000_000, now) { continue }
+        let gone = try {
+            std.sys.Fs.remove(path)?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        if gone { removed = removed + 1 }
+    }
+    removed
+}

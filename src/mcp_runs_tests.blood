@@ -1,0 +1,10 @@
+namespace bloodbot
+
+test "mcp_run_file_stale only picks old regular json files" {
+    let now: i64 = 10_000_000
+    assert mcp_run_file_stale("turn_a.json", true, now - 1_300_000, now)
+    assert !mcp_run_file_stale("turn_a.json", true, now - 60_000, now)
+    assert !mcp_run_file_stale("turn_a.json", false, now - 1_300_000, now)
+    assert !mcp_run_file_stale("notes.txt", true, now - 1_300_000, now)
+    assert !mcp_run_file_stale("turn_a.json", true, 0, now)
+}

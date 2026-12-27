@@ -647,6 +647,7 @@ pub fn reap_dead_runs(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs, std.s
         wrk_drop_run_mcp(r.id)
         reaped = reaped + 1
     }
+    let _swept = sweep_stale_run_mcp(now)
     reaped
 }
 
