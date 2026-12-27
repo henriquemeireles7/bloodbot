@@ -1,5 +1,39 @@
 {
   "max_lines": 800,
   "exclude_dirs": [".git", ".blood", "build", "node_modules", "desktop/.blood"],
-  "rules": []
+  "rules": [],
+  "steps": [
+    {
+      "id": "blood-check",
+      "cmd": "blood check",
+      "inputs": ["src/", "package.blood", "package.lock"],
+      "timeout_s": 300
+    },
+    {
+      "id": "blood-test",
+      "cmd": "blood test",
+      "after": ["blood-check"],
+      "inputs": ["src/", "skills/", "web/", "package.blood", "package.lock"],
+      "timeout_s": 900,
+      "min_tests": 54
+    },
+    {
+      "id": "bandage",
+      "cmd": "bandage .",
+      "inputs": ["src/", "desktop/", "web/"],
+      "timeout_s": 300
+    },
+    {
+      "id": "bloodgate-check",
+      "cmd": "bloodgate check . --strict",
+      "timeout_s": 120
+    },
+    {
+      "id": "build",
+      "cmd": "mkdir -p build && blood build -o build/bloodbot && ./build/bloodbot version",
+      "after": ["blood-test"],
+      "inputs": ["src/", "web/", "package.blood", "package.lock"],
+      "timeout_s": 600
+    }
+  ]
 }
