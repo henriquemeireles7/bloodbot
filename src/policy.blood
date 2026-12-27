@@ -16,26 +16,28 @@ priv fn which_binary(name: str) -> Option<str> needs { std.sys.Fs, std.sys.Env }
     if found.is_empty() { .None } else { .Some(found) }
 }
 
-pub fn detect_bloodgate() -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
-    if std.sys.Env.var("BLOODGATE_BIN") is .Some(env_bin) {
-        let p = env_bin.trim()
-        if file_exists_quiet(p) {
-            return (true, p)
+// clot was named bloodgate up to 0.6; the old names stay as fallbacks.
+pub fn detect_clot() -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    for var_name in ["CLOT_BIN", "BLOODGATE_BIN"] {
+        if std.sys.Env.var(var_name) is .Some(env_bin) {
+            let p = env_bin.trim()
+            if file_exists_quiet(p) {
+                return (true, p)
+            }
         }
     }
-    if which_binary("bloodgate") is .Some(found) {
-        if file_exists_quiet(found) {
-            return (true, found)
+    for name in ["clot", "bloodgate"] {
+        if which_binary(name) is .Some(found) {
+            if file_exists_quiet(found) {
+                return (true, found)
+            }
         }
     }
     let home = default_home_dir()
-    let local_bin = "${home}/.local/bin/bloodgate"
-    if file_exists_quiet(local_bin) {
-        return (true, local_bin)
-    }
-    let sibling = "../bloodgate/build/bloodgate"
-    if file_exists_quiet(sibling) {
-        return (true, sibling)
+    for p in ["${home}/.local/bin/clot", "${home}/.local/bin/bloodgate", "../clot/build/clot", "../bloodgate/build/bloodgate"] {
+        if file_exists_quiet(p) {
+            return (true, p.clone())
+        }
     }
     (false, "")
 }
@@ -229,10 +231,10 @@ exit 1
     }
 }
 
-pub fn run_bloodgate_check(repo_dir: str) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
-    let found = detect_bloodgate()
+pub fn run_clot_check(repo_dir: str) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let found = detect_clot()
     if !found.0 {
-        return (false, "bloodgate not installed")
+        return (false, "clot not installed")
     }
     let base = if repo_dir.is_empty() { "." } else { repo_dir }
     let cmd = std.sys.command(found.1)
@@ -244,7 +246,7 @@ pub fn run_bloodgate_check(repo_dir: str) -> (bool, str) needs { std.sys.Fs, std
     let out = try {
         std.sys.Process.run_status(cmd)?
     } catch {
-        std.sys.IoError { .. } => return (false, "failed to invoke bloodgate: ${found.1}")
+        std.sys.IoError { .. } => return (false, "failed to invoke clot: ${found.1}")
     }
     let ok = match out.status {
         .Code { code } => code == 0u8

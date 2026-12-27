@@ -153,7 +153,7 @@ pub fn build_doctor_report(
 ) -> DoctorReport needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let providers = detect_providers()
     let browser = detect_blood_browser()
-    let gate = detect_bloodgate()
+    let gate = detect_clot()
     let skills = discover_skills(repo_dir)
     let agents_res: Result<Vec<Agent>, bsqlite.Error> = try {
         .Ok(list_agents(mut db)?)
@@ -189,13 +189,13 @@ GLOBAL FLAGS:
   --dry-run          Preview mutating actions without writing changes
   --host <addr>      Bind address for serve (default: 127.0.0.1)
   --port <port>      Port for serve (default: 7777)
-  --repo <dir>       Repository directory for skills/hooks/bloodgate (default: .)
+  --repo <dir>       Repository directory for skills/hooks/clot (default: .)
 
 COMMANDS:
   version                               Show version
   help                                  Show this help
   init [--template <name>]              Initialize DB, optional team template, and mcp-config.json
-  doctor                                Inspect Claude/Codex/Gemini, blood-browser, bloodgate, skills, DB
+  doctor                                Inspect Claude/Codex/Gemini, blood-browser, clot, skills, DB
   serve [--host H] [--port P]           Start Mission Control HTTP/SSE server
   open [--window]                       Start BloodBot if needed and open Mission Control
   service install|uninstall|status|restart  Keep the server running in the background (launchd/systemd)
@@ -355,7 +355,7 @@ priv fn cmd_doctor(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys
         let bb_state = if rep.blood_browser_ok { "ok (${rep.blood_browser_path})" } else { "not found" }
         let bg_state = if rep.bloodgate_ok { "ok (${rep.bloodgate_path})" } else { "not found" }
         write_stdout("  blood-browser: ${bb_state}\n")
-        write_stdout("  bloodgate:     ${bg_state}\n")
+        write_stdout("  clot:          ${bg_state}\n")
         write_stdout("  Providers:\n")
         for p in rep.providers {
             let st = if p.available { "installed" } else { "missing" }

@@ -93,7 +93,7 @@ blood build -o build/bloodbot
 ### Run & Dogfood
 
 ```sh
-# 1. Check installed subscriptions (Claude, Codex, Gemini), blood-browser, and bloodgate
+# 1. Check installed subscriptions (Claude, Codex, Gemini), blood-browser, and clot
 ./build/bloodbot doctor
 
 # 2. Initialize local SQLite ledger (~/.bloodbot/bloodbot.db) and MCP config

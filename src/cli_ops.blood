@@ -268,7 +268,7 @@ priv fn cmd_mailbox(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sy
 }
 
 priv fn cmd_gate(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
-    let res = run_bloodgate_check(opts.repo_dir)
+    let res = run_clot_check(opts.repo_dir)
     if opts.json {
         let w = std.json.Writer.new()
         w.begin_object()

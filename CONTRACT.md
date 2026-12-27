@@ -78,7 +78,7 @@ $BLOOD test
 - `pub fn discover_skills(repo_dir: str) -> Vec<SkillInfo> needs { std.sys.Fs, std.sys.Env }`
 - `pub fn render_skills_prompt(skills: [SkillInfo], enabled_csv: str) -> str`
 - `pub fn detect_blood_browser() -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process }`
-- `pub fn detect_bloodgate() -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process }`
+- `pub fn detect_clot() -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process }`
 - `pub fn write_mcp_config_file(data_dir: str, self_bin: str, db_path: str, browser_enabled: bool) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process }`
 - `pub fn run_mcp_bridge(db_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Env }`
 - `pub fn build_doctor_report(mut db: bsqlite.Database, db_path: str, repo_dir: str) -> DoctorReport needs { std.sys.Fs, std.sys.Env, std.sys.Process }`

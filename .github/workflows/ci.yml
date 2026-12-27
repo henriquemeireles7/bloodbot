@@ -20,14 +20,14 @@ jobs:
           sh /tmp/blood-install.sh --version 0.0.23
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
-      - name: Install bandage and bloodgate
+      - name: Install bandage and clot
         run: |
           curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 https://github.com/anveld-dev/bandage/releases/download/v0.1.2/bandage-linux-x86_64.tar.gz -o /tmp/bandage.tar.gz
           tar -xzf /tmp/bandage.tar.gz -C /tmp
           chmod +x /tmp/bandage
-          curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 https://raw.githubusercontent.com/henriquemeireles7/bloodgate/main/install.sh | sh
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 https://raw.githubusercontent.com/henriquemeireles7/clot/main/install.sh | sh
 
-      - name: Check, test, bandage, bloodgate, and build
+      - name: Check, test, bandage, clot, and build
         env:
           BLOOD_CC: clang-18
         run: |
@@ -36,7 +36,7 @@ jobs:
           blood check
           blood test
           /tmp/bandage .
-          ~/.local/bin/bloodgate check . --strict
+          ~/.local/bin/clot check . --strict
           mkdir -p build
           blood build -o build/bloodbot
           ./build/bloodbot version

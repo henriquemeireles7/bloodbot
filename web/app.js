@@ -174,7 +174,7 @@ async function loadMission() {
   const provs = doc.providers || [];
   let html = provs.map((pr) => `<div class="item" style="min-width:165px;flex:1;overflow:hidden"><div class="row sp"><strong>${esc(pr.name)}</strong><span class="badge ${pr.available ? 'ok' : 'red'}">${pr.available ? (pr.auth_detected ? 'ready' : 'cli only') : 'missing'}</span></div><div class="muted mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(pr.binary_path || pr.note || '')}">${esc(pr.version || pr.binary_path || pr.note || 'not found')}</div></div>`).join('');
   html += `<div class="item" style="min-width:165px;flex:1;overflow:hidden"><div class="row sp"><strong>blood-browser</strong><span class="badge ${doc.blood_browser_ok ? 'ok' : 'wr'}">${doc.blood_browser_ok ? 'ready' : 'not found'}</span></div><div class="muted mono">${esc((doc.blood_browser_path || 'install blood-browser').split('/').pop())}</div></div>`;
-  html += `<div class="item" style="min-width:165px;flex:1;overflow:hidden"><div class="row sp"><strong>bloodgate</strong><span class="badge ${doc.bloodgate_ok ? 'ok' : 'wr'}">${doc.bloodgate_ok ? 'ready' : 'not found'}</span></div><div class="muted mono">${esc((doc.bloodgate_path || 'install bloodgate').split('/').pop())}</div></div>`;
+  html += `<div class="item" style="min-width:165px;flex:1;overflow:hidden"><div class="row sp"><strong>clot</strong><span class="badge ${doc.bloodgate_ok ? 'ok' : 'wr'}">${doc.bloodgate_ok ? 'ready' : 'not found'}</span></div><div class="muted mono">${esc((doc.bloodgate_path || 'install bloodgate').split('/').pop())}</div></div>`;
   el('m-providers').innerHTML = html; el('r-browser').innerHTML = html;
 }
 async function decideApr(id, status, note) {
