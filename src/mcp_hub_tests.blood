@@ -1,0 +1,172 @@
+namespace bloodbot
+
+priv fn hubtest_open_isolated(tag: str) -> (bsqlite.Database, str) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let seed = std.sys.Fs.temp_seed(tag)
+    let path = "/tmp/bloodbot_hub_${tag}_${seed.0}_${seed.1}.db"
+    let db = open_ready_db(path)?
+    (db, path)
+}
+
+priv fn hubtest_cleanup_db(path: str) needs { std.sys.Fs } {
+    let _r1 = try std.sys.Fs.remove(path)
+    let _r2 = try std.sys.Fs.remove("${path}-wal")
+    let _r3 = try std.sys.Fs.remove("${path}-shm")
+}
+
+priv fn hubtest_req(method: str, path: str, body: str) -> HttpRequest {
+    HttpRequest { method: method.clone(), path: path.clone(), query: "", body: body.clone() }
+}
+
+priv fn hubtest_fake_mcp_script() -> str {
+    "#!/bin/sh\nread -r a\necho '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2024-11-05\",\"serverInfo\":{\"name\":\"fake-hub\",\"version\":\"1\"}}}'\nread -r b\nread -r c\necho '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"ping\"},{\"name\":\"status\"}]}}'\n"
+}
+
+test "hub_list returns all 6 ecosystem apps with categories, env keys, and generic discovery" {
+    provide { std.sys.Host } {
+        let pair = hubtest_open_isolated("list")?
+        let db = pair.0
+        let db_path = pair.1
+        defer hubtest_cleanup_db(db_path)
+        defer bsqlite.Database.close(move db)
+        let apps = hub_list(mut db)?
+        assert apps.len() == 6u64
+        assert apps[0u64].id == "freewill" && apps[0u64].category == "infra" && apps[0u64].mcp_server_id == "hub_freewill"
+        assert apps[1u64].id == "clot" && apps[1u64].category == "infra" && apps[1u64].mcp_server_id == "hub_clot"
+        assert apps[2u64].id == "eddy" && apps[2u64].category == "commercial" && apps[2u64].mcp_server_id == "hub_eddy"
+        assert apps[3u64].id == "stucky" && apps[3u64].category == "commercial" && apps[3u64].mcp_server_id == "hub_stucky"
+        assert apps[4u64].id == "yaptocash" && apps[4u64].category == "commercial" && apps[4u64].mcp_server_id == "hub_yaptocash"
+        assert apps[5u64].id == "scaly" && apps[5u64].category == "commercial" && apps[5u64].mcp_server_id == "hub_scaly"
+        // stucky declares env var names only, never secrets in args
+        assert apps[3u64].default_env_keys.len() == 2u64
+        assert apps[3u64].default_env_keys[0u64] == "STUCKY_DB"
+        assert apps[3u64].default_env_keys[1u64] == "STUCKY_SESSION"
+        assert apps[3u64].default_args.len() == 1u64 && apps[3u64].default_args[0u64] == "mcp"
+    }
+}
+
+test "hub security guards reject command injection, secret-in-argv, and blocked env keys" {
+    assert hub_validate_cmd("/usr/local/bin/freewill").is_ok()
+    assert hub_validate_cmd("freewill").is_ok()
+    assert hub_validate_cmd("").is_err()
+    assert hub_validate_cmd("-rf").is_err()
+    assert hub_validate_cmd("/bin/sh;rm -rf /").is_err()
+    assert hub_validate_cmd("foo|bar").is_err()
+    assert hub_validate_cmd("$(whoami)").is_err()
+    assert hub_validate_cmd("../evil").is_err()
+
+    assert hub_validate_args(["mcp", "--db", "/tmp/a.db"]).is_ok()
+    assert hub_validate_args(["mcp", "STUCKY_SESSION=secret123"]).is_err()
+    assert hub_validate_args(["mcp", "--token=abc"]).is_err()
+    assert hub_validate_args(["mcp", "bad\nline"]).is_err()
+
+    assert hub_validate_env_keys(["FREEWILL_DB", "STUCKY_SESSION"]).is_ok()
+    assert hub_validate_env_keys(["BLOODBOT_API_TOKEN"]).is_err()
+    assert hub_validate_env_keys(["LD_PRELOAD"]).is_err()
+    assert hub_validate_env_keys(["PATH"]).is_err()
+    assert hub_validate_env_keys(["CLOT_BIN"]).is_err()
+    assert hub_validate_env_keys(["FOO=bar"]).is_err()
+    assert hub_validate_env_keys(["123BAD"]).is_err()
+}
+
+test "hub_connect wires into bb_mcp_servers and write_mcp_config_with_db, hub_health probes live, and hub_disconnect removes it" {
+    provide { std.sys.Host } {
+        let pair = hubtest_open_isolated("conn")?
+        let db = pair.0
+        let db_path = pair.1
+        defer hubtest_cleanup_db(db_path)
+        defer bsqlite.Database.close(move db)
+        let seed = std.sys.Fs.temp_seed("hubtest")
+        let tmp_dir = "/tmp/bloodbot_hub_test_${seed.0}_${seed.1}"
+        let _mk = try std.sys.Fs.make_dir_all(tmp_dir)
+        let fake_bin = "${tmp_dir}/fake_freewill.sh"
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(fake_bin), std.sys.OpenHow.ReadWriteCreateTrunc, 0o755u32)?
+        let w_ok = try { std.sys.Fs.write_all(fd, std.bytes.of_str(hubtest_fake_mcp_script()).view_of())?; true } catch { std.sys.IoError { .. } => false }
+        std.sys.Fs.close_quiet(move fd)
+        assert w_ok
+
+        // Connect freewill with custom validated script
+        let cr = hub_connect(mut db, "freewill", fake_bin, [], [], 1000)?
+        assert cr.ok && cr.connected.len() == 1u64 && cr.connected[0u64] == "freewill"
+
+        // Catalog reflects connected status
+        let list = hub_list(mut db)?
+        assert list[0u64].id == "freewill" && list[0u64].discovery_status == "connected" && list[0u64].enabled
+
+        // write_mcp_config_with_db includes freewill automatically for every agent
+        let cfg_path = write_mcp_config_with_db(mut db, tmp_dir, "bloodbot", db_path, false)
+        let cfg_txt = std.sys.Fs.read_text(cfg_path)?
+        assert cfg_txt.contains("\"freewill\"") && cfg_txt.contains(fake_bin)
+
+        // hub_health probes live stdio MCP handshake and discovers 2 tools
+        let health = hub_health(mut db, "freewill")?
+        assert health.len() == 1u64
+        assert health[0u64].ok && health[0u64].tools_count == 2i64
+        assert health[0u64].tools[0u64] == "ping" && health[0u64].tools[1u64] == "status"
+
+        // Disconnect removes hub_freewill cleanly
+        let dr = hub_disconnect(mut db, "freewill")?
+        assert dr.ok && dr.disconnected.len() == 1u64 && dr.disconnected[0u64] == "freewill"
+        assert find_mcp_server(mut db, "hub_freewill")?.is_none()
+
+        // Cleanup temp dir
+        let _r1 = try std.sys.Fs.remove(fake_bin)
+        let _r2 = try std.sys.Fs.remove(cfg_path)
+        let _r3 = try std.sys.Fs.remove(tmp_dir)
+    }
+}
+
+test "hub HTTP routes and MCP tools expose list, connect, disconnect, and health" {
+    provide { std.sys.Host } {
+        let pair = hubtest_open_isolated("http")?
+        let db = pair.0
+        let db_path = pair.1
+        defer hubtest_cleanup_db(db_path)
+        defer bsqlite.Database.close(move db)
+
+        // HTTP GET /api/hub
+        let r_get = handle_hub_route(mut db, hubtest_req("GET", "/api/hub", ""))?
+        assert r_get is .Some(resp) && resp.status == 200u16 && resp.body.contains("\"freewill\"") && resp.body.contains("\"scaly\"")
+
+        // HTTP POST /api/hub/connect with invalid app -> 400
+        let r_bad = handle_hub_route(mut db, hubtest_req("POST", "/api/hub/connect", "{\"id\":\"nonexistent\"}"))?
+        assert r_bad is .Some(resp2) && resp2.status == 400u16 && resp2.body.contains("unknown ecosystem app")
+
+        // HTTP POST /api/hub/health when nothing connected -> 200 []
+        let r_hlth = handle_hub_route(mut db, hubtest_req("POST", "/api/hub/health", "{\"id\":\"all\"}"))?
+        assert r_hlth is .Some(resp3) && resp3.status == 200u16 && resp3.body == "[]"
+
+        // Unmatched route returns .None
+        assert handle_hub_route(mut db, hubtest_req("GET", "/api/other", ""))? is .None
+
+        // MCP tools registered in catalog
+        let tools_json = mcp_tools_list_result()
+        assert tools_json.contains("\"hub_list\"") && tools_json.contains("\"hub_connect\"")
+        assert tools_json.contains("\"hub_disconnect\"") && tools_json.contains("\"hub_health\"")
+
+        // MCP hub_list tool works
+        let t_list = hub_call_tool(mut db, "hub_list", .None, 1000)
+        assert t_list is .Some(pair) && pair.0 && pair.1.contains("\"yaptocash\"")
+    }
+}
+
+test "clot-mcp catalog registers 5 safe tools and rejects flag/shell injection paths" {
+    provide { std.sys.Host } {
+        let tools = clot_mcp_catalog_tools()?
+        assert tools.len() == 5u64
+        assert tools[0u64].name == "clot_version"
+        assert tools[1u64].name == "clot_doctor"
+        assert tools[2u64].name == "clot_check"
+        assert tools[3u64].name == "clot_pulse"
+        assert tools[4u64].name == "clot_submit_status"
+
+        // Path validation blocks flag injection and shell metacharacters
+        let bad_flag = clot_mcp_call_tool("clot_doctor", .Some(std.json.Cursor.new(std.bytes.of_str("{\"dir\":\"--help\"}").view_of())))
+        assert !bad_flag.0
+        let bad_trav = clot_mcp_call_tool("clot_pulse", .Some(std.json.Cursor.new(std.bytes.of_str("{\"dir\":\"../../etc\"}").view_of())))
+        assert !bad_trav.0
+        let bad_shell = clot_mcp_call_tool("clot_check", .Some(std.json.Cursor.new(std.bytes.of_str("{\"dir\":\".;whoami\"}").view_of())))
+        assert !bad_shell.0
+        let unknown = clot_mcp_call_tool("clot_destroy", .None)
+        assert !unknown.0
+    }
+}

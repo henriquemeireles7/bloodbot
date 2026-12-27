@@ -207,3 +207,13 @@ test "wave 2 ui parity exposes run settings, per-agent skills, live status, outp
     assert tokens.contains(":root[data-theme=\"light\"]")
     assert chrome.contains("uiToggleTheme") && index.contains("onclick=\"uiToggleTheme()\"")
 }
+
+test "wave 3 ecosystem mcp hub panel renders in settings with connect, disconnect, and health checks" {
+    let index = embedded_web_asset("web/index.html")
+    let st = embedded_web_asset("web/settings.js")
+    assert index.contains("id=\"hub-card\"") && index.contains("id=\"hub-list\"") && index.contains("id=\"hub-cnt\"")
+    assert index.contains("onclick=\"hubConnect('all')\"") && index.contains("onclick=\"hubHealth('all')\"")
+    assert st.contains("/api/hub") && st.contains("/api/hub/connect") && st.contains("/api/hub/disconnect") && st.contains("/api/hub/health")
+    assert st.contains("Open-Source Infra") && st.contains("Commercial Apps")
+    assert st.contains("hub-conn") && st.contains("hub-disc") && st.contains("hub-health")
+}

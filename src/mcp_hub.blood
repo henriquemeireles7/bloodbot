@@ -1,0 +1,668 @@
+namespace bloodbot
+
+// First-Class Ecosystem MCP Hub: discovers, connects, disconnects, and health-
+// probes our 6 ecosystem MCP apps (`freewill`, `clot`, `eddy`, `stucky`,
+// `yaptocash`, `scaly`) into `bb_mcp_servers` so every agent receives them
+// automatically on its next turn via `write_mcp_config_with_db`.
+//
+// Open-source & security hygiene:
+// - Zero hardcoded secrets, tokens, or personal paths.
+// - Discovery uses env overrides (`BLOODBOT_HUB_<APP>_BIN`,
+//   `BLOODBOT_ECOSYSTEM_ROOT`, `GETZENY_ROOT`), `PATH`, `~/.local/bin`, and
+//   generic `$HOME`-relative workspace conventions.
+// - Never places secrets in argv; only allowed env var names in `env_keys_json`.
+
+@derive(std.Json, Eq, Show)
+pub struct HubAppEntry {
+    pub id: str
+    pub name: str
+    pub category: str
+    pub description: str
+    pub default_args: Vec<str> = []
+    pub default_env_keys: Vec<str> = []
+    pub detected_binary: str = ""
+    pub source_dir: str = ""
+    pub discovery_status: str = "not_found"
+    pub mcp_server_id: str = ""
+    pub enabled: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct HubHealthItem {
+    pub id: str
+    pub name: str
+    pub ok: bool = false
+    pub latency_ms: i64 = 0
+    pub tools_count: i64 = 0
+    pub tools: Vec<str> = []
+    pub error: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct HubActionResult {
+    pub ok: bool = true
+    pub connected: Vec<str> = []
+    pub disconnected: Vec<str> = []
+    pub skipped: Vec<str> = []
+    pub errors: Vec<str> = []
+}
+
+priv struct HubSpec {
+    id: str
+    name: str
+    category: str
+    description: str
+    env_bin: str
+    default_args: Vec<str>
+    default_env_keys: Vec<str>
+    has_cache_bin: bool
+}
+
+priv fn hub_specs() -> Vec<HubSpec> {
+    [
+        HubSpec {
+            id: "freewill", name: "Freewill", category: "infra",
+            description: "Local-first agentic project management, specs & work boards",
+            env_bin: "BLOODBOT_HUB_FREEWILL_BIN", default_args: ["mcp"],
+            default_env_keys: ["FREEWILL_DB"], has_cache_bin: false,
+        },
+        HubSpec {
+            id: "clot", name: "Clot", category: "infra",
+            description: "Sub-100ms local gate, anti-cheat linter, worktree pool & merge queue",
+            env_bin: "BLOODBOT_HUB_CLOT_BIN", default_args: ["hub", "clot-mcp"],
+            default_env_keys: [], has_cache_bin: false,
+        },
+        HubSpec {
+            id: "eddy", name: "Eddy", category: "commercial",
+            description: "Video editing, transcription & creator production studio",
+            env_bin: "BLOODBOT_HUB_EDDY_BIN", default_args: ["mcp"],
+            default_env_keys: ["EDDY_HOME", "EDDY_FFMPEG", "EDDY_FFPROBE"], has_cache_bin: false,
+        },
+        HubSpec {
+            id: "stucky", name: "Stucky", category: "commercial",
+            description: "Personal & couple life OS, goals, habits & shared planning",
+            env_bin: "BLOODBOT_HUB_STUCKY_BIN", default_args: ["mcp"],
+            default_env_keys: ["STUCKY_DB", "STUCKY_SESSION"], has_cache_bin: true,
+        },
+        HubSpec {
+            id: "yaptocash", name: "YapToCash", category: "commercial",
+            description: "Creator CommerceOS: offers, funnels, CRM & revenue ops",
+            env_bin: "BLOODBOT_HUB_YAPTOCASH_BIN", default_args: ["mcp"],
+            default_env_keys: ["YAPTOCASH_DB"], has_cache_bin: false,
+        },
+        HubSpec {
+            id: "scaly", name: "Scaly", category: "commercial",
+            description: "Performance creative & paid ads intelligence OS",
+            env_bin: "BLOODBOT_HUB_SCALY_BIN", default_args: ["mcp"],
+            default_env_keys: ["SCALY_DB"], has_cache_bin: false,
+        },
+    ]
+}
+
+priv fn hub_is_known_id(id: str) -> bool {
+    let k = std.text.ascii_lower_str(id.trim())
+    for s in hub_specs() {
+        if s.id == k { return true }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Generic Env-Configurable Discovery (Cached PATH Split for Speed)
+// ---------------------------------------------------------------------------
+
+priv struct HubDiscoveryCtx {
+    home: str
+    local_bin: str
+    path_dirs: Vec<str>
+    eco_roots: Vec<str>
+    getzeny_roots: Vec<str>
+}
+
+priv fn hub_dir_exists(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    try { std.sys.Fs.stat(path)?.kind is .Dir } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn hub_file_exists(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    try { std.sys.Fs.stat(path)?.kind is .File } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn hub_push_unique_dir(mut out: Vec<str>, path: str) needs { std.sys.Fs } {
+    let t = path.trim()
+    if t.is_empty() || !hub_dir_exists(t) { return }
+    for prev in out {
+        if prev == t { return }
+    }
+    out.push(t)
+}
+
+priv fn hub_push_unique_str(mut out: Vec<str>, val: str, skip: str) {
+    let t = val.trim()
+    if t.is_empty() || t == skip { return }
+    for prev in out {
+        if prev == t { return }
+    }
+    out.push(t)
+}
+
+priv fn hub_build_ctx() -> HubDiscoveryCtx needs { std.sys.Fs, std.sys.Env } {
+    let home = default_home_dir()
+    let local_bin = if home.is_empty() { "" } else { std.path.join(home, ".local/bin") }
+    let path_dirs: Vec<str> = []
+    if std.sys.Env.var("PATH") is .Some(pv) {
+        for seg in pv.split(":") {
+            hub_push_unique_str(mut path_dirs, seg, local_bin)
+        }
+    }
+    let eco_roots: Vec<str> = []
+    if std.sys.Env.var("BLOODBOT_ECOSYSTEM_ROOT") is .Some(v) { hub_push_unique_dir(mut eco_roots, v) }
+    if !home.is_empty() {
+        hub_push_unique_dir(mut eco_roots, std.path.join(home, "OpenBot/Shared/repos"))
+        hub_push_unique_dir(mut eco_roots, std.path.join(home, "repos"))
+    }
+    let gz_roots: Vec<str> = []
+    if std.sys.Env.var("GETZENY_ROOT") is .Some(v) { hub_push_unique_dir(mut gz_roots, v) }
+    for er in eco_roots {
+        hub_push_unique_dir(mut gz_roots, std.path.join(er, "getzeny"))
+    }
+    HubDiscoveryCtx { home: home, local_bin: local_bin, path_dirs: path_dirs, eco_roots: eco_roots, getzeny_roots: gz_roots }
+}
+
+priv fn hub_find_in_dirs(dirs: [str], name: str) -> str needs { std.sys.Fs } {
+    for d in dirs {
+        let cand = std.path.join(d, name)
+        if hub_file_exists(cand) { return cand }
+    }
+    ""
+}
+
+priv fn hub_discover_source(ctx: HubDiscoveryCtx, spec: HubSpec) -> str needs { std.sys.Fs } {
+    if spec.category == "commercial" {
+        for gr in ctx.getzeny_roots {
+            let cand = std.path.join(std.path.join(gr, "apps"), spec.id)
+            if hub_dir_exists(cand) { return cand }
+        }
+        return ""
+    }
+    for er in ctx.eco_roots {
+        let cand = std.path.join(er, spec.id)
+        if hub_dir_exists(cand) { return cand }
+    }
+    ""
+}
+
+priv fn hub_discover_binary(ctx: HubDiscoveryCtx, spec: HubSpec, src_dir: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var(spec.env_bin) is .Some(env_b) {
+        let p = env_b.trim()
+        if hub_file_exists(p) { return p }
+    }
+    if spec.id == "clot" {
+        for v in ["CLOT_BIN", "BLOODGATE_BIN"] {
+            if std.sys.Env.var(v) is .Some(p) {
+                let pt = p.trim()
+                if hub_file_exists(pt) { return pt }
+            }
+        }
+    }
+    if !ctx.local_bin.is_empty() {
+        let local_b = std.path.join(ctx.local_bin, spec.id)
+        if hub_file_exists(local_b) { return local_b }
+    }
+    if !src_dir.is_empty() {
+        let build_b = std.path.join(std.path.join(src_dir, "build"), spec.id)
+        if hub_file_exists(build_b) { return build_b }
+        if spec.has_cache_bin {
+            let cache_b = std.path.join(std.path.join(src_dir, ".cache"), spec.id)
+            if hub_file_exists(cache_b) { return cache_b }
+        }
+    }
+    hub_find_in_dirs(ctx.path_dirs.view_of(), spec.id)
+}
+
+priv fn hub_connected_ids(mut db: bsqlite.Database) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query("SELECT id FROM bb_mcp_servers WHERE id LIKE 'hub_%' AND enabled = 1")?
+    let out: Vec<str> = []
+    for row in rs.rows { out.push(row_str(row, 0u64)) }
+    out
+}
+
+priv fn hub_id_connected(ids: [str], srv_id: str) -> bool {
+    for id in ids {
+        if id == srv_id { return true }
+    }
+    false
+}
+
+priv fn hub_status_for(connected: bool, bin: str, src_dir: str) -> (str, bool) {
+    if connected { return ("connected", true) }
+    if !bin.is_empty() { return ("ready", false) }
+    if !src_dir.is_empty() { return ("source_only", false) }
+    ("not_found", false)
+}
+
+priv fn hub_build_entry(ctx: HubDiscoveryCtx, spec: HubSpec, connected_ids: [str]) -> HubAppEntry needs { std.sys.Fs, std.sys.Env } {
+    let srv_id = "hub_${spec.id}"
+    let src_dir = hub_discover_source(ctx, spec)
+    let bin = hub_discover_binary(ctx, spec, src_dir)
+    let st = hub_status_for(hub_id_connected(connected_ids, srv_id), bin, src_dir)
+    HubAppEntry {
+        id: spec.id.clone(), name: spec.name.clone(), category: spec.category.clone(), description: spec.description.clone(),
+        default_args: spec.default_args.clone(), default_env_keys: spec.default_env_keys.clone(),
+        detected_binary: bin, source_dir: src_dir,
+        discovery_status: st.0, mcp_server_id: srv_id, enabled: st.1,
+    }
+}
+
+pub fn hub_list(mut db: bsqlite.Database) -> Vec<HubAppEntry> needs { std.sys.Fs, std.sys.Env } fails { bsqlite.Error } {
+    let ctx = hub_build_ctx()
+    let conn_ids = hub_connected_ids(mut db)?
+    let out: Vec<HubAppEntry> = []
+    for spec in hub_specs() {
+        out.push(hub_build_entry(ctx, spec, conn_ids.view_of()))
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Security Validation (Command, Args, Env Var Names)
+// ---------------------------------------------------------------------------
+
+priv fn hub_is_safe_cmd_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        || b == '/' || b == '.' || b == '_' || b == '-' || b == ':' || b == '@' || b == '+'
+}
+
+pub fn hub_validate_cmd(cmd: str) -> Result<str, str> {
+    let t = cmd.trim()
+    if t.is_empty() || t.len() > 512u64 { return .Err("command is empty or too long") }
+    if t.starts_with("-") || t.contains("..") { return .Err("command must not start with '-' or contain '..'") }
+    for i in 0u64..t.len() {
+        if !hub_is_safe_cmd_byte(t.byte(i)) { return .Err("command contains disallowed character") }
+    }
+    .Ok(t)
+}
+
+priv fn hub_arg_looks_secret(a: str) -> bool {
+    let lo = std.text.ascii_lower_str(a)
+    lo.contains("session=") || lo.contains("token=") || lo.contains("password=") || lo.contains("secret=") || lo.contains("api_key=")
+}
+
+pub fn hub_validate_args(args: [str]) -> Result<Vec<str>, str> {
+    let out: Vec<str> = []
+    if args.len() > 16u64 { return .Err("too many arguments (max 16)") }
+    for a in args {
+        if a.len() > 256u64 { return .Err("argument exceeds 256 bytes") }
+        if a.contains("\0") || a.contains("\n") || a.contains("\r") { return .Err("argument contains control characters") }
+        if hub_arg_looks_secret(a) { return .Err("secrets must be passed via env_keys, never argv") }
+        out.push(a.clone())
+    }
+    .Ok(out)
+}
+
+priv fn hub_is_env_name(k: str) -> bool {
+    if k.is_empty() || k.len() > 64u64 { return false }
+    let first = k.byte(0u64)
+    let ok0 = (first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z') || first == '_'
+    if !ok0 { return false }
+    for i in 1u64..k.len() {
+        let b = k.byte(i)
+        let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn hub_validate_env_keys(keys: [str]) -> Result<Vec<str>, str> {
+    let out: Vec<str> = []
+    if keys.len() > 16u64 { return .Err("too many env_keys (max 16)") }
+    for k in keys {
+        let kt = k.trim()
+        if !hub_is_env_name(kt) { return .Err("invalid env var name: ${kt}") }
+        if mcp04_env_key_blocked(kt) { return .Err("blocked env var name: ${kt}") }
+        out.push(kt)
+    }
+    .Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Connect, Disconnect, Health Probe
+// ---------------------------------------------------------------------------
+
+priv fn hub_resolve_connect_target(
+    entry: HubAppEntry,
+    custom_cmd: str,
+    custom_args: [str],
+    custom_env: [str],
+) -> Result<(str, Vec<str>, Vec<str>), str> needs { std.sys.Process } {
+    let has_custom = !custom_cmd.trim().is_empty()
+    let cmd = if has_custom {
+        match hub_validate_cmd(custom_cmd) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    } else if entry.id == "clot" {
+        if entry.detected_binary.is_empty() { return .Err("clot binary not found") }
+        let sb = resolve_self_bin()
+        if sb.is_empty() { "bloodbot" } else { sb }
+    } else {
+        if entry.detected_binary.is_empty() { return .Err("${entry.id} binary not detected (status: ${entry.discovery_status})") }
+        entry.detected_binary.clone()
+    }
+    let fallback_mcp: Vec<str> = ["mcp"]
+    let raw_args = if !custom_args.is_empty() { custom_args } else if has_custom { fallback_mcp.view_of() } else { entry.default_args.view_of() }
+    let args = match hub_validate_args(raw_args) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let raw_env = if !custom_env.is_empty() { custom_env } else { entry.default_env_keys.view_of() }
+    let env_k = match hub_validate_env_keys(raw_env) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    .Ok((cmd, args, env_k))
+}
+
+priv fn hub_connect_one(
+    mut db: bsqlite.Database,
+    entry: HubAppEntry,
+    custom_cmd: str,
+    custom_args: [str],
+    custom_env: [str],
+    ts: i64,
+    is_all: bool,
+    mut res: HubActionResult,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { bsqlite.Error } {
+    let target = hub_resolve_connect_target(entry, custom_cmd, custom_args, custom_env)
+    match move target {
+        .Err(msg) => {
+            if is_all && custom_cmd.trim().is_empty() {
+                res.skipped.push(entry.id.clone())
+            } else {
+                res.ok = false
+                res.errors.push("${entry.id}: ${msg}")
+            }
+        }
+        .Ok(t) => {
+            let cfg = McpServerConfig {
+                id: entry.mcp_server_id.clone(),
+                name: entry.id.clone(),
+                command: t.0,
+                args_json: std.json.encode(t.1),
+                env_keys_json: std.json.encode(t.2),
+                enabled: true,
+                scope: "global",
+                created_ms: ts,
+            }
+            upsert_mcp_server(mut db, cfg)?
+            res.connected.push(entry.id.clone())
+        }
+    }
+}
+
+pub fn hub_connect(
+    mut db: bsqlite.Database,
+    id_or_all: str,
+    custom_cmd: str,
+    custom_args: [str],
+    custom_env: [str],
+    ts: i64,
+) -> HubActionResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bsqlite.Error } {
+    let key = std.text.ascii_lower_str(id_or_all.trim())
+    let res = HubActionResult { ok: true }
+    if key.is_empty() {
+        res.ok = false
+        res.errors.push("missing required app id or 'all'")
+        return res
+    }
+    let ctx = hub_build_ctx()
+    let conn_ids = hub_connected_ids(mut db)?
+    let is_all = key == "all"
+    let matched = false
+    for spec in hub_specs() {
+        if !is_all && spec.id != key { continue }
+        matched = true
+        let entry = hub_build_entry(ctx, spec, conn_ids.view_of())
+        hub_connect_one(mut db, entry, custom_cmd, custom_args, custom_env, ts, is_all, mut res)?
+    }
+    if !matched {
+        res.ok = false
+        res.errors.push("unknown ecosystem app: ${id_or_all}")
+    }
+    res
+}
+
+pub fn hub_disconnect(mut db: bsqlite.Database, id_or_all: str) -> HubActionResult needs { std.sys.Fs } fails { bsqlite.Error } {
+    let key = std.text.ascii_lower_str(id_or_all.trim())
+    let res = HubActionResult { ok: true }
+    if key.is_empty() {
+        res.ok = false
+        res.errors.push("missing required app id or 'all'")
+        return res
+    }
+    if key == "all" {
+        for spec in hub_specs() {
+            if delete_mcp_server(mut db, "hub_${spec.id}")? { res.disconnected.push(spec.id.clone()) }
+        }
+        return res
+    }
+    if !hub_is_known_id(key) {
+        res.ok = false
+        res.errors.push("unknown ecosystem app: ${id_or_all}")
+        return res
+    }
+    if delete_mcp_server(mut db, "hub_${key}")? {
+        res.disconnected.push(key)
+    } else {
+        res.skipped.push(key)
+    }
+    res
+}
+
+priv fn hub_probe_one(spec: HubSpec, srv: McpServerConfig) -> HubHealthItem needs { std.sys.Process, std.sys.Clock } {
+    let tr = test_mcp_server(srv)
+    HubHealthItem {
+        id: spec.id.clone(),
+        name: spec.name.clone(),
+        ok: tr.ok,
+        latency_ms: tr.ms,
+        tools_count: tr.tools.len().to_i64(),
+        tools: tr.tools,
+        error: tr.error,
+    }
+}
+
+priv fn hub_get_server_by_id(mut db: bsqlite.Database, srv_id: str) -> Option<McpServerConfig> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(srv_id)]
+    let rs = db.query_params("SELECT id, name, command, args_json, env_keys_json, enabled, scope, created_ms FROM bb_mcp_servers WHERE id = ? LIMIT 1", params)?
+    if rs.rows.is_empty() { return .None }
+    let r = rs.rows[0u64]
+    .Some(McpServerConfig {
+        id: row_str(r, 0u64), name: row_str(r, 1u64), command: row_str(r, 2u64),
+        args_json: row_str(r, 3u64), env_keys_json: row_str(r, 4u64),
+        enabled: row_bool(r, 5u64), scope: row_str(r, 6u64), created_ms: row_i64(r, 7u64),
+    })
+}
+
+pub fn hub_health(
+    mut db: bsqlite.Database,
+    id_or_all: str,
+) -> Vec<HubHealthItem> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { bsqlite.Error } {
+    let key = std.text.ascii_lower_str(id_or_all.trim())
+    let is_all = key.is_empty() || key == "all"
+    let out: Vec<HubHealthItem> = []
+    if !is_all {
+        for spec in hub_specs() {
+            if spec.id != key { continue }
+            match move hub_get_server_by_id(mut db, "hub_${spec.id}")? {
+                .Some(srv) => {
+                    if srv.enabled { out.push(hub_probe_one(spec, srv)) }
+                    else { out.push(HubHealthItem { id: spec.id.clone(), name: spec.name.clone(), ok: false, error: "disabled" }) }
+                }
+                .None => out.push(HubHealthItem { id: spec.id.clone(), name: spec.name.clone(), ok: false, error: "not connected" })
+            }
+            return out
+        }
+        return out
+    }
+    let servers = list_mcp_servers(mut db, true)?
+    for spec in hub_specs() {
+        let srv_id = "hub_${spec.id}"
+        for srv in servers {
+            if srv.id == srv_id {
+                out.push(hub_probe_one(spec, srv.clone()))
+                break
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// MCP Tools (`hub_list`, `hub_connect`, `hub_disconnect`, `hub_health`)
+// ---------------------------------------------------------------------------
+
+priv fn hub_push_tools(mut w: std.json.Writer) {
+    push_tool_spec(mut w, "hub_list", "List all 6 first-class Ecosystem MCP Hub apps (freewill, clot, eddy, stucky, yaptocash, scaly) with live binary discovery and connection status", r#"{"type":"object","properties":{}}"#)
+    push_tool_spec(mut w, "hub_connect", "Connect one Ecosystem MCP Hub app (or 'all' ready apps) into bb_mcp_servers so every agent gets its tools on the next turn", r#"{"type":"object","properties":{"id":{"type":"string","description":"App id (freewill|clot|eddy|stucky|yaptocash|scaly) or 'all'"},"command":{"type":"string","description":"Optional custom binary path"},"args":{"type":"array","items":{"type":"string"}},"env_keys":{"type":"array","items":{"type":"string"}}},"required":["id"]}"#)
+    push_tool_spec(mut w, "hub_disconnect", "Disconnect one Ecosystem MCP Hub app (or 'all') from bb_mcp_servers", r#"{"type":"object","properties":{"id":{"type":"string","description":"App id or 'all'"}},"required":["id"]}"#)
+    push_tool_spec(mut w, "hub_health", "Probe connected Ecosystem MCP Hub servers via live MCP stdio handshake and return latency and tool lists", r#"{"type":"object","properties":{"id":{"type":"string","description":"App id or 'all' (default 'all')"}}}"#)
+}
+
+priv fn hub_call_tool(
+    mut db: bsqlite.Database,
+    tool_name: str,
+    args: Option<std.json.Cursor>,
+    ts: i64,
+) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if tool_name != "hub_list" && tool_name != "hub_connect" && tool_name != "hub_disconnect" && tool_name != "hub_health" {
+        return .None
+    }
+    let res: (bool, str) = try {
+        if tool_name == "hub_list" {
+            (true, std.json.encode(hub_list(mut db)?))
+        } else if tool_name == "hub_connect" {
+            let r = hub_connect(
+                mut db,
+                arg_str(args, "id", ""),
+                arg_str(args, "command", ""),
+                st_arg_list(args, "args", "args_json").view_of(),
+                st_arg_list(args, "env_keys", "env_keys_json").view_of(),
+                ts,
+            )?
+            (r.ok, std.json.encode(r))
+        } else if tool_name == "hub_disconnect" {
+            let r = hub_disconnect(mut db, arg_str(args, "id", ""))?
+            (r.ok, std.json.encode(r))
+        } else {
+            (true, std.json.encode(hub_health(mut db, arg_str(args, "id", "all"))?))
+        }
+    } catch {
+        e => mcp04_db_res(e)
+    }
+    .Some(res)
+}
+
+// ---------------------------------------------------------------------------
+// HTTP API (`GET /api/hub`, `POST /api/hub/connect|disconnect|health`)
+// ---------------------------------------------------------------------------
+
+pub fn handle_hub_route(
+    mut db: bsqlite.Database,
+    req: HttpRequest,
+) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bsqlite.Error } {
+    if req.method == "GET" && req.path == "/api/hub" {
+        return .Some(s04_ok_json(hub_list(mut db)?))
+    }
+    if req.method != "POST" { return .None }
+    if req.path != "/api/hub/connect" && req.path != "/api/hub/disconnect" && req.path != "/api/hub/health" {
+        return .None
+    }
+    let raw = std.bytes.of_str(if req.body.trim().is_empty() { "{}" } else { req.body })
+    let args: Option<std.json.Cursor> = .Some(std.json.Cursor.new(raw.view_of()))
+    if req.path == "/api/hub/connect" {
+        let r = hub_connect(
+            mut db,
+            arg_str(args, "id", ""),
+            arg_str(args, "command", ""),
+            st_arg_list(args, "args", "args_json").view_of(),
+            st_arg_list(args, "env_keys", "env_keys_json").view_of(),
+            now_ms(),
+        )?
+        return .Some(http_json(if r.ok { 200u16 } else { 400u16 }, if r.ok { "OK" } else { "Bad Request" }, std.json.encode(r)))
+    }
+    if req.path == "/api/hub/disconnect" {
+        let r = hub_disconnect(mut db, arg_str(args, "id", ""))?
+        return .Some(http_json(if r.ok { 200u16 } else { 400u16 }, if r.ok { "OK" } else { "Bad Request" }, std.json.encode(r)))
+    }
+    .Some(s04_ok_json(hub_health(mut db, arg_str(args, "id", "all"))?))
+}
+
+// ---------------------------------------------------------------------------
+// CLI (`bloodbot hub list|connect|disconnect|health|clot-mcp [--json]`)
+// ---------------------------------------------------------------------------
+
+priv fn cli_hub_list(mut db: bsqlite.Database, json: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let rows = try { hub_list(mut db)? } catch { e => { return cliv4_db_err(e) } }
+    if json { write_stdout("${std.json.encode(rows)}\n"); return 0u8 }
+    for a in rows {
+        let loc = if !a.detected_binary.is_empty() { a.detected_binary } else if !a.source_dir.is_empty() { a.source_dir } else { "-" }
+        write_stdout("${a.id}\t${a.category}\t${a.discovery_status}\t${loc}\n")
+    }
+    0u8
+}
+
+priv fn cli_hub_connect(mut db: bsqlite.Database, pos: Vec<str>, opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    if pos.is_empty() {
+        write_stderr("usage: bloodbot hub connect <id|all> [--cmd BIN] [--args '[...]'] [--env-keys '[...]']")
+        return 2u8
+    }
+    let id = pos[0u64].clone()
+    let cmd = flag_str(opts.rest, "--cmd", "")
+    let args = mcp04_parse_str_array(flag_str(opts.rest, "--args", "[]"))
+    let env_k = mcp04_parse_str_array(flag_str(opts.rest, "--env-keys", "[]"))
+    let r = try { hub_connect(mut db, id, cmd, args.view_of(), env_k.view_of(), now_ms())? } catch { e => { return cliv4_db_err(e) } }
+    if opts.json { write_stdout("${std.json.encode(r)}\n"); return if r.ok { 0u8 } else { 1u8 } }
+    if !r.connected.is_empty() { write_stdout("Connected: ${std.text.join(r.connected, ", ")}\n") }
+    if !r.skipped.is_empty() { write_stdout("Skipped (not ready): ${std.text.join(r.skipped, ", ")}\n") }
+    for e in r.errors { write_stderr("error: ${e}") }
+    if r.ok { 0u8 } else { 1u8 }
+}
+
+priv fn cli_hub_disconnect(mut db: bsqlite.Database, pos: Vec<str>, opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if pos.is_empty() {
+        write_stderr("usage: bloodbot hub disconnect <id|all>")
+        return 2u8
+    }
+    let r = try { hub_disconnect(mut db, pos[0u64].clone())? } catch { e => { return cliv4_db_err(e) } }
+    if opts.json { write_stdout("${std.json.encode(r)}\n"); return if r.ok { 0u8 } else { 1u8 } }
+    if !r.disconnected.is_empty() { write_stdout("Disconnected: ${std.text.join(r.disconnected, ", ")}\n") }
+    if !r.skipped.is_empty() { write_stdout("Not connected: ${std.text.join(r.skipped, ", ")}\n") }
+    for e in r.errors { write_stderr("error: ${e}") }
+    if r.ok { 0u8 } else { 1u8 }
+}
+
+priv fn cli_hub_health(mut db: bsqlite.Database, pos: Vec<str>, opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    let target = if pos.is_empty() { "all" } else { pos[0u64].clone() }
+    let rows = try { hub_health(mut db, target)? } catch { e => { return cliv4_db_err(e) } }
+    if opts.json { write_stdout("${std.json.encode(rows)}\n"); return 0u8 }
+    if rows.is_empty() { write_stdout("No connected hub apps. Run 'bloodbot hub connect <id|all>' first.\n"); return 0u8 }
+    let all_ok = true
+    for h in rows {
+        if !h.ok { all_ok = false }
+        let st = if h.ok { "ok" } else { "err" }
+        let detail = if h.ok { "${std.text.show(h.tools_count)} tools (${std.text.show(h.latency_ms)} ms)" } else { h.error }
+        write_stdout("${h.id}\t${st}\t${detail}\n")
+    }
+    if all_ok { 0u8 } else { 1u8 }
+}
+
+pub fn cli_hub_dispatch(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    if opts.rest.len() < 2u64 {
+        write_stderr("usage: bloodbot hub <list|connect|disconnect|health|clot-mcp> ...")
+        return 2u8
+    }
+    let sub = opts.rest[1u64].clone()
+    if sub == "clot-mcp" { return run_clot_mcp_bridge() }
+    let db = try { open_cli_db(opts.db_path, sub == "list" || sub == "health")? } catch { e => { return cliv4_db_err(e) } }
+    defer bsqlite.Database.close(move db)
+    if sub == "list" { return cli_hub_list(mut db, opts.json) }
+    let pos = positional_args(opts.rest, 2u64)
+    if sub == "connect" { return cli_hub_connect(mut db, pos, opts) }
+    if sub == "disconnect" { return cli_hub_disconnect(mut db, pos, opts) }
+    if sub == "health" { return cli_hub_health(mut db, pos, opts) }
+    write_stderr("unknown hub subcommand: ${sub}")
+    2u8
+}

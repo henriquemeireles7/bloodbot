@@ -3,7 +3,7 @@
 // companion nodes. Agents change the same settings by MCP (read_settings,
 // save_api_key, save_mcp_server, test_mcp_server, set_commit_co_author).
 
-const ST = { wired: false, tests: {} };
+const ST = { wired: false, tests: {}, hubHealth: {} };
 
 function stFail(r) { if (r && r.ok === false) { toast(r.error || 'Request failed'); return true; } return false; }
 
@@ -38,6 +38,39 @@ function stProfileRow(p) {
   return `<div class="item"><div class="row sp"><strong>${esc(p.name)}</strong><div class="row"><span class="badge in">${esc(p.kind || 'named')}</span><span class="badge ${p.exists ? 'ok' : ''}">${p.exists ? 'initialized' : 'ready'}</span></div></div><div class="mono muted">agents: ${esc(ags)}<br>${esc(p.dir || '')}</div></div>`;
 }
 
+function stHubBadge(st) {
+  if (st === 'connected') return 'ok';
+  if (st === 'ready') return 'in';
+  if (st === 'source_only') return 'wr';
+  return '';
+}
+
+function stHubHealthLine(id) {
+  const h = ST.hubHealth[id];
+  if (!h) return '';
+  if (h.running) return '<div class="muted">Probing MCP handshake…</div>';
+  if (h.ok) {
+    const tools = Array.isArray(h.tools) ? h.tools : [];
+    const list = tools.length ? `: ${esc(tools.slice(0, 8).join(', '))}${tools.length > 8 ? '…' : ''}` : '';
+    return `<div class="ok">✓ ${h.tools_count || tools.length} tools · ${h.latency_ms} ms${list}</div>`;
+  }
+  return `<div class="bad">✗ ${esc(h.error || 'Health probe failed')}</div>`;
+}
+
+function stHubAppRow(a) {
+  const envStr = Array.isArray(a.default_env_keys) && a.default_env_keys.length ? ` · env: ${a.default_env_keys.join(', ')}` : '';
+  const loc = a.detected_binary || a.source_dir || 'not detected on PATH or workspace';
+  let actions = '';
+  if (a.discovery_status === 'connected') {
+    actions = `<button class="xs" data-act="hub-health" data-id="${esc(a.id)}">Health</button><button class="xs bad" data-act="hub-disc" data-id="${esc(a.id)}">Disconnect</button>`;
+  } else if (a.discovery_status === 'ready') {
+    actions = `<button class="xs pri" data-act="hub-conn" data-id="${esc(a.id)}">Connect</button>`;
+  } else {
+    actions = `<button class="xs" data-act="hub-conn-custom" data-id="${esc(a.id)}" data-name="${esc(a.name)}">Set Binary…</button>`;
+  }
+  return `<div class="item" data-hub="${esc(a.id)}"><div class="row sp"><div class="row"><strong>${esc(a.name)}</strong><span class="badge ${stHubBadge(a.discovery_status)}">${esc(a.discovery_status)}</span></div><div class="row">${actions}</div></div><div class="muted">${esc(a.description || '')}</div><div class="mono muted">${esc(loc)}${esc(envStr)}</div><div class="st-test">${stHubHealthLine(a.id)}</div></div>`;
+}
+
 function stWire() {
   if (ST.wired) return;
   ST.wired = true;
@@ -50,7 +83,81 @@ function stWire() {
     else if (b.dataset.act === 'delmcp') delMcp(id, b.dataset.name);
     else if (b.dataset.act === 'delkey') delVault(id, b.dataset.name);
     else if (b.dataset.act === 'dellogin') delLoginUI(id, b.dataset.name);
+    else if (b.dataset.act === 'hub-conn') hubConnect(id);
+    else if (b.dataset.act === 'hub-conn-custom') hubConnectCustom(id, b.dataset.name);
+    else if (b.dataset.act === 'hub-disc') hubDisconnect(id);
+    else if (b.dataset.act === 'hub-health') hubHealth(id);
   });
+}
+
+async function loadHub() {
+  const rows = await api('/api/hub').catch(() => []);
+  const box = el('hub-list');
+  if (!box) return;
+  const list = Array.isArray(rows) ? rows : [];
+  const conn = list.filter((a) => a.discovery_status === 'connected').length;
+  if (el('hub-cnt')) el('hub-cnt').textContent = `${conn}/${list.length} connected`;
+  const infra = list.filter((a) => a.category === 'infra');
+  const comm = list.filter((a) => a.category !== 'infra');
+  const col = (title, items) => `<div class="col"><div class="sec-hdr">${esc(title)}</div>${items.map(stHubAppRow).join('')}</div>`;
+  const html = list.length ? `${col('Open-Source Infra', infra)}${col('Commercial Apps', comm)}` : '<div class="muted">Ecosystem MCP Hub unavailable.</div>';
+  if (typeof setHtml === 'function') setHtml(box, html); else box.innerHTML = html;
+}
+
+async function hubConnect(id, customCmd) {
+  const payload = customCmd ? { id, command: customCmd } : { id };
+  const r = await api('/api/hub/connect', { method: 'POST', body: JSON.stringify(payload) });
+  if (r && r.ok === false) {
+    toast((r.errors && r.errors[0]) || r.error || 'Connect failed');
+    return;
+  }
+  const conn = Array.isArray(r?.connected) ? r.connected : [];
+  const skip = Array.isArray(r?.skipped) ? r.skipped : [];
+  if (conn.length) toast(`Connected: ${conn.join(', ')}`);
+  else if (skip.length) toast(`No ready binaries to connect (${skip.length} not built yet)`);
+  await loadVaultTab();
+}
+
+function hubConnectCustom(id, name) {
+  const p = prompt(`Path to ${name || id} executable binary:`);
+  if (!p || !p.trim()) return;
+  hubConnect(id, p.trim());
+}
+
+async function hubDisconnect(id) {
+  const r = await api('/api/hub/disconnect', { method: 'POST', body: JSON.stringify({ id }) });
+  if (stFail(r)) return;
+  delete ST.hubHealth[id];
+  toast(`Disconnected ${id}`);
+  await loadVaultTab();
+}
+
+async function hubHealth(id) {
+  const target = id || 'all';
+  if (target !== 'all') {
+    ST.hubHealth[target] = { running: true };
+    const box = document.querySelector(`[data-hub="${CSS.escape(target)}"] .st-test`);
+    if (box) box.innerHTML = stHubHealthLine(target);
+  }
+  const btn = el('hub-health-btn');
+  if (btn && target === 'all') btn.disabled = true;
+  try {
+    const rows = await api('/api/hub/health', { method: 'POST', body: JSON.stringify({ id: target }) });
+    const list = Array.isArray(rows) ? rows : [];
+    if (!list.length) {
+      toast('No connected hub apps to probe — connect an app first');
+      return;
+    }
+    list.forEach((h) => {
+      ST.hubHealth[h.id] = h;
+      const box = document.querySelector(`[data-hub="${CSS.escape(h.id)}"] .st-test`);
+      if (box) box.innerHTML = stHubHealthLine(h.id);
+    });
+    const okN = list.filter((h) => h.ok).length;
+    toast(`Hub health: ${okN}/${list.length} healthy`);
+  } finally {
+    if (btn && target === 'all') btn.disabled = false;
+  }
 }
 
 async function loadLogins() {
@@ -101,7 +208,7 @@ async function loadVaultTab() {
   if (ST._vaultP) return ST._vaultP;
   stWire();
   ST._vaultP = (async () => {
-    const [st] = await Promise.all([api('/api/settings'), loadLogins(), loadBrowserProfiles()]);
+    const [st] = await Promise.all([api('/api/settings'), loadHub(), loadLogins(), loadBrowserProfiles()]);
     if (stFail(st)) return;
     const keys = (st.api_keys || []).filter((k) => k.kind !== 'login'), mcps = st.mcp_servers || [], cArr = st.companions || [];
     el('b-vlt').textContent = keys.length + mcps.length + cArr.length;
