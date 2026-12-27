@@ -2,7 +2,16 @@
 
 **An open-source, subscription-native AI Agent Operating System written in [Blood](https://blood-lang.org).**
 
-One compiled native binary. Embedded pure-Blood SQLite (`bsqlite`). Zero Electron. Zero LLM API keys required — runs directly on your existing **Claude**, **OpenAI Codex**, and **Google Gemini** subscriptions.
+One compiled native binary. Embedded pure-Blood SQLite (`bsqlite`). Zero Electron. Zero LLM API keys required: runs directly on your existing **Claude**, **OpenAI Codex** and **Google Gemini** subscriptions, or on **OpenCode**'s free models.
+
+**Guides:** [Getting started](docs/GETTING-STARTED.md) · [Providers](docs/PROVIDERS.md) · [Benchmarks](docs/BENCHMARKS.md) · [OpenBot parity](docs/PARITY.md)
+
+## On main, coming in the next release
+
+- **Onboarding** that connects your providers and creates your first agent, with an **Import from OpenBot** step: preview first, pick the provider, then import (never reads vaults, cookies or secrets).
+- **Four providers:** Claude, Codex, Gemini and OpenCode. Gemini chats now stream live, keep their session, and start a fresh one by themselves if Gemini lost the old one.
+- **Fast provider checks:** versions are read from the install folders, so the providers page answers in about 20 ms instead of 1 to 2.6 s.
+- **File library**, desktop notifications, emoji reactions, ask-user cards, agent sections and a model picker, plus settings for MCP servers and API keys.
 
 ## What's new in v0.5.0
 
