@@ -25,13 +25,19 @@ priv fn fleet_specs(mut w: std.json.Writer) {
     push_tool_spec(mut w, "forget_memory", "Delete one of your saved memories by memory_id (from list_memories or search_memories)", r#"{"type":"object","properties":{"memory_id":{"type":"string"},"agent_id":{"type":"string"}},"required":["memory_id"]}"#)
 }
 
-// The agent this bridge acts for: the owner of BLOODBOT_RUN_ID, else the
+// The agent this bridge acts for: the owner of BLOODBOT_RUN_ID, else of
+// BLOODBOT_THREAD_ID (a direct chat turn is not a queued run), else the
 // agent_id argument, else "" (a bare bridge with no run).
 priv fn fleet_caller(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> (str, str) needs { std.sys.Fs, std.sys.Env } {
     let run_id = (std.sys.Env.var("BLOODBOT_RUN_ID") ?? "").trim()
     if !run_id.is_empty() {
         let run: Option<ActiveRun> = try { get_active_run(mut db, run_id)? } catch { _ => .None }
         if run is .Some(r) { return (r.agent_id.clone(), run_id) }
+    }
+    let tid = (std.sys.Env.var("BLOODBOT_THREAD_ID") ?? "").trim()
+    if !tid.is_empty() {
+        let th: Option<Thread> = try { get_thread(mut db, tid)? } catch { _ => .None }
+        if th is .Some(t) { if !t.agent_id.is_empty() { return (t.agent_id.clone(), run_id) } }
     }
     (arg_str(args, "agent_id", "").trim(), run_id)
 }

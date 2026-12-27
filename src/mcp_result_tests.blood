@@ -1,0 +1,13 @@
+namespace bloodbot
+
+test "list and plain-value tool results get an object structuredContent" {
+    assert mcp_structured_for("[{\"id\":\"mem_1\"}]") == "{\"items\":[{\"id\":\"mem_1\"}]}"
+    assert mcp_structured_for(" [] ") == "{\"items\":[]}"
+    assert mcp_structured_for("42") == "{\"result\":42}"
+    assert mcp_structured_for("\"done\"") == "{\"result\":\"done\"}"
+    assert mcp_structured_for("{\"ok\":true}") == ""
+    assert mcp_structured_for("Saved the memory") == ""
+    assert mcp_structured_for("[1,2] tail") == ""
+    assert mcp_structured_for("[1,") == ""
+    assert mcp_structured_for("") == ""
+}
