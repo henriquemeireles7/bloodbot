@@ -619,6 +619,9 @@ pub fn handle_v04_route(
     if req.method == "GET" && req.path == "/app.js" {
         return .Some(serve_static_asset(repo_dir, "web/app.js", "application/javascript; charset=utf-8", "// bloodbot app.js missing\n"))
     }
+    if req.method == "GET" && req.path == "/blocks.js" {
+        return .Some(serve_static_asset(repo_dir, "web/blocks.js", "application/javascript; charset=utf-8", "// bloodbot blocks.js missing\n"))
+    }
     if req.method == "GET" && req.path == "/onboard.js" {
         return .Some(serve_static_asset(repo_dir, "web/onboard.js", "application/javascript; charset=utf-8", "// bloodbot onboard.js missing\n"))
     }

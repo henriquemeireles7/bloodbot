@@ -6,7 +6,8 @@ const S = {
   activeSegs: [], activePolling: false, activeSteers: [], attImgCache: {},
 };
 const el = (id) => document.getElementById(id);
-const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }, ESC_RE = /[&<>"']/;
+const esc = (s) => { const t = String(s ?? ''); return ESC_RE.test(t) ? t.replace(/[&<>"']/g, (c) => ESC_MAP[c]) : t; };
 // Safe JS string argument inside an inline handler attribute: JSON-quote, then
 // HTML-escape. The browser decodes the entities back to a valid JS string literal,
 // so quotes in titles/ids can never break out into code.
@@ -31,64 +32,55 @@ function copyCode(btn) {
   const code = btn.closest('.codeblk')?.querySelector('code')?.textContent || '';
   navigator.clipboard?.writeText(code).then(() => toast('Copied code')).catch(() => toast('Copy unavailable'));
 }
-function renderInlineChart(raw) {
-  const rows = [], trimmed = raw.trim();
-  if (trimmed.startsWith('[')) {
-    try { JSON.parse(trimmed).forEach((it) => { if (it && it.label != null) rows.push([String(it.label), Number(it.value || 0)]); }); } catch {}
-  }
-  if (!rows.length) {
-    trimmed.split('\n').forEach((ln) => {
-      const m = ln.match(/^\s*([^:,|]+?)\s*[:|,]\s*(-?\d+(?:\.\d+)?)\s*$/);
-      if (m) rows.push([m[1].trim(), Number(m[2])]);
-    });
-  }
-  if (!rows.length) return `<pre class="code">${esc(raw)}</pre>`;
-  const max = Math.max(1, ...rows.map((r) => Math.abs(r[1]))), h = rows.length * 32 + 10;
-  const bars = rows.map(([lbl, val], i) => {
-    const y = i * 32 + 4, w = Math.max(6, Math.round((Math.abs(val) / max) * 260));
-    return `<text x="0" y="${y + 15}" fill="#eef0f6" font-size="11.5" font-family="sans-serif">${esc(lbl.slice(0, 18))}</text><rect x="128" y="${y + 4}" width="260" height="14" rx="4" fill="#181b26"/><rect x="128" y="${y + 4}" width="${w}" height="14" rx="4" fill="#dc1f3a"/><text x="396" y="${y + 15}" fill="#969db2" font-size="11" font-family="monospace">${esc(fmtN(val))}</text>`;
-  }).join('');
-  return `<div class="md-chart"><svg width="100%" viewBox="0 0 470 ${h}" style="display:block">${bars}</svg></div>`;
-}
+// Each pass runs only when its marker is present: most lines are plain prose.
 function inlineMd(s) {
-  return esc(s)
-    .replace(/`([^`]+)`/g, '<code>$1</code>')
-    .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
-    .replace(/(^|[^*])\*([^*]+)\*/g, '$1<em>$2</em>')
-    .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+  let h = esc(s);
+  if (h.includes('`')) h = h.replace(/`([^`]+)`/g, '<code>$1</code>');
+  if (h.includes('*')) h = h.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>').replace(/(^|[^*])\*([^*]+)\*/g, '$1<em>$2</em>');
+  if (h.includes('~~')) h = h.replace(/~~([^~]+)~~/g, '<del>$1</del>');
+  if (h.includes('](')) h = h.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>').replace(/\[([^\]]+)\]\(&lt;([^&]+)&gt;\)/g, '<code title="$2">$1</code>');
+  if (h.includes('http')) h = h.replace(/(^|\s)(https?:\/\/[^\s<]+[^\s<.,;:!?)])/g, '$1<a href="$2" target="_blank" rel="noopener">$2</a>');
+  return h;
 }
-function renderMarkdown(src) {
-  const text = String(src ?? ''); if (!text) return '';
+// One html string per top-level block, so the live view can swap only changed blocks.
+function renderMarkdownParts(src) {
+  const text = String(src ?? ''), parts = []; if (!text) return parts;
   const blocks = [];
   const put = (html) => { const idx = blocks.length; blocks.push(html); return `\u0000BLK${idx}\u0000`; };
-  const stripped = text.replace(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g, (_, lang, code) =>
-    (lang || '').toLowerCase() === 'chart'
-      ? put(renderInlineChart(code))
-      : put(`<div class="codeblk"><div class="codehdr"><span>${esc(lang || 'code')}</span><button class="xs" onclick="copyCode(this)">Copy</button></div><pre><code>${esc(code.replace(/\n$/, ''))}</code></pre></div>`)
+  const stripped = text.replace(/\r\n/g, '\n').replace(/```([a-zA-Z0-9_+-]*)[^\S\n]*\n([\s\S]*?)```/g, (_, lang, code) =>
+    put((typeof renderRichBlock === 'function' && renderRichBlock(lang, code)) ||
+      `<div class="codeblk"><div class="codehdr"><span>${esc(lang || 'code')}</span><button class="xs" onclick="copyCode(this)">Copy</button></div><pre><code>${esc(code.replace(/\n$/, ''))}</code></pre></div>`)
   );
   const lines = stripped.split('\n');
-  let html = '', inUl = false, inOl = false, i = 0;
-  const close = () => { if (inUl) { html += '</ul>'; inUl = false; } if (inOl) { html += '</ol>'; inOl = false; } };
+  let list = '', inUl = false, inOl = false, i = 0;
+  const close = () => { if (inUl || inOl) { parts.push(list + (inUl ? '</ul>' : '</ol>')); list = ''; inUl = false; inOl = false; } };
   while (i < lines.length) {
     const ln = lines[i], blk = ln.match(/^\u0000BLK(\d+)\u0000$/);
-    if (blk) { close(); html += blocks[Number(blk[1])]; i++; continue; }
+    if (blk) { close(); parts.push(blocks[Number(blk[1])]); i++; continue; }
     if (ln.trim().startsWith('|') && i + 1 < lines.length && /^\s*\|?[\s:-]+\|/.test(lines[i + 1])) {
       close();
       const splitR = (r) => r.trim().replace(/^\||\|$/g, '').split('|').map((c) => c.trim());
       const hdr = splitR(ln), rows = []; i += 2;
       while (i < lines.length && lines[i].trim().startsWith('|')) { rows.push(splitR(lines[i])); i++; }
-      html += `<div class="tblwrap"><table><thead><tr>${hdr.map((h) => `<th>${inlineMd(h)}</th>`).join('')}</tr></thead><tbody>${rows.map((r) => `<tr>${r.map((c) => `<td>${inlineMd(c)}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
+      parts.push(`<div class="tblwrap"><table><thead><tr>${hdr.map((h) => `<th>${inlineMd(h)}</th>`).join('')}</tr></thead><tbody>${rows.map((r) => `<tr>${r.map((c) => `<td>${inlineMd(c)}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`);
       continue;
     }
     const hm = ln.match(/^(#{1,4})\s+(.+)$/);
-    if (hm) { close(); html += `<h${hm[1].length}>${inlineMd(hm[2])}</h${hm[1].length}>`; i++; continue; }
-    if (/^\s*>\s?/.test(ln)) { close(); html += `<blockquote>${inlineMd(ln.replace(/^\s*>\s?/, ''))}</blockquote>`; i++; continue; }
-    if (/^\s*[-*]\s+/.test(ln)) { if (!inUl) { close(); html += '<ul>'; inUl = true; } html += `<li>${inlineMd(ln.replace(/^\s*[-*]\s+/, ''))}</li>`; i++; continue; }
-    if (/^\s*\d+\.\s+/.test(ln)) { if (!inOl) { close(); html += '<ol>'; inOl = true; } html += `<li>${inlineMd(ln.replace(/^\s*\d+\.\s+/, ''))}</li>`; i++; continue; }
+    if (hm) { close(); parts.push(`<h${hm[1].length}>${inlineMd(hm[2])}</h${hm[1].length}>`); i++; continue; }
+    if (/^\s*>\s?/.test(ln)) { close(); parts.push(`<blockquote>${inlineMd(ln.replace(/^\s*>\s?/, ''))}</blockquote>`); i++; continue; }
+    if (/^\s*(-{3,}|\*{3,}|_{3,})\s*$/.test(ln)) { close(); parts.push('<hr>'); i++; continue; }
+    const task = ln.match(/^\s*[-*]\s+\[([ xX])\]\s+(.*)$/);
+    if (task) { if (!inUl) { close(); list = '<ul class="tasks">'; inUl = true; } list += `<li><input type="checkbox" disabled${task[1] === ' ' ? '' : ' checked'}> ${inlineMd(task[2])}</li>`; i++; continue; }
+    if (/^\s*[-*]\s+/.test(ln)) { if (!inUl) { close(); list = '<ul>'; inUl = true; } list += `<li>${inlineMd(ln.replace(/^\s*[-*]\s+/, ''))}</li>`; i++; continue; }
+    if (/^\s*\d+\.\s+/.test(ln)) { if (!inOl) { close(); list = '<ol>'; inOl = true; } list += `<li>${inlineMd(ln.replace(/^\s*\d+\.\s+/, ''))}</li>`; i++; continue; }
     if (!ln.trim()) { close(); i++; continue; }
-    close(); html += `<p>${inlineMd(ln).replace(/\u0000BLK(\d+)\u0000/g, (_, idx) => blocks[Number(idx)])}</p>`; i++;
+    close(); parts.push(`<p>${inlineMd(ln).replace(/\u0000BLK(\d+)\u0000/g, (_, idx) => blocks[Number(idx)])}</p>`); i++;
   }
-  close(); return `<div class="md">${html}</div>`;
+  close(); return parts;
+}
+function renderMarkdown(src) {
+  const parts = renderMarkdownParts(src);
+  return parts.length ? `<div class="md">${parts.join('')}</div>` : '';
 }
 
 // 11-Tab Navigation
@@ -367,6 +359,23 @@ function foldStreamEvent(segs, ev) {
   else if (ev.kind === 'error') addText(`\n**Error:** ${ev.text}\n`);
 }
 // One child per segment; only segments that changed are redrawn, so open tool cards stay open.
+// Swap only the top-level markdown blocks whose source html changed, so a
+// finished chart, diagram or html frame is not rebuilt (or reloaded) every tick.
+function patchMarkdown(node, parts) {
+  let cur = node.firstElementChild;
+  if (!cur || cur.className !== 'md') { node.textContent = ''; cur = document.createElement('div'); cur.className = 'md'; node.appendChild(cur); }
+  const tpl = document.createElement('template');
+  parts.forEach((src, i) => {
+    const old = cur.children[i];
+    if (old && old._src === src) return;
+    tpl.innerHTML = src;
+    let c = tpl.content.firstElementChild;
+    if (!c || tpl.content.childNodes.length !== 1) { c = document.createElement('div'); c.append(...tpl.content.childNodes); }
+    c._src = src;
+    if (old) old.replaceWith(c); else cur.appendChild(c);
+  });
+  while (cur.children.length > parts.length) cur.lastElementChild.remove();
+}
 function renderStreamSegs(body, segs) {
   if (!body.dataset.live) { body.textContent = ''; body.dataset.live = '1'; body.classList.remove('muted'); }
   segs.forEach((x, i) => {
@@ -375,7 +384,7 @@ function renderStreamSegs(body, segs) {
     if (!node) { node = document.createElement('div'); body.appendChild(node); }
     if (node.dataset.k === key) return;
     node.dataset.k = key;
-    if (x.t === 'text') { node.innerHTML = renderMarkdown(x.s); return; }
+    if (x.t === 'text') { patchMarkdown(node, renderMarkdownParts(x.s)); return; }
     const wasOpen = !!node.querySelector('details[open]');
     node.innerHTML = toolCard(x);
     if (wasOpen) node.querySelector('details').open = true;

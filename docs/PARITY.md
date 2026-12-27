@@ -18,8 +18,8 @@ Rules for ticking an item:
 - [x] Pin, archive and rename threads; message search
 - [x] Streaming replies: text appears word by word while the provider writes (live run events, claude token deltas, codex items)
 - [x] Live tool cards: each tool call shows as a card that updates from running to done/failed (live and in saved replies)
-- [ ] Markdown rendering with code blocks and a copy button
-- [ ] Charts, mermaid diagrams and static html blocks rendered in chat
+- [x] Markdown rendering with code blocks and a copy button (plus tables, task lists, strikethrough, rules, autolinks)
+- [x] Charts, mermaid diagrams and static html blocks rendered in chat (bar/line/area/pie/gauge/scatter/funnel SVG charts, flowchart + sequence diagrams, html in a no-script sandbox; no CDN)
 - [ ] Attachments: upload, paste and drag files into a message; the agent receives them
 - [ ] Agent can attach files to its reply (MCP `attach_files_to_response`)
 - [ ] Reactions on messages (UI + MCP `react_to_user_message`)

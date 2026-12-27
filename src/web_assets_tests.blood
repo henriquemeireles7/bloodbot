@@ -3,7 +3,7 @@ namespace bloodbot
 // Fails when web/ changed but `bun tools/gen-web-assets.ts` was not re-run.
 test "baked web assets match web/ on disk" {
     provide { std.sys.Host } {
-        let names: Vec<str> = ["index.html", "app.js", "onboard.js", "sw.js", "manifest.webmanifest"]
+        let names: Vec<str> = ["index.html", "app.js", "blocks.js", "onboard.js", "sw.js", "manifest.webmanifest"]
         for n in names {
             let rel = "web/${n}"
             let disk = try { std.sys.Fs.read_text(rel)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
@@ -21,5 +21,22 @@ test "static assets fall back to the baked copy without a repo folder" {
         assert r.body != "MISSING"
         let none = serve_static_asset("/nonexistent-bloodbot-dir", "web/none.js", "application/javascript", "MISSING")
         assert none.body == "MISSING"
+    }
+}
+
+// Agent-written html blocks render in a frame that may never run scripts or
+// load from the network; charts and diagrams are drawn locally (no CDN).
+test "html blocks stay sandboxed and rich blocks load no remote code" {
+    let blocks = embedded_web_asset("web/blocks.js")
+    assert blocks.contains("sandbox=\"allow-same-origin\"")
+    assert !blocks.contains("allow-scripts")
+    assert blocks.contains("default-src 'none'")
+    assert !blocks.contains("<script src")
+    assert !blocks.contains("cdn.")
+    let index = embedded_web_asset("web/index.html")
+    assert index.contains("<script src=\"/blocks.js\"></script>")
+    provide { std.sys.Host } {
+        let r = serve_static_asset("/nonexistent-bloodbot-dir", "web/blocks.js", "application/javascript", "MISSING")
+        assert r.body.contains("renderRichBlock")
     }
 }
