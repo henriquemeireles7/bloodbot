@@ -52,31 +52,20 @@ pub fn parse_release_tag(json: str) -> str {
     if is_valid_release_tag(clean) { clean } else { "" }
 }
 
-priv fn version_parts(v: str) -> Vec<u64> {
+// A release tag or VERSION as SemVer 2.0.0 ("v" prefix allowed), or .None.
+priv fn semver_of(v: str) -> Option<semver.Version> {
     let t = v.trim()
-    let core = if t.starts_with("v") { t[1u64..t.len()].clone() } else { t.clone() }
-    let out: Vec<u64> = []
-    for p in core.split(".") {
-        let digits = ""
-        for c in p.chars() {
-            if c >= '0' && c <= '9' { digits.push_char(c) } else { break }
-        }
-        let n = try { std.text.parse_u64(digits)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
-        out.push(n)
-    }
-    out
+    let b: [u8] = t
+    let from = if t.starts_with("v") { 1u64 } else { 0u64 }
+    try { .Some(semver.Version.parse_bytes(b[from..b.len()])?) } catch { semver.Error { .. } => .None }
 }
 
-/// True when `latest` is a higher x.y.z than `current` ("v" prefix allowed).
+/// True when `latest` has higher SemVer precedence than `current` ("v" prefix
+/// allowed): 0.5.0 is newer than 0.5.0-rc1, which is newer than 0.4.9.
 pub fn version_newer(latest: str, current: str) -> bool {
-    let a = version_parts(latest)
-    let b = version_parts(current)
-    for i in 0u64..3u64 {
-        let x = if i < a.len() { a[i] } else { 0u64 }
-        let y = if i < b.len() { b[i] } else { 0u64 }
-        if x != y { return x > y }
-    }
-    false
+    let .Some(a) = semver_of(latest) else { return false }
+    let .Some(b) = semver_of(current) else { return false }
+    a.cmp_precedence(b) is .Greater
 }
 
 /// The checksum for `asset` in a SHA256SUMS file, or "".
