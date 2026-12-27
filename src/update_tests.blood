@@ -1,0 +1,29 @@
+namespace bloodbot
+
+test "release asset names match install.sh and tools/release.ts" {
+    assert release_asset_name(true, true) == "bloodbot-darwin-arm64.tar.gz"
+    assert release_asset_name(false, false) == "bloodbot-linux-x86_64.tar.gz"
+    assert release_asset_name(false, true) == "bloodbot-linux-arm64.tar.gz"
+}
+
+test "release tag comes out of the GitHub API JSON" {
+    assert parse_release_tag("{\"url\":\"x\",\"tag_name\": \"v0.5.0\",\"name\":\"v0.5.0\"}") == "v0.5.0"
+    assert parse_release_tag("{\"message\":\"Not Found\"}") == ""
+}
+
+test "version_newer compares x.y.z numerically" {
+    assert version_newer("v0.5.0", "0.4.2")
+    assert version_newer("0.10.0", "0.9.9")
+    assert version_newer("v1.0.0", "0.99.99")
+    assert !version_newer("v0.4.2", "0.4.2")
+    assert !version_newer("v0.4.1", "0.4.2")
+    assert !version_newer("", "0.4.2")
+    assert version_newer("v0.4.3-rc1", "0.4.2")
+}
+
+test "SHA256SUMS lookup handles text and binary markers" {
+    let sums = "aaa111  bloodbot-darwin-arm64.tar.gz\nbbb222 *bloodbot-linux-x86_64.tar.gz\n"
+    assert sums_lookup(sums, "bloodbot-darwin-arm64.tar.gz") == "aaa111"
+    assert sums_lookup(sums, "bloodbot-linux-x86_64.tar.gz") == "bbb222"
+    assert sums_lookup(sums, "bloodbot-linux-arm64.tar.gz") == ""
+}

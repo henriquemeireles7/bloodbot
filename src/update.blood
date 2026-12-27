@@ -1,0 +1,124 @@
+namespace bloodbot
+
+// `bloodbot update [--check]`: download the latest GitHub release for this
+// machine, check it against SHA256SUMS, swap the binary in place (rename, so
+// a running server keeps its file) and restart the background service.
+
+pub const RELEASE_REPO: str = "henriquemeireles7/bloodbot"
+
+pub fn release_asset_name(mac: bool, arm: bool) -> str {
+    let os = if mac { "darwin" } else { "linux" }
+    let arch = if arm { "arm64" } else { "x86_64" }
+    "bloodbot-${os}-${arch}.tar.gz"
+}
+
+/// `"tag_name": "v0.5.0"` from the GitHub releases API, or "".
+pub fn parse_release_tag(json: str) -> str {
+    let key = "\"tag_name\""
+    let at = try { json.find(key)? } catch { NotFound { .. } => return "" }
+    let rest = json[at + key.len()..json.len()].clone()
+    let q1 = try { rest.find("\"")? } catch { NotFound { .. } => return "" }
+    let tail = rest[q1 + 1u64..rest.len()].clone()
+    let q2 = try { tail.find("\"")? } catch { NotFound { .. } => return "" }
+    tail[0u64..q2].clone()
+}
+
+priv fn version_parts(v: str) -> Vec<u64> {
+    let t = v.trim()
+    let core = if t.starts_with("v") { t[1u64..t.len()].clone() } else { t.clone() }
+    let out: Vec<u64> = []
+    for p in core.split(".") {
+        let digits = ""
+        for c in p.chars() {
+            if c >= '0' && c <= '9' { digits.push_char(c) } else { break }
+        }
+        let n = try { std.text.parse_u64(digits)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+        out.push(n)
+    }
+    out
+}
+
+/// True when `latest` is a higher x.y.z than `current` ("v" prefix allowed).
+pub fn version_newer(latest: str, current: str) -> bool {
+    let a = version_parts(latest)
+    let b = version_parts(current)
+    for i in 0u64..3u64 {
+        let x = if i < a.len() { a[i] } else { 0u64 }
+        let y = if i < b.len() { b[i] } else { 0u64 }
+        if x != y { return x > y }
+    }
+    false
+}
+
+/// The checksum for `asset` in a SHA256SUMS file, or "".
+pub fn sums_lookup(sums: str, asset: str) -> str {
+    for line in sums.lines() {
+        let parts = line.split_whitespace()
+        if parts.len() >= 2u64 {
+            let name = if parts[1u64].starts_with("*") { parts[1u64][1u64..parts[1u64].len()].clone() } else { parts[1u64].clone() }
+            if name == asset { return parts[0u64].clone() }
+        }
+    }
+    ""
+}
+
+priv fn file_sha256(path: str) -> str needs { std.sys.Process } {
+    let r = svc_run(["shasum", "-a", "256", path.clone()])
+    let out = if r.ok { r.out.clone() } else { svc_run(["sha256sum", path.clone()]).out }
+    let parts = out.split_whitespace()
+    if parts.is_empty() { "" } else { parts[0u64].clone() }
+}
+
+priv fn read_small(path: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+}
+
+pub fn cmd_update(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Clock } {
+    let api = svc_run(["curl", "-fsSL", "-m", "20", "-H", "Accept: application/vnd.github+json", "https://api.github.com/repos/${RELEASE_REPO}/releases/latest"])
+    let tag = if api.ok { parse_release_tag(api.out) } else { "" }
+    if tag.is_empty() { write_stderr("update: could not read the latest release: ${api.out}"); return 1u8 }
+    if !version_newer(tag, VERSION) {
+        write_stdout("bloodbot ${VERSION} is up to date (latest ${tag}).\n")
+        return 0u8
+    }
+    let arm = std.os.host_arch() is .Some(std.os.CpuArch.Aarch64)
+    let asset = release_asset_name(is_macos(), arm)
+    if opts.dry_run || flag_bool(opts.rest, "--check") {
+        write_stdout("bloodbot ${tag} is available (you have ${VERSION}): ${asset}\nRun `bloodbot update` to install it.\n")
+        return 0u8
+    }
+    let base = "https://github.com/${RELEASE_REPO}/releases/download/${tag}"
+    let dir = std.path.join(default_data_dir(), "cache/update")
+    svc_run(["rm", "-rf", dir.clone()])
+    try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => {} }
+    let tgz = std.path.join(dir, asset)
+    let sums_path = std.path.join(dir, "SHA256SUMS")
+    write_stdout("Downloading ${asset} (${tag}) ...\n")
+    let d1 = svc_run(["curl", "-fsSL", "-m", "300", "-o", tgz.clone(), "${base}/${asset}"])
+    let d2 = svc_run(["curl", "-fsSL", "-m", "60", "-o", sums_path.clone(), "${base}/SHA256SUMS"])
+    if !d1.ok || !d2.ok { write_stderr("update: download failed: ${d1.out} ${d2.out}"); return 1u8 }
+    let want = sums_lookup(read_small(sums_path), asset)
+    let got = file_sha256(tgz)
+    if want.is_empty() || want != got {
+        write_stderr("update: checksum mismatch for ${asset} (want ${want}, got ${got}); nothing changed")
+        return 1u8
+    }
+    if !svc_run(["tar", "-xzf", tgz.clone(), "-C", dir.clone()]).ok { write_stderr("update: could not unpack ${asset}"); return 1u8 }
+    let fresh = std.path.join(dir, "bloodbot")
+    let check = svc_run([fresh.clone(), "version"])
+    if !check.ok { write_stderr("update: the new binary does not run: ${check.out}"); return 1u8 }
+    let self_bin = wrk_self_bin("")
+    let staged = "${self_bin}.new"
+    if !svc_run(["cp", fresh.clone(), staged.clone()]).ok || !svc_run(["chmod", "755", staged.clone()]).ok {
+        write_stderr("update: cannot write next to ${self_bin}; reinstall with install.sh")
+        return 1u8
+    }
+    if is_macos() { svc_run(["codesign", "--force", "--sign", "-", staged.clone()]) }
+    if !svc_run(["mv", "-f", staged.clone(), self_bin.clone()]).ok { write_stderr("update: could not replace ${self_bin}"); return 1u8 }
+    write_stdout("Updated ${self_bin}: ${VERSION} -> ${check.out}\n")
+    if path_exists(svc_file(is_macos())) {
+        let r = if is_macos() { launchd_kick(svc_file(true), true) } else { svc_run(["systemctl", "--user", "restart", "bloodbot.service"]) }
+        if r.ok && wait_healthy(opts.port) { write_stdout("Background service restarted.\n") } else { write_stdout("Restart the service with `bloodbot service restart`.\n") }
+    }
+    0u8
+}

@@ -41,3 +41,27 @@ jobs:
           blood build -o build/bloodbot
           ./build/bloodbot version
           ./build/bloodbot doctor --json
+
+  verify-macos:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pinned Blood 0.0.23
+        run: |
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o /tmp/blood-install.sh
+          sh /tmp/blood-install.sh --version 0.0.23
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Check, test, build, and smoke the macOS service and app
+        run: |
+          blood --version
+          blood pkg fetch
+          blood check
+          blood test
+          mkdir -p build
+          blood build -o build/bloodbot
+          ./build/bloodbot version
+          ./build/bloodbot service install --dry-run
+          ./build/bloodbot app install --dry-run
+          ./build/bloodbot open --port 7799 --dry-run
