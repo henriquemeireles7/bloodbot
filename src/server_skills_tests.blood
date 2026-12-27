@@ -1,0 +1,28 @@
+namespace bloodbot
+
+test "chat turns reuse the skill list until a skill folder changes" {
+    provide { std.sys.Host } {
+        let base = "/tmp/bloodbot_sktest_${make_id("d")}"
+        std.sys.Fs.make_dir_all("${base}/skills/alpha")?
+        defer atest_rm_tree(base)
+        std.sys.write_text("${base}/skills/alpha/SKILL.md", "---\nname: alpha-sk\ndescription: first\n---\nbody")?
+
+        let cache = ServerCache {}
+        refresh_skill_headers(mut cache, base)
+        let first_at = cache.skill_headers_at_ms
+        let first_len = cache.skill_headers.len()
+        assert first_at > 0
+        assert render_skills_prompt(cache.skill_headers.view_of(), "").contains("alpha-sk")
+
+        // Nothing changed: same list, no rescan.
+        refresh_skill_headers(mut cache, base)
+        assert cache.skill_headers_at_ms == first_at
+
+        // A new skill folder changes the signature and shows up at once.
+        std.sys.Fs.make_dir_all("${base}/skills/beta")?
+        std.sys.write_text("${base}/skills/beta/SKILL.md", "---\nname: beta-sk\ndescription: second\n---\nbody")?
+        refresh_skill_headers(mut cache, base)
+        assert cache.skill_headers.len() == first_len + 1u64
+        assert render_skills_prompt(cache.skill_headers.view_of(), "").contains("beta-sk")
+    }
+}

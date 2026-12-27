@@ -237,6 +237,23 @@ priv fn discover_skills_with(repo_dir: str, mode: SkillRead) -> Vec<SkillInfo> n
     out
 }
 
+/// Modified times of every skill folder, in scan order. Adding or removing
+/// a skill changes it, so a cached list can be reused while it matches.
+pub fn skill_roots_signature(repo_dir: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let base = if repo_dir.is_empty() { "." } else { repo_dir }
+    let roots = [
+        std.path.join(base, "skills"), std.path.join(base, ".bloodbot/skills"), std.path.join(base, ".agents/skills"),
+        std.path.join(default_data_dir(), "skills"), std.path.join(default_home_dir(), ".bloodbot/skills"),
+    ]
+    let b = std.text.Builder.new()
+    for r in roots {
+        let part = try { "${std.sys.Fs.stat(r)?.modified}" } catch { std.sys.IoError { .. } => "-" }
+        b.push_str(part)
+        b.push_str("|")
+    }
+    b.finish()
+}
+
 pub fn render_skills_prompt(skills: [SkillInfo], enabled_csv: str) -> str {
     let filter: Set<str> = Set.new()
     let allow_all = true

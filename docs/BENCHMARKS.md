@@ -116,3 +116,26 @@ The Linux runs shared the machine with other builds (load average about 10 on 8 
 A separate run of 400 turns in a row on Linux kept a flat p50 of about 1.5 to 2 ms per 50 turns. The SQLite write-ahead log stayed near 3.5 MB, so the database does not slow down as chats grow.
 
 **North star estimate:** at about 6.4 MB idle plus tens of KB per agent, one GB holds thousands of idle agents on bloodbot's side. The real limit is the provider CLIs that run during turns, one process per active turn.
+
+## Work per chat turn (round 5)
+
+Linux x86-64, `--release --opt z`, mock provider, 50 turns, counted with
+`strace -f -c` (counts do not depend on machine load, unlike timings).
+The machine had 64 skills in `~/.bloodbot/skills` plus 6 in the repo.
+
+| Per turn | Before | After |
+|---|---|---|
+| System calls | 338 | 123 |
+| Files opened | 78 | 4 |
+| `read` calls | 72 | 2.5 |
+| Server CPU (3 interleaved runs, 300 turns) | 6.2 to 8.9 ms | 5.1 to 7.8 ms |
+
+- **What changed:** every chat turn used to re-read every `SKILL.md` to build
+  the skills list. The server now keeps that list and rebuilds it only when a
+  skill folder changes, a skill route is called, or 30 s pass. Async runs read
+  only skill headers instead of whole skill files.
+- **Database writes:** a turn makes 2 commits and writes 18 pages (about
+  74 KB of WAL). That is close to the floor for this schema (random text ids
+  touch one index page each), so it stays as is.
+- **Long threads:** at 500 turns in one thread, reads and writes per turn stay
+  flat (pread 19 per turn, fdatasync 2 per turn).

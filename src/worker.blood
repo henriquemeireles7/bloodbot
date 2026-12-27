@@ -594,7 +594,7 @@ priv fn exec_run_worker_inner(
     }
 
     let mcp_cfg = write_mcp_config_for_run(mut db, default_data_dir(), wrk_self_bin(""), db_path, agent.browser_enabled, run.id, run.thread_id)
-    let skills_prompt = render_skills_prompt(discover_skills(repo_dir), agent.skills_csv)
+    let skills_prompt = render_skills_prompt(discover_skill_headers(repo_dir), agent.skills_csv)
     wrk_emit(run.stream_path, mut seq, run.id, run.thread_id, "status", "Starting ${agent.provider} turn...", agent.model)
 
     let res = wrk_steer_loop(mut db, run, agent, mut seq, mcp_cfg, skills_prompt)

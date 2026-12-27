@@ -330,7 +330,7 @@ priv fn srv_post_thread(mut db: bsqlite.Database, req: HttpRequest) -> HttpRespo
     ok_json(th)
 }
 
-priv fn srv_chat_send(mut db: bsqlite.Database, req: HttpRequest, db_path: str, repo_dir: str) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random } fails { bsqlite.Error } {
+priv fn srv_chat_send(mut db: bsqlite.Database, req: HttpRequest, db_path: str, skills: [SkillInfo]) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random } fails { bsqlite.Error } {
     let aid = json_str(req.body, "agent_id", "")
     let tid = json_str(req.body, "thread_id", "")
     let att_ids = json_str_list(req.body, "attachment_ids")
@@ -352,8 +352,7 @@ priv fn srv_chat_send(mut db: bsqlite.Database, req: HttpRequest, db_path: str, 
             .Err(msg) => http_error(400u16, msg)
         }
     }
-    let skills = discover_skill_headers(repo_dir)
-    ok_json(run_turn_in_chat(mut db, self_bin, db_path, browser_on, resolved_id, tid, prompt, render_skills_prompt(skills.view_of(), skills_csv)))
+    ok_json(run_turn_in_chat(mut db, self_bin, db_path, browser_on, resolved_id, tid, prompt, render_skills_prompt(skills, skills_csv)))
 }
 
 priv fn handle_agents_chat_route(
@@ -370,7 +369,7 @@ priv fn handle_agents_chat_route(
         if seg_between(req.path, "/api/threads/", "/messages") is .Some(tid) { return .Some(ok_json(list_messages(mut db, tid)?)) }
         if req.path == "/api/messages/search" { return .Some(ok_json(search_messages(mut db, query_param(req.query, "q"), srv_parse_i64_or(query_param(req.query, "limit"), 50))?)) }
     }
-    if req.method == "POST" && req.path == "/api/chat/send" { return .Some(srv_chat_send(mut db, req, db_path, repo_dir)?) }
+    if req.method == "POST" && req.path == "/api/chat/send" { return .Some(srv_chat_send(mut db, req, db_path, discover_skill_headers(repo_dir).view_of())?) }
     .None
 }
 
@@ -598,6 +597,9 @@ priv struct ServerCache {
     tables_at_ms: i64 = 0
     skills_json: str = ""
     skills_at_ms: i64 = 0
+    skill_headers: Vec<SkillInfo> = []
+    skill_sig: str = ""
+    skill_headers_at_ms: i64 = 0
     agents_json: str = ""
     agents_at_ms: i64 = 0
     pulse_json: str = ""
@@ -722,6 +724,7 @@ priv fn srv_respond(mut db: bsqlite.Database, mut cache: ServerCache, req: HttpR
     match move srv_static(mut cache, req) { .Some(r) => return r, .None => {} }
     match move srv_cached_get(mut db, mut cache, req, db_path, repo_dir) { .Some(r) => return r, .None => {} }
     srv_invalidate_caches(mut cache, req)
+    match move srv_chat_send_cached(mut db, mut cache, req, db_path, repo_dir) { .Some(r) => return r, .None => {} }
     route_api(mut db, req, db_path, repo_dir)
 }
 

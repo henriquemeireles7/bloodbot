@@ -1,0 +1,26 @@
+namespace bloodbot
+
+// Chat turns reuse the skill list instead of re-reading every SKILL.md
+// (about 70 opens per turn on a busy machine). The list is rebuilt when a
+// skill folder changes, when a skill route is called, or after 30 s, so an
+// edited description shows up within half a minute.
+const SKILL_CACHE_MS: i64 = 30_000
+
+priv fn refresh_skill_headers(mut cache: ServerCache, repo_dir: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let now = now_ms()
+    let sig = skill_roots_signature(repo_dir)
+    if cache.skill_headers_at_ms == 0 || cache.skill_sig != sig || (now - cache.skill_headers_at_ms) > SKILL_CACHE_MS {
+        cache.skill_headers = discover_skill_headers(repo_dir)
+        cache.skill_sig = sig
+        cache.skill_headers_at_ms = now
+    }
+}
+
+priv fn srv_chat_send_cached(
+    mut db: bsqlite.Database, mut cache: ServerCache, req: HttpRequest, db_path: str, repo_dir: str,
+) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    if req.path.starts_with("/api/skills") || req.path == "/api/migrate-openbot" { cache.skill_headers_at_ms = 0; return .None }
+    if req.method != "POST" || req.path != "/api/chat/send" { return .None }
+    refresh_skill_headers(mut cache, repo_dir)
+    .Some(try { srv_chat_send(mut db, req, db_path, cache.skill_headers.view_of())? } catch { e => http_error(500u16, "Database error: ${e}") })
+}
