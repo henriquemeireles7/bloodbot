@@ -12,6 +12,7 @@ test "version strings are told apart from other file names" {
 test "a versioned file name or a Homebrew folder gives the version" {
     assert version_from_install_path("/Users/a/.local/share/claude/versions/2.1.261") == "2.1.261"
     assert version_from_install_path("/opt/homebrew/Cellar/opencode/2.5.1/bin/opencode") == "2.5.1"
+    assert version_from_install_path("/opt/homebrew/Caskroom/claude-code/2.1.193/claude") == "2.1.193"
     assert version_from_install_path("/usr/local/bin/gemini") == ""
     assert version_from_install_path("/home/a/.bun/install/global/node_modules/opencode-ai/bin/opencode.exe") == ""
 }

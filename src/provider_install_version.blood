@@ -6,7 +6,7 @@ namespace bloodbot
 // server answers one request at a time, so a first visit to the Providers page
 // froze the app for that long. Most installs say their version on disk:
 //   - Claude's native installer links ~/.local/bin/claude to .../versions/2.1.261
-//   - Homebrew keeps it in the Cellar path: .../Cellar/opencode/2.5.1/bin/opencode
+//   - Homebrew keeps it in the Cellar or Caskroom path: .../Cellar/opencode/2.5.1/bin/opencode
 //   - npm and bun installs have node_modules/<pkg>/package.json with "version"
 // When none of these match, the caller still asks the CLI itself.
 
@@ -22,14 +22,14 @@ pub fn looks_like_version(s: str) -> bool {
 }
 
 /// The version a resolved binary path names by itself: a versioned file name
-/// (Claude) or a Homebrew Cellar folder. "" when the path says nothing.
+/// (Claude) or a Homebrew Cellar or Caskroom folder. "" when the path says nothing.
 pub fn version_from_install_path(p: str) -> str {
     let base = match try std.path.file_name(p) { .Ok(n) => n, .Err(_) => "" }
     if looks_like_version(base) { return base }
     let parts = std.text.split(p, "/")
     let i: u64 = 0u64
     while i + 2u64 < parts.len() {
-        if parts[i] == "Cellar" && looks_like_version(parts[i + 2u64]) { return parts[i + 2u64].clone() }
+        if (parts[i] == "Cellar" || parts[i] == "Caskroom") && looks_like_version(parts[i + 2u64]) { return parts[i + 2u64].clone() }
         i += 1u64
     }
     ""
