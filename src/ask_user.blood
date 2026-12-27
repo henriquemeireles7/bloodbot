@@ -1,0 +1,187 @@
+namespace bloodbot
+
+// ---------------------------------------------------------------------------
+// Ask-user cards: an agent asks a question (ask_user) or shows a confirm /
+// choice / text card (ask_ui) in the chat it is answering, then waits for the
+// answer. The card lives in the approval queue (bb_approvals), so the same
+// card shows in the chat and in Mission Control.
+// ---------------------------------------------------------------------------
+
+pub const ASK_WAIT_DEFAULT_S: i64 = 50
+pub const ASK_WAIT_MAX_S: i64 = 600
+pub const ASK_POLL_MAX_MS: i64 = 200
+pub const ASK_MAX_OPTIONS: u64 = 8
+pub const ASK_MAX_TITLE: u64 = 300
+pub const ASK_MAX_OPTION: u64 = 80
+
+@derive(std.Json, Eq, Show)
+pub struct AskResult {
+    pub id: str
+    pub status: str
+    pub answer: str = ""
+    pub hint: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct AskSpec {
+    pub kind: str
+    pub title: str
+    pub detail: str = ""
+    pub options: Vec<str> = []
+}
+
+priv fn ask_opts(args: Option<std.json.Cursor>) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(c) = args else { return out }
+    let _ok: bool = try {
+        if c.get_field("options")? is .Some(arr) { att_push_strs(mut out, arr)? }
+        if out.is_empty() {
+            let raw = c.str_or("options_json", "")?
+            if !raw.trim().is_empty() { att_push_strs(mut out, std.json.Cursor.new(std.bytes.of_str(raw).view_of()))? }
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    out
+}
+
+priv fn ask_check(move s: AskSpec) -> Result<AskSpec, str> {
+    if s.title.trim().is_empty() { return .Err("Pass the question (title)") }
+    if s.title.len() > ASK_MAX_TITLE { return .Err("The question is longer than ${ASK_MAX_TITLE} bytes") }
+    if s.options.len() > ASK_MAX_OPTIONS { return .Err("At most ${ASK_MAX_OPTIONS} options") }
+    for o in s.options.view_of() {
+        if o.trim().is_empty() || o.len() > ASK_MAX_OPTION { return .Err("Each option needs 1 to ${ASK_MAX_OPTION} bytes") }
+    }
+    .Ok(s)
+}
+
+/// ask_user: a question with optional answer buttons; the user may also type.
+pub fn ask_user_spec(args: Option<std.json.Cursor>) -> Result<AskSpec, str> {
+    let q = arg_str(args, "question", "")
+    let title = if q.trim().is_empty() { arg_str(args, "title", "") } else { q }
+    ask_check(move AskSpec { kind: "question", title: title, detail: arg_str(args, "detail", ""), options: ask_opts(args) })
+}
+
+/// ask_ui: type confirm (two buttons), choice (buttons, 2 or more) or text (a box).
+pub fn ask_ui_spec(args: Option<std.json.Cursor>) -> Result<AskSpec, str> {
+    let ty = arg_str(args, "type", "confirm").trim()
+    let title = arg_str(args, "title", "")
+    let detail = arg_str(args, "detail", "")
+    if ty == "confirm" {
+        let yes = arg_str(args, "confirm_label", "Confirm").trim()
+        let no = arg_str(args, "cancel_label", "Cancel").trim()
+        return ask_check(move AskSpec { kind: "confirm", title: title, detail: detail, options: [yes, no] })
+    }
+    if ty == "choice" {
+        let opts = ask_opts(args)
+        if opts.len() < 2u64 { return .Err("A choice card needs 2 or more options") }
+        return ask_check(move AskSpec { kind: "question", title: title, detail: detail, options: opts })
+    }
+    if ty == "text" { return ask_check(move AskSpec { kind: "question", title: title, detail: detail }) }
+    .Err("type must be confirm, choice or text")
+}
+
+pub fn get_approval(mut db: bsqlite.Database, id: str) -> Option<ApprovalItem> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(id)]
+    let rs = db.query_params("SELECT ${STORE_APPROVAL_COLS} FROM bb_approvals WHERE id = ? LIMIT 1", params)?
+    if rs.rows.is_empty() { return .None }
+    .Some(store_decode_approval(rs.rows[0u64]))
+}
+
+/// A run still working in this chat will read the answer itself (its tool is
+/// waiting, or it sees the card); otherwise the UI sends it as a message.
+pub fn thread_has_live_run(mut db: bsqlite.Database, thread_id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if thread_id.is_empty() { return false }
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(thread_id)]
+    let rs = db.query_params("SELECT 1 FROM bb_active_runs WHERE thread_id = ? AND status IN ('running', 'queued') LIMIT 1", params)?
+    !rs.rows.is_empty()
+}
+
+pub fn ask_result_of(a: ApprovalItem) -> AskResult {
+    if a.status == "approved" { return AskResult { id: a.id.clone(), status: "answered", answer: a.decision_note.clone() } }
+    if a.status == "pending" {
+        return AskResult {
+            id: a.id.clone(),
+            status: "waiting",
+            hint: "No answer yet. Call this tool again with question_id to keep waiting, or end your turn: the answer arrives as the user's next message.",
+        }
+    }
+    AskResult { id: a.id.clone(), status: "declined", answer: a.decision_note.clone() }
+}
+
+// Poll the card until it is decided or the wait runs out: 50 ms, doubling to
+// 200 ms. One read is a primary-key lookup (well under 1 ms), so five a second
+// cost nothing and an answer reaches the agent within about 0.2 s.
+pub fn ask_wait(mut db: bsqlite.Database, id: str, wait_ms: i64) -> Option<ApprovalItem> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let deadline = now_ms() + wait_ms
+    let step: i64 = 50
+    loop {
+        let .Some(a) = get_approval(mut db, id)? else { return .None }
+        if a.status != "pending" || now_ms() >= deadline { return .Some(a) }
+        let left = deadline - now_ms()
+        std.time.sleep(std.time.millis(if step < left { step } else { if left > 0 { left } else { 1 } }))
+        step = if step * 2 > ASK_POLL_MAX_MS { ASK_POLL_MAX_MS } else { step * 2 }
+    }
+}
+
+priv fn ask_new_card(mut db: bsqlite.Database, s: AskSpec, tid: str, agent_arg: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let agent_id = match get_thread(mut db, tid)? {
+        .Some(t) => t.agent_id.clone()
+        .None => if agent_arg.is_empty() { "agent" } else { agent_arg.clone() }
+    }
+    let id = make_id("apr")
+    create_approval(mut db, ApprovalItem {
+        id: id.clone(), agent_id: agent_id, thread_id: tid.clone(), kind: s.kind.clone(),
+        title: s.title.clone(), detail: s.detail.clone(),
+        risk: if s.kind == "confirm" { "medium" } else { "low" },
+        options_json: std.json.encode(s.options), status: "pending", created_ms: now_ms(),
+    })?
+    id
+}
+
+/// The MCP side of ask_user and ask_ui: make the card (or resume waiting on
+/// question_id), wait up to wait_s, and return the answer.
+pub fn ask_t_ask(mut db: bsqlite.Database, args: Option<std.json.Cursor>, ui: bool) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let env_tid = (std.sys.Env.var("BLOODBOT_THREAD_ID") ?? "").trim()
+    let tid = if env_tid.is_empty() { arg_str(args, "thread_id", "").trim() } else { env_tid }
+    let wait_s = arg_i64(args, "wait_s", ASK_WAIT_DEFAULT_S)
+    let wait_ms = (if wait_s < 0 { 0 } else { if wait_s > ASK_WAIT_MAX_S { ASK_WAIT_MAX_S } else { wait_s } }) * 1000
+    let resume = arg_str(args, "question_id", "").trim()
+    let res: Result<AskResult, str> = try {
+        let id = if resume.is_empty() {
+            match move (if ui { ask_ui_spec(args) } else { ask_user_spec(args) }) {
+                .Ok(s) => ask_new_card(mut db, s, tid, arg_str(args, "agent_id", "").trim())?
+                .Err(msg) => { return (false, msg) }
+            }
+        } else { resume }
+        match move ask_wait(mut db, id, wait_ms)? {
+            .Some(a) => if !tid.is_empty() && a.thread_id != tid { .Err("question ${id} belongs to another chat") } else { .Ok(ask_result_of(a)) }
+            .None => .Err("question ${id} not found")
+        }
+    } catch { e => .Err("db error: ${e}") }
+    match move res {
+        .Ok(r) => (true, std.json.encode(r))
+        .Err(msg) => (false, msg)
+    }
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DecidePayload {
+    pub ok: bool
+    pub id: str
+    /// The UI should send the answer as the user's next message: nobody is
+    /// working in that chat to read it.
+    pub deliver: bool = false
+}
+
+/// `POST /api/approvals/<id>/decide` {status, note}.
+pub fn ask_decide(mut db: bsqlite.Database, id: str, req: HttpRequest) -> HttpResponse needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let before = get_approval(mut db, id)?
+    let ok = decide_approval(mut db, id, json_str(req.body, "status", "approved"), json_str(req.body, "note", ""), now_ms())?
+    let deliver = match before {
+        .Some(a) => ok && a.status == "pending" && (a.kind == "question" || a.kind == "confirm") && !thread_has_live_run(mut db, a.thread_id)?
+        .None => false
+    }
+    ok_json(DecidePayload { ok: ok, id: id.clone(), deliver: deliver })
+}

@@ -1,4 +1,4 @@
-const CACHE_NAME = 'bloodbot-shell-v055';
+const CACHE_NAME = 'bloodbot-shell-v059';
 const SHELL_ASSETS = ['/', '/app.js', '/blocks.js', '/onboard.js', '/manifest.webmanifest'];
 
 self.addEventListener('install', (event) => {

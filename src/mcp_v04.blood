@@ -216,6 +216,8 @@ priv fn mcp04_push_tools(mut w: std.json.Writer) {
     push_tool_spec(mut w, "list_subagents", "List active or recent subagent runs filtered by parent run or status", r#"{"type":"object","properties":{"parent_run_id":{"type":"string"},"status":{"type":"string"},"limit":{"type":"integer"}}}"#)
     push_tool_spec(mut w, "stop_subagent", "Stop a running background subagent by run_id", r#"{"type":"object","properties":{"run_id":{"type":"string"}},"required":["run_id"]}"#)
     push_tool_spec(mut w, "steer_run", "Enqueue a live steering message for an active run or thread", r#"{"type":"object","properties":{"run_id":{"type":"string"},"thread_id":{"type":"string"},"content":{"type":"string"}},"required":["run_id","content"]}"#)
+    push_tool_spec(mut w, "ask_user", "Ask the user a question in this chat and wait for the answer. Give options for answer buttons; the user can also type. Returns status answered/declined/waiting; on waiting call again with question_id or end your turn (the answer then arrives as the next message).", r#"{"type":"object","properties":{"question":{"type":"string"},"detail":{"type":"string"},"options":{"type":"array","items":{"type":"string"}},"wait_s":{"type":"integer","description":"Seconds to wait, 0-600 (default 50)"},"question_id":{"type":"string","description":"Keep waiting on an earlier question"}},"required":["question"]}"#)
+    push_tool_spec(mut w, "ask_ui", "Show a card in this chat and wait: type confirm (two buttons), choice (2+ options) or text (a box). Same answer shape as ask_user.", r#"{"type":"object","properties":{"type":{"type":"string","enum":["confirm","choice","text"]},"title":{"type":"string"},"detail":{"type":"string"},"options":{"type":"array","items":{"type":"string"}},"confirm_label":{"type":"string"},"cancel_label":{"type":"string"},"wait_s":{"type":"integer"},"question_id":{"type":"string"}},"required":["title"]}"#)
     push_tool_spec(mut w, "ask_question", "Ask the user a structured clarifying question via the approval queue", r#"{"type":"object","properties":{"agent_id":{"type":"string"},"thread_id":{"type":"string"},"title":{"type":"string"},"detail":{"type":"string"},"options_json":{"type":"string"}},"required":["title"]}"#)
     push_tool_spec(mut w, "request_takeover", "Request human takeover for a sensitive or blocked step", r#"{"type":"object","properties":{"agent_id":{"type":"string"},"thread_id":{"type":"string"},"title":{"type":"string"},"detail":{"type":"string"}},"required":["title"]}"#)
     push_tool_spec(mut w, "vault_list", "List stored vault secret metadata (never reveals raw secret values)", r#"{"type":"object","properties":{"kind":{"type":"string"}}}"#)
@@ -280,14 +282,14 @@ priv fn mcp04_t_steer(mut db: bsqlite.Database, args: Option<std.json.Cursor>, t
 }
 
 // ask_question (low risk, with options) and request_takeover (high risk) share one queue.
-priv fn mcp04_t_approval(mut db: bsqlite.Database, args: Option<std.json.Cursor>, ts: i64, kind: str) -> (bool, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+priv fn mcp04_t_approval(mut db: bsqlite.Database, args: Option<std.json.Cursor>, ts: i64, kind: str) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
     let title = arg_str(args, "title", "")
     if title.trim().is_empty() { return (false, "missing required argument: title") }
     let is_q = kind == "question"
     let item = ApprovalItem {
         id: make_id("apr"),
         agent_id: arg_str(args, "agent_id", "agent"),
-        thread_id: arg_str(args, "thread_id", ""),
+        thread_id: att_tool_thread(args),
         task_id: "",
         kind: kind.clone(),
         title: title,
@@ -339,6 +341,8 @@ priv fn mcp04_call_tool(
     if tool_name == "list_subagents" { return .Some(mcp04_t_list_runs(mut db, args)) }
     if tool_name == "stop_subagent" { return .Some(mcp04_t_stop(mut db, args)) }
     if tool_name == "steer_run" { return .Some(mcp04_t_steer(mut db, args, ts)) }
+    if tool_name == "ask_user" { return .Some(ask_t_ask(mut db, args, false)) }
+    if tool_name == "ask_ui" { return .Some(ask_t_ask(mut db, args, true)) }
     if tool_name == "ask_question" { return .Some(mcp04_t_approval(mut db, args, ts, "question")) }
     if tool_name == "request_takeover" { return .Some(mcp04_t_approval(mut db, args, ts, "takeover")) }
     if tool_name == "vault_list" { return .Some(mcp04_t_vault_list(mut db, args)) }

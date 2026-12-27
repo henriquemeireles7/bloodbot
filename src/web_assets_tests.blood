@@ -64,3 +64,16 @@ test "chat shows emoji reactions and picks them up live during a run" {
     let index = embedded_web_asset("web/index.html")
     assert index.contains(".react-pick{")
 }
+
+test "ask cards take typed answers, show live mid-run and send late answers as a message" {
+    let app = embedded_web_asset("web/app.js")
+    assert app.contains("function askTyped(id, input)")
+    assert app.contains("if (r && r.deliver && a && a.thread_id) return deliverAnswer(a, status, note);")
+    assert app.contains("async function refreshCards()")
+    assert app.contains("setHtml(el('m-aprs'), S.approvals.length")
+    assert app.contains("if (S.tab === 'mission') loadMission(); else api('/api/pulse')")
+    assert app.contains("if (askDone) { S.askWatch = 0; refreshCards(); }")
+    assert app.contains("!S.activeRunId) openThread(S.curThread);")
+    let index = embedded_web_asset("web/index.html")
+    assert index.contains(".ask-row .ask-in{")
+}

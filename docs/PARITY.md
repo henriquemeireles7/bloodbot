@@ -23,7 +23,7 @@ Rules for ticking an item:
 - [x] Attachments: upload, paste and drag files into a message; the agent receives them
 - [x] Agent can attach files to its reply (MCP `attach_files_to_response`)
 - [x] Reactions on messages (UI + MCP `react_to_user_message`)
-- [ ] Ask-user cards: questions and confirm cards that wait for the answer (MCP `ask_user`, `ask_ui`)
+- [x] Ask-user cards: questions and confirm cards that wait for the answer (MCP `ask_user`, `ask_ui`)
 
 ## 2. Files
 - [ ] File library: every attachment and agent file in one place, with folders, search and preview

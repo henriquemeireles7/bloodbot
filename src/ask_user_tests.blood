@@ -1,0 +1,116 @@
+namespace bloodbot
+
+// Ask-user cards: specs, waiting for the answer, and who delivers it.
+
+priv fn qtest_user(json: str) -> Result<AskSpec, str> {
+    let raw = std.bytes.of_str(json)
+    ask_user_spec(.Some(std.json.Cursor.new(raw.view_of())))
+}
+
+priv fn qtest_ui(json: str) -> Result<AskSpec, str> {
+    let raw = std.bytes.of_str(json)
+    ask_ui_spec(.Some(std.json.Cursor.new(raw.view_of())))
+}
+
+priv fn qtest_ask(mut db: bsqlite.Database, json: str, ui: bool) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let raw = std.bytes.of_str(json)
+    ask_t_ask(mut db, .Some(std.json.Cursor.new(raw.view_of())), ui)
+}
+
+priv fn qtest_rm_tree(path: str) needs { std.sys.Fs } {
+    let _rm = try std.sys.Fs.remove_tree(path)
+}
+
+priv fn qtest_decide(mut db: bsqlite.Database, id: str, body: str) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net } {
+    route_api(mut db, HttpRequest { method: "POST", path: "/api/approvals/${id}/decide", query: "", body: body.clone() }, ":memory:", ".")
+}
+
+test "ask_user and ask_ui specs build the right card" {
+    let q = qtest_user(r#"{"question":"Which host?","options":["staging","prod"]}"#)
+    assert q is .Ok(s) && s.kind == "question" && s.title == "Which host?" && s.options.len() == 2u64
+    let old = qtest_user(r#"{"title":"Pick","options_json":"[\"a\",\"b\",\"c\"]"}"#)
+    assert old is .Ok(s) && s.options.len() == 3u64
+    assert qtest_user(r#"{"question":"  "}"#) is .Err(_)
+    assert qtest_user(r#"{"question":"x","options":["1","2","3","4","5","6","7","8","9"]}"#) is .Err(_)
+    assert qtest_user(r#"{"question":"x","options":[""]}"#) is .Err(_)
+    let c = qtest_ui(r#"{"title":"Deploy now?"}"#)
+    assert c is .Ok(s) && s.kind == "confirm" && s.options.len() == 2u64 && s.options[0] == "Confirm"
+    let lab = qtest_ui(r#"{"type":"confirm","title":"Delete?","confirm_label":"Delete","cancel_label":"Keep"}"#)
+    assert lab is .Ok(s) && s.options[1] == "Keep"
+    assert qtest_ui(r#"{"type":"choice","title":"x","options":["only"]}"#) is .Err(_)
+    let t = qtest_ui(r#"{"type":"text","title":"Your domain?"}"#)
+    assert t is .Ok(s) && s.kind == "question" && s.options.is_empty()
+    assert qtest_ui(r#"{"type":"form","title":"x"}"#) is .Err(_)
+}
+
+test "the agent asks in its chat, waits, and gets the answer" {
+    provide { std.sys.Host } {
+        let base = "/tmp/bloodbot_qtest_${make_id("d")}"
+        std.sys.Fs.make_dir_all(base)?
+        defer qtest_rm_tree(base)
+        let db = open_store("${base}/a.db")?
+        defer bsqlite.Database.close(move db)
+        create_thread(mut db, Thread { id: "th_1", agent_id: "builder" })?
+        let first = qtest_ask(mut db, r#"{"thread_id":"th_1","question":"Ship it?","options":["yes","no"],"wait_s":0}"#, false)
+        assert first.0 && first.1.contains("\"status\":\"waiting\"")
+        let cards = list_approvals(mut db, "pending")?
+        assert cards.len() == 1u64
+        assert cards[0].agent_id == "builder" && cards[0].thread_id == "th_1" && cards[0].kind == "question"
+        assert cards[0].options_json == r#"["yes","no"]"#
+        let id = cards[0].id.clone()
+        // Another connection answers (the web server), the bridge sees it.
+        let other = open_store("${base}/a.db")?
+        let dec = try decide_approval(mut other, id, "approved", "yes", 99)
+        bsqlite.Database.close(move other)
+        assert dec is .Ok(true)
+        let again = qtest_ask(mut db, "{\"thread_id\":\"th_1\",\"question_id\":\"${id}\",\"wait_s\":5}", false)
+        assert again.0 && again.1.contains("\"status\":\"answered\"") && again.1.contains("\"answer\":\"yes\"")
+        let foreign = qtest_ask(mut db, "{\"thread_id\":\"th_2\",\"question_id\":\"${id}\",\"wait_s\":0}", false)
+        assert !foreign.0 && foreign.1.contains("another chat")
+        assert !qtest_ask(mut db, r#"{"thread_id":"th_1","question_id":"apr_404","wait_s":0}"#, false).0
+        let ui = qtest_ask(mut db, r#"{"thread_id":"th_1","title":"Deploy?","wait_s":0}"#, true)
+        assert ui.0 && list_approvals(mut db, "pending")?[0].kind == "confirm"
+    }
+}
+
+test "a short wait returns soon after the answer, not at the deadline" {
+    provide { std.sys.Host } {
+        let base = "/tmp/bloodbot_qtest_${make_id("d")}"
+        std.sys.Fs.make_dir_all(base)?
+        defer qtest_rm_tree(base)
+        let db = open_store("${base}/a.db")?
+        defer bsqlite.Database.close(move db)
+        let r = qtest_ask(mut db, r#"{"thread_id":"th_1","question":"Ok?","wait_s":0}"#, false)
+        assert r.0
+        let id = list_approvals(mut db, "pending")?[0].id.clone()
+        assert decide_approval(mut db, id, "denied", "Declined", 5)?
+        let t0 = now_ms()
+        let got = ask_wait(mut db, id, 30000)?
+        assert got is .Some(a) && ask_result_of(a).status == "declined"
+        assert now_ms() - t0 < 1000
+    }
+}
+
+test "answering a card tells the UI to send it only when nobody is working in the chat" {
+    provide { std.sys.Host } {
+        let base = "/tmp/bloodbot_qtest_${make_id("d")}"
+        std.sys.Fs.make_dir_all(base)?
+        defer qtest_rm_tree(base)
+        let db = open_store("${base}/a.db")?
+        defer bsqlite.Database.close(move db)
+        let _q1 = qtest_ask(mut db, r#"{"thread_id":"th_1","question":"A?","wait_s":0}"#, false)
+        let _q2 = qtest_ask(mut db, r#"{"thread_id":"th_2","question":"B?","wait_s":0}"#, false)
+        create_active_run(mut db, ActiveRun { id: "run_2", thread_id: "th_2", agent_id: "builder", status: "running" })?
+        let cards = list_approvals(mut db, "pending")?
+        let id1 = if cards[0].thread_id == "th_1" { cards[0].id.clone() } else { cards[1].id.clone() }
+        let id2 = if cards[0].thread_id == "th_2" { cards[0].id.clone() } else { cards[1].id.clone() }
+        let idle = qtest_decide(mut db, id1, r#"{"status":"approved","note":"go"}"#)
+        assert idle.status == 200u16 && idle.body.contains("\"deliver\":true")
+        let twice = qtest_decide(mut db, id1, r#"{"status":"approved","note":"go"}"#)
+        assert twice.body.contains("\"deliver\":false")
+        let busy = qtest_decide(mut db, id2, r#"{"status":"approved","note":"go"}"#)
+        assert busy.body.contains("\"deliver\":false")
+        create_approval(mut db, ApprovalItem { id: "apr_act", agent_id: "builder", thread_id: "th_1", kind: "action", title: "Run it", status: "pending" })?
+        assert qtest_decide(mut db, "apr_act", r#"{"status":"approved"}"#).body.contains("\"deliver\":false")
+    }
+}

@@ -101,18 +101,27 @@ function go(tab) {
 document.querySelectorAll('.nav button').forEach((b) => { b.onclick = () => go(b.dataset.tab); });
 
 // 1. MISSION CONTROL
+// Cards by id, so an answer knows its chat and question.
+const CARDS = {};
 function renderApprovalCard(a, compact) {
   let opts = [];
   try { const p = JSON.parse(a.options_json || '[]'); if (Array.isArray(p)) opts = p; } catch {}
-  const kind = a.kind || 'action', isTake = kind === 'takeover', isQ = kind === 'question' || opts.length > 0;
-  const actions = isQ && opts.length
+  CARDS[a.id] = a;
+  const kind = a.kind || 'action', isTake = kind === 'takeover', isQ = kind === 'question', isC = kind === 'confirm' && opts.length === 2;
+  const typed = `<div class="row ask-row"><input class="ask-in" placeholder="Type an answer…" onkeydown="if(event.key==='Enter'){event.preventDefault();askTyped(${ja(a.id)},this)}"><button class="sm pri" onclick="askTyped(${ja(a.id)},this.previousElementSibling)">Send</button></div>`;
+  const actions = isC
+    ? `<div class="row"><button class="sm pri" onclick="decideApr(${ja(a.id)},'approved',${ja(opts[0])})">${esc(opts[0])}</button><button class="sm bad" onclick="decideApr(${ja(a.id)},'denied',${ja(opts[1])})">${esc(opts[1])}</button></div>`
+    : isQ || opts.length
     ? `<div class="row">${opts.map((o) => `<button class="sm pri" onclick="decideApr(${ja(a.id)},'approved',${ja(o)})">${esc(o)}</button>`).join('')}<button class="sm bad" onclick="decideApr(${ja(a.id)},'denied','Declined')">Dismiss</button></div>`
     : isTake
       ? `<div class="row"><button class="sm ok" onclick="decideApr(${ja(a.id)},'approved','Takeover completed')">Done — Resume Agent</button><button class="sm bad" onclick="decideApr(${ja(a.id)},'denied','Skipped takeover')">Skip</button></div>`
       : `<div class="row"><button class="sm ok" onclick="decideApr(${ja(a.id)},'approved','Approved')">Approve</button><button class="sm bad" onclick="decideApr(${ja(a.id)},'denied','Denied')">Deny</button></div>`;
-  return `<div class="${compact ? 'inline-card ' + (isTake ? 'takeover' : '') : 'item'}"><div class="row sp"><strong>${esc(a.title)}</strong><div class="row"><span class="badge in">${esc(kind)}</span><span class="badge ${a.risk === 'high' ? 'red' : 'wr'}">${esc(a.risk)}</span></div></div><div class="muted">${esc(a.detail || 'Awaiting your input')}</div><div class="row sp"><span class="mono muted">${esc(a.agent_id)} · ${fmtT(a.created_ms)}</span>${actions}</div></div>`;
+  return `<div class="${compact ? 'inline-card ' + (isTake ? 'takeover' : '') : 'item'}" data-apr="${esc(a.id)}"><div class="row sp"><strong>${esc(a.title)}</strong><div class="row"><span class="badge in">${esc(kind)}</span><span class="badge ${a.risk === 'high' ? 'red' : 'wr'}">${esc(a.risk)}</span></div></div><div class="muted">${esc(a.detail || 'Awaiting your input')}</div><div class="row sp"><span class="mono muted">${esc(a.agent_id)} · ${fmtT(a.created_ms)}</span>${actions}</div>${isQ ? typed : ''}</div>`;
 }
 
+// Rewrite a box only when its html changed: pulses come every few seconds and
+// a rebuild would wipe an answer being typed into a card.
+function setHtml(node, html) { if (node && node._h !== html) { node.innerHTML = html; node._h = html; } }
 function renderPulse(p) {
   S.approvals = p.pending_approval_items || [];
   el('b-apr').textContent = p.pending_approvals || 0;
@@ -120,16 +129,16 @@ function renderPulse(p) {
   el('b-brd').textContent = (p.open_tasks || 0) + (p.in_progress_tasks || 0);
   el('b-usg').textContent = p.total_turns || 0;
   const activeRunCount = (S.runs || []).filter((r) => r.status === 'running' || r.status === 'queued').length;
-  el('kpis').innerHTML = [
+  setHtml(el('kpis'), [
     ['Agents', `${p.agents_active || 0} / ${p.agents_total || 0}`, 'active / fleet'],
     ['Active Runs', activeRunCount, 'streaming / queued'],
     ['Board Tasks', `${p.open_tasks || 0} / ${p.in_progress_tasks || 0}`, `${p.done_tasks || 0} done`],
     ['Needs You', p.pending_approvals || 0, 'approvals / questions'],
     ['Tokens', fmtN(p.total_tokens), `${fmtN(p.total_turns)} turns`],
-  ].map(([l, v, s]) => `<div class="card kpi"><div class="muted">${l}</div><div class="val">${esc(v)}</div><div class="sub">${esc(s)}</div></div>`).join('');
-  el('m-aprs').innerHTML = S.approvals.length ? S.approvals.map((a) => renderApprovalCard(a, false)).join('') : '<div class="muted">All clear — no approvals, questions, or takeovers waiting.</div>';
+  ].map(([l, v, s]) => `<div class="card kpi"><div class="muted">${l}</div><div class="val">${esc(v)}</div><div class="sub">${esc(s)}</div></div>`).join(''));
+  setHtml(el('m-aprs'), S.approvals.length ? S.approvals.map((a) => renderApprovalCard(a, false)).join('') : '<div class="muted">All clear — no approvals, questions, or takeovers waiting.</div>');
   const tasks = p.active_tasks || [];
-  el('m-tasks').innerHTML = tasks.length ? tasks.map((t) => `<div class="item"><div class="row sp"><strong>${esc(t.title)}</strong><span class="badge ${t.status === 'in_progress' ? 'in' : 'wr'}">${esc(t.status)}</span></div><div class="row sp muted mono"><span>${esc(t.id)} · owner: ${esc(t.owner || 'unclaimed')}</span><span>${esc(t.tags_csv)}</span></div></div>`).join('') : '<div class="muted">No active board tasks yet.</div>';
+  setHtml(el('m-tasks'), tasks.length ? tasks.map((t) => `<div class="item"><div class="row sp"><strong>${esc(t.title)}</strong><span class="badge ${t.status === 'in_progress' ? 'in' : 'wr'}">${esc(t.status)}</span></div><div class="row sp muted mono"><span>${esc(t.id)} · owner: ${esc(t.owner || 'unclaimed')}</span><span>${esc(t.tags_csv)}</span></div></div>`).join('') : '<div class="muted">No active board tasks yet.</div>');
 }
 
 async function loadRuns() {
@@ -178,9 +187,43 @@ async function loadMission() {
   el('m-providers').innerHTML = html; el('r-browser').innerHTML = html;
 }
 async function decideApr(id, status, note) {
-  await api(`/api/approvals/${encodeURIComponent(id)}/decide`, { method: 'POST', body: JSON.stringify({ status, note: note || 'Decided in UI' }) });
-  toast(`Decision saved: ${note || status}`); loadMission();
-  if (S.tab === 'chat' && S.curThread) openThread(S.curThread);
+  const a = CARDS[id];
+  const r = await api(`/api/approvals/${encodeURIComponent(id)}/decide`, { method: 'POST', body: JSON.stringify({ status, note: note || 'Decided in UI' }) });
+  if (r && r.ok === false) { toast(r.error || 'Could not save the answer'); return; }
+  document.querySelectorAll(`[data-apr="${CSS.escape(id)}"]`).forEach((x) => x.remove());
+  // Outside Mission Control only its badge needs the new count (1 request, not 4).
+  toast(`Answer saved: ${note || status}`);
+  if (S.tab === 'mission') loadMission(); else api('/api/pulse').then((p) => { if (p) el('b-apr').textContent = p.pending_approvals || 0; });
+  // Nobody is working in that chat: the answer goes in as the next message.
+  if (r && r.deliver && a && a.thread_id) return deliverAnswer(a, status, note);
+  if (S.tab === 'chat' && S.curThread && !S.activeRunId) openThread(S.curThread);
+}
+function askTyped(id, input) {
+  const v = (input && input.value || '').trim(); if (!v) { toast('Type an answer first'); return; }
+  decideApr(id, 'approved', v);
+}
+async function deliverAnswer(a, status, note) {
+  const prompt = status === 'approved' ? `Answer to "${a.title}": ${note}` : `Declined "${a.title}"${note && note !== 'Declined' ? ': ' + note : ''}`;
+  if (S.tab === 'chat' && S.curThread === a.thread_id) { el('c-in').value = prompt; return sendOrSteer(); }
+  const r = await api('/api/chat/send', { method: 'POST', body: JSON.stringify({ agent_id: a.agent_id, thread_id: a.thread_id, prompt, async: true }) });
+  toast(r && r.ok === false ? 'Answer saved; sending it failed: ' + (r.error || '') : `Answer sent to ${a.agent_id}`);
+}
+// Cards of the open chat: add new ones, drop answered ones (other cards stay put).
+async function refreshCards() {
+  if (!S.curThread) return false;
+  const tid = S.curThread, aprs = await api('/api/approvals?status=pending');
+  if (tid !== S.curThread || !Array.isArray(aprs)) return false;
+  const mine = aprs.filter((a) => a.thread_id === tid), ids = new Set(mine.map((a) => a.id)), box = el('c-msgs');
+  box.querySelectorAll(':scope > [data-apr]').forEach((x) => { if (!ids.has(x.dataset.apr)) x.remove(); });
+  let added = false;
+  mine.forEach((a) => { if (!box.querySelector(`:scope > [data-apr="${CSS.escape(a.id)}"]`)) { box.insertAdjacentHTML('beforeend', renderApprovalCard(a, true)); added = true; } });
+  if (added) box.scrollTop = box.scrollHeight;
+  return added;
+}
+const ASK_TOOLS = /ask_user|ask_ui|ask_question|request_takeover/;
+function askToolDone(segs, id) {
+  const card = segs.find((x) => x.t === 'tool' && id && x.id === id) || [...segs].reverse().find((x) => x.t === 'tool');
+  return !!card && ASK_TOOLS.test(card.name || '');
 }
 function openAprModal() {
   showModal(`<h3>Create Needs-You Card</h3><input id="ap-ag" placeholder="Agent ID" value="${esc(S.agents[0]?.id || 'ops')}"><input id="ap-th" placeholder="Thread ID (optional)" value="${esc(S.curThread || '')}"><select id="ap-kd"><option value="action">action (Approve/Deny)</option><option value="question">question (Options)</option><option value="takeover">takeover (Human step)</option></select><input id="ap-ti" placeholder="Title"><textarea id="ap-dt" placeholder="Details / context"></textarea><input id="ap-opt" placeholder='Options JSON (e.g. ["Option A","Option B"])' value="[]"><select id="ap-rk"><option>low</option><option selected>medium</option><option>high</option></select><div class="row sp"><button onclick="closeModal()">Cancel</button><button class="pri" onclick="submitApr()">Submit</button></div>`);
@@ -485,18 +528,29 @@ async function pollActiveRun() {
     const run = ended || S.activeTick % 8 === 0 ? await api(`/api/runs/${encodeURIComponent(rid)}`) : null;
     if (rid !== S.activeRunId) return;
     if (Array.isArray(evs) && evs.length) {
-      let reacted = false;
+      let reacted = false, askDone = false;
       evs.forEach((ev) => {
         if (ev.seq > S.activeRunSeq) S.activeRunSeq = ev.seq;
         if (ev.kind === 'status' && el('stream-st')) el('stream-st').textContent = ev.text || ev.kind;
         else foldStreamEvent(S.activeSegs, ev);
-        if (ev.kind === 'tool_done') reacted = reacted || reactToolDone(S.activeSegs, parseMeta(ev.meta).id);
+        if (ev.kind === 'tool_start' && ASK_TOOLS.test(parseMeta(ev.meta).name || ev.text || '')) S.askWatch = Date.now();
+        if (ev.kind === 'tool_done') {
+          const id = parseMeta(ev.meta).id;
+          reacted = reacted || reactToolDone(S.activeSegs, id);
+          askDone = askDone || askToolDone(S.activeSegs, id);
+        }
       });
       // The agent reacted: fetch reactions now (no polling while it doesn't).
       if (reacted) refreshReacts();
+      // An ask tool returned: drop its answered card.
+      if (askDone) { S.askWatch = 0; refreshCards(); }
       const body = el('stream-body');
       if (body && S.activeSegs.length) renderStreamSegs(body, S.activeSegs);
       el('c-msgs').scrollTop = el('c-msgs').scrollHeight;
+    }
+    // An ask tool is running: look for its card each tick until it shows (30 s at most).
+    if (S.askWatch) {
+      if (Date.now() - S.askWatch > 30000 || await refreshCards()) S.askWatch = 0;
     }
     if (run && run.status && run.status !== 'running' && run.status !== 'queued') {
       finishActiveStream(); await loadThreads(true);

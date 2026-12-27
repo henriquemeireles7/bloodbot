@@ -491,8 +491,7 @@ priv fn handle_ops_route(
     if req.method == "POST" && req.path == "/api/approvals" { return .Some(srv_post_approval(mut db, req)?) }
     if req.method == "POST" {
         if seg_between(req.path, "/api/approvals/", "/decide") is .Some(aid) {
-            let ok = decide_approval(mut db, aid, json_str(req.body, "status", "approved"), json_str(req.body, "note", ""), now_ms())?
-            return .Some(ok_json(OkPayload { ok: ok, id: aid.clone() }))
+            return .Some(ask_decide(mut db, aid, req)?)
         }
     }
     if req.method == "GET" && req.path == "/api/mailbox" {
