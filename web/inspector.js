@@ -48,6 +48,8 @@ function uiPaintInspectorFields(a) {
   if (prov && document.activeElement !== prov) prov.value = a.provider || 'claude';
   const col = el('in-color');
   if (col) col.value = UI.colors[a.id] || '';
+  const dot = el('in-color-dot');
+  if (dot && typeof uiPalette === 'function') dot.style.background = uiPalette(a).bg;
   const act = el('in-active');
   if (act) act.checked = !a.paused;
   const pin = el('in-pin');
@@ -146,6 +148,9 @@ function uiChangeInspColor(col) {
   if (!aid) return;
   if (col) UI.colors[aid] = col; else delete UI.colors[aid];
   localStorage.setItem('bb_ag_col', JSON.stringify(UI.colors));
+  const cur = (S.agents || []).find((a) => a.id === aid);
+  const dot = el('in-color-dot');
+  if (dot && cur && typeof uiPalette === 'function') dot.style.background = uiPalette(cur).bg;
   if (typeof renderAgentList === 'function') renderAgentList();
   uiRenderTopTabs();
 }

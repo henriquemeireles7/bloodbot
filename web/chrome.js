@@ -200,7 +200,7 @@ function uiRenderTopTabs() {
   html += `<button class="tb-tab tb-pin tb-new-btn" onclick="newThread()" title="New thread"><span style="opacity:.65">✎</span><span class="tb-lbl">New thread</span></button>`;
   html += `<button class="icon-btn" onclick="newThread()" title="New thread">+</button>`;
   if (ths.length) {
-    html += `<button class="tb-tab tb-pin" id="tb-more-btn" onclick="uiToggleThreadsMenu(this)" title="All threads"><span>▾ ${ths.length} thread${ths.length === 1 ? '' : 's'}</span></button>`;
+    html += `<button class="tb-tab tb-pin" id="tb-more-btn" onclick="uiToggleThreadsMenu(this)" title="All threads"><span>▾ ${ths.length}<span class="tb-more-word"> thread${ths.length === 1 ? '' : 's'}</span></span></button>`;
   }
   bar.innerHTML = html;
   const sub = el('chat-subbar');
