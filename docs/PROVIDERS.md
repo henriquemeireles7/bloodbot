@@ -68,7 +68,12 @@ What runs under the hood, for each turn:
   (`mcpServers`), so no file is written. When Antigravity asks before a tool
   runs, BloodBot answers by itself: "allow once" for BloodBot's own tools,
   "reject" for anything else (shell, file edits), so a turn never hangs
-  waiting for a click nobody can make.
+  waiting for a click nobody can make. Later messages in the same chat load
+  the old session (`session/load`) and send only the new message, since the
+  session already has the agent's instructions. The old chat that
+  Antigravity replays while loading is left out of the new reply. If loading
+  fails (for example, Antigravity has no saved sign-in type, or the session
+  is gone), BloodBot starts a new session with the instructions instead.
 - **OpenCode:** `opencode run --format json`, then `-s <session>`.
   Works with OpenCode 1.x and 2.x. OpenCode sends each tool and each block of text once it is
   finished, so a tool card can appear already done. Like Gemini, the

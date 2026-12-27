@@ -29,6 +29,20 @@ On the Mac the release binary shrinks from 6.69 MB to 4.82 MB with `--opt z` (-2
 
 **Pick:** releases use `--release --opt z`. That is in `tools/release.ts` (`BUILD_FLAGS`). Full LTO saves only 10 KB more and doubles the build time.
 
+## Where the size goes
+
+Linux x86-64, `--opt z`, after Antigravity resume (2a60f13): 6.03 MB. Measured with a `--symbols` build and `nm -S`.
+
+| Part | Size | What it is |
+|---|---|---|
+| bsqlite | 2.61 MB | The built-in SQLite engine (SQL parser, JSON, full-text search, window functions) |
+| BloodBot's own code | 0.93 MB | Commands, server, providers, MCP bridge |
+| Blood standard library | 0.75 MB | Runtime, files, JSON, crypto |
+| Text in the binary | about 0.94 MB | Messages, SQL, and the web UI (0.25 MB) |
+| Crash tracing (`.blood_blame`) | 0.25 MB | Added by the compiler; it has no switch to drop it |
+
+Checked and not worth it: the same text stored twice comes to 5 KB, and squeezing spaces out of the web UI saves 18 to 27 KB (under 0.5%). The way to cut a lot is in bsqlite, not in BloodBot.
+
 For quick local edits, use `blood build --dev`. It builds about 4x faster than a release build.
 
 ## Runtime: memory and CPU (round 2)

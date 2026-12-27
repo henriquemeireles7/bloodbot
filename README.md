@@ -20,7 +20,7 @@ One compiled native binary. Embedded pure-Blood SQLite (`bsqlite`). Zero Electro
 - **A real app** (`bloodbot app install`): `BloodBot.app` in `~/Applications` on macOS and an app-menu entry on Linux. Both open Mission Control in its own window.
 - **Self-update** (`bloodbot update`): fetches the latest release, verifies its checksum, tests the new binary, swaps it in and restarts the service. Open windows reload by themselves after an update and keep any half-typed message.
 - **Live chat**: replies and tool cards stream in while the provider works. Charts, mermaid diagrams and HTML blocks render in chat. You can send files to agents, and agents can attach files back.
-- **Smaller and lighter**: release builds use `--opt z`. The binary is 4.9 MB on macOS and 5.4 MB on Linux, it starts in about 3 ms, and it idles at about 6 MB of memory. See [Speed](#speed).
+- **Smaller and lighter**: release builds use `--opt z`. The binary is 4.9 MB on macOS (last measured at v0.5) and 6.0 MB on Linux, it starts in about 3 ms, and it idles at about 6 MB of memory. See [Speed](#speed).
 
 ## What's new in v0.4.2
 
