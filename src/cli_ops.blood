@@ -44,6 +44,69 @@ priv fn cmd_skills(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys
     2u8
 }
 
+priv fn cmd_routines_list(mut db: bsqlite.Database, opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    let rows = try { list_routines(mut db)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+    if opts.json {
+        write_stdout("${std.json.encode(rows)}\n")
+    } else {
+        for r in rows {
+            let st = if r.enabled { "enabled" } else { "disabled" }
+            write_stdout("${r.id}\t${r.agent_id}\t${r.schedule}\t${st}\t${r.name}\tlast=${r.last_status}\n")
+        }
+    }
+    0u8
+}
+
+priv fn cmd_routines_add(mut db: bsqlite.Database, opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    let pos = positional_args(opts.rest, 2u64)
+    let name = flag_str(opts.rest, "--name", if !pos.is_empty() { pos[0u64].clone() } else { "" })
+    let schedule = flag_str(opts.rest, "--schedule", "*/15 * * * *")
+    let prompt = flag_str(opts.rest, "--prompt", "")
+    if name.is_empty() || prompt.is_empty() {
+        write_stderr("usage: bloodbot routines add --name <N> --schedule <CRON> --prompt <P> [--agent ID] [--gate CMD]")
+        return 2u8
+    }
+    let r = Routine {
+        id: make_id("rtn"),
+        agent_id: flag_str(opts.rest, "--agent", "builder"),
+        name: name,
+        schedule: schedule,
+        prompt: prompt,
+        gate_cmd: flag_str(opts.rest, "--gate", ""),
+        enabled: true,
+        created_ms: now_ms(),
+    }
+    if opts.dry_run {
+        write_stdout("${std.json.encode(r)}\n")
+        return 0u8
+    }
+    let encoded = std.json.encode(r)
+    let rid = r.id.clone()
+    try { upsert_routine(mut db, r)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+    if opts.json { write_stdout("${encoded}\n") } else { write_stdout("Saved routine ${rid}\n") }
+    0u8
+}
+
+priv fn cmd_routines_run_due(mut db: bsqlite.Database, opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    let self_bin = resolve_self_bin()
+    let mcp_cfg = write_mcp_config_file(default_data_dir(), self_bin, opts.db_path, true)
+    if opts.dry_run {
+        write_stdout("{\"dry_run\":true,\"mcp_config\":\"${mcp_cfg}\"}\n")
+        return 0u8
+    }
+    let ran = run_due_routines(mut db, mcp_cfg)
+    if opts.json {
+        write_stdout("${std.json.encode(ran)}\n")
+    } else if ran.is_empty() {
+        write_stdout("No routines due.\n")
+    } else {
+        for line in ran {
+            write_stdout("${line}\n")
+        }
+    }
+    0u8
+}
+
 priv fn cmd_routines(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random } {
     if opts.rest.len() < 2u64 {
         write_stderr("usage: bloodbot routines <list|add|run-due> ...")
@@ -53,68 +116,46 @@ priv fn cmd_routines(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.s
     let db = try { open_ready_db(opts.db_path)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
     defer bsqlite.Database.close(move db)
 
-    if sub == "list" {
-        let rows = try { list_routines(mut db)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
-        if opts.json {
-            write_stdout("${std.json.encode(rows)}\n")
-        } else {
-            for r in rows {
-                let st = if r.enabled { "enabled" } else { "disabled" }
-                write_stdout("${r.id}\t${r.agent_id}\t${r.schedule}\t${st}\t${r.name}\tlast=${r.last_status}\n")
-            }
-        }
-        return 0u8
-    }
-    if sub == "add" {
-        let pos = positional_args(opts.rest, 2u64)
-        let name = flag_str(opts.rest, "--name", if !pos.is_empty() { pos[0u64].clone() } else { "" })
-        let schedule = flag_str(opts.rest, "--schedule", "*/15 * * * *")
-        let prompt = flag_str(opts.rest, "--prompt", "")
-        if name.is_empty() || prompt.is_empty() {
-            write_stderr("usage: bloodbot routines add --name <N> --schedule <CRON> --prompt <P> [--agent ID] [--gate CMD]")
-            return 2u8
-        }
-        let r = Routine {
-            id: make_id("rtn"),
-            agent_id: flag_str(opts.rest, "--agent", "builder"),
-            name: name,
-            schedule: schedule,
-            prompt: prompt,
-            gate_cmd: flag_str(opts.rest, "--gate", ""),
-            enabled: true,
-            created_ms: now_ms(),
-        }
-        if opts.dry_run {
-            write_stdout("${std.json.encode(r)}\n")
-            return 0u8
-        }
-        let encoded = std.json.encode(r)
-        let rid = r.id.clone()
-        try { upsert_routine(mut db, r)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
-        if opts.json { write_stdout("${encoded}\n") } else { write_stdout("Saved routine ${rid}\n") }
-        return 0u8
-    }
-    if sub == "run-due" {
-        let self_bin = resolve_self_bin()
-        let mcp_cfg = write_mcp_config_file(default_data_dir(), self_bin, opts.db_path, true)
-        if opts.dry_run {
-            write_stdout("{\"dry_run\":true,\"mcp_config\":\"${mcp_cfg}\"}\n")
-            return 0u8
-        }
-        let ran = run_due_routines(mut db, mcp_cfg)
-        if opts.json {
-            write_stdout("${std.json.encode(ran)}\n")
-        } else if ran.is_empty() {
-            write_stdout("No routines due.\n")
-        } else {
-            for line in ran {
-                write_stdout("${line}\n")
-            }
-        }
-        return 0u8
-    }
+    if sub == "list" { return cmd_routines_list(mut db, opts) }
+    if sub == "add" { return cmd_routines_add(mut db, opts) }
+    if sub == "run-due" { return cmd_routines_run_due(mut db, opts) }
     write_stderr("unknown routines subcommand: ${sub}")
     2u8
+}
+
+priv fn cmd_approvals_list(mut db: bsqlite.Database, opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let status = flag_str(opts.rest, "--status", "pending")
+    let rows = try { list_approvals(mut db, status)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+    if opts.json {
+        write_stdout("${std.json.encode(rows)}\n")
+    } else {
+        for a in rows {
+            write_stdout("${a.id}\t${a.status}\t[${a.risk}]\t${a.agent_id}\t${a.title}\n")
+        }
+    }
+    0u8
+}
+
+priv fn cmd_approvals_approve(mut db: bsqlite.Database, opts: CliOpts, sub: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let pos = positional_args(opts.rest, 2u64)
+    if pos.is_empty() {
+        write_stderr("usage: bloodbot approvals ${sub} <approval_id> [--note <text>]")
+        return 2u8
+    }
+    let aid = pos[0u64]
+    let note = flag_str(opts.rest, "--note", "")
+    let status = if sub == "approve" { "approved" } else { "denied" }
+    if opts.dry_run {
+        write_stdout("{\"dry_run\":true,\"id\":\"${aid}\",\"status\":\"${status}\"}\n")
+        return 0u8
+    }
+    let ok = try { decide_approval(mut db, aid, status, note, now_ms())? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+    if opts.json {
+        write_stdout("{\"ok\":${std.text.show(ok)},\"id\":\"${aid}\",\"status\":\"${status}\"}\n")
+    } else {
+        write_stdout("${status} ${aid} (ok=${std.text.show(ok)})\n")
+    }
+    if ok { 0u8 } else { 1u8 }
 }
 
 priv fn cmd_approvals(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
@@ -126,41 +167,87 @@ priv fn cmd_approvals(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, st
     let db = try { open_ready_db(opts.db_path)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
     defer bsqlite.Database.close(move db)
 
-    if sub == "list" {
-        let status = flag_str(opts.rest, "--status", "pending")
-        let rows = try { list_approvals(mut db, status)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
-        if opts.json {
-            write_stdout("${std.json.encode(rows)}\n")
-        } else {
-            for a in rows {
-                write_stdout("${a.id}\t${a.status}\t[${a.risk}]\t${a.agent_id}\t${a.title}\n")
-            }
-        }
-        return 0u8
-    }
-    if sub == "approve" || sub == "deny" {
-        let pos = positional_args(opts.rest, 2u64)
-        if pos.is_empty() {
-            write_stderr("usage: bloodbot approvals ${sub} <approval_id> [--note <text>]")
-            return 2u8
-        }
-        let aid = pos[0u64]
-        let note = flag_str(opts.rest, "--note", "")
-        let status = if sub == "approve" { "approved" } else { "denied" }
-        if opts.dry_run {
-            write_stdout("{\"dry_run\":true,\"id\":\"${aid}\",\"status\":\"${status}\"}\n")
-            return 0u8
-        }
-        let ok = try { decide_approval(mut db, aid, status, note, now_ms())? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
-        if opts.json {
-            write_stdout("{\"ok\":${std.text.show(ok)},\"id\":\"${aid}\",\"status\":\"${status}\"}\n")
-        } else {
-            write_stdout("${status} ${aid} (ok=${std.text.show(ok)})\n")
-        }
-        return if ok { 0u8 } else { 1u8 }
-    }
+    if sub == "list" { return cmd_approvals_list(mut db, opts) }
+    if sub == "approve" || sub == "deny" { return cmd_approvals_approve(mut db, opts, sub) }
     write_stderr("unknown approvals subcommand: ${sub}")
     2u8
+}
+
+priv fn cmd_mailbox_list(mut db: bsqlite.Database, opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    let to_agent = flag_str(opts.rest, "--to", "")
+    let only_unread = flag_bool(opts.rest, "--unread")
+    let rows = try { list_mailbox(mut db, to_agent, only_unread)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+    if opts.json {
+        write_stdout("${std.json.encode(rows)}\n")
+    } else {
+        for m in rows {
+            write_stdout("${m.id}\t${m.status}\t${m.from_agent} -> ${m.to_agent}\t${m.subject}\t${truncate_preview(m.body, 80u64)}\n")
+        }
+    }
+    0u8
+}
+
+priv fn cmd_mailbox_send(mut db: bsqlite.Database, opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    let to_agent = flag_str(opts.rest, "--to", "")
+    let pos = positional_args(opts.rest, 2u64)
+    let body = flag_str(opts.rest, "--body", std.text.join(pos, " "))
+    if to_agent.is_empty() || body.trim().is_empty() {
+        write_stderr("usage: bloodbot mailbox send --to <agent> --body <text> [--from <agent>] [--subject <S>] [--expects-reply]")
+        return 2u8
+    }
+    let m = MailboxMessage {
+        id: make_id("mb"),
+        from_agent: flag_str(opts.rest, "--from", "user"),
+        to_agent: to_agent,
+        subject: flag_str(opts.rest, "--subject", ""),
+        body: body,
+        expects_reply: flag_bool(opts.rest, "--expects-reply"),
+        status: "unread",
+        reply_to_id: flag_str(opts.rest, "--reply-to", ""),
+        created_ms: now_ms(),
+    }
+    if opts.dry_run {
+        write_stdout("${std.json.encode(m)}\n")
+        return 0u8
+    }
+    let encoded = std.json.encode(m)
+    let mid = m.id.clone()
+    try { send_mailbox(mut db, m)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+    if opts.json { write_stdout("${encoded}\n") } else { write_stdout("Sent mailbox message ${mid}\n") }
+    0u8
+}
+
+priv fn cmd_mailbox_read(mut db: bsqlite.Database, opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    let pos = positional_args(opts.rest, 2u64)
+    if pos.is_empty() {
+        write_stderr("usage: bloodbot mailbox read <message_id>")
+        return 2u8
+    }
+    let mid = pos[0u64]
+    let ok = try { mark_mailbox_read(mut db, mid)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+    if opts.json {
+        write_stdout("{\"ok\":${std.text.show(ok)},\"id\":\"${mid}\"}\n")
+    } else {
+        write_stdout("Marked ${mid} read (ok=${std.text.show(ok)})\n")
+    }
+    if ok { 0u8 } else { 1u8 }
+}
+
+priv fn cmd_mailbox_dispatch(mut db: bsqlite.Database, opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    let pos = positional_args(opts.rest, 2u64)
+    if pos.is_empty() {
+        write_stderr("usage: bloodbot mailbox dispatch <agent_id>")
+        return 2u8
+    }
+    let self_bin = resolve_self_bin()
+    let mcp_cfg = write_mcp_config_file(default_data_dir(), self_bin, opts.db_path, true)
+    let outcomes = dispatch_agent_mailbox(mut db, pos[0u64], mcp_cfg)
+    if opts.json {
+        write_stdout("${std.json.encode(outcomes)}\n")
+    } else {
+        write_stdout("Dispatched ${std.text.show(outcomes.len())} mailbox message(s)\n")
+    }
+    0u8
 }
 
 priv fn cmd_mailbox(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random } {
@@ -172,79 +259,10 @@ priv fn cmd_mailbox(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sy
     let db = try { open_ready_db(opts.db_path)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
     defer bsqlite.Database.close(move db)
 
-    if sub == "list" {
-        let to_agent = flag_str(opts.rest, "--to", "")
-        let only_unread = flag_bool(opts.rest, "--unread")
-        let rows = try { list_mailbox(mut db, to_agent, only_unread)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
-        if opts.json {
-            write_stdout("${std.json.encode(rows)}\n")
-        } else {
-            for m in rows {
-                write_stdout("${m.id}\t${m.status}\t${m.from_agent} -> ${m.to_agent}\t${m.subject}\t${truncate_preview(m.body, 80u64)}\n")
-            }
-        }
-        return 0u8
-    }
-    if sub == "send" {
-        let to_agent = flag_str(opts.rest, "--to", "")
-        let pos = positional_args(opts.rest, 2u64)
-        let body = flag_str(opts.rest, "--body", std.text.join(pos, " "))
-        if to_agent.is_empty() || body.trim().is_empty() {
-            write_stderr("usage: bloodbot mailbox send --to <agent> --body <text> [--from <agent>] [--subject <S>] [--expects-reply]")
-            return 2u8
-        }
-        let m = MailboxMessage {
-            id: make_id("mb"),
-            from_agent: flag_str(opts.rest, "--from", "user"),
-            to_agent: to_agent,
-            subject: flag_str(opts.rest, "--subject", ""),
-            body: body,
-            expects_reply: flag_bool(opts.rest, "--expects-reply"),
-            status: "unread",
-            reply_to_id: flag_str(opts.rest, "--reply-to", ""),
-            created_ms: now_ms(),
-        }
-        if opts.dry_run {
-            write_stdout("${std.json.encode(m)}\n")
-            return 0u8
-        }
-        let encoded = std.json.encode(m)
-        let mid = m.id.clone()
-        try { send_mailbox(mut db, m)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
-        if opts.json { write_stdout("${encoded}\n") } else { write_stdout("Sent mailbox message ${mid}\n") }
-        return 0u8
-    }
-    if sub == "read" {
-        let pos = positional_args(opts.rest, 2u64)
-        if pos.is_empty() {
-            write_stderr("usage: bloodbot mailbox read <message_id>")
-            return 2u8
-        }
-        let mid = pos[0u64]
-        let ok = try { mark_mailbox_read(mut db, mid)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
-        if opts.json {
-            write_stdout("{\"ok\":${std.text.show(ok)},\"id\":\"${mid}\"}\n")
-        } else {
-            write_stdout("Marked ${mid} read (ok=${std.text.show(ok)})\n")
-        }
-        return if ok { 0u8 } else { 1u8 }
-    }
-    if sub == "dispatch" {
-        let pos = positional_args(opts.rest, 2u64)
-        if pos.is_empty() {
-            write_stderr("usage: bloodbot mailbox dispatch <agent_id>")
-            return 2u8
-        }
-        let self_bin = resolve_self_bin()
-        let mcp_cfg = write_mcp_config_file(default_data_dir(), self_bin, opts.db_path, true)
-        let outcomes = dispatch_agent_mailbox(mut db, pos[0u64], mcp_cfg)
-        if opts.json {
-            write_stdout("${std.json.encode(outcomes)}\n")
-        } else {
-            write_stdout("Dispatched ${std.text.show(outcomes.len())} mailbox message(s)\n")
-        }
-        return 0u8
-    }
+    if sub == "list" { return cmd_mailbox_list(mut db, opts) }
+    if sub == "send" { return cmd_mailbox_send(mut db, opts) }
+    if sub == "read" { return cmd_mailbox_read(mut db, opts) }
+    if sub == "dispatch" { return cmd_mailbox_dispatch(mut db, opts) }
     write_stderr("unknown mailbox subcommand: ${sub}")
     2u8
 }

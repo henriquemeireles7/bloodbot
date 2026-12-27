@@ -83,53 +83,49 @@ priv fn normalize_dow(v: i64, is_dow: bool) -> i64 {
     if is_dow && v == 7 { 0 } else { v }
 }
 
-priv fn cron_part_matches(part: str, value: i64, min_v: i64, max_v: i64, is_dow: bool) -> bool {
-    let trimmed = part.trim()
-    if trimmed.is_empty() { return false }
+// Step of "a/N": 1 without a slash, 0 when invalid.
+priv fn cron_step(slash_parts: Vec<str>) -> i64 {
+    if slash_parts.len() != 2u64 { return 1 }
+    let .Some(parsed_step) = parse_cron_int(slash_parts[1]) else { return 0 }
+    if parsed_step <= 0 { 0 } else { parsed_step }
+}
 
-    let slash_parts = trimmed.split("/")
-    if slash_parts.len() > 2u64 { return false }
+priv fn cron_range_matches(range_parts: Vec<str>, value: i64, min_v: i64, max_v: i64, is_dow: bool, step: i64) -> bool {
+    let .Some(lo_raw) = parse_cron_int(range_parts[0]) else { return false }
+    let .Some(hi_raw) = parse_cron_int(range_parts[1]) else { return false }
+    let eff_max = if is_dow { 7 } else { max_v }
+    if lo_raw < min_v || hi_raw > eff_max || lo_raw > hi_raw { return false }
+    if value >= lo_raw && value <= hi_raw && (value - lo_raw) % step == 0 { return true }
+    // Sunday is both 0 and 7 in day-of-week ranges.
+    is_dow && value == 0 && 7 >= lo_raw && 7 <= hi_raw && (7 - lo_raw) % step == 0
+}
 
-    let base = slash_parts[0].trim()
-    let has_step = slash_parts.len() == 2u64
-    let step: i64 = 1
-    if has_step {
-        let .Some(parsed_step) = parse_cron_int(slash_parts[1]) else { return false }
-        if parsed_step <= 0 { return false }
-        step = parsed_step
-    }
-
-    if base == "*" {
-        if value < min_v || value > max_v { return false }
-        return (value - min_v) % step == 0
-    }
-
-    let range_parts = base.split("-")
-    if range_parts.len() > 2u64 { return false }
-
-    if range_parts.len() == 2u64 {
-        let .Some(lo_raw) = parse_cron_int(range_parts[0]) else { return false }
-        let .Some(hi_raw) = parse_cron_int(range_parts[1]) else { return false }
-        let eff_max = if is_dow { 7 } else { max_v }
-        if lo_raw < min_v || hi_raw > eff_max || lo_raw > hi_raw { return false }
-        if value >= lo_raw && value <= hi_raw && (value - lo_raw) % step == 0 {
-            return true
-        }
-        if is_dow && value == 0 && 7 >= lo_raw && 7 <= hi_raw && (7 - lo_raw) % step == 0 {
-            return true
-        }
-        return false
-    }
-
+priv fn cron_single_matches(base: str, value: i64, min_v: i64, max_v: i64, is_dow: bool, has_step: bool, step: i64) -> bool {
     let .Some(single_raw) = parse_cron_int(base) else { return false }
     let eff_max = if is_dow { 7 } else { max_v }
     if single_raw < min_v || single_raw > eff_max { return false }
     let single = normalize_dow(single_raw, is_dow)
-    if has_step {
-        if value < single || value > max_v { return false }
-        return (value - single) % step == 0
+    if !has_step { return value == single }
+    if value < single || value > max_v { return false }
+    (value - single) % step == 0
+}
+
+priv fn cron_part_matches(part: str, value: i64, min_v: i64, max_v: i64, is_dow: bool) -> bool {
+    let trimmed = part.trim()
+    if trimmed.is_empty() { return false }
+    let slash_parts = trimmed.split("/")
+    if slash_parts.len() > 2u64 { return false }
+    let step = cron_step(slash_parts.clone())
+    if step == 0 { return false }
+    let base = slash_parts[0].trim()
+    if base == "*" {
+        if value < min_v || value > max_v { return false }
+        return (value - min_v) % step == 0
     }
-    value == single
+    let range_parts = base.split("-")
+    if range_parts.len() > 2u64 { return false }
+    if range_parts.len() == 2u64 { return cron_range_matches(range_parts, value, min_v, max_v, is_dow, step) }
+    cron_single_matches(base, value, min_v, max_v, is_dow, slash_parts.len() == 2u64, step)
 }
 
 priv fn cron_field_matches(field: str, value: i64, min_v: i64, max_v: i64, is_dow: bool) -> bool {
@@ -181,6 +177,32 @@ priv fn run_shell_gate(gate_cmd: str) -> bool needs { std.sys.Process } {
     }
 }
 
+priv fn routine_mark(mut db: bsqlite.Database, id: str, status: str, now: i64) needs { std.sys.Fs } {
+    let _u: bool = try { update_routine_run(mut db, id, status, now)?; true } catch { _ => false }
+}
+
+// Enabled, not yet fired this UTC minute, and the schedule matches now.
+priv fn routine_due(r: Routine, cur_minute: i64, now_secs: i64) -> bool {
+    if !r.enabled { return false }
+    if r.last_run_ms > 0 && (r.last_run_ms / 60_000) >= cur_minute { return false }
+    cron_matches(r.schedule, now_secs)
+}
+
+// The $0 gate before waking any AI provider: "" to run, else the skip report.
+priv fn routine_gate_skip(mut db: bsqlite.Database, r: Routine, now: i64) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let gate = r.gate_cmd.trim()
+    if gate.is_empty() { return "" }
+    if gate == "board" {
+        let gate_res: (bool, str) = try { board_gate(mut db, r.agent_id)? } catch { _ => (false, "board_gate db error") }
+        if gate_res.0 { return "" }
+        routine_mark(mut db, r.id, "skipped:board_gate", now)
+        return "skipped:${r.id}:board_gate:${gate_res.1}"
+    }
+    if run_shell_gate(gate) { return "" }
+    routine_mark(mut db, r.id, "skipped:gate_cmd", now)
+    "skipped:${r.id}:gate_cmd"
+}
+
 pub fn run_due_routines(
     mut db: bsqlite.Database,
     mcp_config_path: str,
@@ -188,71 +210,20 @@ pub fn run_due_routines(
     let now = now_ms()
     let now_secs = now / 1_000
     let cur_minute = now_secs / 60
-    let routines: Vec<Routine> = try {
-        list_routines(mut db)?
-    } catch {
-        _ => []
-    }
-
+    let routines: Vec<Routine> = try { list_routines(mut db)? } catch { _ => [] }
     let report: Vec<str> = []
     for r in routines {
-        if !r.enabled {
+        if !routine_due(r.clone(), cur_minute, now_secs) { continue }
+        let skip = routine_gate_skip(mut db, r.clone(), now)
+        if !skip.is_empty() {
+            report.push(skip)
             continue
         }
-        // Prevent double-firing within the same UTC minute.
-        if r.last_run_ms > 0 && (r.last_run_ms / 60_000) >= cur_minute {
-            continue
-        }
-        if !cron_matches(r.schedule, now_secs) {
-            continue
-        }
-
-        // $0 Gate check before waking any AI provider.
-        let gate = r.gate_cmd.trim()
-        if gate == "board" {
-            let gate_res: (bool, str) = try {
-                board_gate(mut db, r.agent_id)?
-            } catch {
-                _ => (false, "board_gate db error")
-            }
-            if !gate_res.0 {
-                let _u: bool = try {
-                    update_routine_run(mut db, r.id, "skipped:board_gate", now)?
-                    true
-                } catch {
-                    _ => false
-                }
-                report.push("skipped:${r.id}:board_gate:${gate_res.1}")
-                continue
-            }
-        } else if !gate.is_empty() {
-            if !run_shell_gate(gate) {
-                let _u: bool = try {
-                    update_routine_run(mut db, r.id, "skipped:gate_cmd", now)?
-                    true
-                } catch {
-                    _ => false
-                }
-                report.push("skipped:${r.id}:gate_cmd")
-                continue
-            }
-        }
-
         let extra = "Scheduled routine '${r.name}' (${r.schedule})."
         let outcome = run_agent_turn(mut db, r.agent_id, "", r.prompt, mcp_config_path, extra)
-        let run_status = if outcome.ok { "ok" } else { "error" }
-        let _u: bool = try {
-            update_routine_run(mut db, r.id, run_status, now)?
-            true
-        } catch {
-            _ => false
-        }
-        if outcome.ok {
-            report.push("ran:${r.id}:ok:${outcome.trace_id}")
-        } else {
-            report.push("ran:${r.id}:error:${outcome.error}")
-        }
+        routine_mark(mut db, r.id, if outcome.ok { "ok" } else { "error" }, now)
+        if outcome.ok { report.push("ran:${r.id}:ok:${outcome.trace_id}") }
+        else { report.push("ran:${r.id}:error:${outcome.error}") }
     }
-
     report
 }

@@ -42,72 +42,58 @@ priv fn fallback_skill_name(path: str) -> str {
     if leaf.is_empty() { "skill" } else { leaf }
 }
 
+// Line index of the closing "---" of a front-matter block, or 0 when there is none.
+priv fn skill_front_matter_end(lines: Vec<str>) -> u64 {
+    if lines.len() < 2u64 || lines[0u64].trim() != "---" { return 0u64 }
+    let i: u64 = 1u64
+    while i < lines.len() {
+        if lines[i].trim() == "---" { return i }
+        i += 1u64
+    }
+    0u64
+}
+
+// (key, value) of a "key: value" front-matter line; key is "" without a colon.
+priv fn skill_front_matter_pair(raw: str) -> (str, str) {
+    let line = raw.trim()
+    let colon = try { line.find(":")? } catch { NotFound {} => std.u64.MAX }
+    if colon == std.u64.MAX { return ("", "") }
+    let key_view: view str = line[0u64..colon]
+    let key = std.text.ascii_lower_str(key_view.trim())
+    let val_view: view str = line[(colon + 1u64)..]
+    let val = strip_quotes(val_view.clone())
+    (key, val)
+}
+
+// Lines after the front matter, leading blank lines dropped.
+priv fn skill_body_after(lines: Vec<str>, body_start: u64) -> str {
+    let b = std.text.Builder.new()
+    let k: u64 = body_start
+    while k < lines.len() && lines[k].trim().is_empty() { k += 1u64 }
+    let first_line = true
+    while k < lines.len() {
+        if !first_line { b.push_str("\n") }
+        b.push_str(lines[k])
+        first_line = false
+        k += 1u64
+    }
+    b.finish()
+}
+
 pub fn parse_skill_md(path: str, scope: str, content: str) -> SkillInfo {
     let lines = content.lines()
     let name: str = ""
     let description: str = ""
-    let body_start: u64 = 0u64
-
-    if lines.len() >= 2u64 && lines[0u64].trim() == "---" {
-        let close_idx: u64 = 0u64
-        let i: u64 = 1u64
-        while i < lines.len() {
-            if lines[i].trim() == "---" {
-                close_idx = i
-                break
-            }
-            i += 1u64
-        }
-        if close_idx > 0u64 {
-            let j: u64 = 1u64
-            while j < close_idx {
-                let line = lines[j].trim()
-                let colon = try {
-                    line.find(":")?
-                } catch {
-                    NotFound {} => std.u64.MAX
-                }
-                if colon != std.u64.MAX {
-                    let key_view: view str = line[0u64..colon]
-                    let key = std.text.ascii_lower_str(key_view.trim())
-                    let val_view: view str = line[(colon + 1u64)..]
-                    let val = strip_quotes(val_view.clone())
-                    if key == "name" {
-                        name = val
-                    } else if key == "description" {
-                        description = val
-                    }
-                }
-                j += 1u64
-            }
-            body_start = close_idx + 1u64
-        }
+    let close_idx = skill_front_matter_end(lines.clone())
+    let j: u64 = 1u64
+    while j < close_idx {
+        let kv = skill_front_matter_pair(lines[j])
+        if kv.0 == "name" { name = kv.1 }
+        else if kv.0 == "description" { description = kv.1 }
+        j += 1u64
     }
-
-    if name.is_empty() {
-        name = fallback_skill_name(path)
-    }
-
-    let body = if body_start == 0u64 {
-        content.clone()
-    } else {
-        let b = std.text.Builder.new()
-        let k: u64 = body_start
-        while k < lines.len() && lines[k].trim().is_empty() {
-            k += 1u64
-        }
-        let first_line = true
-        while k < lines.len() {
-            if !first_line {
-                b.push_str("\n")
-            }
-            b.push_str(lines[k])
-            first_line = false
-            k += 1u64
-        }
-        b.finish()
-    }
-
+    if name.is_empty() { name = fallback_skill_name(path) }
+    let body = if close_idx == 0u64 { content.clone() } else { skill_body_after(lines.clone(), close_idx + 1u64) }
     let id = std.text.ascii_lower_str(name)
     SkillInfo {
         id: id,

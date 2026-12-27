@@ -362,6 +362,103 @@ priv fn cmd_doctor(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys
     if rep.ok { 0u8 } else { 1u8 }
 }
 
+priv fn cmd_agent_list(mut db: bsqlite.Database, opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    let rows = try { list_agents(mut db)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+    if opts.json {
+        write_stdout("${std.json.encode(rows)}\n")
+    } else if rows.is_empty() {
+        write_stdout("No agents configured. Run `bloodbot init` or `bloodbot agent add <name>`.\n")
+    } else {
+        for a in rows {
+            let st = if a.paused { "paused" } else { "active" }
+            write_stdout("${a.id}\t${a.name}\t${a.provider}\t${st}\t${a.workspace}\n")
+        }
+    }
+    0u8
+}
+
+priv fn cmd_agent_add(mut db: bsqlite.Database, opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    let pos = positional_args(opts.rest, 2u64)
+    let name = if !pos.is_empty() { pos[0u64].clone() } else { flag_str(opts.rest, "--name", "") }
+    if name.trim().is_empty() {
+        write_stderr("usage: bloodbot agent add <name> [--id ID] [--provider claude|codex|gemini|opencode] [--model M] [--workspace DIR] [--title T] [--description D] [--instructions I] [--skills CSV] [--no-browser]")
+        return 2u8
+    }
+    let ts = now_ms()
+    let id = flag_str(opts.rest, "--id", std.text.ascii_lower_str(name))
+    let a = Agent {
+        id: id,
+        name: name,
+        title: flag_str(opts.rest, "--title", name),
+        description: flag_str(opts.rest, "--description", ""),
+        provider: flag_str(opts.rest, "--provider", "claude"),
+        model: flag_str(opts.rest, "--model", ""),
+        workspace: flag_str(opts.rest, "--workspace", "."),
+        instructions: flag_str(opts.rest, "--instructions", ""),
+        section: flag_str(opts.rest, "--section", "general"),
+        paused: false,
+        skills_csv: flag_str(opts.rest, "--skills", ""),
+        browser_enabled: !flag_bool(opts.rest, "--no-browser"),
+        created_ms: ts,
+        updated_ms: ts,
+    }
+    if opts.dry_run {
+        write_stdout("${std.json.encode(a)}\n")
+        return 0u8
+    }
+    let encoded = std.json.encode(a)
+    let aid = a.id.clone()
+    try { upsert_agent(mut db, a)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+    if opts.json { write_stdout("${encoded}\n") } else { write_stdout("Saved agent ${aid}\n") }
+    0u8
+}
+
+priv fn cmd_agent_show(mut db: bsqlite.Database, opts: CliOpts, sub: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    let pos = positional_args(opts.rest, 2u64)
+    if pos.is_empty() {
+        write_stderr("usage: bloodbot agent ${sub} <agent_id_or_name>")
+        return 2u8
+    }
+    let key = pos[0u64]
+    let found = try { find_agent_any(mut db, key)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+    let .Some(ag) = found else {
+        write_stderr("agent not found: ${key}")
+        return 1u8
+    }
+    if sub == "show" {
+        if opts.json {
+            write_stdout("${std.json.encode(ag)}\n")
+        } else {
+            write_stdout("id:           ${ag.id}\nname:         ${ag.name}\nprovider:     ${ag.provider}\nmodel:        ${ag.model}\nworkspace:    ${ag.workspace}\npaused:       ${std.text.show(ag.paused)}\nskills_csv:   ${ag.skills_csv}\nbrowser:      ${std.text.show(ag.browser_enabled)}\n")
+        }
+        return 0u8
+    }
+    if sub == "delete" {
+        if opts.dry_run {
+            write_stdout("{\"dry_run\":true,\"delete_agent\":\"${ag.id}\"}\n")
+            return 0u8
+        }
+        let ok = try { delete_agent(mut db, ag.id)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+        if opts.json {
+            write_stdout("{\"deleted\":${std.text.show(ok)},\"id\":\"${ag.id}\"}\n")
+        } else {
+            write_stdout("Deleted agent ${ag.id}\n")
+        }
+        return 0u8
+    }
+    let next_paused = sub == "pause"
+    let updated = Agent { paused: next_paused, updated_ms: now_ms(), ..ag }
+    if opts.dry_run {
+        write_stdout("${std.json.encode(updated)}\n")
+        return 0u8
+    }
+    let encoded = std.json.encode(updated)
+    let uid = updated.id.clone()
+    try { upsert_agent(mut db, updated)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+    if opts.json { write_stdout("${encoded}\n") } else { write_stdout("Agent ${uid} paused=${std.text.show(next_paused)}\n") }
+    0u8
+}
+
 priv fn cmd_agent(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
     if opts.rest.len() < 2u64 {
         write_stderr("usage: bloodbot agent <list|add|show|pause|resume|delete> ...")
@@ -378,105 +475,84 @@ priv fn cmd_agent(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sy
     }
     defer bsqlite.Database.close(move db)
 
-    if sub == "list" {
-        let rows = try { list_agents(mut db)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
-        if opts.json {
-            write_stdout("${std.json.encode(rows)}\n")
-        } else if rows.is_empty() {
-            write_stdout("No agents configured. Run `bloodbot init` or `bloodbot agent add <name>`.\n")
-        } else {
-            for a in rows {
-                let st = if a.paused { "paused" } else { "active" }
-                write_stdout("${a.id}\t${a.name}\t${a.provider}\t${st}\t${a.workspace}\n")
-            }
-        }
-        return 0u8
-    }
+    if sub == "list" { return cmd_agent_list(mut db, opts) }
 
-    if sub == "add" {
-        let pos = positional_args(opts.rest, 2u64)
-        let name = if !pos.is_empty() { pos[0u64].clone() } else { flag_str(opts.rest, "--name", "") }
-        if name.trim().is_empty() {
-            write_stderr("usage: bloodbot agent add <name> [--id ID] [--provider claude|codex|gemini|opencode] [--model M] [--workspace DIR] [--title T] [--description D] [--instructions I] [--skills CSV] [--no-browser]")
-            return 2u8
-        }
-        let ts = now_ms()
-        let id = flag_str(opts.rest, "--id", std.text.ascii_lower_str(name))
-        let a = Agent {
-            id: id,
-            name: name,
-            title: flag_str(opts.rest, "--title", name),
-            description: flag_str(opts.rest, "--description", ""),
-            provider: flag_str(opts.rest, "--provider", "claude"),
-            model: flag_str(opts.rest, "--model", ""),
-            workspace: flag_str(opts.rest, "--workspace", "."),
-            instructions: flag_str(opts.rest, "--instructions", ""),
-            section: flag_str(opts.rest, "--section", "general"),
-            paused: false,
-            skills_csv: flag_str(opts.rest, "--skills", ""),
-            browser_enabled: !flag_bool(opts.rest, "--no-browser"),
-            created_ms: ts,
-            updated_ms: ts,
-        }
-        if opts.dry_run {
-            write_stdout("${std.json.encode(a)}\n")
-            return 0u8
-        }
-        let encoded = std.json.encode(a)
-        let aid = a.id.clone()
-        try { upsert_agent(mut db, a)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
-        if opts.json { write_stdout("${encoded}\n") } else { write_stdout("Saved agent ${aid}\n") }
-        return 0u8
-    }
+    if sub == "add" { return cmd_agent_add(mut db, opts) }
 
-    if sub == "show" || sub == "pause" || sub == "resume" || sub == "delete" {
-        let pos = positional_args(opts.rest, 2u64)
-        if pos.is_empty() {
-            write_stderr("usage: bloodbot agent ${sub} <agent_id_or_name>")
-            return 2u8
-        }
-        let key = pos[0u64]
-        let found = try { find_agent_any(mut db, key)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
-        let .Some(ag) = found else {
-            write_stderr("agent not found: ${key}")
-            return 1u8
-        }
-        if sub == "show" {
-            if opts.json {
-                write_stdout("${std.json.encode(ag)}\n")
-            } else {
-                write_stdout("id:           ${ag.id}\nname:         ${ag.name}\nprovider:     ${ag.provider}\nmodel:        ${ag.model}\nworkspace:    ${ag.workspace}\npaused:       ${std.text.show(ag.paused)}\nskills_csv:   ${ag.skills_csv}\nbrowser:      ${std.text.show(ag.browser_enabled)}\n")
-            }
-            return 0u8
-        }
-        if sub == "delete" {
-            if opts.dry_run {
-                write_stdout("{\"dry_run\":true,\"delete_agent\":\"${ag.id}\"}\n")
-                return 0u8
-            }
-            let ok = try { delete_agent(mut db, ag.id)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
-            if opts.json {
-                write_stdout("{\"deleted\":${std.text.show(ok)},\"id\":\"${ag.id}\"}\n")
-            } else {
-                write_stdout("Deleted agent ${ag.id}\n")
-            }
-            return 0u8
-        }
-        let next_paused = sub == "pause"
-        let updated = Agent { paused: next_paused, updated_ms: now_ms(), ..ag }
-        if opts.dry_run {
-            write_stdout("${std.json.encode(updated)}\n")
-            return 0u8
-        }
-        let encoded = std.json.encode(updated)
-        let uid = updated.id.clone()
-        try { upsert_agent(mut db, updated)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
-        if opts.json { write_stdout("${encoded}\n") } else { write_stdout("Agent ${uid} paused=${std.text.show(next_paused)}\n") }
-        return 0u8
-    }
+    if sub == "show" || sub == "pause" || sub == "resume" || sub == "delete" { return cmd_agent_show(mut db, opts, sub) }
 
     write_stderr("unknown agent subcommand: ${sub}")
     2u8
+}
+
+priv fn cmd_thread_list(mut db: bsqlite.Database, opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    let agent_id = flag_str(opts.rest, "--agent", "")
+    let rows = try { list_threads(mut db, agent_id)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+    if opts.json {
+        write_stdout("${std.json.encode(rows)}\n")
+    } else {
+        for t in rows {
+            write_stdout("${t.id}\t${t.agent_id}\t${t.status}\t${t.title}\n")
+        }
+    }
+    0u8
+}
+
+priv fn cmd_thread_new(mut db: bsqlite.Database, opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    let pos = positional_args(opts.rest, 2u64)
+    let agent_id = if !pos.is_empty() { pos[0u64].clone() } else { flag_str(opts.rest, "--agent", "builder") }
+    let title = flag_str(opts.rest, "--title", "New thread")
+    let ts = now_ms()
+    let th = Thread {
+        id: make_id("th"),
+        agent_id: agent_id,
+        title: title,
+        status: "idle",
+        created_ms: ts,
+        updated_ms: ts,
+    }
+    if opts.dry_run {
+        write_stdout("${std.json.encode(th)}\n")
+        return 0u8
+    }
+    let encoded = std.json.encode(th)
+    let tid = th.id.clone()
+    try { create_thread(mut db, th)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+    if opts.json { write_stdout("${encoded}\n") } else { write_stdout("${tid}\n") }
+    0u8
+}
+
+priv fn cmd_thread_show(mut db: bsqlite.Database, opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    let pos = positional_args(opts.rest, 2u64)
+    if pos.is_empty() {
+        write_stderr("usage: bloodbot thread show <thread_id>")
+        return 2u8
+    }
+    let tid = pos[0u64]
+    let msgs = try { list_messages(mut db, tid)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+    if opts.json {
+        write_stdout("${std.json.encode(msgs)}\n")
+    } else {
+        for m in msgs {
+            write_stdout("[${m.role}] ${m.content}\n")
+        }
+    }
+    0u8
+}
+
+priv fn cmd_thread_search(mut db: bsqlite.Database, opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    let pos = positional_args(opts.rest, 2u64)
+    let q = if !pos.is_empty() { pos[0u64].clone() } else { flag_str(opts.rest, "--query", "") }
+    let limit = parse_i64_or(flag_str(opts.rest, "--limit", "20"), 20)
+    let msgs = try { search_messages(mut db, q, limit)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+    if opts.json {
+        write_stdout("${std.json.encode(msgs)}\n")
+    } else {
+        for m in msgs {
+            write_stdout("${m.thread_id}\t[${m.role}]\t${truncate_preview(m.content, 120u64)}\n")
+        }
+    }
+    0u8
 }
 
 priv fn cmd_thread(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
@@ -496,72 +572,10 @@ priv fn cmd_thread(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
         return code
     }
 
-    if sub == "list" {
-        let agent_id = flag_str(opts.rest, "--agent", "")
-        let rows = try { list_threads(mut db, agent_id)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
-        if opts.json {
-            write_stdout("${std.json.encode(rows)}\n")
-        } else {
-            for t in rows {
-                write_stdout("${t.id}\t${t.agent_id}\t${t.status}\t${t.title}\n")
-            }
-        }
-        return 0u8
-    }
-    if sub == "new" {
-        let pos = positional_args(opts.rest, 2u64)
-        let agent_id = if !pos.is_empty() { pos[0u64].clone() } else { flag_str(opts.rest, "--agent", "builder") }
-        let title = flag_str(opts.rest, "--title", "New thread")
-        let ts = now_ms()
-        let th = Thread {
-            id: make_id("th"),
-            agent_id: agent_id,
-            title: title,
-            status: "idle",
-            created_ms: ts,
-            updated_ms: ts,
-        }
-        if opts.dry_run {
-            write_stdout("${std.json.encode(th)}\n")
-            return 0u8
-        }
-        let encoded = std.json.encode(th)
-        let tid = th.id.clone()
-        try { create_thread(mut db, th)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
-        if opts.json { write_stdout("${encoded}\n") } else { write_stdout("${tid}\n") }
-        return 0u8
-    }
-    if sub == "show" {
-        let pos = positional_args(opts.rest, 2u64)
-        if pos.is_empty() {
-            write_stderr("usage: bloodbot thread show <thread_id>")
-            return 2u8
-        }
-        let tid = pos[0u64]
-        let msgs = try { list_messages(mut db, tid)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
-        if opts.json {
-            write_stdout("${std.json.encode(msgs)}\n")
-        } else {
-            for m in msgs {
-                write_stdout("[${m.role}] ${m.content}\n")
-            }
-        }
-        return 0u8
-    }
-    if sub == "search" {
-        let pos = positional_args(opts.rest, 2u64)
-        let q = if !pos.is_empty() { pos[0u64].clone() } else { flag_str(opts.rest, "--query", "") }
-        let limit = parse_i64_or(flag_str(opts.rest, "--limit", "20"), 20)
-        let msgs = try { search_messages(mut db, q, limit)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
-        if opts.json {
-            write_stdout("${std.json.encode(msgs)}\n")
-        } else {
-            for m in msgs {
-                write_stdout("${m.thread_id}\t[${m.role}]\t${truncate_preview(m.content, 120u64)}\n")
-            }
-        }
-        return 0u8
-    }
+    if sub == "list" { return cmd_thread_list(mut db, opts) }
+    if sub == "new" { return cmd_thread_new(mut db, opts) }
+    if sub == "show" { return cmd_thread_show(mut db, opts) }
+    if sub == "search" { return cmd_thread_search(mut db, opts) }
     write_stderr("unknown thread subcommand: ${sub}")
     2u8
 }
@@ -622,6 +636,31 @@ priv fn cmd_chat(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.S
     if outcome.ok { 0u8 } else { 1u8 }
 }
 
+priv fn run_cli_command(cmd: str, opts: CliOpts) -> Option<u8> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.tasks.Tasks } {
+    if cmd == "init" { return .Some(cmd_init(opts)) }
+    if cmd == "doctor" { return .Some(cmd_doctor(opts)) }
+    if cmd == "serve" { return .Some(start_http_server(opts.host, opts.port, opts.db_path, opts.repo_dir)) }
+    if cmd == "agent" { return .Some(cmd_agent(opts)) }
+    if cmd == "thread" { return .Some(cmd_thread(opts)) }
+    if cmd == "chat" { return .Some(cmd_chat(opts)) }
+    if cmd == "board" || cmd == "jobs" { return .Some(cmd_board(opts)) }
+    if cmd == "usage" { return .Some(cmd_usage(opts)) }
+    if cmd == "traces" { return .Some(cmd_traces(opts)) }
+    if cmd == "tables" { return .Some(cmd_tables(opts)) }
+    if cmd == "memories" { return .Some(cmd_memories(opts)) }
+    if cmd == "skills" { return .Some(cmd_skills(opts)) }
+    if cmd == "routines" { return .Some(cmd_routines(opts)) }
+    if cmd == "approvals" { return .Some(cmd_approvals(opts)) }
+    if cmd == "mailbox" { return .Some(cmd_mailbox(opts)) }
+    if cmd == "browser" { return .Some(cmd_browser(opts)) }
+    if cmd == "gate" { return .Some(cmd_gate(opts)) }
+    if cmd == "policy" { return .Some(cmd_policy(opts)) }
+    if cmd == "mcp-bridge" { return .Some(run_mcp_bridge(opts.db_path)) }
+    if cmd == "migrate-openbot" { return .Some(cmd_migrate_openbot(opts)) }
+    if cmd == "hooks" { return .Some(cmd_hooks(opts)) }
+    .None
+}
+
 pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.tasks.Tasks } {
     let opts = parse_cli_opts(args)
     if opts.rest.is_empty() {
@@ -641,29 +680,7 @@ pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio
         }
         return 0u8
     }
-    if cmd == "init" { return cmd_init(opts) }
-    if cmd == "doctor" { return cmd_doctor(opts) }
-    if cmd == "serve" {
-        return start_http_server(opts.host, opts.port, opts.db_path, opts.repo_dir)
-    }
-    if cmd == "agent" { return cmd_agent(opts) }
-    if cmd == "thread" { return cmd_thread(opts) }
-    if cmd == "chat" { return cmd_chat(opts) }
-    if cmd == "board" || cmd == "jobs" { return cmd_board(opts) }
-    if cmd == "usage" { return cmd_usage(opts) }
-    if cmd == "traces" { return cmd_traces(opts) }
-    if cmd == "tables" { return cmd_tables(opts) }
-    if cmd == "memories" { return cmd_memories(opts) }
-    if cmd == "skills" { return cmd_skills(opts) }
-    if cmd == "routines" { return cmd_routines(opts) }
-    if cmd == "approvals" { return cmd_approvals(opts) }
-    if cmd == "mailbox" { return cmd_mailbox(opts) }
-    if cmd == "browser" { return cmd_browser(opts) }
-    if cmd == "gate" { return cmd_gate(opts) }
-    if cmd == "policy" { return cmd_policy(opts) }
-    if cmd == "mcp-bridge" { return run_mcp_bridge(opts.db_path) }
-    if cmd == "migrate-openbot" { return cmd_migrate_openbot(opts) }
-    if cmd == "hooks" { return cmd_hooks(opts) }
+    if run_cli_command(cmd, opts) is .Some(code) { return code }
     if cmd_v04_dispatch(cmd, opts) is .Some(code) { return code }
 
     write_stderr("unknown command: ${cmd} (run `bloodbot help`)")

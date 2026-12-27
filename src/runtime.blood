@@ -149,6 +149,56 @@ priv fn dispatch_provider(
     }
 }
 
+priv fn rt_load_agent(mut db: bsqlite.Database, agent_id: str) -> Result<Agent, str> needs { std.sys.Fs } {
+    let found: Option<Agent> = try { get_agent(mut db, agent_id)? } catch { _ => { return .Err("database error loading agent: ${agent_id}") } }
+    match found {
+        .Some(ag) => .Ok(ag)
+        .None => .Err("agent not found: ${agent_id}")
+    }
+}
+
+// Marks an existing thread running (returning its provider session id) or
+// creates a new one (returning "").
+priv fn rt_open_thread(
+    mut db: bsqlite.Database,
+    existing: Option<Thread>,
+    eff_tid: str,
+    agent_id: str,
+    user_prompt: str,
+    start_ms: i64,
+) -> Result<str, str> needs { std.sys.Fs } {
+    if existing is .Some(t) {
+        let sid = t.provider_session_id.clone()
+        let _upd: bool = try { update_thread_session(mut db, eff_tid, sid, "running", start_ms)?; true } catch { _ => false }
+        return .Ok(sid)
+    }
+    let new_thread = Thread {
+        id: eff_tid.clone(),
+        agent_id: agent_id.clone(),
+        title: truncate_preview(user_prompt, 64u64),
+        provider_session_id: "",
+        status: "running",
+        pinned: false,
+        archived: false,
+        created_ms: start_ms,
+        updated_ms: start_ms,
+    }
+    let created: bool = try { create_thread(mut db, new_thread)?; true } catch { _ => false }
+    if created { .Ok("") } else { .Err("database error creating thread") }
+}
+
+priv fn rt_save_message(mut db: bsqlite.Database, msg: Message) needs { std.sys.Fs } {
+    let _ok: bool = try { add_message(mut db, msg)?; true } catch { _ => false }
+}
+
+priv fn rt_save_span(mut db: bsqlite.Database, span: TraceSpan) needs { std.sys.Fs } {
+    let _ok: bool = try { record_trace_span(mut db, span)?; true } catch { _ => false }
+}
+
+priv fn rt_elapsed_ms(reported_ms: i64, start_ms: i64, end_ms: i64) -> i64 {
+    if reported_ms > 0 { reported_ms } else if end_ms >= start_ms { end_ms - start_ms } else { 0 }
+}
+
 pub fn run_agent_turn(
     mut db: bsqlite.Database,
     agent_id: str,
@@ -161,29 +211,9 @@ pub fn run_agent_turn(
     let trace_id = make_id("tr")
 
     // 1. Load Agent
-    let agent_res: Result<Option<Agent>, str> = try {
-        .Ok(get_agent(mut db, agent_id)?)
-    } catch {
-        _ => .Err("database error loading agent: ${agent_id}")
-    }
-    let agent_opt = match agent_res {
-        .Ok(opt) => opt
-        .Err(msg) => {
-            return TurnOutcome {
-                ok: false,
-                thread_id: thread_id.clone(),
-                trace_id,
-                error: msg,
-            }
-        }
-    }
-    let .Some(agent) = agent_opt else {
-        return TurnOutcome {
-            ok: false,
-            thread_id: thread_id.clone(),
-            trace_id,
-            error: "agent not found: ${agent_id}",
-        }
+    let agent = match rt_load_agent(mut db, agent_id) {
+        .Ok(ag) => ag
+        .Err(msg) => { return TurnOutcome { ok: false, thread_id: thread_id.clone(), trace_id, error: msg } }
     }
     if agent.paused {
         return TurnOutcome {
@@ -204,46 +234,18 @@ pub fn run_agent_turn(
         .None
     }
 
-    let existing_sid = ""
     let pre_batch = begin_write_batch(mut db)
-    match existing_thread_opt {
-        .Some(t) => {
-            existing_sid = t.provider_session_id.clone()
-            let _upd: bool = try {
-                update_thread_session(mut db, eff_tid, existing_sid, "running", start_ms)?
-                true
-            } catch {
-                _ => false
-            }
-        }
-        .None => {
-            let new_thread = Thread {
-                id: eff_tid.clone(),
-                agent_id: agent.id.clone(),
-                title: truncate_preview(user_prompt, 64u64),
-                provider_session_id: "",
-                status: "running",
-                pinned: false,
-                archived: false,
-                created_ms: start_ms,
-                updated_ms: start_ms,
-            }
-            let created: bool = try {
-                create_thread(mut db, new_thread)?
-                true
-            } catch {
-                _ => false
-            }
-            if !created {
-                end_write_batch(mut db, pre_batch, false)
-                return TurnOutcome {
-                    ok: false,
-                    thread_id: eff_tid,
-                    trace_id,
-                    provider: agent.provider.clone(),
-                    model: agent.model.clone(),
-                    error: "database error creating thread",
-                }
+    let existing_sid = match rt_open_thread(mut db, existing_thread_opt, eff_tid, agent.id, user_prompt, start_ms) {
+        .Ok(sid) => sid
+        .Err(msg) => {
+            end_write_batch(mut db, pre_batch, false)
+            return TurnOutcome {
+                ok: false,
+                thread_id: eff_tid,
+                trace_id,
+                provider: agent.provider.clone(),
+                model: agent.model.clone(),
+                error: msg,
             }
         }
     }
@@ -259,12 +261,7 @@ pub fn run_agent_turn(
         trace_id: trace_id.clone(),
         created_ms: start_ms,
     }
-    let _saved_user: bool = try {
-        add_message(mut db, user_msg)?
-        true
-    } catch {
-        _ => false
-    }
+    rt_save_message(mut db, user_msg)
     // Commit before the provider runs: the user message must be visible
     // (and durable) for the whole length of a slow provider turn.
     end_write_batch(mut db, pre_batch, true)
@@ -284,13 +281,7 @@ pub fn run_agent_turn(
     let prov_res = dispatch_provider(agent, user_prompt, sys_prompt, existing_sid, mcp_config_path)
     let end_ms = now_ms()
 
-    let elapsed_ms = if prov_res.duration_ms > 0 {
-        prov_res.duration_ms
-    } else if end_ms >= start_ms {
-        end_ms - start_ms
-    } else {
-        0
-    }
+    let elapsed_ms = rt_elapsed_ms(prov_res.duration_ms, start_ms, end_ms)
     let status_str = if prov_res.ok { "ok" } else { "error" }
     let eff_provider = if prov_res.provider.is_empty() { agent.provider.clone() } else { prov_res.provider.clone() }
     let eff_model = if prov_res.model.is_empty() { agent.model.clone() } else { prov_res.model.clone() }
@@ -316,12 +307,7 @@ pub fn run_agent_turn(
             ended_ms: end_ms,
             duration_ms: 0,
         }
-        let _ts_ok: bool = try {
-            record_trace_span(mut db, tool_span)?
-            true
-        } catch {
-            _ => false
-        }
+        rt_save_span(mut db, tool_span)
     }
 
     // 7. Persist provider & root trace spans
@@ -341,12 +327,7 @@ pub fn run_agent_turn(
         ended_ms: end_ms,
         duration_ms: elapsed_ms,
     }
-    let _ps_ok: bool = try {
-        record_trace_span(mut db, provider_span)?
-        true
-    } catch {
-        _ => false
-    }
+    rt_save_span(mut db, provider_span)
 
     let root_span = TraceSpan {
         id: root_span_id,
@@ -364,12 +345,7 @@ pub fn run_agent_turn(
         ended_ms: end_ms,
         duration_ms: elapsed_ms,
     }
-    let _rs_ok: bool = try {
-        record_trace_span(mut db, root_span)?
-        true
-    } catch {
-        _ => false
-    }
+    rt_save_span(mut db, root_span)
 
     // 8. Persist UsageEvent
     let usage = UsageEvent {
@@ -387,31 +363,15 @@ pub fn run_agent_turn(
         status: status_str,
         created_ms: end_ms,
     }
-    let _u_ok: bool = try {
-        record_usage(mut db, usage)?
-        true
-    } catch {
-        _ => false
-    }
+    let _u_ok: bool = try { record_usage(mut db, usage)?; true } catch { _ => false }
 
     // 9. Update thread session + status
     let thread_status = if prov_res.ok { "idle" } else { "error" }
-    let _th_ok: bool = try {
-        update_thread_session(mut db, eff_tid, next_sid, thread_status, end_ms)?
-        true
-    } catch {
-        _ => false
-    }
+    let _th_ok: bool = try { update_thread_session(mut db, eff_tid, next_sid, thread_status, end_ms)?; true } catch { _ => false }
 
     // 10. Persist assistant Message
     let tool_calls_json = std.json.encode(prov_res.tool_calls)
-    let assistant_content = if prov_res.ok {
-        prov_res.reply.clone()
-    } else if !prov_res.reply.is_empty() {
-        prov_res.reply.clone()
-    } else {
-        "Error: ${prov_res.error}"
-    }
+    let assistant_content = if prov_res.ok || !prov_res.reply.is_empty() { prov_res.reply.clone() } else { "Error: ${prov_res.error}" }
     let assistant_msg = Message {
         id: make_id("msg"),
         thread_id: eff_tid.clone(),
@@ -422,12 +382,7 @@ pub fn run_agent_turn(
         trace_id: trace_id.clone(),
         created_ms: end_ms,
     }
-    let _am_ok: bool = try {
-        add_message(mut db, assistant_msg)?
-        true
-    } catch {
-        _ => false
-    }
+    rt_save_message(mut db, assistant_msg)
     end_write_batch(mut db, post_batch, true)
 
     TurnOutcome {

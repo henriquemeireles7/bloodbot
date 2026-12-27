@@ -52,8 +52,69 @@ priv fn tbl_is_system_table(name: str) -> bool {
     lo.starts_with("bb_") || lo.starts_with("sqlite_")
 }
 
-priv fn tbl_is_ascii_ws(b: u8) -> bool {
-    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+// Index after a "-- comment" that starts at i.
+priv fn tbl_skip_line_comment(sql: str, start: u64) -> u64 {
+    let n = sql.len()
+    let i = start + 2u64
+    while i < n && sql.byte(i) != '\n' { i += 1u64 }
+    i
+}
+
+// Index after a 'string' literal that starts at i ('' is an escaped quote).
+priv fn tbl_skip_string(sql: str, start: u64) -> u64 {
+    let n = sql.len()
+    let i = start + 1u64
+    while i < n {
+        if sql.byte(i) != '\'' {
+            i += 1u64
+            continue
+        }
+        if i + 1u64 < n && sql.byte(i + 1u64) == '\'' {
+            i += 2u64
+            continue
+        }
+        return i + 1u64
+    }
+    i
+}
+
+// Pushes a "quoted", `quoted` or [bracketed] identifier; returns the index after it.
+priv fn tbl_quoted_ident(mut tokens: Vec<str>, sql: str, start: u64) -> u64 {
+    let n = sql.len()
+    let b = sql.byte(start)
+    let end_ch: u8 = if b == '[' { ']' } else { b }
+    let i = start + 1u64
+    let buf = std.bytes.Bytes.new()
+    while i < n {
+        let c = sql.byte(i)
+        if c != end_ch {
+            buf.push_byte(c)
+            i += 1u64
+            continue
+        }
+        if end_ch != ']' && i + 1u64 < n && sql.byte(i + 1u64) == end_ch {
+            buf.push_byte(c)
+            i += 2u64
+            continue
+        }
+        i += 1u64
+        break
+    }
+    tokens.push(tbl_ascii_lower(std.text.from_utf8_lossy(buf.view_of())))
+    i
+}
+
+// Pushes a bare word; returns the index after it.
+priv fn tbl_word(mut tokens: Vec<str>, sql: str, start: u64) -> u64 {
+    let n = sql.len()
+    let i = start
+    let buf = std.bytes.Bytes.new()
+    while i < n && tbl_is_ident_char(sql.byte(i)) {
+        buf.push_byte(sql.byte(i))
+        i += 1u64
+    }
+    tokens.push(tbl_ascii_lower(std.text.from_utf8_lossy(buf.view_of())))
+    i
 }
 
 // Extracts bare/quoted SQL identifier & keyword tokens (outside single-quoted
@@ -64,75 +125,15 @@ priv fn tbl_tokenize_sql(sql: str) -> Vec<str> {
     let i: u64 = 0u64
     while i < n {
         let b = sql.byte(i)
-        if tbl_is_ascii_ws(b) {
+        if b == '-' && i + 1u64 < n && sql.byte(i + 1u64) == '-' { i = tbl_skip_line_comment(sql, i) }
+        else if b == '\'' { i = tbl_skip_string(sql, i) }
+        else if b == '"' || b == '`' || b == '[' { i = tbl_quoted_ident(mut tokens, sql, i) }
+        else if tbl_is_ident_char(b) { i = tbl_word(mut tokens, sql, i) }
+        else {
+            if b == ';' { tokens.push(";") }
+            else if b == '=' { tokens.push("=") }
             i += 1u64
-            continue
         }
-        if b == '-' && i + 1u64 < n && sql.byte(i + 1u64) == '-' {
-            i += 2u64
-            while i < n && sql.byte(i) != '\n' {
-                i += 1u64
-            }
-            continue
-        }
-        if b == '\'' {
-            i += 1u64
-            while i < n {
-                if sql.byte(i) == '\'' {
-                    if i + 1u64 < n && sql.byte(i + 1u64) == '\'' {
-                        i += 2u64
-                    } else {
-                        i += 1u64
-                        break
-                    }
-                } else {
-                    i += 1u64
-                }
-            }
-            continue
-        }
-        if b == '"' || b == '`' || b == '[' {
-            let end_ch: u8 = if b == '[' { ']' } else { b }
-            i += 1u64
-            let buf = std.bytes.Bytes.new()
-            while i < n {
-                let c = sql.byte(i)
-                if c == end_ch {
-                    if end_ch != ']' && i + 1u64 < n && sql.byte(i + 1u64) == end_ch {
-                        buf.push_byte(c)
-                        i += 2u64
-                    } else {
-                        i += 1u64
-                        break
-                    }
-                } else {
-                    buf.push_byte(c)
-                    i += 1u64
-                }
-            }
-            tokens.push(tbl_ascii_lower(std.text.from_utf8_lossy(buf.view_of())))
-            continue
-        }
-        if tbl_is_ident_char(b) {
-            let buf = std.bytes.Bytes.new()
-            while i < n && tbl_is_ident_char(sql.byte(i)) {
-                buf.push_byte(sql.byte(i))
-                i += 1u64
-            }
-            tokens.push(tbl_ascii_lower(std.text.from_utf8_lossy(buf.view_of())))
-            continue
-        }
-        if b == ';' {
-            tokens.push(";")
-            i += 1u64
-            continue
-        }
-        if b == '=' {
-            tokens.push("=")
-            i += 1u64
-            continue
-        }
-        i += 1u64
     }
     tokens
 }

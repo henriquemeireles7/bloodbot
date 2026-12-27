@@ -1,5 +1,259 @@
 namespace bloodbot
 
+priv fn cmd_board_open(mut db: bsqlite.Database, opts: CliOpts, ts: i64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    let pos = positional_args(opts.rest, 2u64)
+    let title = flag_str(opts.rest, "--title", if !pos.is_empty() { pos[0u64].clone() } else { "" })
+    if title.trim().is_empty() {
+        write_stderr("usage: bloodbot board open --title <TITLE> [--project P] [--owner O] [--kind K] [--tags CSV] [--priority N] [--parent ID] [--why W] [--proof-plan P]")
+        return 2u8
+    }
+    let task = BoardTask {
+        id: make_id("t"),
+        parent_id: flag_str(opts.rest, "--parent", ""),
+        title: title,
+        project: flag_str(opts.rest, "--project", "default"),
+        owner: flag_str(opts.rest, "--owner", ""),
+        kind: flag_str(opts.rest, "--kind", "task"),
+        status: "open",
+        tags_csv: flag_str(opts.rest, "--tags", "always"),
+        priority: parse_i64_or(flag_str(opts.rest, "--priority", "50"), 50),
+        why: flag_str(opts.rest, "--why", ""),
+        proof_plan: flag_str(opts.rest, "--proof-plan", ""),
+        created_ms: ts,
+        updated_ms: ts,
+    }
+    if opts.dry_run {
+        write_stdout("${std.json.encode(task)}\n")
+        return 0u8
+    }
+    let opened = try { board_open(mut db, task)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+    if opts.json {
+        write_stdout("${std.json.encode(opened)}\n")
+    } else {
+        write_stdout("Opened ${opened.id}: ${opened.title}\n")
+    }
+    0u8
+}
+
+priv fn cmd_board_claim(mut db: bsqlite.Database, opts: CliOpts, ts: i64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    let pos = positional_args(opts.rest, 2u64)
+    if pos.is_empty() {
+        write_stderr("usage: bloodbot board claim <task_id> [--owner <agent>]")
+        return 2u8
+    }
+    let tid = pos[0u64].clone()
+    let owner = flag_str(opts.rest, "--owner", "builder")
+    if opts.dry_run {
+        write_stdout("{\"dry_run\":true,\"claim\":\"${tid}\",\"owner\":\"${owner}\"}\n")
+        return 0u8
+    }
+    let ok = try { board_claim(mut db, tid, owner, ts)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+    if opts.json {
+        write_stdout("{\"claimed\":${std.text.show(ok)},\"task_id\":\"${tid}\",\"owner\":\"${owner}\"}\n")
+    } else if ok {
+        write_stdout("Claimed ${tid} for ${owner}\n")
+    } else {
+        write_stderr("Could not claim ${tid} (missing or already claimed)\n")
+    }
+    if ok { 0u8 } else { 1u8 }
+}
+
+priv fn cmd_board_next(mut db: bsqlite.Database, opts: CliOpts, ts: i64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    let owner = flag_str(opts.rest, "--owner", "builder")
+    let next_opt = try { board_next_claim(mut db, owner, ts)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+    match next_opt {
+        .Some(t) => {
+            if opts.json {
+                write_stdout("${std.json.encode(t)}\n")
+            } else {
+                write_stdout("Claimed ${t.id} (p=${std.text.show(t.priority)}): ${t.title}\n")
+            }
+            return 0u8
+        }
+        .None => {
+            if opts.json { write_stdout("null\n") } else { write_stdout("No open tasks to claim.\n") }
+            return 0u8
+        }
+    }
+}
+
+priv fn cmd_board_done(mut db: bsqlite.Database, opts: CliOpts, ts: i64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    let pos = positional_args(opts.rest, 2u64)
+    if pos.is_empty() {
+        write_stderr("usage: bloodbot board done <task_id> --result R [--proof-ref P] [--what-changed W] [--unchecked U] [--lesson L] [--speed S]")
+        return 2u8
+    }
+    let tid = pos[0u64].clone()
+    let result = flag_str(opts.rest, "--result", "")
+    let proof_ref = flag_str(opts.rest, "--proof-ref", "")
+    let what_changed = flag_str(opts.rest, "--what-changed", "")
+    let unchecked = flag_str(opts.rest, "--unchecked", "")
+    let lesson = flag_str(opts.rest, "--lesson", "")
+    let speed_note = flag_str(opts.rest, "--speed", "")
+    if opts.dry_run {
+        write_stdout("{\"dry_run\":true,\"done\":\"${tid}\"}\n")
+        return 0u8
+    }
+    let res = try {
+        board_done(mut db, tid, result, proof_ref, what_changed, unchecked, lesson, speed_note, ts)?
+    } catch {
+        e => { write_stderr("db error: ${e}"); return 1u8 }
+    }
+    return match res {
+        .Ok(ok) => {
+            if opts.json {
+                write_stdout("{\"done\":${std.text.show(ok)},\"task_id\":\"${tid}\"}\n")
+            } else {
+                write_stdout("Closed ${tid}\n")
+            }
+            if ok { 0u8 } else { 1u8 }
+        }
+        .Err(msg) => {
+            write_stderr("board done rejected: ${msg}")
+            1u8
+        }
+    }
+}
+
+priv fn cmd_board_list(mut db: bsqlite.Database, opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    let status = flag_str(opts.rest, "--status", "")
+    let owner = flag_str(opts.rest, "--owner", "")
+    let tag = flag_str(opts.rest, "--tag", "")
+    let rows = try { board_list(mut db, status, owner, tag)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+    if opts.json {
+        write_stdout("${std.json.encode(rows)}\n")
+    } else {
+        for t in rows {
+            write_stdout("${t.id}\t${t.status}\tp=${std.text.show(t.priority)}\t${t.owner}\t[${t.tags_csv}]\t${t.title}\n")
+        }
+    }
+    0u8
+}
+
+priv fn cmd_board_show(mut db: bsqlite.Database, opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    let pos = positional_args(opts.rest, 2u64)
+    if pos.is_empty() {
+        write_stderr("usage: bloodbot board show <task_id>")
+        return 2u8
+    }
+    let tid = pos[0u64].clone()
+    let found = try { board_get(mut db, tid)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+    let .Some(t) = found else {
+        write_stderr("task not found: ${tid}")
+        return 1u8
+    }
+    if opts.json {
+        write_stdout("${std.json.encode(t)}\n")
+    } else {
+        write_stdout("id:       ${t.id}\ntitle:    ${t.title}\nstatus:   ${t.status}\nowner:    ${t.owner}\nproject:  ${t.project}\ntags:     ${t.tags_csv}\npriority: ${std.text.show(t.priority)}\nwhy:      ${t.why}\nresult:   ${t.result}\nproof:    ${t.proof_ref}\nlesson:   ${t.lesson}\n")
+    }
+    0u8
+}
+
+priv fn cmd_board_search(mut db: bsqlite.Database, opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    let pos = positional_args(opts.rest, 2u64)
+    let q = if !pos.is_empty() { pos[0u64].clone() } else { flag_str(opts.rest, "--query", "") }
+    let limit = parse_i64_or(flag_str(opts.rest, "--limit", "20"), 20)
+    let rows = try { board_search(mut db, q, limit)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+    if opts.json {
+        write_stdout("${std.json.encode(rows)}\n")
+    } else {
+        for t in rows {
+            write_stdout("${t.id}\t${t.status}\t${t.title}\n")
+        }
+    }
+    0u8
+}
+
+priv fn cmd_board_tree(mut db: bsqlite.Database, opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    let pos = positional_args(opts.rest, 2u64)
+    if pos.is_empty() {
+        write_stderr("usage: bloodbot board tree <root_id>")
+        return 2u8
+    }
+    let rows = try { board_tree(mut db, pos[0u64])? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+    if opts.json {
+        write_stdout("${std.json.encode(rows)}\n")
+    } else {
+        for t in rows {
+            let indent = if t.parent_id.is_empty() { "" } else { "  -> " }
+            write_stdout("${indent}${t.id}\t[${t.status}]\t${t.title}\n")
+        }
+    }
+    0u8
+}
+
+priv fn cmd_board_pulse(mut db: bsqlite.Database, opts: CliOpts, ts: i64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    let p = try { build_pulse(mut db, ts)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+    if opts.json {
+        write_stdout("${std.json.encode(p)}\n")
+    } else {
+        write_stdout("BloodBot Pulse\n")
+        write_stdout("  Agents:    ${std.text.show(p.agents_active)}/${std.text.show(p.agents_total)} active\n")
+        write_stdout("  Tasks:     open=${std.text.show(p.open_tasks)} in_progress=${std.text.show(p.in_progress_tasks)} done=${std.text.show(p.done_tasks)}\n")
+        write_stdout("  Approvals: ${std.text.show(p.pending_approvals)} pending\n")
+        write_stdout("  Mailbox:   ${std.text.show(p.unread_mailbox)} unread\n")
+        write_stdout("  Usage:     ${std.text.show(p.total_turns)} turns, ${std.text.show(p.total_tokens)} tokens\n")
+    }
+    0u8
+}
+
+priv fn cmd_board_outcome(mut db: bsqlite.Database, opts: CliOpts, ts: i64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    let pos = positional_args(opts.rest, 2u64)
+    if pos.is_empty() {
+        write_stderr("usage: bloodbot board outcome <task_id> --metric <name> --value <num> [--notes <text>]")
+        return 2u8
+    }
+    let tid = pos[0u64].clone()
+    let metric = flag_str(opts.rest, "--metric", "")
+    if metric.is_empty() {
+        let rows = try { board_list_outcomes(mut db, tid)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+        if opts.json {
+            write_stdout("${std.json.encode(rows)}\n")
+        } else {
+            for o in rows {
+                write_stdout("${o.id}\t${o.metric_name}=${std.text.show(o.metric_value)}\t${o.notes}\n")
+            }
+        }
+        return 0u8
+    }
+    let o = BoardOutcome {
+        id: make_id("out"),
+        task_id: tid,
+        metric_name: metric,
+        metric_value: parse_f64_or(flag_str(opts.rest, "--value", "0"), 0.0),
+        notes: flag_str(opts.rest, "--notes", ""),
+        created_ms: ts,
+    }
+    if opts.dry_run {
+        write_stdout("${std.json.encode(o)}\n")
+        return 0u8
+    }
+    let encoded = std.json.encode(o)
+    let oid = o.id.clone()
+    try { board_log_outcome(mut db, o)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+    if opts.json { write_stdout("${encoded}\n") } else { write_stdout("Logged outcome ${oid}\n") }
+    0u8
+}
+
+priv fn cmd_board_gate(mut db: bsqlite.Database, opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    let owner = flag_str(opts.rest, "--owner", "builder")
+    let res = try { board_gate(mut db, owner)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+    if opts.json {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("allowed", res.0)
+        w.field_str("owner", owner)
+        w.field_str("reason", res.1)
+        w.end_object()
+        write_stdout("${w.finish()}\n")
+    } else {
+        let st = if res.0 { "PASS" } else { "BLOCK" }
+        write_stdout("${st}: ${res.1}\n")
+    }
+    if res.0 { 0u8 } else { 1u8 }
+}
+
 priv fn cmd_board(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
     if opts.rest.len() < 2u64 {
         write_stderr("usage: bloodbot board <open|claim|next|done|list|show|search|tree|pulse|outcome|gate> ...")
@@ -14,259 +268,27 @@ priv fn cmd_board(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sy
     defer bsqlite.Database.close(move db)
     let ts = now_ms()
 
-    if sub == "open" {
-        let pos = positional_args(opts.rest, 2u64)
-        let title = flag_str(opts.rest, "--title", if !pos.is_empty() { pos[0u64].clone() } else { "" })
-        if title.trim().is_empty() {
-            write_stderr("usage: bloodbot board open --title <TITLE> [--project P] [--owner O] [--kind K] [--tags CSV] [--priority N] [--parent ID] [--why W] [--proof-plan P]")
-            return 2u8
-        }
-        let task = BoardTask {
-            id: make_id("t"),
-            parent_id: flag_str(opts.rest, "--parent", ""),
-            title: title,
-            project: flag_str(opts.rest, "--project", "default"),
-            owner: flag_str(opts.rest, "--owner", ""),
-            kind: flag_str(opts.rest, "--kind", "task"),
-            status: "open",
-            tags_csv: flag_str(opts.rest, "--tags", "always"),
-            priority: parse_i64_or(flag_str(opts.rest, "--priority", "50"), 50),
-            why: flag_str(opts.rest, "--why", ""),
-            proof_plan: flag_str(opts.rest, "--proof-plan", ""),
-            created_ms: ts,
-            updated_ms: ts,
-        }
-        if opts.dry_run {
-            write_stdout("${std.json.encode(task)}\n")
-            return 0u8
-        }
-        let opened = try { board_open(mut db, task)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
-        if opts.json {
-            write_stdout("${std.json.encode(opened)}\n")
-        } else {
-            write_stdout("Opened ${opened.id}: ${opened.title}\n")
-        }
-        return 0u8
-    }
+    if sub == "open" { return cmd_board_open(mut db, opts, ts) }
 
-    if sub == "claim" {
-        let pos = positional_args(opts.rest, 2u64)
-        if pos.is_empty() {
-            write_stderr("usage: bloodbot board claim <task_id> [--owner <agent>]")
-            return 2u8
-        }
-        let tid = pos[0u64].clone()
-        let owner = flag_str(opts.rest, "--owner", "builder")
-        if opts.dry_run {
-            write_stdout("{\"dry_run\":true,\"claim\":\"${tid}\",\"owner\":\"${owner}\"}\n")
-            return 0u8
-        }
-        let ok = try { board_claim(mut db, tid, owner, ts)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
-        if opts.json {
-            write_stdout("{\"claimed\":${std.text.show(ok)},\"task_id\":\"${tid}\",\"owner\":\"${owner}\"}\n")
-        } else if ok {
-            write_stdout("Claimed ${tid} for ${owner}\n")
-        } else {
-            write_stderr("Could not claim ${tid} (missing or already claimed)\n")
-        }
-        return if ok { 0u8 } else { 1u8 }
-    }
+    if sub == "claim" { return cmd_board_claim(mut db, opts, ts) }
 
-    if sub == "next" {
-        let owner = flag_str(opts.rest, "--owner", "builder")
-        let next_opt = try { board_next_claim(mut db, owner, ts)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
-        match next_opt {
-            .Some(t) => {
-                if opts.json {
-                    write_stdout("${std.json.encode(t)}\n")
-                } else {
-                    write_stdout("Claimed ${t.id} (p=${std.text.show(t.priority)}): ${t.title}\n")
-                }
-                return 0u8
-            }
-            .None => {
-                if opts.json { write_stdout("null\n") } else { write_stdout("No open tasks to claim.\n") }
-                return 0u8
-            }
-        }
-    }
+    if sub == "next" { return cmd_board_next(mut db, opts, ts) }
 
-    if sub == "done" {
-        let pos = positional_args(opts.rest, 2u64)
-        if pos.is_empty() {
-            write_stderr("usage: bloodbot board done <task_id> --result R [--proof-ref P] [--what-changed W] [--unchecked U] [--lesson L] [--speed S]")
-            return 2u8
-        }
-        let tid = pos[0u64].clone()
-        let result = flag_str(opts.rest, "--result", "")
-        let proof_ref = flag_str(opts.rest, "--proof-ref", "")
-        let what_changed = flag_str(opts.rest, "--what-changed", "")
-        let unchecked = flag_str(opts.rest, "--unchecked", "")
-        let lesson = flag_str(opts.rest, "--lesson", "")
-        let speed_note = flag_str(opts.rest, "--speed", "")
-        if opts.dry_run {
-            write_stdout("{\"dry_run\":true,\"done\":\"${tid}\"}\n")
-            return 0u8
-        }
-        let res = try {
-            board_done(mut db, tid, result, proof_ref, what_changed, unchecked, lesson, speed_note, ts)?
-        } catch {
-            e => { write_stderr("db error: ${e}"); return 1u8 }
-        }
-        return match res {
-            .Ok(ok) => {
-                if opts.json {
-                    write_stdout("{\"done\":${std.text.show(ok)},\"task_id\":\"${tid}\"}\n")
-                } else {
-                    write_stdout("Closed ${tid}\n")
-                }
-                if ok { 0u8 } else { 1u8 }
-            }
-            .Err(msg) => {
-                write_stderr("board done rejected: ${msg}")
-                1u8
-            }
-        }
-    }
+    if sub == "done" { return cmd_board_done(mut db, opts, ts) }
 
-    if sub == "list" {
-        let status = flag_str(opts.rest, "--status", "")
-        let owner = flag_str(opts.rest, "--owner", "")
-        let tag = flag_str(opts.rest, "--tag", "")
-        let rows = try { board_list(mut db, status, owner, tag)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
-        if opts.json {
-            write_stdout("${std.json.encode(rows)}\n")
-        } else {
-            for t in rows {
-                write_stdout("${t.id}\t${t.status}\tp=${std.text.show(t.priority)}\t${t.owner}\t[${t.tags_csv}]\t${t.title}\n")
-            }
-        }
-        return 0u8
-    }
+    if sub == "list" { return cmd_board_list(mut db, opts) }
 
-    if sub == "show" {
-        let pos = positional_args(opts.rest, 2u64)
-        if pos.is_empty() {
-            write_stderr("usage: bloodbot board show <task_id>")
-            return 2u8
-        }
-        let tid = pos[0u64].clone()
-        let found = try { board_get(mut db, tid)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
-        let .Some(t) = found else {
-            write_stderr("task not found: ${tid}")
-            return 1u8
-        }
-        if opts.json {
-            write_stdout("${std.json.encode(t)}\n")
-        } else {
-            write_stdout("id:       ${t.id}\ntitle:    ${t.title}\nstatus:   ${t.status}\nowner:    ${t.owner}\nproject:  ${t.project}\ntags:     ${t.tags_csv}\npriority: ${std.text.show(t.priority)}\nwhy:      ${t.why}\nresult:   ${t.result}\nproof:    ${t.proof_ref}\nlesson:   ${t.lesson}\n")
-        }
-        return 0u8
-    }
+    if sub == "show" { return cmd_board_show(mut db, opts) }
 
-    if sub == "search" {
-        let pos = positional_args(opts.rest, 2u64)
-        let q = if !pos.is_empty() { pos[0u64].clone() } else { flag_str(opts.rest, "--query", "") }
-        let limit = parse_i64_or(flag_str(opts.rest, "--limit", "20"), 20)
-        let rows = try { board_search(mut db, q, limit)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
-        if opts.json {
-            write_stdout("${std.json.encode(rows)}\n")
-        } else {
-            for t in rows {
-                write_stdout("${t.id}\t${t.status}\t${t.title}\n")
-            }
-        }
-        return 0u8
-    }
+    if sub == "search" { return cmd_board_search(mut db, opts) }
 
-    if sub == "tree" {
-        let pos = positional_args(opts.rest, 2u64)
-        if pos.is_empty() {
-            write_stderr("usage: bloodbot board tree <root_id>")
-            return 2u8
-        }
-        let rows = try { board_tree(mut db, pos[0u64])? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
-        if opts.json {
-            write_stdout("${std.json.encode(rows)}\n")
-        } else {
-            for t in rows {
-                let indent = if t.parent_id.is_empty() { "" } else { "  -> " }
-                write_stdout("${indent}${t.id}\t[${t.status}]\t${t.title}\n")
-            }
-        }
-        return 0u8
-    }
+    if sub == "tree" { return cmd_board_tree(mut db, opts) }
 
-    if sub == "pulse" {
-        let p = try { build_pulse(mut db, ts)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
-        if opts.json {
-            write_stdout("${std.json.encode(p)}\n")
-        } else {
-            write_stdout("BloodBot Pulse\n")
-            write_stdout("  Agents:    ${std.text.show(p.agents_active)}/${std.text.show(p.agents_total)} active\n")
-            write_stdout("  Tasks:     open=${std.text.show(p.open_tasks)} in_progress=${std.text.show(p.in_progress_tasks)} done=${std.text.show(p.done_tasks)}\n")
-            write_stdout("  Approvals: ${std.text.show(p.pending_approvals)} pending\n")
-            write_stdout("  Mailbox:   ${std.text.show(p.unread_mailbox)} unread\n")
-            write_stdout("  Usage:     ${std.text.show(p.total_turns)} turns, ${std.text.show(p.total_tokens)} tokens\n")
-        }
-        return 0u8
-    }
+    if sub == "pulse" { return cmd_board_pulse(mut db, opts, ts) }
 
-    if sub == "outcome" {
-        let pos = positional_args(opts.rest, 2u64)
-        if pos.is_empty() {
-            write_stderr("usage: bloodbot board outcome <task_id> --metric <name> --value <num> [--notes <text>]")
-            return 2u8
-        }
-        let tid = pos[0u64].clone()
-        let metric = flag_str(opts.rest, "--metric", "")
-        if metric.is_empty() {
-            let rows = try { board_list_outcomes(mut db, tid)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
-            if opts.json {
-                write_stdout("${std.json.encode(rows)}\n")
-            } else {
-                for o in rows {
-                    write_stdout("${o.id}\t${o.metric_name}=${std.text.show(o.metric_value)}\t${o.notes}\n")
-                }
-            }
-            return 0u8
-        }
-        let o = BoardOutcome {
-            id: make_id("out"),
-            task_id: tid,
-            metric_name: metric,
-            metric_value: parse_f64_or(flag_str(opts.rest, "--value", "0"), 0.0),
-            notes: flag_str(opts.rest, "--notes", ""),
-            created_ms: ts,
-        }
-        if opts.dry_run {
-            write_stdout("${std.json.encode(o)}\n")
-            return 0u8
-        }
-        let encoded = std.json.encode(o)
-        let oid = o.id.clone()
-        try { board_log_outcome(mut db, o)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
-        if opts.json { write_stdout("${encoded}\n") } else { write_stdout("Logged outcome ${oid}\n") }
-        return 0u8
-    }
+    if sub == "outcome" { return cmd_board_outcome(mut db, opts, ts) }
 
-    if sub == "gate" {
-        let owner = flag_str(opts.rest, "--owner", "builder")
-        let res = try { board_gate(mut db, owner)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
-        if opts.json {
-            let w = std.json.Writer.new()
-            w.begin_object()
-            w.field_bool("allowed", res.0)
-            w.field_str("owner", owner)
-            w.field_str("reason", res.1)
-            w.end_object()
-            write_stdout("${w.finish()}\n")
-        } else {
-            let st = if res.0 { "PASS" } else { "BLOCK" }
-            write_stdout("${st}: ${res.1}\n")
-        }
-        return if res.0 { 0u8 } else { 1u8 }
-    }
+    if sub == "gate" { return cmd_board_gate(mut db, opts) }
 
     write_stderr("unknown board subcommand: ${sub}")
     2u8
@@ -308,6 +330,73 @@ priv fn cmd_traces(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     0u8
 }
 
+priv fn cmd_tables_list(mut db: bsqlite.Database, opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let inc = flag_bool(opts.rest, "--system") || flag_bool(opts.rest, "--all")
+    let rows = try { list_user_tables(mut db, inc)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+    if opts.json {
+        write_stdout("${std.json.encode(rows)}\n")
+    } else {
+        for t in rows {
+            let kind = if t.is_system { "system" } else { "user" }
+            write_stdout("${t.name}\trows=${std.text.show(t.row_count)}\t${kind}\n")
+        }
+    }
+    0u8
+}
+
+priv fn cmd_tables_query(mut db: bsqlite.Database, opts: CliOpts, sub: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let pos = positional_args(opts.rest, 2u64)
+    if pos.is_empty() {
+        write_stderr("usage: bloodbot tables ${sub} <sql>")
+        return 2u8
+    }
+    let sql = std.text.join(pos, " ")
+    if sub == "exec" && opts.dry_run {
+        write_stdout("{\"dry_run\":true,\"sql\":${std.json.encode(sql)}}\n")
+        return 0u8
+    }
+    let res = if sub == "query" { query_table_sql(mut db, sql) } else { execute_table_sql(mut db, sql) }
+    if opts.json {
+        write_stdout("${std.json.encode(res)}\n")
+    } else if !res.ok {
+        write_stderr("sql error: ${res.error}")
+    } else if sub == "exec" {
+        write_stdout("ok (changes=${std.text.show(res.changes)})\n")
+    } else {
+        if !res.columns.is_empty() {
+            let hdr = std.text.join(res.columns.clone(), "\t")
+            write_stdout("${hdr}\n")
+        }
+        for r in res.rows {
+            let line = std.text.join(r.clone(), "\t")
+            write_stdout("${line}\n")
+        }
+    }
+    if res.ok { 0u8 } else { 1u8 }
+}
+
+priv fn cmd_tables_delete(mut db: bsqlite.Database, opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let pos = positional_args(opts.rest, 2u64)
+    if pos.is_empty() {
+        write_stderr("usage: bloodbot tables delete <table_name>")
+        return 2u8
+    }
+    let name = pos[0u64]
+    if opts.dry_run {
+        write_stdout("{\"dry_run\":true,\"delete_table\":\"${name}\"}\n")
+        return 0u8
+    }
+    let res = delete_user_table(mut db, name)
+    if opts.json {
+        write_stdout("${std.json.encode(res)}\n")
+    } else if res.ok {
+        write_stdout("Deleted table ${name}\n")
+    } else {
+        write_stderr("delete table error: ${res.error}")
+    }
+    if res.ok { 0u8 } else { 1u8 }
+}
+
 priv fn cmd_tables(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     if opts.rest.len() < 2u64 {
         write_stderr("usage: bloodbot tables <list|query|exec|delete> ...")
@@ -317,72 +406,89 @@ priv fn cmd_tables(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
     let db = try { open_ready_db(opts.db_path)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
     defer bsqlite.Database.close(move db)
 
-    if sub == "list" {
-        let inc = flag_bool(opts.rest, "--system") || flag_bool(opts.rest, "--all")
-        let rows = try { list_user_tables(mut db, inc)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
-        if opts.json {
-            write_stdout("${std.json.encode(rows)}\n")
-        } else {
-            for t in rows {
-                let kind = if t.is_system { "system" } else { "user" }
-                write_stdout("${t.name}\trows=${std.text.show(t.row_count)}\t${kind}\n")
-            }
-        }
-        return 0u8
-    }
-    if sub == "query" || sub == "exec" {
-        let pos = positional_args(opts.rest, 2u64)
-        if pos.is_empty() {
-            write_stderr("usage: bloodbot tables ${sub} <sql>")
-            return 2u8
-        }
-        let sql = std.text.join(pos, " ")
-        if sub == "exec" && opts.dry_run {
-            write_stdout("{\"dry_run\":true,\"sql\":${std.json.encode(sql)}}\n")
-            return 0u8
-        }
-        let res = if sub == "query" { query_table_sql(mut db, sql) } else { execute_table_sql(mut db, sql) }
-        if opts.json {
-            write_stdout("${std.json.encode(res)}\n")
-        } else if !res.ok {
-            write_stderr("sql error: ${res.error}")
-        } else if sub == "exec" {
-            write_stdout("ok (changes=${std.text.show(res.changes)})\n")
-        } else {
-            if !res.columns.is_empty() {
-                let hdr = std.text.join(res.columns.clone(), "\t")
-                write_stdout("${hdr}\n")
-            }
-            for r in res.rows {
-                let line = std.text.join(r.clone(), "\t")
-                write_stdout("${line}\n")
-            }
-        }
-        return if res.ok { 0u8 } else { 1u8 }
-    }
-    if sub == "delete" {
-        let pos = positional_args(opts.rest, 2u64)
-        if pos.is_empty() {
-            write_stderr("usage: bloodbot tables delete <table_name>")
-            return 2u8
-        }
-        let name = pos[0u64]
-        if opts.dry_run {
-            write_stdout("{\"dry_run\":true,\"delete_table\":\"${name}\"}\n")
-            return 0u8
-        }
-        let res = delete_user_table(mut db, name)
-        if opts.json {
-            write_stdout("${std.json.encode(res)}\n")
-        } else if res.ok {
-            write_stdout("Deleted table ${name}\n")
-        } else {
-            write_stderr("delete table error: ${res.error}")
-        }
-        return if res.ok { 0u8 } else { 1u8 }
-    }
+    if sub == "list" { return cmd_tables_list(mut db, opts) }
+    if sub == "query" || sub == "exec" { return cmd_tables_query(mut db, opts, sub) }
+    if sub == "delete" { return cmd_tables_delete(mut db, opts) }
     write_stderr("unknown tables subcommand: ${sub}")
     2u8
+}
+
+priv fn cmd_memories_list(mut db: bsqlite.Database, opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    let agent_id = flag_str(opts.rest, "--agent", "")
+    let rows = try { list_memories(mut db, agent_id)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+    if opts.json {
+        write_stdout("${std.json.encode(rows)}\n")
+    } else {
+        for m in rows {
+            write_stdout("${m.id}\t${m.agent_id}\t[${m.label}]\t${truncate_preview(m.content, 120u64)}\n")
+        }
+    }
+    0u8
+}
+
+priv fn cmd_memories_add(mut db: bsqlite.Database, opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    let pos = positional_args(opts.rest, 2u64)
+    let content = flag_str(opts.rest, "--content", std.text.join(pos, " "))
+    if content.trim().is_empty() {
+        write_stderr("usage: bloodbot memories add <content> [--agent ID] [--label L] [--scope S] [--inclusion I]")
+        return 2u8
+    }
+    let ts = now_ms()
+    let mem = Memory {
+        id: make_id("mem"),
+        agent_id: flag_str(opts.rest, "--agent", "global"),
+        scope: flag_str(opts.rest, "--scope", "agent"),
+        inclusion: flag_str(opts.rest, "--inclusion", "searchable"),
+        label: flag_str(opts.rest, "--label", ""),
+        content: content,
+        created_ms: ts,
+        updated_ms: ts,
+    }
+    if opts.dry_run {
+        write_stdout("${std.json.encode(mem)}\n")
+        return 0u8
+    }
+    let encoded = std.json.encode(mem)
+    let mid = mem.id.clone()
+    try { add_memory(mut db, mem)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+    if opts.json { write_stdout("${encoded}\n") } else { write_stdout("Saved memory ${mid}\n") }
+    0u8
+}
+
+priv fn cmd_memories_search(mut db: bsqlite.Database, opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    let pos = positional_args(opts.rest, 2u64)
+    let q = if !pos.is_empty() { pos[0u64].clone() } else { flag_str(opts.rest, "--query", "") }
+    let agent_id = flag_str(opts.rest, "--agent", "")
+    let limit = parse_i64_or(flag_str(opts.rest, "--limit", "20"), 20)
+    let rows = try { search_memories(mut db, agent_id, q, limit)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+    if opts.json {
+        write_stdout("${std.json.encode(rows)}\n")
+    } else {
+        for m in rows {
+            write_stdout("${m.id}\t${m.agent_id}\t[${m.label}]\t${truncate_preview(m.content, 120u64)}\n")
+        }
+    }
+    0u8
+}
+
+priv fn cmd_memories_delete(mut db: bsqlite.Database, opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    let pos = positional_args(opts.rest, 2u64)
+    if pos.is_empty() {
+        write_stderr("usage: bloodbot memories delete <memory_id>")
+        return 2u8
+    }
+    let mid = pos[0u64]
+    if opts.dry_run {
+        write_stdout("{\"dry_run\":true,\"delete_memory\":\"${mid}\"}\n")
+        return 0u8
+    }
+    let ok = try { delete_memory(mut db, mid)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+    if opts.json {
+        write_stdout("{\"deleted\":${std.text.show(ok)},\"id\":\"${mid}\"}\n")
+    } else {
+        write_stdout("Deleted memory ${mid} (ok=${std.text.show(ok)})\n")
+    }
+    if ok { 0u8 } else { 1u8 }
 }
 
 priv fn cmd_memories(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
@@ -394,80 +500,10 @@ priv fn cmd_memories(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std
     let db = try { open_ready_db(opts.db_path)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
     defer bsqlite.Database.close(move db)
 
-    if sub == "list" {
-        let agent_id = flag_str(opts.rest, "--agent", "")
-        let rows = try { list_memories(mut db, agent_id)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
-        if opts.json {
-            write_stdout("${std.json.encode(rows)}\n")
-        } else {
-            for m in rows {
-                write_stdout("${m.id}\t${m.agent_id}\t[${m.label}]\t${truncate_preview(m.content, 120u64)}\n")
-            }
-        }
-        return 0u8
-    }
-    if sub == "add" {
-        let pos = positional_args(opts.rest, 2u64)
-        let content = flag_str(opts.rest, "--content", std.text.join(pos, " "))
-        if content.trim().is_empty() {
-            write_stderr("usage: bloodbot memories add <content> [--agent ID] [--label L] [--scope S] [--inclusion I]")
-            return 2u8
-        }
-        let ts = now_ms()
-        let mem = Memory {
-            id: make_id("mem"),
-            agent_id: flag_str(opts.rest, "--agent", "global"),
-            scope: flag_str(opts.rest, "--scope", "agent"),
-            inclusion: flag_str(opts.rest, "--inclusion", "searchable"),
-            label: flag_str(opts.rest, "--label", ""),
-            content: content,
-            created_ms: ts,
-            updated_ms: ts,
-        }
-        if opts.dry_run {
-            write_stdout("${std.json.encode(mem)}\n")
-            return 0u8
-        }
-        let encoded = std.json.encode(mem)
-        let mid = mem.id.clone()
-        try { add_memory(mut db, mem)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
-        if opts.json { write_stdout("${encoded}\n") } else { write_stdout("Saved memory ${mid}\n") }
-        return 0u8
-    }
-    if sub == "search" {
-        let pos = positional_args(opts.rest, 2u64)
-        let q = if !pos.is_empty() { pos[0u64].clone() } else { flag_str(opts.rest, "--query", "") }
-        let agent_id = flag_str(opts.rest, "--agent", "")
-        let limit = parse_i64_or(flag_str(opts.rest, "--limit", "20"), 20)
-        let rows = try { search_memories(mut db, agent_id, q, limit)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
-        if opts.json {
-            write_stdout("${std.json.encode(rows)}\n")
-        } else {
-            for m in rows {
-                write_stdout("${m.id}\t${m.agent_id}\t[${m.label}]\t${truncate_preview(m.content, 120u64)}\n")
-            }
-        }
-        return 0u8
-    }
-    if sub == "delete" {
-        let pos = positional_args(opts.rest, 2u64)
-        if pos.is_empty() {
-            write_stderr("usage: bloodbot memories delete <memory_id>")
-            return 2u8
-        }
-        let mid = pos[0u64]
-        if opts.dry_run {
-            write_stdout("{\"dry_run\":true,\"delete_memory\":\"${mid}\"}\n")
-            return 0u8
-        }
-        let ok = try { delete_memory(mut db, mid)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
-        if opts.json {
-            write_stdout("{\"deleted\":${std.text.show(ok)},\"id\":\"${mid}\"}\n")
-        } else {
-            write_stdout("Deleted memory ${mid} (ok=${std.text.show(ok)})\n")
-        }
-        return if ok { 0u8 } else { 1u8 }
-    }
+    if sub == "list" { return cmd_memories_list(mut db, opts) }
+    if sub == "add" { return cmd_memories_add(mut db, opts) }
+    if sub == "search" { return cmd_memories_search(mut db, opts) }
+    if sub == "delete" { return cmd_memories_delete(mut db, opts) }
     write_stderr("unknown memories subcommand: ${sub}")
     2u8
 }

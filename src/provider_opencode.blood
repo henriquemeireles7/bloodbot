@@ -78,36 +78,41 @@ priv fn opencode_error_text(c: std.json.Cursor) -> str fails { std.json.Bad } {
     if name.is_empty() { "opencode returned an error" } else { name }
 }
 
+priv fn opencode_part(mut res: ProviderTurnResult, mut texts: Vec<str>, ev: str, part: std.json.Cursor) fails { std.json.Bad } {
+    if ev == "text" {
+        let txt = part.str_or("text", "")?
+        if !txt.is_empty() { texts.push(txt) }
+    } else if ev == "tool_use" {
+        opencode_tool_event(part, mut res)?
+    } else if ev == "step_finish" {
+        opencode_step_tokens(part, mut res)?
+    }
+}
+
+priv fn opencode_line(mut res: ProviderTurnResult, mut texts: Vec<str>, line: str) -> bool fails { std.json.Bad } {
+    let c = std.json.Cursor.new(line)
+    let ev = c.str_or("type", "")?
+    if ev.is_empty() { return false }
+    let sid = c.str_or("sessionID", "")?
+    if !sid.is_empty() { res.session_id = sid }
+    if ev == "error" {
+        res.ok = false
+        res.error = opencode_error_text(c)?
+    } else if c.opt_field("part")? is .Some(part) {
+        opencode_part(mut res, mut texts, ev, part)?
+    }
+    true
+}
+
 pub fn parse_opencode_json(raw: str) -> ProviderTurnResult {
     let res = ProviderTurnResult { provider: "opencode" }
     let texts: Vec<str> = []
     let parsed_any = false
     for line in raw.lines() {
-        let trimmed = line.trim()
-        if trimmed.is_empty() || !trimmed.starts_with("{") { continue }
-        let _ok: bool = try {
-            let c = std.json.Cursor.new(trimmed)
-            let ev = c.str_or("type", "")?
-            if ev.is_empty() { false } else {
-                parsed_any = true
-                let sid = c.str_or("sessionID", "")?
-                if !sid.is_empty() { res.session_id = sid }
-                if ev == "error" {
-                    res.ok = false
-                    res.error = opencode_error_text(c)?
-                } else if c.opt_field("part")? is .Some(part) {
-                    if ev == "text" {
-                        let txt = part.str_or("text", "")?
-                        if !txt.is_empty() { texts.push(txt) }
-                    } else if ev == "tool_use" {
-                        opencode_tool_event(part, mut res)?
-                    } else if ev == "step_finish" {
-                        opencode_step_tokens(part, mut res)?
-                    }
-                }
-                true
-            }
-        } catch { std.json.Bad { .. } => false }
+        let obj = json_object_line(line)
+        if obj.is_empty() { continue }
+        if !json_line_str(obj, "type").is_empty() { parsed_any = true }
+        let _typed = try { opencode_line(mut res, mut texts, obj)? } catch { std.json.Bad { .. } => false }
     }
     if !texts.is_empty() { res.reply = std.text.join(texts, "\n") }
     else if !parsed_any { res.reply = raw.trim() }
