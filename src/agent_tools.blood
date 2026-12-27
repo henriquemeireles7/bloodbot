@@ -286,7 +286,7 @@ priv fn agt_t_read(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> (
     if key.is_empty() { return (false, "missing argument: agent_id or name") }
     let found = try { agt_resolve(mut db, key)? } catch { e => return (false, "db error: ${e}") }
     match move found {
-        .Some(a) => (true, std.json.encode(a))
+        .Some(a) => try { (true, fs_encode_agent_with_skills(mut db, a, ".")?) } catch { e => (false, "db error: ${e}") }
         .None => (false, "No agent ${key}")
     }
 }

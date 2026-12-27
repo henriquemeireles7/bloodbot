@@ -53,8 +53,8 @@ pub fn open_store_ro(db_path: str) -> bsqlite.Database needs { std.sys.Fs } fail
             .Ok(db) => {
                 // An older file (no extra_json on bb_agents) falls through to
                 // open_store, which migrates it once.
-                let probe = try db.query("SELECT COUNT(*) FROM sqlite_master WHERE (type = 'table' AND name IN ('bb_reactions', 'bb_waits', 'bb_dashboards', 'bb_sites')) OR (type = 'index' AND name = 'idx_bb_active_runs_started') OR (type = 'table' AND name = 'bb_agents' AND sql LIKE '%extra_json%')")
-                if probe is .Ok(rs) && !rs.rows.is_empty() && row_i64(rs.rows[0u64], 0u64) >= 6i64 {
+                let probe = try db.query("SELECT COUNT(*) FROM sqlite_master WHERE (type = 'table' AND name IN ('bb_reactions', 'bb_waits', 'bb_dashboards', 'bb_sites', 'bb_agent_skills', 'bb_agent_tasks')) OR (type = 'index' AND name = 'idx_bb_active_runs_started') OR (type = 'table' AND name = 'bb_agents' AND sql LIKE '%extra_json%')")
+                if probe is .Ok(rs) && !rs.rows.is_empty() && row_i64(rs.rows[0u64], 0u64) >= 8i64 {
                     return db
                 }
                 bsqlite.Database.close(move db)
@@ -68,8 +68,8 @@ pub fn open_store_ro(db_path: str) -> bsqlite.Database needs { std.sys.Fs } fail
 pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
     // Probe the newest tables and the newest index: an older database missing
     // any of them gets the whole (IF NOT EXISTS) schema pass again.
-    let probe = db.query("SELECT COUNT(*) FROM sqlite_master WHERE (type = 'table' AND name IN ('bb_reactions', 'bb_library', 'bb_library_folders', 'bb_sections', 'bb_settings', 'bb_waits', 'bb_dashboards', 'bb_sites')) OR (type = 'index' AND name = 'idx_bb_active_runs_started') OR (type = 'table' AND name = 'bb_agents' AND sql LIKE '%extra_json%')")?
-    if !probe.rows.is_empty() && row_i64(probe.rows[0u64], 0u64) >= 10i64 {
+    let probe = db.query("SELECT COUNT(*) FROM sqlite_master WHERE (type = 'table' AND name IN ('bb_reactions', 'bb_library', 'bb_library_folders', 'bb_sections', 'bb_settings', 'bb_waits', 'bb_dashboards', 'bb_sites', 'bb_agent_skills', 'bb_agent_tasks')) OR (type = 'index' AND name = 'idx_bb_active_runs_started') OR (type = 'table' AND name = 'bb_agents' AND sql LIKE '%extra_json%')")?
+    if !probe.rows.is_empty() && row_i64(probe.rows[0u64], 0u64) >= 12i64 {
         return
     }
     let ddl = """
@@ -238,6 +238,8 @@ pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlit
     ensure_settings_table(mut db)?
     ensure_waits_table(mut db)?
     ensure_outputs_tables(mut db)?
+    ensure_agent_skills_table(mut db)?
+    ensure_agent_tasks_table(mut db)?
 }
 
 // ---------------------------------------------------------------------------
@@ -631,12 +633,20 @@ pub fn list_approvals(mut db: bsqlite.Database, status: str) -> Vec<ApprovalItem
 }
 
 pub fn decide_approval(mut db: bsqlite.Database, id: str, status: str, note: str, decided_ms: i64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let prev = get_approval(mut db, id)?
     let params: Vec<bsqlite.OwnedVal> = [
         sql_text(status), sql_text(note), sql_int(decided_ms), sql_text(id),
     ]
     let n = db_exec_params_retry(mut db, "UPDATE bb_approvals SET status = ?, decision_note = ?, decided_ms = ? WHERE id = ?", params.view_of())?
     if n > 0i64 {
         rw_on_approval_decided(mut db, id, status, note, decided_ms)
+        if status == "approved" {
+            if prev is .Some(item) {
+                if item.status == "pending" && item.kind == "add_folders" {
+                    fs_apply_approved_folders(mut db, item, decided_ms)?
+                }
+            }
+        }
     }
     n > 0i64
 }

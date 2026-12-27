@@ -1,0 +1,236 @@
+namespace bloodbot
+
+priv fn fstest_call(mut db: bsqlite.Database, tool: str, json: str) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let raw = std.bytes.of_str(json)
+    call_mcp_tool(mut db, ":memory:", tool, .Some(std.json.Cursor.new(raw.view_of())))
+}
+
+priv fn fstest_req(method: str, path: str, query: str, body: str) -> HttpRequest {
+    HttpRequest { method: method.clone(), path: path.clone(), query: query.clone(), content_length: body.len(), body: body.clone() }
+}
+
+test "live fleet status aggregates working, paused, idle, queues, activity, and waits" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+
+        upsert_agent(mut db, Agent { id: "ag_work", name: "Builder", provider: "mock", updated_ms: 1000 })?
+        upsert_agent(mut db, Agent { id: "ag_pause", name: "Snoozer", provider: "mock", paused: true, updated_ms: 2000 })?
+        upsert_agent(mut db, Agent { id: "ag_idle", name: "Scout", provider: "mock", updated_ms: 3000 })?
+
+        create_thread(mut db, Thread { id: "th_w1", agent_id: "ag_work", title: "Work", created_ms: 4000, updated_ms: 4000 })?
+        create_active_run(mut db, ActiveRun { id: "run_1", thread_id: "th_w1", agent_id: "ag_work", status: "running", started_ms: 5000, updated_ms: 5500 })?
+        create_active_run(mut db, ActiveRun { id: "run_2", thread_id: "th_w1", agent_id: "ag_work", status: "queued", started_ms: 5100, updated_ms: 5100 })?
+        create_active_run(mut db, ActiveRun { id: "run_p1", thread_id: "th_p1", agent_id: "ag_pause", status: "done", started_ms: 4100, updated_ms: 4200, ended_ms: 4500 })?
+
+        add_message(mut db, Message { id: "m_w1", thread_id: "th_w1", agent_id: "ag_work", role: "user", content: "hi", created_ms: 6000 })?
+        send_mailbox(mut db, MailboxMessage { id: "mb_1", from_agent: "ag_idle", to_agent: "ag_work", body: "ping 1", status: "unread", created_ms: 5200 })?
+        send_mailbox(mut db, MailboxMessage { id: "mb_2", from_agent: "ag_idle", to_agent: "Builder", body: "ping 2", status: "unread", created_ms: 5300 })?
+        send_mailbox(mut db, MailboxMessage { id: "mb_3", from_agent: "ag_idle", to_agent: "ag_work", body: "old", status: "read", created_ms: 5000 })?
+        enqueue_steer(mut db, SteerMessage { id: "st_1", run_id: "run_1", thread_id: "th_w1", content: "hurry", delivered: false, created_ms: 5600 })?
+        enqueue_steer(mut db, SteerMessage { id: "st_2", run_id: "run_1", thread_id: "th_w1", content: "done", delivered: true, created_ms: 5400 })?
+        create_approval(mut db, ApprovalItem { id: "apr_1", agent_id: "ag_work", title: "Approve?", status: "pending", created_ms: 5700 })?
+        create_approval(mut db, ApprovalItem { id: "apr_2", agent_id: "ag_work", title: "Old", status: "approved", created_ms: 5000 })?
+
+        let rows = list_agents_live_status(mut db)?
+        assert rows.len() == 3u64
+        let found_work = false
+        let found_pause = false
+        let found_idle = false
+        for r in rows {
+            if r.agent.id == "ag_work" {
+                found_work = true
+                assert r.status == "working"
+                assert r.active_run_id == "run_1"
+                assert r.turn_started_at == 5000i64
+                assert r.queued_messages == 4i64
+                assert r.queued_why == "2 unread mailbox, 1 queued run, 1 pending steer"
+                assert r.last_activity_at == 6000i64
+                assert r.open_waits == 1i64
+            } else if r.agent.id == "ag_pause" {
+                found_pause = true
+                assert r.status == "paused"
+                assert r.active_run_id == ""
+                assert r.turn_started_at == 0i64
+                assert r.queued_messages == 0i64
+                assert r.queued_why == ""
+                assert r.last_activity_at == 4500i64
+                assert r.open_waits == 0i64
+            } else if r.agent.id == "ag_idle" {
+                found_idle = true
+                assert r.status == "idle"
+                assert r.last_activity_at == 3000i64
+                assert r.open_waits == 0i64
+            }
+        }
+        assert found_work && found_pause && found_idle
+
+        // Works seamlessly with Track 2's bb_waits table too.
+        let _ = db.exec("INSERT INTO bb_waits (id, agent_id, event_kind, status) VALUES ('w1', 'ag_work', 'approval', 'open'), ('w2', 'ag_work', 'approval', 'woken')")?
+        let rows2 = list_agents_live_status(mut db)?
+        for r in rows2 {
+            if r.agent.id == "ag_work" { assert r.open_waits == 2i64 }
+        }
+
+        // MCP list_agents + HTTP /api/agents/status + HTTP /api/agents?status=1
+        let mcp_res = fstest_call(mut db, "list_agents", "{}")
+        assert mcp_res.0 && mcp_res.1.contains("\"status\":\"working\"") && mcp_res.1.contains("\"open_waits\":2")
+        let http1 = route_api(mut db, fstest_req("GET", "/api/agents/status", "", ""), ":memory:", ".")
+        assert http1.status == 200u16 && http1.body.contains("\"active_run_id\":\"run_1\"")
+        let http2 = route_api(mut db, fstest_req("GET", "/api/agents", "status=1", ""), ":memory:", ".")
+        assert http2.status == 200u16 && http2.body.contains("\"queued_why\":\"2 unread mailbox, 1 queued run, 1 pending steer\"")
+    }
+}
+
+test "start_new_chat creates fresh thread with empty provider session over MCP and HTTP" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        upsert_agent(mut db, Agent { id: "ag_chat", name: "Chatter", provider: "mock" })?
+
+        let r = fstest_call(mut db, "start_new_chat", r#"{"agent_id":"Chatter","title":"Fresh Topic","initial_message":"Start clean"}"#)
+        assert r.0 && r.1.contains("\"created\":true") && r.1.contains("\"provider_session_id\":\"\"") && r.1.contains("\"Fresh Topic\"")
+        let threads = list_threads(mut db, "ag_chat")?
+        assert threads.len() == 1u64 && threads[0u64].provider_session_id == "" && threads[0u64].status == "idle"
+        let msgs = list_messages(mut db, threads[0u64].id)?
+        assert msgs.len() == 1u64 && msgs[0u64].content == "Start clean"
+
+        let h = route_api(mut db, fstest_req("POST", "/api/agents/ag_chat/new-chat", "", "{}"), ":memory:", ".")
+        assert h.status == 200u16 && h.body.contains("\"title\":\"New chat\"") && h.body.contains("\"created\":true")
+        assert list_threads(mut db, "ag_chat")?.len() == 2u64
+
+        let miss = route_api(mut db, fstest_req("POST", "/api/agents/ag_nope/new-chat", "", "{}"), ":memory:", ".")
+        assert miss.status == 400u16
+    }
+}
+
+test "add_agent_folders requires approval and merges approved folders into extra_json" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        upsert_agent(mut db, Agent { id: "ag_sec", name: "SecBot", provider: "mock" })?
+
+        // Reject invalid folder requests (empty, relative, control char, traversal)
+        assert !fstest_call(mut db, "add_agent_folders", r#"{"agent_id":"ag_sec","folders":[]}"#).0
+        assert !fstest_call(mut db, "add_agent_folders", r#"{"agent_id":"ag_sec","folders":["relative/path"]}"#).0
+        assert !fstest_call(mut db, "add_agent_folders", "{\"agent_id\":\"ag_sec\",\"folders\":[\"/tmp/bad\\npath\"]}").0
+        assert !fstest_call(mut db, "add_agent_folders", r#"{"agent_id":"ag_sec","folders":["/srv/work/../etc"]}"#).0
+
+        // Valid request creates pending approval and NEVER modifies agent.folders directly
+        let req = fstest_call(mut db, "add_agent_folders", r#"{"agent_id":"ag_sec","folders":["/srv/work","/srv/data","/srv/work"],"reason":"Need build dirs"}"#)
+        assert req.0 && req.1.contains("\"pending\":true") && req.1.contains("\"kind\":\"add_folders\"")
+        assert get_agent(mut db, "ag_sec")? is .Some(a0) && a0.folders.is_empty()
+
+        let pending = list_approvals(mut db, "pending")?
+        assert pending.len() == 1u64 && pending[0u64].kind == "add_folders" && pending[0u64].risk == "medium"
+        let apr_id = pending[0u64].id.clone()
+
+        // A second request that gets rejected must NOT add folders
+        let req2 = fstest_call(mut db, "add_agent_folders", r#"{"agent_id":"ag_sec","folders":["/srv/secret"]}"#)
+        assert req2.0
+        let all_p = list_approvals(mut db, "pending")?
+        let rej_id = if all_p[0u64].id == apr_id { all_p[1u64].id.clone() } else { all_p[0u64].id.clone() }
+        let r_rej = route_api(mut db, fstest_req("POST", "/api/approvals/${rej_id}/decide", "", r#"{"status":"rejected","note":"no"}"#), ":memory:", ".")
+        assert r_rej.status == 200u16
+        assert get_agent(mut db, "ag_sec")? is .Some(a1) && a1.folders.is_empty()
+
+        // Approving the first request via HTTP merges the folders into bb_agents.extra_json
+        let r_ok = route_api(mut db, fstest_req("POST", "/api/approvals/${apr_id}/decide", "", r#"{"status":"approved","note":"granted"}"#), ":memory:", ".")
+        assert r_ok.status == 200u16
+        assert get_agent(mut db, "ag_sec")? is .Some(a2) && a2.folders.len() == 2u64 && a2.folders[0u64] == "/srv/work" && a2.folders[1u64] == "/srv/data"
+
+        let f_get = route_api(mut db, fstest_req("GET", "/api/agents/ag_sec/folders", "", ""), ":memory:", ".")
+        assert f_get.status == 200u16 && f_get.body.contains("/srv/work") && f_get.body.contains("/srv/data")
+    }
+}
+
+test "per-agent skills install, toggle, uninstall, parse version, and enrich read_agent" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bb-agskills")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+        let s1_dir = std.path.join(root, "skills/alpha-ops")
+        let s2_dir = std.path.join(root, "skills/beta-ops")
+        std.sys.Fs.make_dir_all(s1_dir)?
+        std.sys.Fs.make_dir_all(s2_dir)?
+        std.sys.write_text(std.path.join(s1_dir, "SKILL.md"), "---\nname: alpha-ops\ndescription: Alpha runbook\nversion: \"2.3.1\"\n---\n\n# Alpha\n")?
+        std.sys.write_text(std.path.join(s2_dir, "SKILL.md"), "---\nname: beta-ops\ndescription: Beta runbook\n---\n\n# Beta\n")?
+
+        assert parse_skill_version("---\nname: x\nversion: 3.1.4\n---\n") == "3.1.4"
+        assert parse_skill_version("---\nname: x\n---\n") == "1.0.0"
+        assert parse_skill_version("# No frontmatter\n") == "1.0.0"
+
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        upsert_agent(mut db, Agent { id: "ag_sk", name: "Skilled", provider: "mock" })?
+
+        // Install both skills via HTTP
+        let i1 = route_api(mut db, fstest_req("POST", "/api/agents/ag_sk/skills/install", "", r#"{"skill_id":"alpha-ops"}"#), ":memory:", root)
+        assert i1.status == 200u16 && i1.body.contains("\"version\":\"2.3.1\"") && i1.body.contains("\"skills_csv\":\"alpha-ops\"")
+        let i2 = route_api(mut db, fstest_req("POST", "/api/agents/ag_sk/skills/install", "", r#"{"skill_id":"beta-ops"}"#), ":memory:", root)
+        assert i2.status == 200u16 && i2.body.contains("\"version\":\"1.0.0\"") && i2.body.contains("\"skills_csv\":\"alpha-ops,beta-ops\"")
+        assert get_agent(mut db, "ag_sk")? is .Some(a1) && a1.skills_csv == "alpha-ops,beta-ops"
+
+        // Toggle alpha-ops off -> synced into skills_csv and render_skills_prompt
+        let t1 = route_api(mut db, fstest_req("POST", "/api/agents/ag_sk/skills/toggle", "", r#"{"skill_id":"alpha-ops","enabled":false}"#), ":memory:", root)
+        assert t1.status == 200u16 && t1.body.contains("\"skills_csv\":\"beta-ops\"")
+        let .Some(a2) = get_agent(mut db, "ag_sk")? else { assert false; return }
+        assert a2.skills_csv == "beta-ops"
+        let prompt = render_skills_prompt(discover_skill_headers(root).view_of(), a2.skills_csv)
+        assert prompt.contains("beta-ops") && !prompt.contains("alpha-ops")
+
+        // Enriched GET /api/agents/:id?include_skills=1 and GET /api/agents/:id/skills
+        let prof = route_api(mut db, fstest_req("GET", "/api/agents/ag_sk", "include_skills=1", ""), ":memory:", root)
+        assert prof.status == 200u16 && prof.body.contains("\"skills\":[") && prof.body.contains("\"version\":\"2.3.1\"")
+        let list_r = route_api(mut db, fstest_req("GET", "/api/agents/ag_sk/skills", "", ""), ":memory:", root)
+        assert list_r.status == 200u16 && list_r.body.contains("alpha-ops") && list_r.body.contains("beta-ops")
+
+        // MCP read_agent includes skills array, and MCP install/set/uninstall work against repo skills
+        let rd = fstest_call(mut db, "read_agent", r#"{"agent_id":"ag_sk"}"#)
+        assert rd.0 && rd.1.contains("\"skills\":[")
+        let inst_repo = fstest_call(mut db, "install_agent_skill", r#"{"agent_id":"ag_sk","skill_id":"ship"}"#)
+        assert inst_repo.0 && inst_repo.1.contains("ship")
+        assert fstest_call(mut db, "set_agent_skill", r#"{"agent_id":"ag_sk","skill_id":"ship","enabled":false}"#).0
+        assert fstest_call(mut db, "uninstall_agent_skill", r#"{"agent_id":"ag_sk","skill_id":"ship"}"#).0
+
+        // HTTP DELETE /api/agents/:id/skills/:skill_id
+        let del = route_api(mut db, fstest_req("DELETE", "/api/agents/ag_sk/skills/beta-ops", "", ""), ":memory:", root)
+        assert del.status == 200u16 && del.body.contains("\"deleted\":true")
+        assert !fstest_call(mut db, "install_agent_skill", r#"{"agent_id":"ag_sk","skill_id":"does-not-exist-xyz"}"#).0
+    }
+}
+
+test "live fleet status scales across 50 agents with batched SQL queries" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("BEGIN IMMEDIATE")?
+        for i in 0i64..50i64 {
+            let aid = "ag_b${i}"
+            upsert_agent(mut db, Agent { id: aid.clone(), name: "Agent${i}", provider: "mock", updated_ms: 1000 + i })?
+            create_thread(mut db, Thread { id: "th_b${i}", agent_id: aid.clone(), title: "T${i}", created_ms: 1000, updated_ms: 2000 + i })?
+            add_message(mut db, Message { id: "m_b${i}", thread_id: "th_b${i}", agent_id: aid.clone(), role: "user", content: "msg ${i}", created_ms: 3000 + i })?
+            if i < 10i64 {
+                create_active_run(mut db, ActiveRun { id: "r_b${i}", thread_id: "th_b${i}", agent_id: aid.clone(), status: "running", started_ms: 4000 + i, updated_ms: 4500 + i })?
+            }
+            if i < 25i64 {
+                send_mailbox(mut db, MailboxMessage { id: "mb_b${i}", from_agent: "boss", to_agent: aid.clone(), body: "work", status: "unread", created_ms: 4100 + i })?
+            }
+        }
+        let _ = db.exec("COMMIT")?
+        let t0 = std.sys.Clock.wall().ns
+        let out: Vec<AgentLiveStatus> = []
+        for _iter in 0i64..20i64 {
+            out = list_agents_live_status(mut db)?
+        }
+        let elapsed_us = (std.sys.Clock.wall().ns - t0) / 1000i64
+        let per_call_us = elapsed_us / 20i64
+        assert out.len() == 50u64
+        let working_n = 0i64
+        for r in out {
+            if r.status == "working" { working_n += 1i64 }
+        }
+        assert working_n == 10i64
+        assert per_call_us < 500_000i64
+    }
+}

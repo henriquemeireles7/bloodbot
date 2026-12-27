@@ -658,33 +658,41 @@ priv fn s04_handle_ops(
 // Exported v0.4.0 Router Entrypoint (Frozen CONTRACT.md Signature)
 // ---------------------------------------------------------------------------
 
+priv fn s04_handle_static_get(req: HttpRequest, repo_dir: str) -> Option<HttpResponse> needs { std.sys.Fs } {
+    if req.method != "GET" { return .None }
+    if req.path == "/app.js" {
+        return .Some(serve_static_asset(repo_dir, "web/app.js", "application/javascript; charset=utf-8", "// bloodbot app.js missing\n"))
+    }
+    if req.path == "/blocks.js" {
+        return .Some(serve_static_asset(repo_dir, "web/blocks.js", "application/javascript; charset=utf-8", "// bloodbot blocks.js missing\n"))
+    }
+    if req.path == "/library.js" {
+        return .Some(serve_static_asset(repo_dir, "web/library.js", "application/javascript; charset=utf-8", "// bloodbot library.js missing\n"))
+    }
+    if req.path == "/onboard.js" {
+        return .Some(serve_static_asset(repo_dir, "web/onboard.js", "application/javascript; charset=utf-8", "// bloodbot onboard.js missing\n"))
+    }
+    if req.path == "/manifest.webmanifest" {
+        return .Some(serve_static_asset(repo_dir, "web/manifest.webmanifest", "application/manifest+json; charset=utf-8", "{\"name\":\"BloodBot\",\"short_name\":\"BloodBot\",\"start_url\":\"/\",\"display\":\"standalone\",\"theme_color\":\"#dc1f3a\",\"background_color\":\"#090a0f\"}"))
+    }
+    if req.path == "/sw.js" {
+        return .Some(serve_static_asset(repo_dir, "web/sw.js", "application/javascript; charset=utf-8", "self.addEventListener('install',()=>self.skipWaiting());\n"))
+    }
+    .None
+}
+
 pub fn handle_v04_route(
     mut db: bsqlite.Database,
     req: HttpRequest,
     db_path: str,
     repo_dir: str,
 ) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } fails { bsqlite.Error } {
-    if req.method == "GET" && req.path == "/app.js" {
-        return .Some(serve_static_asset(repo_dir, "web/app.js", "application/javascript; charset=utf-8", "// bloodbot app.js missing\n"))
-    }
-    if req.method == "GET" && req.path == "/blocks.js" {
-        return .Some(serve_static_asset(repo_dir, "web/blocks.js", "application/javascript; charset=utf-8", "// bloodbot blocks.js missing\n"))
-    }
-    if req.method == "GET" && req.path == "/library.js" {
-        return .Some(serve_static_asset(repo_dir, "web/library.js", "application/javascript; charset=utf-8", "// bloodbot library.js missing\n"))
-    }
-    if req.method == "GET" && req.path == "/onboard.js" {
-        return .Some(serve_static_asset(repo_dir, "web/onboard.js", "application/javascript; charset=utf-8", "// bloodbot onboard.js missing\n"))
-    }
-    if req.method == "GET" && req.path == "/manifest.webmanifest" {
-        return .Some(serve_static_asset(repo_dir, "web/manifest.webmanifest", "application/manifest+json; charset=utf-8", "{\"name\":\"BloodBot\",\"short_name\":\"BloodBot\",\"start_url\":\"/\",\"display\":\"standalone\",\"theme_color\":\"#dc1f3a\",\"background_color\":\"#090a0f\"}"))
-    }
-    if req.method == "GET" && req.path == "/sw.js" {
-        return .Some(serve_static_asset(repo_dir, "web/sw.js", "application/javascript; charset=utf-8", "self.addEventListener('install',()=>self.skipWaiting());\n"))
-    }
+    match move s04_handle_static_get(req, repo_dir) { .Some(r) => return .Some(r), .None => {} }
     match move handle_skill_route(req, repo_dir) { .Some(r) => return .Some(r), .None => {} }
     match move handle_reactions_route(mut db, req)? { .Some(r) => return .Some(r), .None => {} }
     match move handle_library_route(mut db, req)? { .Some(r) => return .Some(r), .None => {} }
+    match move handle_fleet_status_route(mut db, req, repo_dir)? { .Some(r) => return .Some(r), .None => {} }
+    match move handle_task_history_route(mut db, req, db_path)? { .Some(r) => return .Some(r), .None => {} }
     match move handle_agent_tools_route(mut db, req)? { .Some(r) => return .Some(r), .None => {} }
     match move handle_plan_usage_route(mut db, req)? { .Some(r) => return .Some(r), .None => {} }
     match move handle_settings_route(mut db, req)? { .Some(r) => return .Some(r), .None => {} }

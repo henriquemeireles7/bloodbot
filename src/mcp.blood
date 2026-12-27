@@ -121,7 +121,7 @@ priv fn mcp_tools_list_result() -> str {
     push_tool_spec(mut w, "board_done", "Close a board task with structured proof and lesson", r#"{"type":"object","properties":{"task_id":{"type":"string"},"result":{"type":"string"},"proof_ref":{"type":"string"},"what_changed":{"type":"string"},"unchecked":{"type":"string"},"lesson":{"type":"string"},"speed_note":{"type":"string"}},"required":["task_id","result"]}"#)
     push_tool_spec(mut w, "board_pulse", "Return the live BloodBot board and fleet pulse summary", r#"{"type":"object","properties":{}}"#)
     push_tool_spec(mut w, "board_search", "Search board tasks by keyword", r#"{"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"integer"}},"required":["query"]}"#)
-    push_tool_spec(mut w, "list_agents", "List all configured BloodBot agents", r#"{"type":"object","properties":{}}"#)
+    push_tool_spec(mut w, "list_agents", "List all configured BloodBot agents with live status, active run, queued messages, last activity, and open waits", r#"{"type":"object","properties":{}}"#)
     push_tool_spec(mut w, "send_message", "Send an inter-agent mailbox message", r#"{"type":"object","properties":{"from_agent":{"type":"string"},"to_agent":{"type":"string"},"subject":{"type":"string"},"body":{"type":"string"},"expects_reply":{"type":"boolean"},"reply_to_id":{"type":"string"}},"required":["to_agent","body"]}"#)
     push_tool_spec(mut w, "remember", "Store a persistent memory entry", r#"{"type":"object","properties":{"agent_id":{"type":"string"},"content":{"type":"string"},"label":{"type":"string"},"scope":{"type":"string"},"inclusion":{"type":"string"}},"required":["content"]}"#)
     push_tool_spec(mut w, "search_memories", "Search persistent memories", r#"{"type":"object","properties":{"agent_id":{"type":"string"},"query":{"type":"string"},"limit":{"type":"integer"}}}"#)
@@ -261,8 +261,8 @@ priv fn call_mcp_tool_board_search(mut db: bsqlite.Database, args: Option<std.js
 
 priv fn call_mcp_tool_list_agents(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
     return try {
-        let rows = list_agents(mut db)?
-        (true, std.json.encode(rows))
+        let rows = list_agents_live_status(mut db)?
+        (true, encode_agent_live_status_list(rows.view_of()))
     } catch {
         e => (false, "db error: ${e}")
     }

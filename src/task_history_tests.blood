@@ -1,0 +1,186 @@
+namespace bloodbot
+
+priv fn thtest_call(mut db: bsqlite.Database, tool: str, json: str) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let raw = std.bytes.of_str(json)
+    call_mcp_tool(mut db, ":memory:", tool, .Some(std.json.Cursor.new(raw.view_of())))
+}
+
+priv fn thtest_req(method: str, path: str, query: str, body: str) -> HttpRequest {
+    HttpRequest { method: method.clone(), path: path.clone(), query: query.clone(), content_length: body.len(), body: body.clone() }
+}
+
+test "background tasks start, message, steer active run, close, and reject closed messages" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        upsert_agent(mut db, Agent { id: "ag_owner", name: "Lead", provider: "mock" })?
+        upsert_agent(mut db, Agent { id: "ag_worker", name: "Worker", provider: "mock" })?
+
+        // Start a task over MCP
+        let st = thtest_call(mut db, "start_task", r#"{"agent_id":"Worker","title":"Audit logs","prompt":"Scan auth logs for anomalies"}"#)
+        assert st.0 && st.1.contains("\"status\":\"open\"") && st.1.contains("\"agent_id\":\"ag_worker\"")
+        let tasks = list_agent_tasks(mut db, "open", "ag_worker", 20)?
+        assert tasks.len() == 1u64
+        let task_id = tasks[0u64].id.clone()
+        let thread_id = tasks[0u64].thread_id.clone()
+        assert list_messages(mut db, thread_id)?.len() == 1u64
+
+        // Follow-up message into open task
+        let m1 = thtest_call(mut db, "message_task", "{\"task_id\":\"${task_id}\",\"message\":\"Check last 24h too\"}")
+        assert m1.0 && m1.1.contains("\"steered\":false")
+        assert list_messages(mut db, thread_id)?.len() == 2u64
+
+        // When a run is live on the task thread, message_task steers it
+        create_active_run(mut db, ActiveRun { id: "run_tsk1", thread_id: thread_id.clone(), agent_id: "ag_worker", status: "running", started_ms: 1000 })?
+        let m2 = thtest_call(mut db, "message_task", "{\"task_id\":\"${task_id}\",\"message\":\"Prioritize 5xx errors\"}")
+        assert m2.0 && m2.1.contains("\"steered\":true") && m2.1.contains("\"run_id\":\"run_tsk1\"")
+        assert list_steers(mut db, thread_id)?.len() == 1u64
+
+        // Close task stops active runs and records summary
+        let cl = thtest_call(mut db, "close_task", "{\"task_id\":\"${task_id}\",\"summary\":\"All clear\"}")
+        assert cl.0 && cl.1.contains("\"status\":\"closed\"") && cl.1.contains("\"run_tsk1\"") && cl.1.contains("All clear")
+        assert get_active_run(mut db, "run_tsk1")? is .Some(r) && r.status == "cancelled"
+
+        // Closed task MUST reject new messages
+        let bad = thtest_call(mut db, "message_task", "{\"task_id\":\"${task_id}\",\"message\":\"Too late\"}")
+        assert !bad.0 && bad.1.contains("closed")
+        assert list_messages(mut db, thread_id)?.len() == 3u64
+        // Closing again is idempotent
+        assert thtest_call(mut db, "close_task", "{\"task_id\":\"${task_id}\"}").0
+
+        // HTTP twins: POST /api/tasks, GET /api/tasks, POST /api/tasks/:id/message, POST /api/tasks/:id/close
+        let h_start = route_api(mut db, thtest_req("POST", "/api/tasks", "", r#"{"agent_id":"ag_worker","title":"HTTP Task","prompt":"Run check"}"#), ":memory:", ".")
+        assert h_start.status == 200u16 && h_start.body.contains("\"status\":\"open\"")
+        let h_list = route_api(mut db, thtest_req("GET", "/api/tasks", "status=open", ""), ":memory:", ".")
+        assert h_list.status == 200u16 && h_list.body.contains("HTTP Task")
+        let open_tasks = list_agent_tasks(mut db, "open", "", 10)?
+        assert open_tasks.len() == 1u64
+        let hid = open_tasks[0u64].id.clone()
+        let h_msg = route_api(mut db, thtest_req("POST", "/api/tasks/${hid}/message", "", r#"{"message":"Extra detail"}"#), ":memory:", ".")
+        assert h_msg.status == 200u16
+        let h_close = route_api(mut db, thtest_req("POST", "/api/tasks/${hid}/close", "", r#"{"summary":"Done via HTTP"}"#), ":memory:", ".")
+        assert h_close.status == 200u16 && h_close.body.contains("\"status\":\"closed\"")
+        let h_refuse = route_api(mut db, thtest_req("POST", "/api/tasks/${hid}/message", "", r#"{"message":"Blocked"}"#), ":memory:", ".")
+        assert h_refuse.status == 400u16
+    }
+}
+
+test "history_search lists recent chats when empty and parameterizes hostile queries safely" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        upsert_agent(mut db, Agent { id: "ag_a", name: "Alpha", provider: "mock" })?
+        upsert_agent(mut db, Agent { id: "ag_b", name: "Beta", provider: "mock" })?
+
+        create_thread(mut db, Thread { id: "th_1", agent_id: "ag_a", title: "Release checklist", created_ms: 100, updated_ms: 500 })?
+        add_message(mut db, Message { id: "m1", thread_id: "th_1", agent_id: "ag_a", role: "user", content: "Check 100% parity milestone", created_ms: 200 })?
+        add_message(mut db, Message { id: "m2", thread_id: "th_1", agent_id: "ag_a", role: "assistant", content: "Parity report ready", created_ms: 500 })?
+
+        let tsk = start_agent_task(mut db, ":memory:", "ag_a", "ag_b", "Nightly deploy", "Deploy build 42", false, 800)?
+        assert tsk is .Ok(_)
+        let task_id = match move tsk { .Ok(s) => s.task_id, .Err(_) => "" }
+
+        // Empty query lists recent chats with message_count, preview, and task_id
+        let recent = history_search(mut db, "", "", 10, 0)?
+        assert recent.total == 2i64 && recent.items.len() == 2u64
+        assert recent.items[0u64].task_id == task_id && recent.items[0u64].message_count == 1i64
+        assert recent.items[1u64].thread_id == "th_1" && recent.items[1u64].message_count == 2i64 && recent.items[1u64].last_message_preview.contains("Parity report")
+
+        // Keyword search across messages and titles
+        let hits = history_search(mut db, "parity", "", 10, 0)?
+        assert hits.total == 1i64 && hits.items[0u64].thread_id == "th_1" && hits.items[0u64].match_count == 2i64
+        let title_hit = history_search(mut db, "checklist", "ag_a", 10, 0)?
+        assert title_hit.total == 1i64 && title_hit.items[0u64].thread_id == "th_1"
+        let wrong_ag = history_search(mut db, "parity", "ag_b", 10, 0)?
+        assert wrong_ag.total == 0i64
+
+        // Hostile SQL injection, UTF-8 multi-byte, and LIKE wildcard inputs are safe
+        let sqli = history_search(mut db, "'; DROP TABLE bb_messages; --", "", 10, 0)?
+        assert sqli.total == 0i64
+        assert list_messages(mut db, "th_1")?.len() == 2u64
+        let pct = history_search(mut db, "100%", "", 10, 0)?
+        assert pct.total == 1i64 && pct.items[0u64].thread_id == "th_1"
+        let utf8 = history_search(mut db, "café_🚀", "", 10, 0)?
+        assert utf8.total == 0i64
+        let wild = history_search(mut db, "___NO_SUCH___", "", 10, 0)?
+        assert wild.total == 0i64
+
+        // MCP + HTTP search twins
+        let m_s = thtest_call(mut db, "history_search", r#"{"query":"Deploy"}"#)
+        assert m_s.0 && m_s.1.contains(task_id)
+        let h_s = route_api(mut db, thtest_req("GET", "/api/history/search", "q=parity", ""), ":memory:", ".")
+        assert h_s.status == 200u16 && h_s.body.contains("th_1")
+    }
+}
+
+test "history_read reads by thread_id or task_id with pagination and before_ms" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        upsert_agent(mut db, Agent { id: "ag_h", name: "Hist", provider: "mock" })?
+
+        let st = match start_agent_task(mut db, ":memory:", "ag_h", "ag_h", "Log thread", "msg 0", false, 100)? {
+            .Ok(s) => s
+            .Err(_) => { assert false; return }
+        }
+        add_message(mut db, Message { id: "hm1", thread_id: st.thread_id.clone(), agent_id: "ag_h", role: "assistant", content: "msg 1", created_ms: 200 })?
+        add_message(mut db, Message { id: "hm2", thread_id: st.thread_id.clone(), agent_id: "ag_h", role: "user", content: "msg 2", created_ms: 300 })?
+        add_message(mut db, Message { id: "hm3", thread_id: st.thread_id.clone(), agent_id: "ag_h", role: "assistant", content: "msg 3", created_ms: 400 })?
+
+        // Read by task_id with limit/offset
+        let p1 = match history_read(mut db, "", st.task_id, 2, 1, 0)? {
+            .Ok(r) => r
+            .Err(_) => { assert false; return }
+        }
+        assert p1.total == 4i64 && p1.messages.len() == 2u64 && p1.messages[0u64].content == "msg 1" && p1.messages[1u64].content == "msg 2"
+
+        // Read with before_ms filter
+        let bef = match history_read(mut db, st.thread_id, "", 10, 0, 300)? {
+            .Ok(r) => r
+            .Err(_) => { assert false; return }
+        }
+        assert bef.total == 2i64 && bef.messages.len() == 2u64 && bef.task_id == st.task_id
+
+        // MCP + HTTP twins (HTTP accepts either thread_id or task_id)
+        let m_rd = thtest_call(mut db, "history_read", "{\"task_id\":\"${st.task_id}\",\"limit\":2}")
+        assert m_rd.0 && m_rd.1.contains("\"total\":4")
+        let h_rd = route_api(mut db, thtest_req("GET", "/api/history/${st.task_id}", "limit=2&offset=2", ""), ":memory:", ".")
+        assert h_rd.status == 200u16 && h_rd.body.contains("msg 2") && h_rd.body.contains("msg 3")
+        let h_404 = route_api(mut db, thtest_req("GET", "/api/history/th_missing", "", ""), ":memory:", ".")
+        assert h_404.status == 404u16
+    }
+}
+
+test "history_search handles 200 messages cleanly" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        upsert_agent(mut db, Agent { id: "ag_perf", name: "Perf", provider: "mock" })?
+        let _ = db.exec("BEGIN IMMEDIATE")?
+        for t in 0i64..20i64 {
+            let tid = "th_p${t}"
+            create_thread(mut db, Thread { id: tid.clone(), agent_id: "ag_perf", title: "Thread ${t}", created_ms: 1000 + t, updated_ms: 2000 + t * 10 })?
+            for m in 0i64..10i64 {
+                let tag = if m == 5i64 && t % 2i64 == 0i64 { "needle_target" } else { "ordinary" }
+                add_message(mut db, Message {
+                    id: "mp_${t}_${m}", thread_id: tid.clone(), agent_id: "ag_perf",
+                    role: if m % 2i64 == 0i64 { "user" } else { "assistant" },
+                    content: "Message ${t}-${m} ${tag}", created_ms: 2000 + t * 10 + m,
+                })?
+            }
+        }
+        let _ = db.exec("COMMIT")?
+        let t0 = std.sys.Clock.wall().ns
+        let r1 = HistorySearchResult {}
+        let r2 = HistorySearchResult {}
+        for _iter in 0i64..20i64 {
+            r1 = history_search(mut db, "", "", 20, 0)?
+            r2 = history_search(mut db, "needle_target", "", 20, 0)?
+        }
+        let elapsed_us = (std.sys.Clock.wall().ns - t0) / 1000i64
+        let per_call_us = elapsed_us / 20i64
+        assert r1.total == 20i64 && r1.items.len() == 20u64 && r1.items[0u64].message_count == 10i64
+        assert r2.total == 10i64 && r2.items.len() == 10u64
+        assert per_call_us < 500_000i64
+    }
+}

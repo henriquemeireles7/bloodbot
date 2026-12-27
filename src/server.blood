@@ -348,7 +348,7 @@ priv fn srv_chat_send(mut db: bsqlite.Database, req: HttpRequest, db_path: str, 
 priv fn handle_agents_chat_route(
     mut db: bsqlite.Database, req: HttpRequest, db_path: str, repo_dir: str,
 ) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random } fails { bsqlite.Error } {
-    if req.method == "GET" && req.path == "/api/agents" && query_param(req.query, "lite") != "1" { return .Some(ok_json(list_agents(mut db)?)) }
+    if req.method == "GET" && req.path == "/api/agents" && query_param(req.query, "lite") != "1" && query_param(req.query, "status") != "1" { return .Some(ok_json(list_agents(mut db)?)) }
     if req.method == "POST" && req.path == "/api/agents" { return .Some(srv_post_agent(mut db, req)?) }
     if req.method == "DELETE" {
         if seg_after(req.path, "/api/agents/") is .Some(id) { return .Some(ok_json(DeletePayload { ok: true, deleted: delete_agent(mut db, id)? })) }
@@ -614,7 +614,7 @@ priv fn srv_invalidate_caches(mut cache: ServerCache, req: HttpRequest) {
         cache.tables_user_json = ""; cache.tables_all_json = ""; cache.tables_at_ms = 0
     }
     if req.path == "/api/migrate-openbot" || req.path.starts_with("/api/skills") { cache.skills_json = ""; cache.skill_heads_json = ""; cache.skills_at_ms = 0; cache.skill_headers_at_ms = 0 }
-    if req.path.starts_with("/api/agents") || req.path == "/api/templates/apply" || req.path == "/api/migrate-openbot" {
+    if req.path.starts_with("/api/agents") || req.path.starts_with("/api/approvals") || req.path == "/api/templates/apply" || req.path == "/api/migrate-openbot" {
         cache.agents_json = ""; cache.agents_at_ms = 0; cache.agents_lite_json = ""; cache.agents_lite_at_ms = 0; cache.doctor_at_ms = 0
     }
 }
@@ -702,7 +702,7 @@ priv fn srv_cached_get(mut db: bsqlite.Database, mut cache: ServerCache, req: Ht
         if c.fresh { cache.agents_lite_json = c.res.body.clone(); cache.agents_lite_at_ms = c.at_ms }
         return .Some(c.res)
     }
-    if req.path == "/api/agents" && query_param(req.query, "lite") != "1" {
+    if req.path == "/api/agents" && query_param(req.query, "lite") != "1" && query_param(req.query, "status") != "1" {
         let c = srv_cached_route(mut db, req, db_path, repo_dir, cache.agents_json, cache.agents_at_ms, 3_000)
         if c.fresh { cache.agents_json = c.res.body.clone(); cache.agents_at_ms = c.at_ms }
         return .Some(c.res)
