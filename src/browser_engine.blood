@@ -15,7 +15,7 @@ namespace bloodbot
 priv const BR_PROFILE_MAX: u64 = 40u64
 priv const BR_MAX_SCRIPT_BYTES: u64 = 32_768u64
 priv const BR_MAX_OUTPUT_BYTES: u64 = 65_536u64
-priv const BR_EXEC_TIMEOUT_MS: i64 = 30_000i64
+priv const BR_EXEC_TIMEOUT_MS: i64 = 60_000i64
 priv const BR_READ_STEP_NS: u64 = 200_000_000u64
 priv const BR_ACTIVE_PROFILE_KEY: str = "browser_active_profile"
 
@@ -301,104 +301,121 @@ pub fn detect_playwright_chromium() -> (bool, str, str) needs { std.sys.Fs, std.
 // syncs session cookies strictly inside <profile_dir>/.bloodbot_cookies.json (0600),
 // and verifies hostname match right before filling any secret.
 priv const BR_PW_DRIVER_PY: str = r#"
-import json, os, select, subprocess, sys, time
+import ctypes, json, os, select, signal, subprocess, sys, time
 from urllib.parse import urlparse
 
 req = json.loads(sys.stdin.read())
-pdir = req["profile_dir"]
-os.makedirs(pdir, exist_ok=True)
-sess_path = os.path.join(pdir, ".bloodbot_session.json")
-ck_path = os.path.join(pdir, ".bloodbot_cookies.json")
-act = req["action"]
-chrome = req["chromium_bin"]
-sec = req.get("password") or ""
-
-def scrub(s):
-    s = str(s or "")
-    return s.replace(sec, "[REDACTED]") if sec else s
-
+pdir = req["profile_dir"]; os.makedirs(pdir, exist_ok=True)
+sess_path, ck_path = os.path.join(pdir, ".bloodbot_session.json"), os.path.join(pdir, ".bloodbot_cookies.json")
+act, chrome, sec = req["action"], req["chromium_bin"], req.get("password") or ""
+def _quiet(fn, *a):
+    try: return fn(*a)
+    except Exception: return None
+def scrub(s): s = str(s or ""); return s.replace(sec, "[REDACTED]") if sec else s
 def load_json(p, d):
     try:
         with open(p, "r", encoding="utf-8") as f: return json.load(f)
     except Exception: return d
-
 def save_priv(p, obj):
-    fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f: json.dump(obj, f)
-
+    tmp = f"{p}.tmp.{os.getpid()}"
+    try:
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as f: json.dump(obj, f)
+        os.replace(tmp, p)
+    except Exception: _quiet(os.unlink, tmp); raise
 def dom_match(host, dom):
-    h = (host or "").lower().strip(".")
-    d = (dom or "").lower().strip(".")
+    h, d = (host or "").lower().strip("."), (dom or "").lower().strip(".")
     return bool(h and d and (h == d or h.endswith("." + d)))
-
-proc = None; w_in = None; r_out = None
+proc = r_in = w_in = r_out = w_out = res_obj = None
 try:
-    sess = load_json(sess_path, {})
-    saved_ck = load_json(ck_path, [])
+    sess, saved_ck = load_json(sess_path, {}), load_json(ck_path, [])
     r_in, w_in = os.pipe(); r_out, w_out = os.pipe()
     os.set_inheritable(r_in, True); os.set_inheritable(w_out, True)
-    def setup(): os.dup2(r_in, 3); os.dup2(w_out, 4)
+    def setup():
+        a, b = r_in, (os.dup(w_out) if w_out == 3 else w_out)
+        if a != 3: os.dup2(a, 3)
+        if b != 4: os.dup2(b, 4)
+        os.set_inheritable(3, True); os.set_inheritable(4, True)
+        _quiet(lambda: ctypes.CDLL("libc.so.6").prctl(1, signal.SIGKILL))
     proc = subprocess.Popen(
-        [chrome, "--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage",
-         "--no-first-run", "--no-default-browser-check", "--disable-extensions", "--disable-sync",
-         "--disable-background-networking", "--disable-component-update", "--mute-audio",
+        [chrome, "--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", "--no-first-run",
+         "--no-default-browser-check", "--disable-extensions", "--disable-sync", "--disable-background-networking",
+         "--disable-component-update", "--mute-audio", "--disable-crash-reporter", "--disable-breakpad",
+         "--password-store=basic", "--use-mock-keychain", "--disable-background-timer-throttling",
+         "--disable-renderer-backgrounding", "--disable-backgrounding-occluded-windows",
+         "--disable-features=Translate,BackForwardCache,AcceptCHFrame,MediaRouter,OptimizationHints",
          f"--user-data-dir={pdir}", "--remote-debugging-pipe"],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         pass_fds=(3, 4), preexec_fn=setup
     )
-    os.close(r_in); os.close(w_out)
+    os.close(r_in); r_in = None; os.close(w_out); w_out = None
     buf = [b""]; seq = [0]; events = []
     def send(method, params=None, sid=None):
         seq[0] += 1; cid = seq[0]
         m = {"id": cid, "method": method, "params": params or {}}
         if sid: m["sessionId"] = sid
-        os.write(w_in, json.dumps(m).encode("utf-8") + b"\0")
+        mv = memoryview(json.dumps(m).encode("utf-8") + b"\0")
+        while mv:
+            n = os.write(w_in, mv)
+            if n <= 0: raise RuntimeError("chromium pipe write failed")
+            mv = mv[n:]
         return cid
-    def pump(timeout=10.0):
-        r, _, _ = select.select([r_out], [], [], timeout)
-        if not r: return False
+    def pump(timeout=15.0):
+        if not select.select([r_out], [], [], max(0.01, timeout))[0]: return False
         chunk = os.read(r_out, 65536)
-        if not chunk: raise RuntimeError("chromium pipe closed")
-        buf[0] += chunk
-        return True
-    def wait_id(want, timeout=15.0):
-        dl = time.time() + timeout
-        while time.time() < dl:
-            while b"\0" in buf[0]:
-                frame, buf[0] = buf[0].split(b"\0", 1)
-                obj = json.loads(frame.decode("utf-8", errors="replace"))
+        if not chunk: raise RuntimeError(f"chromium pipe closed (rc={proc.poll()})")
+        buf[0] += chunk; return True
+    def drain_buf():
+        while b"\0" in buf[0]:
+            frame, buf[0] = buf[0].split(b"\0", 1)
+            if frame: events.append(json.loads(frame.decode("utf-8", errors="replace")))
+    def wait_id(want, timeout=35.0):
+        dl = time.monotonic() + timeout
+        while True:
+            drain_buf()
+            for i, obj in enumerate(events):
                 if obj.get("id") == want:
+                    events.pop(i)
                     if "error" in obj: raise RuntimeError(obj["error"].get("message", "cdp error"))
                     return obj.get("result", {})
-                events.append(obj)
-            if not pump(max(0.05, dl - time.time())): break
+            rem = dl - time.monotonic()
+            if rem <= 0 or not pump(rem): break
         raise RuntimeError("cdp timeout")
-    def wait_ev(name, timeout=10.0):
-        dl = time.time() + timeout
-        while time.time() < dl:
+    def wait_ev(name, timeout=15.0, match_sid=None):
+        dl = time.monotonic() + timeout
+        while True:
+            drain_buf()
             for i, e in enumerate(events):
-                if e.get("method") == name:
+                if e.get("method") == name and (match_sid is None or e.get("sessionId") == match_sid):
                     events.pop(i); return True
-            while b"\0" in buf[0]:
-                frame, buf[0] = buf[0].split(b"\0", 1)
-                obj = json.loads(frame.decode("utf-8", errors="replace"))
-                if obj.get("method") == name: return True
-                events.append(obj)
-            if not pump(max(0.05, dl - time.time())): break
+            rem = dl - time.monotonic()
+            if rem <= 0 or not pump(rem): break
         return False
 
     tid = wait_id(send("Target.createTarget", {"url": "about:blank"}))["targetId"]
     sid = wait_id(send("Target.attachToTarget", {"targetId": tid, "flatten": True}))["sessionId"]
-    wait_id(send("Page.enable", {}, sid))
-    wait_id(send("Network.enable", {}, sid))
-    if saved_ck:
-        try: wait_id(send("Network.setCookies", {"cookies": saved_ck}, sid))
-        except Exception: pass
+    wait_id(send("Page.enable", {}, sid)); wait_id(send("Network.enable", {}, sid))
+    if saved_ck: _quiet(lambda: wait_id(send("Network.setCookies", {"cookies": saved_ck}, sid)))
 
     def goto(u):
         events.clear()
-        wait_id(send("Page.navigate", {"url": u}, sid))
-        wait_ev("Page.loadEventFired", 10.0)
+        nav = wait_id(send("Page.navigate", {"url": u}, sid))
+        if nav.get("errorText"): raise RuntimeError("navigate failed: " + str(nav["errorText"]))
+        fid, lid = nav.get("frameId") or "", nav.get("loaderId") or ""
+        if not lid: return
+        dl = time.monotonic() + 25.0; seen_nav = False
+        while True:
+            drain_buf()
+            while events:
+                ev = events.pop(0)
+                if ev.get("sessionId") != sid: continue
+                m, p = ev.get("method"), (ev.get("params") or {})
+                if m == "Page.frameNavigated":
+                    fr = p.get("frame") or {}
+                    if fr.get("id") == fid and (not fr.get("loaderId") or fr.get("loaderId") == lid): seen_nav = True
+                elif seen_nav and (m == "Page.loadEventFired" or (m == "Page.frameStoppedLoading" and p.get("frameId") == fid)):
+                    return
+            rem = dl - time.monotonic()
+            if rem <= 0 or not pump(rem): break
 
     def eval_js(expr):
         r = wait_id(send("Runtime.evaluate", {"expression": expr, "returnByValue": True, "awaitPromise": True}, sid))
@@ -406,65 +423,68 @@ try:
         return r.get("result", {}).get("value")
 
     if act == "open":
-        goto(req["url"])
-        res_str = "opened"
+        goto(req["url"]); res_str = "opened"
     else:
         cur_u = req.get("url") or sess.get("url") or ""
         if not cur_u: raise RuntimeError("No active page in profile; call browser_open first")
-        goto(cur_u)
-        res_str = act
+        goto(cur_u); res_str = act
         if act == "click":
-            sel = json.dumps(req.get("selector") or ""); txt = json.dumps(req.get("text") or "")
+            events.clear(); sel = json.dumps(req.get("selector") or ""); txt = json.dumps(req.get("text") or "")
             ok = eval_js(f"(() => {{ const s={sel}, t={txt}.toLowerCase(); let el = s ? document.querySelector(s) : null; if (!el && t) el = Array.from(document.querySelectorAll('a,button,input[type=submit]')).find(e => (e.innerText||e.value||'').toLowerCase().includes(t)); if (!el) return false; el.click(); return true; }})()")
             if not ok: raise RuntimeError("Element not found for click")
-            wait_ev("Page.loadEventFired", 3.0)
+            wait_ev("Page.loadEventFired", 5.0, sid)
         elif act == "type":
-            sel = json.dumps(req.get("selector") or ""); val = json.dumps(req.get("text") or "")
+            events.clear(); sel = json.dumps(req.get("selector") or ""); val = json.dumps(req.get("text") or "")
             sub = "true" if req.get("submit") else "false"
             ok = eval_js(f"(() => {{ const el = document.querySelector({sel}); if (!el) return false; el.value = {val}; el.dispatchEvent(new Event('input',{{bubbles:true}})); if ({sub} && el.form) el.form.submit(); return true; }})()")
             if not ok: raise RuntimeError("Input element not found")
-            if req.get("submit"): wait_ev("Page.loadEventFired", 3.0)
+            if req.get("submit"): wait_ev("Page.loadEventFired", 5.0, sid)
         elif act == "run_script":
             val = eval_js(req.get("script") or "''")
             res_str = val if isinstance(val, str) else json.dumps(val)
         elif act == "fill_secret":
-            cur_href = eval_js("window.location.href") or ""
-            host = urlparse(cur_href).hostname or ""
-            if req.get("expected_domain") and not dom_match(host, req["expected_domain"]):
-                raise RuntimeError("Domain mismatch on " + host)
+            events.clear(); host = urlparse(eval_js("window.location.href") or "").hostname or ""
+            if req.get("expected_domain") and not dom_match(host, req["expected_domain"]): raise RuntimeError("Domain mismatch on " + host)
             fld = req.get("field") or "password"
             usel = json.dumps(req.get("username_selector") or (req.get("selector") if fld == "username" else "") or "input[name=username],input[type=email],input[type=text]")
             psel = json.dumps(req.get("password_selector") or req.get("selector") or "input[type=password]")
-            uval = json.dumps(req.get("username") or ""); pval = json.dumps(sec)
-            sub = "true" if req.get("submit") else "false"
+            uval, pval, sub = json.dumps(req.get("username") or ""), json.dumps(sec), ("true" if req.get("submit") else "false")
             ok = eval_js(f"(() => {{ let f=null; if ({json.dumps(fld)}==='username'||{json.dumps(fld)}==='both'){{ const u=document.querySelector({usel}); if(!u) return false; u.value={uval}; u.dispatchEvent(new Event('input',{{bubbles:true}})); f=u.form; }} if ({json.dumps(fld)}==='password'||{json.dumps(fld)}==='both'){{ const p=document.querySelector({psel}); if(!p) return false; p.value={pval}; p.dispatchEvent(new Event('input',{{bubbles:true}})); f=p.form||f; }} if ({sub} && f) f.submit(); return true; }})()")
             if not ok: raise RuntimeError("Target secret input not found")
-            if req.get("submit"): wait_ev("Page.loadEventFired", 4.0)
+            if req.get("submit"): wait_ev("Page.loadEventFired", 6.0, sid)
             res_str = "filled_and_submitted" if req.get("submit") else "filled"
 
     snap_js = "(() => ({url:location.href,title:document.title,text:(document.body?document.body.innerText:'').slice(0,16384),elements:Array.from(document.querySelectorAll('a,button,input,textarea,select')).slice(0,80).map(e=>({tag:e.tagName.toLowerCase(),selector:e.id?'#'+e.id:(e.name?e.tagName.toLowerCase()+'[name=\"'+e.name+'\"]':e.tagName.toLowerCase()),text:(e.innerText||e.value||'').trim().slice(0,120),input_type:(e.getAttribute('type')||'').toLowerCase(),name:e.getAttribute('name')||'',href:e.getAttribute('href')||''}))}))()"
     out = eval_js(snap_js) or {}
-    fu = urlparse(out.get("url") or "")
-    fh = (fu.hostname or "").lower().strip(".")
+    fu = urlparse(out.get("url") or ""); fh = (fu.hostname or "").lower().strip(".")
     if fu.scheme not in ("http", "https") or not fh or fh.startswith("169.254.") or fh in ("100.100.100.200", "metadata.google.internal", "metadata.goog", "0.0.0.0"):
         raise RuntimeError("Blocked redirected URL host: " + fh)
-    cks = wait_id(send("Network.getAllCookies", {}, sid)).get("cookies", [])
-    save_priv(ck_path, cks)
+    save_priv(ck_path, wait_id(send("Network.getAllCookies", {}, sid)).get("cookies", []))
     save_priv(sess_path, {"url": out.get("url",""), "title": out.get("title","")})
-    print(json.dumps({"ok": True, "backend": "chromium", "url": out.get("url",""), "title": out.get("title",""), "text": scrub(out.get("text","")), "elements": out.get("elements") or [], "result": scrub(res_str)}))
+    res_obj = {"ok": True, "backend": "chromium", "url": out.get("url",""), "title": out.get("title",""), "text": scrub(out.get("text","")), "elements": out.get("elements") or [], "result": scrub(res_str)}
 except Exception as e:
-    print(json.dumps({"ok": False, "backend": "chromium", "error": scrub(e)}))
+    res_obj = {"ok": False, "backend": "chromium", "error": scrub(e)}
 finally:
+    if w_in is not None: _quiet(send, "Browser.close")
+    for fd in (w_in, r_out, r_in, w_out):
+        if fd is not None: _quiet(os.close, fd)
     if proc:
-        try: proc.terminate(); proc.wait(timeout=2)
-        except Exception:
-            try: proc.kill()
-            except Exception: pass
-    for fd in (w_in, r_out):
-        if fd is not None:
-            try: os.close(fd)
-            except Exception: pass
+        killed = False
+        if _quiet(proc.wait, 4) is None:
+            _quiet(proc.terminate)
+            if _quiet(proc.wait, 3) is None:
+                killed = True; _quiet(proc.kill); _quiet(proc.wait, 3)
+        if killed and (_quiet(os.readlink, os.path.join(pdir, "SingletonLock")) or "").endswith(f"-{proc.pid}"):
+            for lf in ("SingletonLock", "SingletonSocket", "SingletonCookie"): _quiet(os.unlink, os.path.join(pdir, lf))
+if res_obj is not None: print(json.dumps(res_obj), flush=True)
 "#
+
+priv fn br_drain_stdout(mut child: std.sys.IoChild, mut out: std.bytes.Bytes) {
+    while out.len() < BR_MAX_OUTPUT_BYTES {
+        let n: u64 = try { child.read_stdout_within(mut out, 50_000_000u64)? } catch { std.sys.IoError { .. } => 0u64 }
+        if n == 0u64 { break }
+    }
+}
 
 priv fn br_run_piped_child(cmd: std.sys.Command, stdin_json: str, secret: str) -> Result<str, str> needs { std.sys.Process, std.sys.Clock } {
     let opts = std.sys.SpawnOptions {
@@ -484,10 +504,11 @@ priv fn br_run_piped_child(cmd: std.sys.Command, stdin_json: str, secret: str) -
     let out = std.bytes.Bytes.with_capacity(8192u64)
     let deadline = now_ms() + BR_EXEC_TIMEOUT_MS
     while now_ms() < deadline && out.len() < BR_MAX_OUTPUT_BYTES {
-        let chunk = std.bytes.Bytes.with_capacity(8192u64)
-        let n: u64 = try { child.read_stdout_within(mut chunk, BR_READ_STEP_NS)? } catch { std.sys.IoError { .. } => 0u64 }
-        if n > 0u64 { out.push_bytes(chunk.view_of()) }
-        if n == 0u64 && (try { child.try_wait()? is .Some(_) } catch { std.sys.IoError { .. } => true }) { break }
+        let n: u64 = try { child.read_stdout_within(mut out, BR_READ_STEP_NS)? } catch { std.sys.IoError { .. } => 0u64 }
+        if n == 0u64 && (try { child.try_wait()? is .Some(_) } catch { std.sys.IoError { .. } => true }) {
+            br_drain_stdout(mut child, mut out)
+            break
+        }
     }
     let err_buf = std.bytes.Bytes.with_capacity(512u64)
     let _ = try child.read_stderr_within(mut err_buf, 100_000_000u64)
