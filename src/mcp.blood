@@ -31,70 +31,23 @@ pub fn write_mcp_config_file(
     db_path: str,
     browser_enabled: bool,
 ) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
-    let dir = if data_dir.is_empty() { default_data_dir() } else { data_dir.clone() }
-    try {
-        std.sys.Fs.make_dir_all(dir)?
+    let empty: Vec<McpServerConfig> = []
+    mcp04_write_config_servers(empty.view_of(), data_dir, self_bin, db_path, browser_enabled)
+}
+
+pub fn write_mcp_config_with_db(
+    mut db: bsqlite.Database,
+    data_dir: str,
+    self_bin: str,
+    db_path: str,
+    browser_enabled: bool,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let servers: Vec<McpServerConfig> = try {
+        list_mcp_servers(mut db, true)?
     } catch {
-        std.sys.IoError { .. } => ()
+        _ => []
     }
-    let bin = if self_bin.is_empty() { "bloodbot" } else { self_bin }
-    let db = if db_path.is_empty() { default_db_path() } else { db_path.clone() }
-    let browser = if browser_enabled { detect_blood_browser() } else { (false, "") }
-
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.key("mcpServers")
-    w.begin_object()
-
-    w.key("bloodbot")
-    w.begin_object()
-    w.field_str("command", bin)
-    w.key("args")
-    w.begin_array()
-    w.str("mcp-bridge")
-    w.str("--db")
-    w.str(db)
-    w.end_array()
-    w.end_object()
-
-    if browser.0 && !browser.1.is_empty() {
-        w.key("blood-browser")
-        w.begin_object()
-        w.field_str("command", browser.1)
-        w.key("args")
-        w.begin_array()
-        w.str("mcp")
-        w.end_array()
-        w.end_object()
-    }
-
-    w.end_object()
-    w.end_object()
-    let raw = w.finish()
-    let pretty = try {
-        std.json.format_pretty(raw)?
-    } catch {
-        std.json.Bad { .. } => raw
-    }
-    // Browser-off agents get their own file so a concurrent browser-on turn
-    // can never hand them blood-browser tools (and vice versa).
-    let file_name = if browser_enabled { "mcp-config.json" } else { "mcp-config-nobrowser.json" }
-    let out_path = std.path.join(dir, file_name)
-    let body = "${pretty}\n"
-    // Every turn calls this; an unchanged file skips a durable rewrite.
-    let current = try {
-        std.sys.Fs.read_text(out_path)?
-    } catch {
-        std.sys.IoError { .. } | std.Malformed { .. } => ""
-    }
-    if current != body {
-        try {
-            std.sys.write_text(out_path, body)?
-        } catch {
-            std.sys.IoError { .. } => ()
-        }
-    }
-    out_path
+    mcp04_write_config_servers(servers.view_of(), data_dir, self_bin, db_path, browser_enabled)
 }
 
 priv fn mcp_jsonrpc_ok(id_raw: str, result_raw: str) -> str {
@@ -171,6 +124,7 @@ priv fn mcp_tools_list_result() -> str {
     push_tool_spec(mut w, "ask_approval", "Create a pending approval request for human review", r#"{"type":"object","properties":{"agent_id":{"type":"string"},"title":{"type":"string"},"detail":{"type":"string"},"kind":{"type":"string"},"risk":{"type":"string"},"thread_id":{"type":"string"},"task_id":{"type":"string"}},"required":["title"]}"#)
     push_tool_spec(mut w, "usage_summary", "Return aggregated token and turn usage across providers and agents", r#"{"type":"object","properties":{}}"#)
     push_tool_spec(mut w, "list_traces", "List recent execution trace spans", r#"{"type":"object","properties":{"trace_id":{"type":"string"},"agent_id":{"type":"string"},"limit":{"type":"integer"}}}"#)
+    mcp04_push_tools(mut w)
     w.end_array()
     w.end_object()
     w.finish()
@@ -211,9 +165,10 @@ priv fn arg_bool(args: Option<std.json.Cursor>, key: str, fallback: bool) -> boo
 
 priv fn call_mcp_tool(
     mut db: bsqlite.Database,
+    db_path: str,
     tool_name: str,
     args: Option<std.json.Cursor>,
-) -> (bool, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let ts = now_ms()
     if tool_name == "board_open" {
         let title = arg_str(args, "title", "")
@@ -458,13 +413,18 @@ priv fn call_mcp_tool(
         }
     }
 
+    if mcp04_call_tool(mut db, db_path, tool_name, args, ts) is .Some(v04_res) {
+        return v04_res
+    }
+
     (false, "unknown tool: ${tool_name}")
 }
 
-pub fn handle_mcp_request(
+priv fn mcp04_handle_request_with_db(
     mut db: bsqlite.Database,
     raw_line: str,
-) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    db_path: str,
+) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let trimmed = raw_line.trim()
     if trimmed.is_empty() {
         return .None
@@ -548,7 +508,7 @@ pub fn handle_mcp_request(
             }
             .None => .None
         }
-        let res = call_mcp_tool(mut db, tool_name, tool_args)
+        let res = call_mcp_tool(mut db, db_path, tool_name, tool_args)
         let payload = mcp_tool_result_json(res.0, res.1)
         return .Some(mcp_jsonrpc_ok(id_raw, payload))
     }
@@ -556,7 +516,7 @@ pub fn handle_mcp_request(
     .Some(mcp_jsonrpc_err(id_raw, -32601, "Method not found: ${method}"))
 }
 
-pub fn run_mcp_bridge(db_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Env } {
+pub fn run_mcp_bridge(db_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process } {
     let target_db = if db_path.is_empty() { default_db_path() } else { db_path.clone() }
     let db = try {
         open_store(target_db)?
@@ -600,7 +560,7 @@ pub fn run_mcp_bridge(db_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std
         match next {
             .None => break
             .Some(line) => {
-                if handle_mcp_request(mut db, line) is .Some(resp) {
+                if mcp04_handle_request_with_db(mut db, line, target_db) is .Some(resp) {
                     write_stdout("${resp}\n")
                 }
             }

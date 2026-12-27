@@ -4,6 +4,15 @@
 
 One compiled native binary. Embedded pure-Blood SQLite (`bsqlite`). Zero Electron. Zero LLM API keys required — runs directly on your existing **Claude**, **OpenAI Codex**, and **Google Gemini** subscriptions.
 
+## What's new in v0.4.0
+
+- **Background runs & subagents** (`bloodbot spawn`, `bloodbot runs`): agents run as separate worker processes with a live event stream, **steer** (send a message into a running turn) and **stop** (kills the real process). Runs on different threads now execute in parallel; turns on the same thread stay in order (per-thread lock).
+- **Agent-first chat UI**: Chats is the home screen. Agents are grouped by section, a chat opens straight from an agent, new chats are titled from the first message, and bubbles show "You" and the agent's name. Pin, archive, rename, file attachments, approval cards and an installable PWA.
+- **Encrypted vault** (`bloodbot vault`): secrets are sealed with AES-256-GCM; the key file is created once with owner-only permissions and never overwritten. Raw values are never printed. `vault save <name>` reads the secret from stdin, so it stays out of shell history.
+- **External MCP servers** (`bloodbot mcp`): add, enable, disable or delete servers; they merge into `mcp-config.json`, written owner-only and only when it changes.
+- **Group channels** (`bloodbot channel`), **team templates** (`bloodbot template`), **webhook routines** with a host-load guard, and **remote companion nodes** (`bloodbot companion`) with token auth.
+- **Security**: the HTTP API refuses cross-site and DNS-rebinding requests (Host and Origin checks), the chat UI escapes all user data in inline handlers, and steer messages sent in the same millisecond keep their order.
+
 ## What ships in v0.1.0
 
 - **Subscription-Native Multi-Provider Runtime**: Runs persistent named agents on **Claude** (`claude` stream-json), **OpenAI Codex** (`codex exec --json`), and **Google Gemini / Antigravity** (ACP JSON-RPC over stdio), plus a built-in `mock` driver for offline testing.
@@ -41,7 +50,7 @@ blood build -o build/bloodbot
 ./build/bloodbot doctor
 
 # 2. Initialize local SQLite ledger (~/.bloodbot/bloodbot.db) and MCP config
-./build/bloodbot init
+./build/bloodbot init [--template <name>]
 
 # 3. Preview migrating existing OpenBot agents, skills, and shared tables (dry-run by default)
 ./build/bloodbot migrate-openbot
@@ -58,8 +67,10 @@ bloodbot doctor [--json]
 bloodbot init
 bloodbot serve [--host 127.0.0.1] [--port 7777]
 bloodbot agent <list|add|show|pause|resume|delete>
-bloodbot thread <list|new|show|search>
+bloodbot thread <list|new|show|search|pin|unpin|archive|rename>
 bloodbot chat <agent> "<prompt>" [--thread <id>]
+bloodbot spawn <agent> "<prompt>" [--role R] [--parent <run>] [--thread <id>]
+bloodbot runs <list|show|stream|stop|steer>
 bloodbot board <open|claim|next|done|list|show|search|tree|pulse|outcome|gate>
 bloodbot usage [--limit 50]
 bloodbot traces [--trace <id>] [--agent <id>]
@@ -69,6 +80,11 @@ bloodbot skills <list|show>
 bloodbot routines <list|add|run-due>
 bloodbot approvals <list|approve|deny>
 bloodbot mailbox <list|send|read|dispatch>
+bloodbot channel <list|create|post|history>
+bloodbot vault <list|save|delete>        # save reads the secret from stdin
+bloodbot mcp <list|add|enable|disable|delete>
+bloodbot companion <serve|list|add|delete|run>
+bloodbot template <list|apply <name>>
 bloodbot browser <status|fetch <url>>
 bloodbot gate
 bloodbot policy <command|path>

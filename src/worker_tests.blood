@@ -1,0 +1,294 @@
+namespace bloodbot
+
+// ---------------------------------------------------------------------------
+// Deterministic Unit Tests for v0.4.0 Async Worker Pool, Live Streaming,
+// Mid-Turn Steering, PID Stop/Cancel, Load Guard, and Companion Security
+// ---------------------------------------------------------------------------
+
+priv fn wtest_cleanup_file(path: str) needs { std.sys.Fs } {
+    if path.is_empty() { return }
+    try {
+        std.sys.Fs.remove(path)?
+    } catch {
+        std.sys.IoError { .. } => ()
+    }
+}
+
+priv fn wtest_cleanup_tree(path: str) needs { std.sys.Fs } {
+    if path.is_empty() { return }
+    try {
+        std.sys.Fs.remove_tree(path)?
+    } catch {
+        std.sys.IoError { .. } => ()
+    }
+}
+
+test "host_load_1m parses linux loadavg and returns non-negative float" {
+    assert wrk_parse_loadavg_1m("1.42 0.88 0.65 2/412 9876\n") > 1.41
+    assert wrk_parse_loadavg_1m("1.42 0.88 0.65 2/412 9876\n") < 1.43
+    assert wrk_parse_loadavg_1m("0.00 0.00 0.00 1/100 1") == 0.0
+    assert wrk_parse_loadavg_1m("not-a-float") == 0.0
+    assert wrk_parse_loadavg_1m("") == 0.0
+
+    provide { std.sys.Host } {
+        let live = host_load_1m()
+        assert live >= 0.0
+    }
+}
+
+test "exec_run_worker runs mock turn, streams NDJSON events, and executes queued mid-turn steer" {
+    provide { std.sys.Host } {
+        let base_dir = "/tmp/bloodbot_wtest_${make_id("dir")}"
+        std.sys.Fs.make_dir_all(base_dir)?
+        defer wtest_cleanup_tree(base_dir)
+
+        let db_path = "${base_dir}/worker.db"
+        let stream_path = "${base_dir}/run_steer.jsonl"
+
+        {
+            let db = open_store(db_path)?
+            defer bsqlite.Database.close(move db)
+            upsert_agent(mut db, Agent {
+                id: "ag_wmock",
+                name: "Worker Mock",
+                provider: "mock",
+                model: "mock-stream",
+                workspace: base_dir.clone(),
+                instructions: "Respond cleanly.",
+                browser_enabled: false,
+                created_ms: 1000,
+                updated_ms: 1000,
+            })?
+            create_thread(mut db, Thread {
+                id: "th_wmock",
+                agent_id: "ag_wmock",
+                title: "Steer test",
+                status: "running",
+                created_ms: 1000,
+                updated_ms: 1000,
+            })?
+            create_active_run(mut db, ActiveRun {
+                id: "run_wmock_1",
+                thread_id: "th_wmock",
+                agent_id: "ag_wmock",
+                role: "agent",
+                prompt: "initial task prompt",
+                status: "running",
+                pid: 0,
+                stream_path: stream_path.clone(),
+                started_ms: 1000,
+                updated_ms: 1000,
+            })?
+            append_stream_event(stream_path, StreamEvent {
+                seq: 1,
+                run_id: "run_wmock_1",
+                thread_id: "th_wmock",
+                kind: "start",
+                text: "initial task prompt",
+                meta: "ag_wmock",
+                ts_ms: 1000,
+            })
+            enqueue_steer(mut db, SteerMessage {
+                id: "st_wmock_1",
+                run_id: "run_wmock_1",
+                thread_id: "th_wmock",
+                content: "also verify edge cases",
+                delivered: false,
+                created_ms: 1005,
+            })?
+        }
+
+        let code = exec_run_worker(db_path, "run_wmock_1", base_dir)
+        assert code == 0u8
+
+        let db2 = open_store(db_path)?
+        defer bsqlite.Database.close(move db2)
+
+        let finished_opt = get_active_run(mut db2, "run_wmock_1")?
+        let .Some(finished) = finished_opt else { assert false; return }
+        assert finished.status == "completed"
+        assert finished.ended_ms > 0
+        assert !finished.trace_id.is_empty()
+        assert finished.reply_preview.contains("also verify edge cases")
+
+        // Verify steer message was popped/delivered and both turns persisted on the same thread.
+        let pending = pop_pending_steers(mut db2, "run_wmock_1", "th_wmock")?
+        assert pending.is_empty()
+
+        let msgs = list_messages(mut db2, "th_wmock")?
+        assert msgs.len() == 4u64
+        assert msgs[0].content == "initial task prompt"
+        assert msgs[1].content.contains("initial task prompt")
+        assert msgs[2].content == "also verify edge cases"
+        assert msgs[3].content.contains("also verify edge cases")
+
+        // Verify NDJSON stream events include start -> delta -> steer -> delta -> done.
+        let evs = read_stream_events(stream_path, 0)
+        assert evs.len() >= 5u64
+        let saw_start = false
+        let saw_steer = false
+        let saw_done = false
+        let delta_count: i64 = 0
+        let status_count: i64 = 0
+        for ev in evs {
+            if ev.kind == "status" { status_count += 1 }
+            if ev.kind == "start" { saw_start = true }
+            if ev.kind == "steer" && ev.text.contains("also verify edge cases") { saw_steer = true }
+            if ev.kind == "done" { saw_done = true }
+            if ev.kind == "delta" { delta_count += 1 }
+        }
+        assert saw_start
+        assert saw_steer
+        assert saw_done
+        // Progress notes are status events, never glued onto the reply text.
+        assert status_count >= 1
+        assert delta_count >= 2
+    }
+}
+
+test "stop_active_run marks run cancelled and appends cancelled stream event" {
+    provide { std.sys.Host } {
+        let stream_path = "/tmp/bloodbot_stop_${make_id("s")}.jsonl"
+        defer wtest_cleanup_file(stream_path)
+
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        init_schema(mut db)?
+
+        create_active_run(mut db, ActiveRun {
+            id: "run_stop_1",
+            thread_id: "th_stop_1",
+            agent_id: "ag_stop_1",
+            prompt: "long running job",
+            status: "running",
+            pid: 0,
+            stream_path: stream_path.clone(),
+            started_ms: 1000,
+            updated_ms: 1000,
+        })?
+        append_stream_event(stream_path, StreamEvent {
+            seq: 1,
+            run_id: "run_stop_1",
+            thread_id: "th_stop_1",
+            kind: "start",
+            text: "long running job",
+            ts_ms: 1000,
+        })
+
+        let stopped = stop_active_run(mut db, "run_stop_1")
+        assert stopped
+
+        let after_opt = get_active_run(mut db, "run_stop_1")?
+        let .Some(after) = after_opt else { assert false; return }
+        assert after.status == "cancelled"
+        assert after.ended_ms > 0
+        assert after.error_msg == "Stopped by user"
+
+        let evs = read_stream_events(stream_path, 0)
+        assert evs.len() == 2u64
+        assert evs[1].kind == "cancelled"
+        assert evs[1].text == "Stopped by user"
+
+        // Unknown run_id returns false.
+        assert !stop_active_run(mut db, "run_missing_999")
+    }
+}
+
+test "companion constant-time bearer auth rejects empty and mismatched tokens" {
+    assert comp_tokens_equal("sec_tok_12345", "sec_tok_12345")
+    assert !comp_tokens_equal("sec_tok_12345", "sec_tok_12346")
+    assert !comp_tokens_equal("sec_tok_12345", "sec_tok_1234")
+    assert !comp_tokens_equal("", "")
+    assert !comp_tokens_equal("abc", "")
+
+    assert comp_check_bearer("Bearer my_secret_token", "my_secret_token")
+    assert comp_check_bearer("bearer my_secret_token", "my_secret_token")
+    assert !comp_check_bearer("Basic my_secret_token", "my_secret_token")
+    assert !comp_check_bearer("Bearer wrong", "my_secret_token")
+    assert !comp_check_bearer("", "my_secret_token")
+    assert !comp_check_bearer("Bearer ", "")
+}
+
+test "companion endpoints enforce auth, workspace path jail, and high-risk command blocking" {
+    provide { std.sys.Host } {
+        let ws = "/tmp/bloodbot_comp_${make_id("ws")}"
+        std.sys.Fs.make_dir_all(ws)?
+        defer wtest_cleanup_tree(ws)
+
+        let note_path = "${ws}/hello.txt"
+        {
+            let nfd = std.sys.Fs.open(note_path, std.sys.OpenHow.Truncate)?
+            defer std.sys.Fs.close_quiet(move nfd)
+            std.sys.Fs.write_all(nfd, std.bytes.of_str("hello companion\n"))?
+        }
+
+        let token = "tok_companion_secret_99"
+
+        // 1. GET /health succeeds WITHOUT Authorization header
+        let r_health = comp_handle_request(
+            CompHttpRequest { method: "GET", path: "/health", auth_header: "", body: "" },
+            token,
+            ws,
+        )
+        assert r_health.status == 200u16
+        assert r_health.body.contains("\"role\":\"companion\"")
+
+        // 2. POST /read without token returns 401
+        let r_unauth = comp_handle_request(
+            CompHttpRequest { method: "POST", path: "/read", auth_header: "", body: r#"{"path":"hello.txt"}"# },
+            token,
+            ws,
+        )
+        assert r_unauth.status == 401u16
+
+        // 3. POST /read inside workspace succeeds
+        let auth = "Bearer ${token}"
+        let r_read = comp_handle_request(
+            CompHttpRequest { method: "POST", path: "/read", auth_header: auth.clone(), body: r#"{"path":"hello.txt"}"# },
+            token,
+            ws,
+        )
+        assert r_read.status == 200u16
+        assert r_read.body.contains("hello companion")
+
+        // 4. POST /read path traversal outside workspace is blocked (403)
+        let r_escape = comp_handle_request(
+            CompHttpRequest { method: "POST", path: "/read", auth_header: auth.clone(), body: r#"{"path":"../../etc/passwd"}"# },
+            token,
+            ws,
+        )
+        assert r_escape.status == 403u16
+
+        // 5. POST /list inside workspace returns hello.txt
+        let r_list = comp_handle_request(
+            CompHttpRequest { method: "POST", path: "/list", auth_header: auth.clone(), body: r#"{"path":"."}"# },
+            token,
+            ws,
+        )
+        assert r_list.status == 200u16
+        assert r_list.body.contains("hello.txt")
+
+        // 6. POST /run blocks high-risk command and allows safe command inside workspace
+        let r_high = comp_handle_request(
+            CompHttpRequest { method: "POST", path: "/run", auth_header: auth.clone(), body: r#"{"cmd":"rm -rf /","cwd":"."}"# },
+            token,
+            ws,
+        )
+        assert r_high.status == 403u16
+
+        let r_bad_cwd = comp_handle_request(
+            CompHttpRequest { method: "POST", path: "/run", auth_header: auth.clone(), body: r#"{"cmd":"echo hi","cwd":"/etc"}"# },
+            token,
+            ws,
+        )
+        assert r_bad_cwd.status == 403u16
+
+        let r_safe = comp_handle_request(
+            CompHttpRequest { method: "POST", path: "/run", auth_header: auth, body: r#"{"cmd":"echo companion_ok","cwd":"."}"# },
+            token,
+            ws,
+        )
+        assert r_safe.status == 200u16
+        assert r_safe.body.contains("companion_ok")
+    }
+}

@@ -35,18 +35,25 @@ priv fn enable_wal(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlit
     let _ = db.exec("PRAGMA journal_mode=WAL")?
 }
 
-pub fn open_memory_store() -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_memory_rw()?
-    let res = try init_schema(mut db)
-    if res is .Err(e) {
-        bsqlite.Database.close(move db)
-        fail e
+pub fn open_store_ro(db_path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    let exists: bool = try { std.sys.Fs.exists(db_path)? } catch { std.sys.IoError { .. } => false }
+    if exists {
+        match move try bsqlite.Database.open(db_path) {
+            .Ok(db) => {
+                let probe = try db.query("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'bb_channels'")
+                if probe is .Ok(rs) && !rs.rows.is_empty() && row_i64(rs.rows[0u64], 0u64) > 0i64 {
+                    return db
+                }
+                bsqlite.Database.close(move db)
+            }
+            .Err(_) => ()
+        }
     }
-    db
+    open_store(db_path)?
 }
 
 pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let probe = db.query("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'bb_mailbox'")?
+    let probe = db.query("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'bb_channels'")?
     if !probe.rows.is_empty() && row_i64(probe.rows[0u64], 0u64) > 0i64 {
         return
     }
@@ -134,6 +141,7 @@ pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlit
             id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, thread_id TEXT NOT NULL DEFAULT '',
             task_id TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL DEFAULT 'action',
             title TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '', risk TEXT NOT NULL DEFAULT 'medium',
+            options_json TEXT NOT NULL DEFAULT '[]',
             status TEXT NOT NULL DEFAULT 'pending', decision_note TEXT NOT NULL DEFAULT '',
             blocked_count INTEGER NOT NULL DEFAULT 1, created_ms INTEGER NOT NULL DEFAULT 0,
             decided_ms INTEGER NOT NULL DEFAULT 0
@@ -155,8 +163,53 @@ pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlit
             reply_to_id TEXT NOT NULL DEFAULT '', created_ms INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS idx_bb_mailbox_to ON bb_mailbox(to_agent, status, created_ms);
+        CREATE TABLE IF NOT EXISTS bb_active_runs (
+            id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, agent_id TEXT NOT NULL, parent_run_id TEXT NOT NULL DEFAULT '',
+            trace_id TEXT NOT NULL DEFAULT '', role TEXT NOT NULL DEFAULT 'agent', prompt TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'queued', pid INTEGER NOT NULL DEFAULT 0, stream_path TEXT NOT NULL DEFAULT '',
+            reply_preview TEXT NOT NULL DEFAULT '', error_msg TEXT NOT NULL DEFAULT '',
+            started_ms INTEGER NOT NULL DEFAULT 0, updated_ms INTEGER NOT NULL DEFAULT 0, ended_ms INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_bb_active_runs_status ON bb_active_runs(status, started_ms);
+        CREATE INDEX IF NOT EXISTS idx_bb_active_runs_parent ON bb_active_runs(parent_run_id, started_ms);
+        CREATE TABLE IF NOT EXISTS bb_steer_queue (
+            id TEXT PRIMARY KEY, run_id TEXT NOT NULL DEFAULT '', thread_id TEXT NOT NULL DEFAULT '',
+            content TEXT NOT NULL, delivered INTEGER NOT NULL DEFAULT 0, created_ms INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_bb_steer_pending ON bb_steer_queue(delivered, run_id, thread_id, created_ms);
+        CREATE TABLE IF NOT EXISTS bb_attachments (
+            id TEXT PRIMARY KEY, thread_id TEXT NOT NULL DEFAULT '', filename TEXT NOT NULL,
+            mime_type TEXT NOT NULL DEFAULT 'application/octet-stream', size_bytes INTEGER NOT NULL DEFAULT 0,
+            storage_path TEXT NOT NULL DEFAULT '', created_ms INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_bb_attachments_thread ON bb_attachments(thread_id, created_ms);
+        CREATE TABLE IF NOT EXISTS bb_companions (
+            id TEXT PRIMARY KEY, name TEXT NOT NULL, host TEXT NOT NULL, port INTEGER NOT NULL DEFAULT 7778,
+            token_enc TEXT NOT NULL DEFAULT '', token_hint TEXT NOT NULL DEFAULT '', os_name TEXT NOT NULL DEFAULT 'macos',
+            status TEXT NOT NULL DEFAULT 'registered', last_seen_ms INTEGER NOT NULL DEFAULT 0, created_ms INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS bb_vault_items (
+            id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, kind TEXT NOT NULL DEFAULT 'api_key',
+            scope TEXT NOT NULL DEFAULT 'global', hint TEXT NOT NULL DEFAULT '', ciphertext TEXT NOT NULL,
+            created_ms INTEGER NOT NULL DEFAULT 0, updated_ms INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_bb_vault_kind ON bb_vault_items(kind, name);
+        CREATE TABLE IF NOT EXISTS bb_mcp_servers (
+            id TEXT PRIMARY KEY, name TEXT NOT NULL, command TEXT NOT NULL, args_json TEXT NOT NULL DEFAULT '[]',
+            env_keys_json TEXT NOT NULL DEFAULT '[]', enabled INTEGER NOT NULL DEFAULT 1,
+            scope TEXT NOT NULL DEFAULT 'global', created_ms INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS bb_channel_messages (
+            id TEXT PRIMARY KEY, channel_id TEXT NOT NULL, author TEXT NOT NULL, body TEXT NOT NULL, created_ms INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_bb_chan_msgs ON bb_channel_messages(channel_id, created_ms);
+        CREATE TABLE IF NOT EXISTS bb_channels (
+            id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '',
+            members_csv TEXT NOT NULL DEFAULT '', section TEXT NOT NULL DEFAULT 'channels', created_ms INTEGER NOT NULL DEFAULT 0
+        );
     """
     let _ = db.exec(ddl)?
+    let _alter_opts = try db.exec("ALTER TABLE bb_approvals ADD COLUMN options_json TEXT NOT NULL DEFAULT '[]'")
 }
 
 // ---------------------------------------------------------------------------
@@ -225,9 +278,10 @@ priv fn store_decode_approval(row: bsqlite.OutRow) -> ApprovalItem {
     ApprovalItem {
         id: row_str(row, 0u64), agent_id: row_str(row, 1u64), thread_id: row_str(row, 2u64),
         task_id: row_str(row, 3u64), kind: row_str(row, 4u64), title: row_str(row, 5u64),
-        detail: row_str(row, 6u64), risk: row_str(row, 7u64), status: row_str(row, 8u64),
-        decision_note: row_str(row, 9u64), blocked_count: row_i64(row, 10u64),
-        created_ms: row_i64(row, 11u64), decided_ms: row_i64(row, 12u64),
+        detail: row_str(row, 6u64), risk: row_str(row, 7u64), options_json: row_str(row, 8u64),
+        status: row_str(row, 9u64), decision_note: row_str(row, 10u64),
+        blocked_count: row_i64(row, 11u64), created_ms: row_i64(row, 12u64),
+        decided_ms: row_i64(row, 13u64),
     }
 }
 
@@ -517,17 +571,17 @@ pub fn list_traces(mut db: bsqlite.Database, trace_id: str, agent_id: str, limit
 // Approvals, Routines & Mailbox
 // ---------------------------------------------------------------------------
 
-priv const STORE_APPROVAL_COLS: str = "id, agent_id, thread_id, task_id, kind, title, detail, risk, status, decision_note, blocked_count, created_ms, decided_ms"
+priv const STORE_APPROVAL_COLS: str = "id, agent_id, thread_id, task_id, kind, title, detail, risk, options_json, status, decision_note, blocked_count, created_ms, decided_ms"
 priv const STORE_ROUTINE_COLS: str = "id, agent_id, name, schedule, prompt, gate_cmd, enabled, last_run_ms, last_status, run_count, created_ms"
 priv const STORE_MAILBOX_COLS: str = "id, from_agent, to_agent, subject, body, expects_reply, status, reply_to_id, created_ms"
 
 pub fn create_approval(mut db: bsqlite.Database, a: ApprovalItem) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let sql = "INSERT OR REPLACE INTO bb_approvals (${STORE_APPROVAL_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    let sql = "INSERT OR REPLACE INTO bb_approvals (${STORE_APPROVAL_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
     let params: Vec<bsqlite.OwnedVal> = [
         sql_text(a.id), sql_text(a.agent_id), sql_text(a.thread_id), sql_text(a.task_id),
         sql_text(a.kind), sql_text(a.title), sql_text(a.detail), sql_text(a.risk),
-        sql_text(a.status), sql_text(a.decision_note), sql_int(a.blocked_count),
-        sql_int(a.created_ms), sql_int(a.decided_ms),
+        sql_text(a.options_json), sql_text(a.status), sql_text(a.decision_note),
+        sql_int(a.blocked_count), sql_int(a.created_ms), sql_int(a.decided_ms),
     ]
     let _ = db.exec_params(sql, params)?
 }

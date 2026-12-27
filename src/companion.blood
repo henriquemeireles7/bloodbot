@@ -1,0 +1,537 @@
+namespace bloodbot
+
+// ---------------------------------------------------------------------------
+// Mac / Remote Companion Daemon & TCP Client (v0.4.0)
+// Pure-Blood HTTP/1.1 bridge with constant-time Bearer auth, workspace jail,
+// command risk gating, and remote execution client.
+// ---------------------------------------------------------------------------
+
+const COMP_MAX_HEADER_BYTES: u64 = 32_768u64
+const COMP_MAX_BODY_BYTES: u64 = 524_288u64
+const COMP_MAX_READ_BYTES: u64 = 262_144u64
+const COMP_MAX_RESP_BYTES: u64 = 1_048_576u64
+const COMP_CMD_TIMEOUT_NS: u64 = 30_000_000_000u64
+
+pub struct CompHttpRequest {
+    pub method: str
+    pub path: str
+    pub auth_header: str = ""
+    pub content_length: u64 = 0u64
+    pub body: str = ""
+}
+
+pub struct CompHttpResponse {
+    pub status: u16 = 200u16
+    pub status_text: str = "OK"
+    pub body: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CompHealthPayload {
+    pub ok: bool
+    pub role: str
+    pub version: str
+    pub workspace: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CompErrorPayload {
+    pub ok: bool = false
+    pub error: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CompRunPayload {
+    pub ok: bool
+    pub stdout: str
+    pub stderr: str
+    pub exit_code: i64
+    pub timed_out: bool = false
+    pub risk: str = "low"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CompReadPayload {
+    pub ok: bool
+    pub path: str
+    pub content: str
+    pub truncated: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CompDirEntry {
+    pub name: str
+    pub kind: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CompListPayload {
+    pub ok: bool
+    pub path: str
+    pub entries: Vec<CompDirEntry>
+}
+
+// ---------------------------------------------------------------------------
+// Security Helpers: Constant-Time Token Compare & Workspace Jail
+// ---------------------------------------------------------------------------
+
+pub fn comp_tokens_equal(a: str, b: str) -> bool {
+    let la = a.len()
+    let lb = b.len()
+    let max_len = if la > lb { la } else { lb }
+    let diff: u64 = la ^ lb
+    for i in 0u64..max_len {
+        let ba: u8 = if i < la { a.byte(i) } else { 0u8 }
+        let bb: u8 = if i < lb { b.byte(i) } else { 0u8 }
+        diff = diff | (ba ^ bb).to_u64()
+    }
+    diff == 0u64 && la > 0u64
+}
+
+pub fn comp_check_bearer(auth_header: str, expected_token: str) -> bool {
+    let hdr = auth_header.trim()
+    if hdr.len() < 7u64 { return false }
+    let prefix = ascii_lower_str(hdr[0u64..7u64].clone())
+    if prefix != "bearer " { return false }
+    let provided = hdr[7u64..hdr.len()].trim()
+    comp_tokens_equal(provided, expected_token)
+}
+
+pub fn comp_resolve_jailed_path(workspace: str, target: str) -> Result<str, str> needs { std.sys.Fs } {
+    let ws = workspace.trim()
+    if ws.is_empty() { return .Err("workspace is empty") }
+    let tg = if target.trim().is_empty() { "." } else { target.trim() }
+    if !is_path_within_workspace(ws, tg) {
+        return .Err("path outside workspace")
+    }
+    let ws_norm = std.path.normalize(ws)
+    let resolved = if std.path.is_abs(tg) {
+        std.path.normalize(tg)
+    } else {
+        std.path.normalize(std.path.join(ws_norm, tg))
+    }
+
+    // Also guard against symlinks resolving outside the real workspace root.
+    let real_ws = try { std.sys.Fs.resolve(ws_norm)? } catch { std.sys.IoError { .. } => "" }
+    let real_tg = try { std.sys.Fs.resolve(resolved)? } catch { std.sys.IoError { .. } => "" }
+    if !real_ws.is_empty() && !real_tg.is_empty() {
+        if !is_path_within_workspace(real_ws, real_tg) {
+            return .Err("symlink resolves outside workspace")
+        }
+    }
+    .Ok(resolved)
+}
+
+// ---------------------------------------------------------------------------
+// JSON / HTTP Helpers (reusing server.blood parse_ipv4 & parse_http_request)
+// ---------------------------------------------------------------------------
+
+priv fn comp_json_str(body: str, key: str, fallback: str) -> str {
+    if body.is_empty() { return fallback.clone() }
+    let raw = std.bytes.of_str(body)
+    let cur = std.json.Cursor.new(raw.view_of())
+    try { cur.str_or(key, fallback)? } catch { std.json.Bad { .. } => fallback.clone() }
+}
+
+priv fn comp_json_bool(body: str, key: str, fallback: bool) -> bool {
+    if body.is_empty() { return fallback }
+    let raw = std.bytes.of_str(body)
+    let cur = std.json.Cursor.new(raw.view_of())
+    try { cur.bool_or(key, fallback)? } catch { std.json.Bad { .. } => fallback }
+}
+
+priv fn comp_resp_json(status: u16, status_text: str, body: str) -> CompHttpResponse {
+    CompHttpResponse { status: status, status_text: status_text.clone(), body: body.clone() }
+}
+
+priv fn comp_resp_err(status: u16, msg: str) -> CompHttpResponse {
+    let text = match status {
+        400u16 => "Bad Request"
+        401u16 => "Unauthorized"
+        403u16 => "Forbidden"
+        404u16 => "Not Found"
+        405u16 => "Method Not Allowed"
+        _ => "Internal Server Error"
+    }
+    comp_resp_json(status, text, std.json.encode(CompErrorPayload { ok: false, error: msg.clone() }))
+}
+
+priv fn comp_format_response(res: CompHttpResponse) -> str {
+    let clen = res.body.len()
+    "HTTP/1.1 ${res.status} ${res.status_text}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: ${clen}\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n${res.body}"
+}
+
+pub fn comp_parse_request(raw: str) -> Option<CompHttpRequest> {
+    let .Some(r) = parse_http_request(raw) else { return .None }
+    let clen = if r.content_length > COMP_MAX_BODY_BYTES { COMP_MAX_BODY_BYTES } else { r.content_length }
+    .Some(CompHttpRequest {
+        method: r.method,
+        path: r.path,
+        auth_header: r.auth_header,
+        content_length: clen,
+        body: r.body,
+    })
+}
+
+priv fn comp_read_http_request(fd: std.os.Fd) -> Option<CompHttpRequest> needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let hdr_end: u64 = 0u64
+    let content_len: u64 = 0u64
+    let have_headers = false
+    let max_total = COMP_MAX_HEADER_BYTES + COMP_MAX_BODY_BYTES
+
+    loop {
+        if buf.len() >= max_total { break }
+        let space = max_total - buf.len()
+        let chunk = if space > 16_384u64 { 16_384u64 } else { space }
+        let n = try {
+            std.sys.Net.recv_upto(fd, mut buf, chunk)?
+        } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        if n == 0u64 { break }
+        if !have_headers {
+            let preview = std.text.from_utf8_lossy(buf.view_of())
+            let sep_opt: Option<u64> = try { .Some(preview.find("\r\n\r\n")?) } catch { NotFound { .. } => .None }
+            if sep_opt is .Some(pos) {
+                have_headers = true
+                hdr_end = pos + 4u64
+                content_len = parse_headers_meta(preview[0u64..pos].clone()).clen
+            } else if buf.len() >= COMP_MAX_HEADER_BYTES {
+                break
+            }
+        }
+        if have_headers && buf.len() >= hdr_end + content_len { break }
+    }
+    if buf.is_empty() { return .None }
+    comp_parse_request(std.text.from_utf8_lossy(buf.view_of()))
+}
+
+// ---------------------------------------------------------------------------
+// Endpoint Implementations (/health, /run, /read, /list)
+// ---------------------------------------------------------------------------
+
+priv fn comp_read_capped(path: str, max_bytes: u64) -> Result<(str, bool), str> needs { std.sys.Fs } {
+    let fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("failed to open file: ${kind}")
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let truncated = false
+    loop {
+        let chunk = std.bytes.Bytes.with_capacity(8192)
+        let n = try {
+            std.sys.Fs.read_some(fd, mut chunk)?
+        } catch {
+            std.sys.IoError { kind, .. } => return .Err("failed to read file: ${kind}")
+        }
+        if n == 0u64 { break }
+        let view = chunk.view_of()
+        let rem = if buf.len() >= max_bytes { 0u64 } else { max_bytes - buf.len() }
+        if view.len() > rem {
+            if rem > 0u64 { buf.push_bytes(view[0u64..rem]) }
+            truncated = true
+            break
+        }
+        buf.push_bytes(view)
+        if buf.len() >= max_bytes {
+            // Probe for one more chunk to know whether file was truncated.
+            let probe = std.bytes.Bytes.with_capacity(16)
+            let extra = try { std.sys.Fs.read_some(fd, mut probe)? } catch { std.sys.IoError { .. } => 0u64 }
+            if extra > 0u64 { truncated = true }
+            break
+        }
+    }
+    .Ok((std.text.from_utf8_lossy(buf.view_of()), truncated))
+}
+
+priv fn comp_handle_run(body: str, workspace: str) -> CompHttpResponse needs { std.sys.Fs, std.sys.Process } {
+    let cmd_str = comp_json_str(body, "cmd", "").trim()
+    if cmd_str.is_empty() {
+        return comp_resp_err(400u16, "cmd is required")
+    }
+    let cwd_raw = comp_json_str(body, "cwd", ".")
+    let resolved_cwd = match comp_resolve_jailed_path(workspace, cwd_raw) {
+        .Ok(p) => p
+        .Err(msg) => return comp_resp_err(403u16, msg)
+    }
+
+    let risk = classify_command_risk(cmd_str)
+    let allow_high = comp_json_bool(body, "allow_high_risk", false) || comp_json_bool(body, "override", false)
+    if risk == "high" && !allow_high {
+        return comp_resp_err(403u16, "blocked high-risk command")
+    }
+
+    let cmd = std.sys.command("sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, cmd_str)
+    std.sys.in_dir(mut cmd, resolved_cwd)
+    std.sys.timeout(mut cmd, COMP_CMD_TIMEOUT_NS)
+
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { kind, path } => return comp_resp_err(500u16, "failed to execute command: ${kind} (${path})")
+    }
+    let code: i64 = match out.status {
+        .Code { code } => code.to_i64()
+        .Signal { number } => 0 - number.to_i64()
+        .Unknown => -1
+    }
+    let ok = code == 0 && !out.timed_out
+    comp_resp_json(200u16, "OK", std.json.encode(CompRunPayload {
+        ok: ok,
+        stdout: out.stdout,
+        stderr: out.stderr,
+        exit_code: code,
+        timed_out: out.timed_out,
+        risk: risk,
+    }))
+}
+
+priv fn comp_handle_read(body: str, workspace: str) -> CompHttpResponse needs { std.sys.Fs } {
+    let path_raw = comp_json_str(body, "path", "").trim()
+    if path_raw.is_empty() {
+        return comp_resp_err(400u16, "path is required")
+    }
+    let resolved = match comp_resolve_jailed_path(workspace, path_raw) {
+        .Ok(p) => p
+        .Err(msg) => return comp_resp_err(403u16, msg)
+    }
+    match comp_read_capped(resolved, COMP_MAX_READ_BYTES) {
+        .Ok(pair) => comp_resp_json(200u16, "OK", std.json.encode(CompReadPayload {
+            ok: true,
+            path: resolved,
+            content: pair.0,
+            truncated: pair.1,
+        }))
+        .Err(msg) => comp_resp_err(404u16, msg)
+    }
+}
+
+priv fn comp_file_kind_str(k: std.sys.FileKind) -> str {
+    match k {
+        .File => "file"
+        .Dir => "dir"
+        .Symlink => "symlink"
+        .Other => "other"
+    }
+}
+
+priv fn comp_handle_list(body: str, workspace: str) -> CompHttpResponse needs { std.sys.Fs } {
+    let path_raw = comp_json_str(body, "path", ".")
+    let resolved = match comp_resolve_jailed_path(workspace, path_raw) {
+        .Ok(p) => p
+        .Err(msg) => return comp_resp_err(403u16, msg)
+    }
+    let dir_entries = try {
+        std.sys.Fs.list(resolved)?
+    } catch {
+        std.sys.IoError { kind, .. } => return comp_resp_err(404u16, "failed to list directory: ${kind}")
+    }
+    let out: Vec<CompDirEntry> = []
+    for e in dir_entries {
+        out.push(CompDirEntry { name: e.name, kind: comp_file_kind_str(e.kind) })
+    }
+    comp_resp_json(200u16, "OK", std.json.encode(CompListPayload {
+        ok: true,
+        path: resolved,
+        entries: out,
+    }))
+}
+
+pub fn comp_handle_request(
+    req: CompHttpRequest,
+    token: str,
+    workspace: str,
+) -> CompHttpResponse needs { std.sys.Fs, std.sys.Process } {
+    if req.method == "GET" && req.path == "/health" {
+        return comp_resp_json(200u16, "OK", std.json.encode(CompHealthPayload {
+            ok: true,
+            role: "companion",
+            version: VERSION,
+            workspace: workspace.clone(),
+        }))
+    }
+
+    if !comp_check_bearer(req.auth_header, token) {
+        return comp_resp_err(401u16, "unauthorized")
+    }
+
+    if req.method == "POST" && req.path == "/run" {
+        return comp_handle_run(req.body, workspace)
+    }
+    if req.method == "POST" && req.path == "/read" {
+        return comp_handle_read(req.body, workspace)
+    }
+    if req.method == "POST" && req.path == "/list" {
+        return comp_handle_list(req.body, workspace)
+    }
+    comp_resp_err(404u16, "not found: ${req.method} ${req.path}")
+}
+
+priv fn comp_serve_conn(
+    move conn: std.os.Fd,
+    token: str,
+    workspace: str,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Net } {
+    defer std.sys.Net.close_quiet(move conn)
+    let res = match comp_read_http_request(conn) {
+        .Some(req) => comp_handle_request(req, token, workspace)
+        .None => comp_resp_err(400u16, "malformed HTTP request")
+    }
+    let wire = std.bytes.of_str(comp_format_response(res))
+    try {
+        std.sys.Net.send(conn, wire.view_of())?
+        std.sys.Net.shutdown_write(conn)?
+    } catch {
+        std.sys.IoError { .. } => ()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Companion Daemon Entrypoint
+// ---------------------------------------------------------------------------
+
+pub fn start_companion_server(
+    host: str,
+    port: u16,
+    token: str,
+    workspace: str,
+) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Net } {
+    let clean_token = token.trim()
+    if clean_token.is_empty() {
+        write_stderr("bloodbot companion: refusing to start with empty bearer token")
+        return 1u8
+    }
+    let eff_ws = if workspace.trim().is_empty() { "." } else { std.path.normalize(workspace.trim()) }
+    let listener = try {
+        std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: parse_ipv4(host), port: port },
+            std.sys.ListenOptions {},
+        )?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            write_stderr("bloodbot companion: failed to listen on ${host}:${port} (${kind} ${path})")
+            return 1u8
+        }
+    }
+    defer std.sys.Net.close_quiet(move listener)
+
+    let display_host = if host.trim().is_empty() { "127.0.0.1" } else { host.trim() }
+    write_stdout("BloodBot Companion v${VERSION} listening on http://${display_host}:${port} (workspace: ${eff_ws})\n")
+
+    let running = true
+    while running {
+        let accepted: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.accept(listener)?)
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .Invalid { running = false }
+                .None
+            }
+        }
+        match move accepted {
+            .Some(conn) => comp_serve_conn(move conn, clean_token, eff_ws)
+            .None => {}
+        }
+    }
+    0u8
+}
+
+// ---------------------------------------------------------------------------
+// Remote Companion Client
+// ---------------------------------------------------------------------------
+
+priv fn comp_parse_http_status(header_line: str) -> u16 {
+    let parts = header_line.trim().split(" ")
+    if parts.len() < 2u64 { return 0u16 }
+    let code = try {
+        std.num.parse_u64(parts[1u64].trim())?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => 0u64
+    }
+    if code > 999u64 { 0u16 } else { code.to_u16() }
+}
+
+pub fn companion_exec_remote(
+    host: str,
+    port: u16,
+    token: str,
+    action: str,
+    payload_json: str,
+) -> (bool, str) needs { std.sys.Net } {
+    let clean_action = action.trim()
+    if clean_action.starts_with("/") {
+        clean_action = clean_action[1u64..clean_action.len()].clone()
+    }
+    if clean_action.is_empty() {
+        return (false, "companion action is empty")
+    }
+
+    let addr = std.sys.SocketAddr.V4 { ip: parse_ipv4(host), port: port }
+    let timeout: Option<std.os.Timespec> = .Some(std.os.Timespec { sec: 15, nsec: 0 })
+    let fd = try {
+        std.sys.Net.connect(addr, timeout)?
+    } catch {
+        std.sys.IoError { kind, path } => return (false, "companion connect failed: ${kind} (${path})")
+    }
+    defer std.sys.Net.close_quiet(move fd)
+
+    let is_health = clean_action == "health"
+    let method = if is_health { "GET" } else { "POST" }
+    let body = if is_health { "" } else { payload_json }
+    let display_host = if host.trim().is_empty() { "127.0.0.1" } else { host.trim() }
+    let req_str = "${method} /${clean_action} HTTP/1.1\r\nHost: ${display_host}:${port}\r\nAuthorization: Bearer ${token}\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+
+    let send_ok: Result<bool, str> = try {
+        std.sys.Net.send(fd, std.bytes.of_str(req_str).view_of())?
+        std.sys.Net.shutdown_write(fd)?
+        .Ok(true)
+    } catch {
+        std.sys.IoError { kind, .. } => .Err("companion send failed: ${kind}")
+    }
+    if send_ok is .Err(msg) {
+        return (false, msg)
+    }
+
+    let resp_buf = std.bytes.Bytes.with_capacity(4096)
+    loop {
+        if resp_buf.len() >= COMP_MAX_RESP_BYTES { break }
+        let rem = COMP_MAX_RESP_BYTES - resp_buf.len()
+        let chunk = if rem > 16_384u64 { 16_384u64 } else { rem }
+        let n = try {
+            std.sys.Net.recv_upto(fd, mut resp_buf, chunk)?
+        } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        if n == 0u64 { break }
+    }
+
+    if resp_buf.is_empty() {
+        return (false, "empty response from companion")
+    }
+    let raw = std.text.from_utf8_lossy(resp_buf.view_of())
+    let sep_len: u64 = 4u64
+    let sep_pos: u64 = try {
+        raw.find("\r\n\r\n")?
+    } catch {
+        NotFound { .. } => {
+            sep_len = 2u64
+            try { raw.find("\n\n")? } catch { NotFound { .. } => return (false, raw) }
+        }
+    }
+    let hdr = raw[0u64..sep_pos].clone()
+    let lines = hdr.lines()
+    let status = if lines.is_empty() { 0u16 } else { comp_parse_http_status(lines[0u64]) }
+    let resp_body = if sep_pos + sep_len < raw.len() {
+        raw[(sep_pos + sep_len)..raw.len()].clone()
+    } else {
+        ""
+    }
+    let ok = status >= 200u16 && status < 300u16
+    (ok, resp_body)
+}

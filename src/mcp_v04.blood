@@ -1,0 +1,310 @@
+namespace bloodbot
+
+priv fn mcp04_parse_str_array(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || !trimmed.starts_with("[") {
+        return out
+    }
+    let _ok: bool = try {
+        let c = std.json.Cursor.new(std.bytes.of_str(trimmed))
+        let k = c.kind()?
+        if !(k is .Array) { return out }
+        let arr = c
+        while arr.next_elem()? is .Some(el) {
+            let ek = el.kind()?
+            if ek is .Str {
+                out.push(el.as_str()?)
+            }
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    out
+}
+
+priv fn mcp04_detect_playwright_fallback() -> (bool, str, Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if std.sys.Env.var("BLOODBOT_PLAYWRIGHT_FALLBACK") is .Some(flag) {
+        let f = flag.trim()
+        if f == "0" || f == "false" || f == "off" {
+            return (false, "", [])
+        }
+    }
+    if std.sys.Env.var("BLOODBOT_PLAYWRIGHT_BIN") is .Some(env_bin) {
+        let p = env_bin.trim()
+        if file_exists_quiet(p) {
+            return (true, p, [])
+        }
+    }
+    if which_binary("npx") is .Some(npx_bin) {
+        if file_exists_quiet(npx_bin) {
+            return (true, npx_bin, ["-y", "@playwright/mcp@latest"])
+        }
+    }
+    (false, "", [])
+}
+
+priv fn mcp04_write_entry(mut w: std.json.Writer, name: str, cmd: str, args: [str]) {
+    w.key(name)
+    w.begin_object()
+    w.field_str("command", cmd)
+    w.key("args")
+    w.begin_array()
+    for a in args {
+        w.str(a)
+    }
+    w.end_array()
+}
+
+// Browser tools: blood-browser when installed, else a Playwright MCP fallback.
+// Returns the server name it wrote, or "" when none.
+priv fn mcp04_write_browser(mut w: std.json.Writer) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let browser = detect_blood_browser()
+    if browser.0 && !browser.1.is_empty() {
+        mcp04_write_entry(mut w, "blood-browser", browser.1, ["mcp"])
+        w.end_object()
+        return "blood-browser"
+    }
+    let pw = mcp04_detect_playwright_fallback()
+    if !pw.0 || pw.1.is_empty() { return "" }
+    mcp04_write_entry(mut w, "playwright", pw.1, pw.2.view_of())
+    w.end_object()
+    "playwright"
+}
+
+// Only env keys the server asked for, and only those set to a non-empty value.
+priv fn mcp04_write_env(mut w: std.json.Writer, env_keys_json: str) needs { std.sys.Env } {
+    let pairs: Vec<(str, str)> = []
+    for k in mcp04_parse_str_array(env_keys_json) {
+        let kt = k.trim()
+        if kt.is_empty() { continue }
+        let v = std.sys.Env.var(kt) ?? ""
+        if !v.is_empty() { pairs.push((kt.clone(), v)) }
+    }
+    if pairs.is_empty() { return }
+    w.key("env")
+    w.begin_object()
+    for p in pairs {
+        w.field_str(p.0, p.1)
+    }
+    w.end_object()
+}
+
+priv fn mcp04_name_taken(seen: [str], name: str) -> bool {
+    for s in seen {
+        if s == name { return true }
+    }
+    false
+}
+
+priv fn mcp04_write_config_servers(
+    servers: [McpServerConfig],
+    data_dir: str,
+    self_bin: str,
+    db_path: str,
+    browser_enabled: bool,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let dir = if data_dir.is_empty() { default_data_dir() } else { data_dir.clone() }
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+    } catch {
+        std.sys.IoError { .. } => ()
+    }
+    let bin = if self_bin.is_empty() { "bloodbot" } else { self_bin }
+    let db = if db_path.is_empty() { default_db_path() } else { db_path.clone() }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("mcpServers")
+    w.begin_object()
+    mcp04_write_entry(mut w, "bloodbot", bin, ["mcp-bridge", "--db", db])
+    w.end_object()
+
+    let seen_names: Vec<str> = ["bloodbot"]
+    if browser_enabled {
+        let wrote = mcp04_write_browser(mut w)
+        if !wrote.is_empty() { seen_names.push(wrote) }
+    }
+
+    for srv in servers {
+        let name = srv.name.trim()
+        let cmd = srv.command.trim()
+        if !srv.enabled || name.is_empty() || cmd.is_empty() { continue }
+        if mcp04_name_taken(seen_names.view_of(), name) { continue }
+        seen_names.push(name.clone())
+        let srv_args = mcp04_parse_str_array(srv.args_json)
+        mcp04_write_entry(mut w, name, cmd, srv_args.view_of())
+        mcp04_write_env(mut w, srv.env_keys_json)
+        w.end_object()
+    }
+
+    w.end_object()
+    w.end_object()
+    let raw = w.finish()
+    let pretty = try {
+        std.json.format_pretty(raw)?
+    } catch {
+        std.json.Bad { .. } => raw
+    }
+    // Browser-off agents get their own file so a concurrent browser-on turn
+    // can never hand them browser tools (and vice versa).
+    let file_name = if browser_enabled { "mcp-config.json" } else { "mcp-config-nobrowser.json" }
+    let out_path = std.path.join(dir, file_name)
+    mcp04_write_if_changed(out_path, "${pretty}\n")
+    out_path
+}
+
+// Every turn calls this; an unchanged file skips a durable rewrite.
+priv fn mcp04_write_if_changed(out_path: str, body: str) needs { std.sys.Fs } {
+    let current = try {
+        std.sys.Fs.read_text(out_path)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => ""
+    }
+    if current == body {
+        return
+    }
+    // The file can carry env values of external MCP servers: owner-only.
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(out_path), std.sys.OpenHow.ReadWriteCreateTrunc, 0o600u32)?
+        let _m = try std.sys.set_file_mode(fd, 0o600u32)
+        let bytes = std.bytes.of_str(body)
+        let _w = try std.sys.Fs.write_all(fd, bytes.view_of())
+        std.sys.Fs.close_quiet(move fd)
+    } catch {
+        std.sys.IoError { .. } => ()
+    }
+}
+
+priv fn mcp04_push_tools(mut w: std.json.Writer) {
+    push_tool_spec(mut w, "spawn_subagent", "Spawn an asynchronous subagent run in the background", r#"{"type":"object","properties":{"agent_id":{"type":"string"},"prompt":{"type":"string"},"role":{"type":"string"},"parent_run_id":{"type":"string"},"thread_id":{"type":"string"}},"required":["agent_id","prompt"]}"#)
+    push_tool_spec(mut w, "list_subagents", "List active or recent subagent runs filtered by parent run or status", r#"{"type":"object","properties":{"parent_run_id":{"type":"string"},"status":{"type":"string"},"limit":{"type":"integer"}}}"#)
+    push_tool_spec(mut w, "stop_subagent", "Stop a running background subagent by run_id", r#"{"type":"object","properties":{"run_id":{"type":"string"}},"required":["run_id"]}"#)
+    push_tool_spec(mut w, "steer_run", "Enqueue a live steering message for an active run or thread", r#"{"type":"object","properties":{"run_id":{"type":"string"},"thread_id":{"type":"string"},"content":{"type":"string"}},"required":["run_id","content"]}"#)
+    push_tool_spec(mut w, "ask_question", "Ask the user a structured clarifying question via the approval queue", r#"{"type":"object","properties":{"agent_id":{"type":"string"},"thread_id":{"type":"string"},"title":{"type":"string"},"detail":{"type":"string"},"options_json":{"type":"string"}},"required":["title"]}"#)
+    push_tool_spec(mut w, "request_takeover", "Request human takeover for a sensitive or blocked step", r#"{"type":"object","properties":{"agent_id":{"type":"string"},"thread_id":{"type":"string"},"title":{"type":"string"},"detail":{"type":"string"}},"required":["title"]}"#)
+    push_tool_spec(mut w, "vault_list", "List stored vault secret metadata (never reveals raw secret values)", r#"{"type":"object","properties":{"kind":{"type":"string"}}}"#)
+    push_tool_spec(mut w, "channel_post", "Post a message to a shared group channel", r#"{"type":"object","properties":{"channel_id":{"type":"string"},"author":{"type":"string"},"body":{"type":"string"}},"required":["channel_id","body"]}"#)
+    push_tool_spec(mut w, "channel_history", "Read recent messages from a shared group channel", r#"{"type":"object","properties":{"channel_id":{"type":"string"},"limit":{"type":"integer"}},"required":["channel_id"]}"#)
+}
+
+priv fn mcp04_db_res(e: bsqlite.Error) -> (bool, str) {
+    (false, "db error: ${e}")
+}
+
+priv fn mcp04_t_spawn(mut db: bsqlite.Database, db_path: str, args: Option<std.json.Cursor>) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let agent_id = arg_str(args, "agent_id", "")
+    let prompt = arg_str(args, "prompt", "")
+    if agent_id.trim().is_empty() || prompt.trim().is_empty() {
+        return (false, "missing required arguments: agent_id and prompt")
+    }
+    let role = arg_str(args, "role", "subagent")
+    let parent_run_id = arg_str(args, "parent_run_id", "")
+    let thread_id = arg_str(args, "thread_id", "")
+    let target_db = if db_path.is_empty() { default_db_path() } else { db_path.clone() }
+    match start_async_run(mut db, resolve_self_bin(), target_db, agent_id, thread_id, prompt, parent_run_id, role) {
+        .Ok(run) => (true, std.json.encode(run))
+        .Err(msg) => (false, msg)
+    }
+}
+
+priv fn mcp04_t_list_runs(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> (bool, str) needs { std.sys.Fs } {
+    let rows = try { list_active_runs(mut db, arg_str(args, "status", ""), arg_str(args, "parent_run_id", ""), arg_i64(args, "limit", 50))? } catch { e => { return mcp04_db_res(e) } }
+    (true, std.json.encode(rows))
+}
+
+priv fn mcp04_t_stop(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> (bool, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let run_id = arg_str(args, "run_id", "")
+    if run_id.trim().is_empty() { return (false, "missing required argument: run_id") }
+    let ok = stop_active_run(mut db, run_id)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("stopped", ok)
+    w.field_str("run_id", run_id)
+    w.end_object()
+    (ok, w.finish())
+}
+
+priv fn mcp04_t_steer(mut db: bsqlite.Database, args: Option<std.json.Cursor>, ts: i64) -> (bool, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let run_id = arg_str(args, "run_id", "")
+    let content = arg_str(args, "content", "")
+    if run_id.trim().is_empty() || content.trim().is_empty() {
+        return (false, "missing required arguments: run_id and content")
+    }
+    let thread_id = arg_str(args, "thread_id", "")
+    if thread_id.is_empty() {
+        let found = try { get_active_run(mut db, run_id)? } catch { _ => .None }
+        if found is .Some(r) { thread_id = r.thread_id }
+    }
+    let m = SteerMessage { id: make_id("str"), run_id: run_id, thread_id: thread_id, content: content, delivered: false, created_ms: ts }
+    let encoded = std.json.encode(m)
+    try { enqueue_steer(mut db, m)? } catch { e => { return mcp04_db_res(e) } }
+    (true, encoded)
+}
+
+// ask_question (low risk, with options) and request_takeover (high risk) share one queue.
+priv fn mcp04_t_approval(mut db: bsqlite.Database, args: Option<std.json.Cursor>, ts: i64, kind: str) -> (bool, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let title = arg_str(args, "title", "")
+    if title.trim().is_empty() { return (false, "missing required argument: title") }
+    let is_q = kind == "question"
+    let item = ApprovalItem {
+        id: make_id("apr"),
+        agent_id: arg_str(args, "agent_id", "agent"),
+        thread_id: arg_str(args, "thread_id", ""),
+        task_id: "",
+        kind: kind.clone(),
+        title: title,
+        detail: arg_str(args, "detail", ""),
+        risk: if is_q { "low" } else { "high" },
+        options_json: if is_q { arg_str(args, "options_json", "[]") } else { "[]" },
+        status: "pending",
+        created_ms: ts,
+    }
+    let encoded = std.json.encode(item)
+    try { create_approval(mut db, item)? } catch { e => { return mcp04_db_res(e) } }
+    (true, encoded)
+}
+
+priv fn mcp04_t_vault_list(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> (bool, str) needs { std.sys.Fs } {
+    let rows = try { list_vault_meta(mut db, arg_str(args, "kind", ""))? } catch { e => { return mcp04_db_res(e) } }
+    (true, std.json.encode(rows))
+}
+
+priv fn mcp04_t_channel_post(mut db: bsqlite.Database, args: Option<std.json.Cursor>, ts: i64) -> (bool, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let channel_id = arg_str(args, "channel_id", "")
+    let body = arg_str(args, "body", "")
+    if channel_id.trim().is_empty() || body.trim().is_empty() {
+        return (false, "missing required arguments: channel_id and body")
+    }
+    let m = ChannelMessage { id: make_id("chm"), channel_id: channel_id, author: arg_str(args, "author", "agent"), body: body, created_ms: ts }
+    let encoded = std.json.encode(m)
+    try { post_channel_message(mut db, m)? } catch { e => { return mcp04_db_res(e) } }
+    (true, encoded)
+}
+
+priv fn mcp04_t_channel_history(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> (bool, str) needs { std.sys.Fs } {
+    let channel_id = arg_str(args, "channel_id", "")
+    if channel_id.trim().is_empty() { return (false, "missing required argument: channel_id") }
+    let rows = try { list_channel_messages(mut db, channel_id, arg_i64(args, "limit", 50))? } catch { e => { return mcp04_db_res(e) } }
+    (true, std.json.encode(rows))
+}
+
+priv fn mcp04_call_tool(
+    mut db: bsqlite.Database,
+    db_path: str,
+    tool_name: str,
+    args: Option<std.json.Cursor>,
+    ts: i64,
+) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if tool_name == "spawn_subagent" { return .Some(mcp04_t_spawn(mut db, db_path, args)) }
+    if tool_name == "list_subagents" { return .Some(mcp04_t_list_runs(mut db, args)) }
+    if tool_name == "stop_subagent" { return .Some(mcp04_t_stop(mut db, args)) }
+    if tool_name == "steer_run" { return .Some(mcp04_t_steer(mut db, args, ts)) }
+    if tool_name == "ask_question" { return .Some(mcp04_t_approval(mut db, args, ts, "question")) }
+    if tool_name == "request_takeover" { return .Some(mcp04_t_approval(mut db, args, ts, "takeover")) }
+    if tool_name == "vault_list" { return .Some(mcp04_t_vault_list(mut db, args)) }
+    if tool_name == "channel_post" { return .Some(mcp04_t_channel_post(mut db, args, ts)) }
+    if tool_name == "channel_history" { return .Some(mcp04_t_channel_history(mut db, args)) }
+    .None
+}

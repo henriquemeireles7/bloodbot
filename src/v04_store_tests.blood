@@ -1,0 +1,433 @@
+namespace bloodbot
+
+// ---------------------------------------------------------------------------
+// v0.4.0 Storage, Streaming Event Log, Encrypted Vault, Companions, MCP,
+// Channels, Team Templates & OpenBot DB Migration Tests
+// ---------------------------------------------------------------------------
+
+test "v04 schema upgrade from v010 adds tables and approval options_json" {
+    provide { std.sys.Host } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+
+        let v01_ddl = """
+            CREATE TABLE bb_approvals (
+                id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, thread_id TEXT NOT NULL DEFAULT '',
+                task_id TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL DEFAULT 'action',
+                title TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '', risk TEXT NOT NULL DEFAULT 'medium',
+                status TEXT NOT NULL DEFAULT 'pending', decision_note TEXT NOT NULL DEFAULT '',
+                blocked_count INTEGER NOT NULL DEFAULT 1, created_ms INTEGER NOT NULL DEFAULT 0,
+                decided_ms INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE bb_mailbox (
+                id TEXT PRIMARY KEY, from_agent TEXT NOT NULL, to_agent TEXT NOT NULL,
+                subject TEXT NOT NULL DEFAULT '', body TEXT NOT NULL,
+                expects_reply INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'unread',
+                reply_to_id TEXT NOT NULL DEFAULT '', created_ms INTEGER NOT NULL DEFAULT 0
+            );
+        """
+        let _ = db.exec(v01_ddl)?
+        init_schema(mut db)?
+
+        create_approval(mut db, ApprovalItem {
+            id: "ap_opt_1",
+            agent_id: "ag_1",
+            title: "Choose plan",
+            options_json: "[\"approve\",\"reject\",\"defer\"]",
+            status: "pending",
+            created_ms: 100i64,
+        })?
+        let apps = list_approvals(mut db, "pending")?
+        assert apps.len() == 1u64
+        assert apps[0u64].options_json == "[\"approve\",\"reject\",\"defer\"]"
+    }
+}
+
+test "v04 active runs crud and filters" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+
+        create_active_run(mut db, ActiveRun {
+            id: "run_1",
+            thread_id: "th_1",
+            agent_id: "ag_1",
+            parent_run_id: "",
+            role: "agent",
+            prompt: "Build v0.4",
+            status: "queued",
+            stream_path: "/tmp/run_1.ndjson",
+            started_ms: 100i64,
+            updated_ms: 100i64,
+        })?
+        create_active_run(mut db, ActiveRun {
+            id: "run_2",
+            thread_id: "th_1",
+            agent_id: "ag_2",
+            parent_run_id: "run_1",
+            role: "subagent",
+            prompt: "Run tests",
+            status: "running",
+            stream_path: "/tmp/run_2.ndjson",
+            started_ms: 200i64,
+            updated_ms: 200i64,
+        })?
+
+        update_active_run_pid(mut db, "run_1", 4242i64, 150i64)?
+        update_active_run_state(mut db, "run_1", "done", "tr_99", "All built", "", 300i64, 300i64)?
+
+        if get_active_run(mut db, "run_1")? is .Some(r) {
+            assert r.pid == 4242i64
+            assert r.status == "done"
+            assert r.trace_id == "tr_99"
+            assert r.reply_preview == "All built"
+            assert r.ended_ms == 300i64
+        } else {
+            assert false
+        }
+
+        let all = list_active_runs(mut db, "", "", 10i64)?
+        assert all.len() == 2u64
+        assert all[0u64].id == "run_2" && all[1u64].id == "run_1"
+
+        let only_running = list_active_runs(mut db, "running", "", 10i64)?
+        assert only_running.len() == 1u64 && only_running[0u64].id == "run_2"
+
+        let children = list_active_runs(mut db, "", "run_1", 10i64)?
+        assert children.len() == 1u64 && children[0u64].id == "run_2"
+
+        let limited = list_active_runs(mut db, "", "", 1i64)?
+        assert limited.len() == 1u64 && limited[0u64].id == "run_2"
+    }
+}
+
+test "v04 steer queue pop is atomic and idempotent" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+
+        enqueue_steer(mut db, SteerMessage {
+            id: "st_1",
+            run_id: "run_1",
+            thread_id: "th_1",
+            content: "Focus on tests first",
+            delivered: false,
+            created_ms: 100i64,
+        })?
+        enqueue_steer(mut db, SteerMessage {
+            id: "st_2",
+            run_id: "",
+            thread_id: "th_1",
+            content: "Keep files under 650 lines",
+            delivered: false,
+            created_ms: 200i64,
+        })?
+        enqueue_steer(mut db, SteerMessage {
+            id: "st_other",
+            run_id: "run_other",
+            thread_id: "th_other",
+            content: "Unrelated thread",
+            delivered: false,
+            created_ms: 150i64,
+        })?
+
+        let popped1 = pop_pending_steers(mut db, "run_1", "th_1")?
+        assert popped1.len() == 2u64
+        assert popped1[0u64].id == "st_1" && popped1[1u64].id == "st_2"
+
+        let popped2 = pop_pending_steers(mut db, "run_1", "th_1")?
+        assert popped2.len() == 0u64
+
+        let all_th1 = list_steers(mut db, "th_1")?
+        assert all_th1.len() == 2u64
+        assert all_th1[0u64].delivered && all_th1[1u64].delivered
+
+        let popped_other = pop_pending_steers(mut db, "run_other", "th_other")?
+        assert popped_other.len() == 1u64 && popped_other[0u64].id == "st_other"
+    }
+}
+
+test "v04 steers in the same millisecond pop in insertion order" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        enqueue_steer(mut db, SteerMessage { id: "st_z", run_id: "run_t", thread_id: "th_t", content: "first", delivered: false, created_ms: 500i64 })?
+        enqueue_steer(mut db, SteerMessage { id: "st_a", run_id: "run_t", thread_id: "th_t", content: "second", delivered: false, created_ms: 500i64 })?
+        let popped = pop_pending_steers(mut db, "run_t", "th_t")?
+        assert popped.len() == 2u64
+        assert popped[0u64].content == "first" && popped[1u64].content == "second"
+    }
+}
+
+test "v04 attachments and thread controls" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+
+        create_thread(mut db, Thread { id: "th_1", agent_id: "ag_1", title: "Old title", created_ms: 10i64, updated_ms: 10i64 })?
+        create_thread(mut db, Thread { id: "th_2", agent_id: "ag_1", title: "Keep me", created_ms: 20i64, updated_ms: 20i64 })?
+        add_message(mut db, Message { id: "m_1", thread_id: "th_1", agent_id: "ag_1", role: "user", content: "hi", created_ms: 11i64 })?
+        add_message(mut db, Message { id: "m_2", thread_id: "th_2", agent_id: "ag_1", role: "user", content: "stay", created_ms: 21i64 })?
+
+        create_attachment(mut db, Attachment {
+            id: "att_1",
+            thread_id: "th_1",
+            filename: "spec.pdf",
+            mime_type: "application/pdf",
+            size_bytes: 2048i64,
+            storage_path: "/data/att_1.pdf",
+            created_ms: 30i64,
+        })?
+        if get_attachment(mut db, "att_1")? is .Some(a) {
+            assert a.filename == "spec.pdf" && a.size_bytes == 2048i64
+        } else {
+            assert false
+        }
+        assert list_attachments(mut db, "th_1")?.len() == 1u64
+
+        assert set_thread_pinned(mut db, "th_1", true, 50i64)?
+        assert set_thread_archived(mut db, "th_1", true, 60i64)?
+        assert rename_thread(mut db, "th_1", "New title", 70i64)?
+        if get_thread(mut db, "th_1")? is .Some(th) {
+            assert th.pinned && th.archived && th.title == "New title" && th.updated_ms == 70i64
+        } else {
+            assert false
+        }
+
+        assert delete_thread(mut db, "th_1")?
+        assert !delete_thread(mut db, "th_1")?
+        assert get_thread(mut db, "th_1")?.is_none()
+        assert list_messages(mut db, "th_1")?.len() == 0u64
+        assert list_attachments(mut db, "th_1")?.len() == 0u64
+        assert list_messages(mut db, "th_2")?.len() == 1u64
+    }
+}
+
+test "v04 ndjson stream event append and read" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            let p = "/streams/sub/run_42.ndjson"
+            assert read_stream_events(p, 0i64).len() == 0u64
+
+            append_stream_event(p, StreamEvent {
+                seq: 1i64, run_id: "run_42", thread_id: "th_1", kind: "status", text: "started", ts_ms: 100i64,
+            })
+            append_stream_event(p, StreamEvent {
+                seq: 2i64, run_id: "run_42", thread_id: "th_1", kind: "delta", text: "Hello\nworld", ts_ms: 110i64,
+            })
+            append_stream_event(p, StreamEvent {
+                seq: 3i64, run_id: "run_42", thread_id: "th_1", kind: "done", text: "ok", ts_ms: 120i64,
+            })
+
+            let all = read_stream_events(p, 0i64)
+            assert all.len() == 3u64
+            assert all[0u64].seq == 1i64 && all[1u64].text == "Hello\nworld" && all[2u64].kind == "done"
+
+            let tail = read_stream_events(p, 1i64)
+            assert tail.len() == 2u64
+            assert tail[0u64].seq == 2i64 && tail[1u64].seq == 3i64
+        }
+    }
+}
+
+test "v04 encrypted vault encrypt decrypt masking and tamper rejection" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            let db = open_memory_store()?
+            defer bsqlite.Database.close(move db)
+
+            let secret1 = "sk-live-super-secret-value-9876"
+            let meta1 = save_vault_secret(mut db, "v_1", "OPENAI_API_KEY", "api_key", "global", secret1, 1000i64)?
+            assert meta1.hint == "****9876"
+
+            let meta2 = save_vault_secret(mut db, "v_2", "SHORT_PIN", "pin", "global", "1234", 1001i64)?
+            assert meta2.hint == "****"
+
+            let list_all = list_vault_meta(mut db, "")?
+            assert list_all.len() == 2u64
+            for item in list_all {
+                assert !item.hint.contains("super")
+                assert !item.hint.contains("1234")
+            }
+            assert list_vault_meta(mut db, "api_key")?.len() == 1u64
+
+            if reveal_vault_secret(mut db, "OPENAI_API_KEY")? is .Some(val) {
+                assert val == secret1
+            } else {
+                assert false
+            }
+            if reveal_vault_secret(mut db, "SHORT_PIN")? is .Some(val) {
+                assert val == "1234"
+            } else {
+                assert false
+            }
+
+            let raw_rs = db.query("SELECT ciphertext FROM bb_vault_items WHERE id = 'v_1'")?
+            let ct = row_str(raw_rs.rows[0u64], 0u64)
+            assert ct.starts_with("v2:") && !ct.contains(secret1)
+            // A fresh nonce per secret: saving the same value twice never repeats ciphertext.
+            let _again = save_vault_secret(mut db, "v_3", "SAME_VALUE", "api_key", "global", secret1, 1002i64)?
+            let rs3 = db.query("SELECT ciphertext FROM bb_vault_items WHERE id = 'v_3'")?
+            assert row_str(rs3.rows[0u64], 0u64) != ct
+
+            // Flip one byte of the sealed body: the GCM tag must reject it.
+            let last = ct.len() - 1u64
+            let flip = if ct[last..ct.len()] == "0" { "1" } else { "0" }
+            let flipped = "${ct[0u64..last]}${flip}"
+            let p_flip: Vec<bsqlite.OwnedVal> = [sql_text(flipped)]
+            let _ = db.exec_params("UPDATE bb_vault_items SET ciphertext = ? WHERE id = 'v_3'", p_flip)?
+            assert reveal_vault_secret(mut db, "SAME_VALUE")?.is_none()
+
+            // Tamper with the stored ciphertext and verify the tag rejects it.
+            let tampered = "${ct}ff"
+            let p_tamp: Vec<bsqlite.OwnedVal> = [sql_text(tampered)]
+            let _ = db.exec_params("UPDATE bb_vault_items SET ciphertext = ? WHERE id = 'v_1'", p_tamp)?
+            assert reveal_vault_secret(mut db, "OPENAI_API_KEY")?.is_none()
+
+            assert delete_vault_secret(mut db, "v_1")?
+            assert !delete_vault_secret(mut db, "v_1")?
+        }
+    }
+}
+
+test "v04 companions mcp servers and group channels" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            let db = open_memory_store()?
+            defer bsqlite.Database.close(move db)
+
+            upsert_companion(mut db, CompanionNode {
+                id: "cmp_1", name: "Mac-Studio", host: "100.64.0.2", port: 7778i64,
+                os_name: "macos", status: "online", last_seen_ms: 500i64, created_ms: 100i64,
+            }, "bearer-tok-abcdef12")?
+
+            let cmps = list_companions(mut db)?
+            assert cmps.len() == 1u64 && cmps[0u64].token_hint == "****ef12"
+
+            if get_companion_secret(mut db, "cmp_1")? is .Some(pair) {
+                assert pair.0.name == "Mac-Studio" && pair.1 == "bearer-tok-abcdef12"
+            } else {
+                assert false
+            }
+
+            // Updating status with empty token preserves existing encrypted secret.
+            upsert_companion(mut db, CompanionNode {
+                id: "cmp_1", name: "Mac-Studio", host: "100.64.0.2", port: 7778i64,
+                os_name: "macos", status: "busy", last_seen_ms: 900i64, created_ms: 100i64,
+            }, "")?
+            if get_companion_secret(mut db, "cmp_1")? is .Some(pair) {
+                assert pair.0.status == "busy" && pair.1 == "bearer-tok-abcdef12"
+            } else {
+                assert false
+            }
+            assert delete_companion(mut db, "cmp_1")?
+
+            upsert_mcp_server(mut db, McpServerConfig {
+                id: "mcp_1", name: "github", command: "npx", args_json: "[\"-y\",\"@mcp/github\"]",
+                env_keys_json: "[\"GITHUB_TOKEN\"]", enabled: true, scope: "global", created_ms: 100i64,
+            })?
+            upsert_mcp_server(mut db, McpServerConfig {
+                id: "mcp_2", name: "linear", command: "linear-mcp", enabled: false, scope: "global", created_ms: 101i64,
+            })?
+            assert list_mcp_servers(mut db, false)?.len() == 2u64
+            assert list_mcp_servers(mut db, true)?.len() == 1u64
+            assert toggle_mcp_server(mut db, "mcp_2", true)?
+            assert list_mcp_servers(mut db, true)?.len() == 2u64
+            assert delete_mcp_server(mut db, "mcp_1")?
+
+            upsert_channel(mut db, Channel {
+                id: "ch_dev", name: "#dev", description: "Engineering", members_csv: "CEO,Builder", created_ms: 100i64,
+            })?
+            assert list_channels(mut db)?.len() == 1u64
+            post_channel_message(mut db, ChannelMessage { id: "cm_1", channel_id: "ch_dev", author: "CEO", body: "Ship it", created_ms: 10i64 })?
+            post_channel_message(mut db, ChannelMessage { id: "cm_2", channel_id: "ch_dev", author: "Builder", body: "On it", created_ms: 20i64 })?
+            post_channel_message(mut db, ChannelMessage { id: "cm_3", channel_id: "ch_dev", author: "Builder", body: "Done", created_ms: 30i64 })?
+            let latest = list_channel_messages(mut db, "ch_dev", 2i64)?
+            assert latest.len() == 2u64
+            assert latest[0u64].id == "cm_2" && latest[1u64].id == "cm_3"
+        }
+    }
+}
+
+test "v04 team templates solo-founder app-studio repo-maintainer" {
+    provide { std.sys.Host } {
+        let db1 = open_memory_store()?
+        defer bsqlite.Database.close(move db1)
+        let solo = apply_team_template(mut db1, "solo-founder", "/ws/solo", 1000i64)?
+        assert solo.len() == 4u64
+        assert list_agents(mut db1)?.len() == 4u64
+        assert list_channels(mut db1)?.len() == 1u64
+        assert list_channels(mut db1)?[0u64].name == "#hq"
+        assert list_routines(mut db1)?.len() == 1u64
+
+        let db2 = open_memory_store()?
+        defer bsqlite.Database.close(move db2)
+        let studio = apply_team_template(mut db2, "app-studio", "/ws/studio", 1000i64)?
+        assert studio.len() == 6u64
+        assert list_channels(mut db2)?[0u64].name == "#ship-room"
+        assert list_routines(mut db2)?.len() == 1u64
+
+        let db3 = open_memory_store()?
+        defer bsqlite.Database.close(move db3)
+        let repo = apply_team_template(mut db3, "repo-maintainer", "/ws/repo", 1000i64)?
+        assert repo.len() == 4u64
+        assert list_channels(mut db3)?[0u64].name == "#triage"
+
+        let unknown = apply_team_template(mut db3, "nonexistent", "/ws", 1000i64)?
+        assert unknown.len() == 0u64
+    }
+}
+
+test "v04 migrate reads safe openbot.db metadata and skips secrets" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/ob2/Agents")?
+            std.sys.Fs.make_dir_all("/obcfg2")?
+            {
+                let ob = bsqlite.Database.open_rw("/obcfg2/openbot.db")?
+                defer bsqlite.Database.close(move ob)
+                let _ = ob.exec("""
+                    CREATE TABLE memories (id TEXT, agent_id TEXT, scope TEXT, label TEXT, content TEXT, created_ms INTEGER);
+                    INSERT INTO memories VALUES ('m1', 'ag_1', 'shared', 'release_rule', 'Always test before ship', 500);
+                    INSERT INTO memories VALUES ('m2', 'ag_1', 'agent', 'api_token', 'sk-ant-never-import', 501);
+                    CREATE TABLE routines (id TEXT, agent_id TEXT, name TEXT, schedule TEXT, prompt TEXT, enabled INTEGER);
+                    INSERT INTO routines VALUES ('r1', 'ag_1', 'Morning Check', '0 8 * * *', 'Check board', 1);
+                    CREATE TABLE threads (id TEXT, agent_id TEXT, title TEXT, status TEXT, pinned INTEGER, archived INTEGER);
+                    INSERT INTO threads VALUES ('t1', 'ag_1', 'Launch Thread', 'idle', 1, 0);
+                    CREATE TABLE vault_secrets (id TEXT, val TEXT);
+                    INSERT INTO vault_secrets VALUES ('s1', 'SUPER_SECRET_VAULT');
+                    CREATE TABLE browser_cookies (id TEXT, cookie TEXT);
+                    INSERT INTO browser_cookies VALUES ('c1', 'SESSION_COOKIE_SECRET');
+                """)?
+            }
+
+            let db = open_memory_store()?
+            defer bsqlite.Database.close(move db)
+
+            let dry = migrate_from_openbot(mut db, "/ob2", "/obcfg2", true)
+            assert dry.dry_run
+            assert list_memories(mut db, "")?.len() == 0u64
+            assert list_routines(mut db)?.len() == 0u64
+            assert list_threads(mut db, "")?.len() == 0u64
+
+            let live = migrate_from_openbot(mut db, "/ob2", "/obcfg2", false)
+            assert !live.dry_run
+            let mems = list_memories(mut db, "")?
+            assert mems.len() == 1u64 && mems[0u64].id == "m1"
+            let rts = list_routines(mut db)?
+            assert rts.len() == 1u64 && rts[0u64].name == "Morning Check"
+            let ths = list_threads(mut db, "")?
+            assert ths.len() == 1u64 && ths[0u64].title == "Launch Thread" && ths[0u64].pinned
+
+            let saw_skip_vault = false
+            let saw_skip_cookie = false
+            for note in live.notes {
+                if note.contains("skipped sensitive openbot.db table: vault_secrets") { saw_skip_vault = true }
+                if note.contains("skipped sensitive openbot.db table: browser_cookies") { saw_skip_cookie = true }
+                assert !note.contains("SUPER_SECRET_VAULT")
+                assert !note.contains("SESSION_COOKIE_SECRET")
+            }
+            assert saw_skip_vault && saw_skip_cookie
+        }
+    }
+}

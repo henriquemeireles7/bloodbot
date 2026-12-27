@@ -1,0 +1,515 @@
+namespace bloodbot
+
+// ---------------------------------------------------------------------------
+// Encrypted Local Vault, Companions, MCP Servers, Group Channels & Templates
+// ---------------------------------------------------------------------------
+
+priv const V04_COMPANION_COLS: str = "id, name, host, port, token_hint, os_name, status, last_seen_ms, created_ms"
+priv const V04_VAULT_META_COLS: str = "id, name, kind, scope, hint, created_ms, updated_ms"
+priv const V04_MCP_COLS: str = "id, name, command, args_json, env_keys_json, enabled, scope, created_ms"
+priv const V04_CHANNEL_COLS: str = "id, name, description, members_csv, section, created_ms"
+priv const V04_CHAN_MSG_COLS: str = "id, channel_id, author, body, created_ms"
+
+// ---------------------------------------------------------------------------
+// Local Vault Crypto: AES-256-GCM (std.crypto), fresh random 96-bit nonce per
+// secret. Format: v2:<nonce_hex>:<sealed_hex>, sealed = ciphertext || 16-byte tag.
+// If the OS random source fails we refuse to encrypt; no fallback key or nonce.
+// ---------------------------------------------------------------------------
+
+priv fn v04_mask_hint(secret: str) -> str {
+    let n = secret.len()
+    if n < 8u64 {
+        return "****"
+    }
+    let start = secret.floor_char_boundary(n - 4u64)
+    if start < 4u64 || start >= n {
+        return "****"
+    }
+    let tail = secret[start..n].clone()
+    "****${tail}"
+}
+
+priv fn v04_vault_key_path() -> str needs { std.sys.Env } {
+    std.path.join(default_data_dir(), ".vault.key")
+}
+
+priv fn v04_read_key(key_path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    try {
+        let raw = std.sys.Fs.read_text(key_path)?
+        let decoded = std.enc.hex_decode_vec(raw.trim())?
+        if decoded.len() == 32u64 { .Some(decoded) } else { .None }
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None
+    }
+}
+
+// The key file is created 0600 and exclusively, before any key byte lands in it.
+priv fn v04_write_key_file(key_path: str, hex: str) -> bool needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(key_path), std.sys.OpenHow.ReadWriteCreateNew, 0o600u32)?
+        let body = std.bytes.of_str("${hex}\n")
+        let w = try std.sys.Fs.write_all(fd, body.view_of())
+        std.sys.Fs.close_quiet(move fd)
+        w.is_ok()
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn v04_load_or_create_key() -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
+    let _mk: bool = try {
+        std.sys.Fs.make_dir_all(default_data_dir())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let key_path = v04_vault_key_path()
+    if v04_read_key(key_path) is .Some(k) {
+        return .Some(k)
+    }
+    let key: Vec<u8> = try {
+        std.sys.Random.bytes(32u64)?
+    } catch {
+        std.os.Errno { .. } => return .None
+    }
+    if v04_write_key_file(key_path, std.enc.hex_str(key.view_of())) {
+        return .Some(key)
+    }
+    // Lost a create race, or an existing key file is damaged: never overwrite
+    // it (that would orphan every stored secret); use what is on disk or fail.
+    v04_read_key(key_path)
+}
+
+priv fn v04_encrypt_secret(key: [u8], plaintext: str) -> Option<str> needs { std.sys.Random } {
+    let nonce: Vec<u8> = try {
+        std.sys.Random.bytes(12u64)?
+    } catch {
+        std.os.Errno { .. } => return .None
+    }
+    let aad: Vec<u8> = []
+    let pt = std.bytes.of_str(plaintext)
+    let sealed = std.bytes.Bytes.with_capacity(pt.len() + 16u64)
+    try {
+        std.crypto.aes_gcm_seal(key, nonce.view_of(), aad.view_of(), pt.view_of(), mut sealed)?
+    } catch {
+        _ => return .None
+    }
+    let nonce_hex = std.enc.hex_str(nonce.view_of())
+    let sealed_hex = std.enc.hex_str(sealed.view_of())
+    .Some("v2:${nonce_hex}:${sealed_hex}")
+}
+
+priv fn v04_decrypt_secret(key: [u8], payload: str) -> Option<str> {
+    let parts: Vec<str> = []
+    for p in payload.split(":") {
+        parts.push(p.clone())
+    }
+    if parts.len() != 3u64 || parts[0u64] != "v2" {
+        return .None
+    }
+    try {
+        let nonce = std.enc.hex_decode_vec(parts[1u64])?
+        let sealed = std.enc.hex_decode_vec(parts[2u64])?
+        let aad: Vec<u8> = []
+        let plain = std.bytes.Bytes.with_capacity(sealed.len())
+        std.crypto.aes_gcm_open(key, nonce.view_of(), aad.view_of(), sealed.view_of(), mut plain)?
+        .Some(plain.to_str()?)
+    } catch {
+        _ => .None
+    }
+}
+
+priv fn v04_seal_with_vault_key(secret: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
+    match v04_load_or_create_key() {
+        .Some(key) => v04_encrypt_secret(key.view_of(), secret)
+        .None => .None
+    }
+}
+
+priv fn v04_open_with_vault_key(enc: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
+    match v04_load_or_create_key() {
+        .Some(key) => v04_decrypt_secret(key.view_of(), enc)
+        .None => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Decoders
+// ---------------------------------------------------------------------------
+
+priv fn v04_decode_companion(row: bsqlite.OutRow) -> CompanionNode {
+    CompanionNode {
+        id: row_str(row, 0u64),
+        name: row_str(row, 1u64),
+        host: row_str(row, 2u64),
+        port: row_i64(row, 3u64),
+        token_hint: row_str(row, 4u64),
+        os_name: row_str(row, 5u64),
+        status: row_str(row, 6u64),
+        last_seen_ms: row_i64(row, 7u64),
+        created_ms: row_i64(row, 8u64),
+    }
+}
+
+priv fn v04_decode_vault_meta(row: bsqlite.OutRow) -> VaultItemMeta {
+    VaultItemMeta {
+        id: row_str(row, 0u64),
+        name: row_str(row, 1u64),
+        kind: row_str(row, 2u64),
+        scope: row_str(row, 3u64),
+        hint: row_str(row, 4u64),
+        created_ms: row_i64(row, 5u64),
+        updated_ms: row_i64(row, 6u64),
+    }
+}
+
+priv fn v04_decode_mcp(row: bsqlite.OutRow) -> McpServerConfig {
+    McpServerConfig {
+        id: row_str(row, 0u64),
+        name: row_str(row, 1u64),
+        command: row_str(row, 2u64),
+        args_json: row_str(row, 3u64),
+        env_keys_json: row_str(row, 4u64),
+        enabled: row_bool(row, 5u64),
+        scope: row_str(row, 6u64),
+        created_ms: row_i64(row, 7u64),
+    }
+}
+
+priv fn v04_decode_channel(row: bsqlite.OutRow) -> Channel {
+    Channel {
+        id: row_str(row, 0u64),
+        name: row_str(row, 1u64),
+        description: row_str(row, 2u64),
+        members_csv: row_str(row, 3u64),
+        section: row_str(row, 4u64),
+        created_ms: row_i64(row, 5u64),
+    }
+}
+
+priv fn v04_decode_channel_msg(row: bsqlite.OutRow) -> ChannelMessage {
+    ChannelMessage {
+        id: row_str(row, 0u64),
+        channel_id: row_str(row, 1u64),
+        author: row_str(row, 2u64),
+        body: row_str(row, 3u64),
+        created_ms: row_i64(row, 4u64),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Companions
+// ---------------------------------------------------------------------------
+
+pub fn upsert_companion(mut db: bsqlite.Database, c: CompanionNode, token: str) needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { bsqlite.Error } {
+    let token_enc: str = ""
+    let token_hint: str = c.token_hint.clone()
+    if !token.is_empty() {
+        token_enc = match v04_seal_with_vault_key(token) {
+            .Some(enc) => enc
+            .None => fail bsqlite.Error.Io
+        }
+        token_hint = v04_mask_hint(token)
+    } else {
+        let p_old: Vec<bsqlite.OwnedVal> = [sql_text(c.id)]
+        let old_rs = db.query_params("SELECT token_enc, token_hint FROM bb_companions WHERE id = ? LIMIT 1", p_old)?
+        if !old_rs.rows.is_empty() {
+            token_enc = row_str(old_rs.rows[0u64], 0u64)
+            if token_hint.is_empty() {
+                token_hint = row_str(old_rs.rows[0u64], 1u64)
+            }
+        }
+    }
+    let sql = "INSERT OR REPLACE INTO bb_companions (id, name, host, port, token_enc, token_hint, os_name, status, last_seen_ms, created_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(c.id),
+        sql_text(c.name),
+        sql_text(c.host),
+        sql_int(c.port),
+        sql_text(token_enc),
+        sql_text(token_hint),
+        sql_text(c.os_name),
+        sql_text(c.status),
+        sql_int(c.last_seen_ms),
+        sql_int(c.created_ms),
+    ]
+    let _ = db.exec_params(sql, params)?
+}
+
+pub fn list_companions(mut db: bsqlite.Database) -> Vec<CompanionNode> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query("SELECT ${V04_COMPANION_COLS} FROM bb_companions ORDER BY name ASC, id ASC")?
+    let out: Vec<CompanionNode> = []
+    for row in rs.rows { out.push(v04_decode_companion(row)) }
+    out
+}
+
+pub fn get_companion_secret(mut db: bsqlite.Database, id: str) -> Option<(CompanionNode, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(id)]
+    let rs = db.query_params("SELECT ${V04_COMPANION_COLS}, token_enc FROM bb_companions WHERE id = ? LIMIT 1", params)?
+    if rs.rows.is_empty() { return .None }
+    let node = v04_decode_companion(rs.rows[0u64])
+    let enc = row_str(rs.rows[0u64], 9u64)
+    if enc.is_empty() {
+        return .Some((node, ""))
+    }
+    match v04_open_with_vault_key(enc) {
+        .Some(plain) => .Some((node, plain))
+        .None => .None
+    }
+}
+
+pub fn delete_companion(mut db: bsqlite.Database, id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(id)]
+    let n = db.exec_params("DELETE FROM bb_companions WHERE id = ?", params)?
+    n > 0i64
+}
+
+// ---------------------------------------------------------------------------
+// Encrypted Local Vault
+// ---------------------------------------------------------------------------
+
+pub fn save_vault_secret(mut db: bsqlite.Database, id: str, name: str, kind: str, scope: str, secret_value: str, ts: i64) -> VaultItemMeta needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { bsqlite.Error } {
+    let k = if kind.trim().is_empty() { "api_key" } else { kind }
+    let sc = if scope.trim().is_empty() { "global" } else { scope }
+    let ciphertext = match v04_seal_with_vault_key(secret_value) {
+        .Some(enc) => enc
+        .None => fail bsqlite.Error.Io
+    }
+    let hint = v04_mask_hint(secret_value)
+    let sql = "INSERT OR REPLACE INTO bb_vault_items (id, name, kind, scope, hint, ciphertext, created_ms, updated_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(id),
+        sql_text(name),
+        sql_text(k),
+        sql_text(sc),
+        sql_text(hint),
+        sql_text(ciphertext),
+        sql_int(ts),
+        sql_int(ts),
+    ]
+    let _ = db.exec_params(sql, params)?
+    VaultItemMeta {
+        id: id.clone(),
+        name: name.clone(),
+        kind: k.clone(),
+        scope: sc.clone(),
+        hint: hint,
+        created_ms: ts,
+        updated_ms: ts,
+    }
+}
+
+pub fn list_vault_meta(mut db: bsqlite.Database, kind: str) -> Vec<VaultItemMeta> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = if kind.is_empty() || kind == "all" {
+        db.query("SELECT ${V04_VAULT_META_COLS} FROM bb_vault_items ORDER BY name ASC")?
+    } else {
+        let params: Vec<bsqlite.OwnedVal> = [sql_text(kind)]
+        db.query_params("SELECT ${V04_VAULT_META_COLS} FROM bb_vault_items WHERE kind = ? ORDER BY name ASC", params)?
+    }
+    let out: Vec<VaultItemMeta> = []
+    for row in rs.rows { out.push(v04_decode_vault_meta(row)) }
+    out
+}
+
+pub fn delete_vault_secret(mut db: bsqlite.Database, id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(id)]
+    let n = db.exec_params("DELETE FROM bb_vault_items WHERE id = ?", params)?
+    n > 0i64
+}
+
+// ---------------------------------------------------------------------------
+// External MCP Servers
+// ---------------------------------------------------------------------------
+
+pub fn upsert_mcp_server(mut db: bsqlite.Database, s: McpServerConfig) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sql = "INSERT OR REPLACE INTO bb_mcp_servers (${V04_MCP_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(s.id),
+        sql_text(s.name),
+        sql_text(s.command),
+        sql_text(s.args_json),
+        sql_text(s.env_keys_json),
+        sql_bool(s.enabled),
+        sql_text(s.scope),
+        sql_int(s.created_ms),
+    ]
+    let _ = db.exec_params(sql, params)?
+}
+
+pub fn list_mcp_servers(mut db: bsqlite.Database, only_enabled: bool) -> Vec<McpServerConfig> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = if only_enabled {
+        db.query("SELECT ${V04_MCP_COLS} FROM bb_mcp_servers WHERE enabled = 1 ORDER BY name ASC, id ASC")?
+    } else {
+        db.query("SELECT ${V04_MCP_COLS} FROM bb_mcp_servers ORDER BY name ASC, id ASC")?
+    }
+    let out: Vec<McpServerConfig> = []
+    for row in rs.rows { out.push(v04_decode_mcp(row)) }
+    out
+}
+
+pub fn toggle_mcp_server(mut db: bsqlite.Database, id: str, enabled: bool) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_bool(enabled), sql_text(id)]
+    let n = db.exec_params("UPDATE bb_mcp_servers SET enabled = ? WHERE id = ?", params)?
+    n > 0i64
+}
+
+pub fn delete_mcp_server(mut db: bsqlite.Database, id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(id)]
+    let n = db.exec_params("DELETE FROM bb_mcp_servers WHERE id = ?", params)?
+    n > 0i64
+}
+
+// ---------------------------------------------------------------------------
+// Group Channels
+// ---------------------------------------------------------------------------
+
+pub fn upsert_channel(mut db: bsqlite.Database, ch: Channel) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sql = "INSERT OR REPLACE INTO bb_channels (${V04_CHANNEL_COLS}) VALUES (?, ?, ?, ?, ?, ?)"
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(ch.id),
+        sql_text(ch.name),
+        sql_text(ch.description),
+        sql_text(ch.members_csv),
+        sql_text(ch.section),
+        sql_int(ch.created_ms),
+    ]
+    let _ = db.exec_params(sql, params)?
+}
+
+pub fn list_channels(mut db: bsqlite.Database) -> Vec<Channel> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query("SELECT ${V04_CHANNEL_COLS} FROM bb_channels ORDER BY section ASC, name ASC")?
+    let out: Vec<Channel> = []
+    for row in rs.rows { out.push(v04_decode_channel(row)) }
+    out
+}
+
+pub fn post_channel_message(mut db: bsqlite.Database, m: ChannelMessage) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sql = "INSERT OR REPLACE INTO bb_channel_messages (${V04_CHAN_MSG_COLS}) VALUES (?, ?, ?, ?, ?)"
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(m.id),
+        sql_text(m.channel_id),
+        sql_text(m.author),
+        sql_text(m.body),
+        sql_int(m.created_ms),
+    ]
+    let _ = db.exec_params(sql, params)?
+}
+
+pub fn list_channel_messages(mut db: bsqlite.Database, channel_id: str, limit: i64) -> Vec<ChannelMessage> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let lim = if limit <= 0i64 { 100i64 } else { limit }
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(channel_id), sql_int(lim)]
+    let sql = "SELECT ${V04_CHAN_MSG_COLS} FROM (SELECT ${V04_CHAN_MSG_COLS} FROM bb_channel_messages WHERE channel_id = ? ORDER BY created_ms DESC, id DESC LIMIT ?) ORDER BY created_ms ASC, id ASC"
+    let rs = db.query_params(sql, params)?
+    let out: Vec<ChannelMessage> = []
+    for row in rs.rows { out.push(v04_decode_channel_msg(row)) }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Team Templates
+// ---------------------------------------------------------------------------
+
+priv fn v04_seed_agent(mut db: bsqlite.Database, id: str, name: str, title: str, desc: str, instr: str, section: str, workspace: str, ts: i64, mut ids: Vec<str>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    upsert_agent(mut db, Agent {
+        id: id.clone(),
+        name: name.clone(),
+        title: title.clone(),
+        description: desc.clone(),
+        provider: "claude",
+        model: "",
+        workspace: workspace.clone(),
+        instructions: instr.clone(),
+        section: section.clone(),
+        paused: false,
+        skills_csv: "",
+        browser_enabled: true,
+        created_ms: ts,
+        updated_ms: ts,
+    })?
+    ids.push(id.clone())
+}
+
+pub fn apply_team_template(mut db: bsqlite.Database, template_name: str, workspace: str, ts: i64) -> Vec<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let key = tbl_ascii_lower(template_name.trim())
+    let ws = if workspace.trim().is_empty() { "." } else { workspace }
+    let now = if ts > 0i64 { ts } else { now_ms() }
+    let ids: Vec<str> = []
+
+    if key == "solo-founder" {
+        v04_seed_agent(mut db, "tpl_solo_ceo", "CEO", "Founder CEO", "Prioritizes revenue, decisions, and team focus.", "Coordinate Builder, Growth, and Ops on the work board. Keep every decision concrete and verified.", "leadership", ws, now, mut ids)?
+        v04_seed_agent(mut db, "tpl_solo_builder", "Builder", "Full-Stack Builder", "Ships product code, fixes bugs, and runs verification.", "Claim coding tasks, ship tested changes, and attach proof refs on the board.", "engineering", ws, now, mut ids)?
+        v04_seed_agent(mut db, "tpl_solo_growth", "Growth", "Growth & Distribution", "Drives traffic, landing pages, offers, and experiments.", "Create offers, posts, and funnel improvements backed by measurable outcomes.", "growth", ws, now, mut ids)?
+        v04_seed_agent(mut db, "tpl_solo_ops", "Ops", "Operations & Support", "Keeps systems healthy, monitors costs, and handles ops.", "Watch uptime, triage failures, and document recurring fixes.", "operations", ws, now, mut ids)?
+        upsert_channel(mut db, Channel {
+            id: "ch_hq",
+            name: "#hq",
+            description: "Solo founder command channel",
+            members_csv: "CEO,Builder,Growth,Ops",
+            section: "channels",
+            created_ms: now,
+        })?
+        upsert_routine(mut db, Routine {
+            id: "rt_solo_daily_pulse",
+            agent_id: "tpl_solo_ceo",
+            name: "Daily Founder Pulse",
+            schedule: "0 9 * * *",
+            prompt: "Review open board tasks, pending approvals, and top priorities for today.",
+            gate_cmd: "",
+            enabled: true,
+            last_run_ms: 0i64,
+            last_status: "never",
+            run_count: 0i64,
+            created_ms: now,
+        })?
+        return ids
+    }
+
+    if key == "app-studio" {
+        v04_seed_agent(mut db, "tpl_studio_product", "Product", "Product Lead", "Owns roadmap, specs, and customer feedback.", "Prioritize high-leverage features and keep specs crisp on the board.", "product", ws, now, mut ids)?
+        v04_seed_agent(mut db, "tpl_studio_builder", "Builder", "App Engineer", "Implements features, APIs, and fixes.", "Ship clean, tested increments with zero regressions.", "engineering", ws, now, mut ids)?
+        v04_seed_agent(mut db, "tpl_studio_design", "Design", "Brand & UI Designer", "Owns visual quality, UX clarity, and brand consistency.", "Audit screens on phone and desktop before release.", "design", ws, now, mut ids)?
+        v04_seed_agent(mut db, "tpl_studio_qa", "QA", "Quality Engineer", "Verifies end-to-end flows and blocks broken releases.", "Test live flows, catch regressions, and log clear defects.", "quality", ws, now, mut ids)?
+        v04_seed_agent(mut db, "tpl_studio_growth", "Growth", "Growth Marketer", "Runs acquisition channels, copy, and conversion tests.", "Measure conversion and log experiment outcomes.", "growth", ws, now, mut ids)?
+        v04_seed_agent(mut db, "tpl_studio_security", "Security", "Security Auditor", "Reviews auth, secrets, permissions, and attack surface.", "Audit changes for leaks, injection, and access control flaws.", "security", ws, now, mut ids)?
+        upsert_channel(mut db, Channel {
+            id: "ch_ship_room",
+            name: "#ship-room",
+            description: "App studio release coordination channel",
+            members_csv: "Product,Builder,Design,QA,Growth,Security",
+            section: "channels",
+            created_ms: now,
+        })?
+        upsert_routine(mut db, Routine {
+            id: "rt_studio_board_triage",
+            agent_id: "tpl_studio_product",
+            name: "Studio Board Triage",
+            schedule: "0 */4 * * *",
+            prompt: "Triage open board tasks, unblock QA and Security gates, and post a brief ship status in #ship-room.",
+            gate_cmd: "",
+            enabled: true,
+            last_run_ms: 0i64,
+            last_status: "never",
+            run_count: 0i64,
+            created_ms: now,
+        })?
+        return ids
+    }
+
+    if key == "repo-maintainer" {
+        v04_seed_agent(mut db, "tpl_repo_maintainer", "Maintainer", "Lead Maintainer", "Coordinates releases, architecture, and merges.", "Keep main green, guide contributors, and cut verified releases.", "core", ws, now, mut ids)?
+        v04_seed_agent(mut db, "tpl_repo_reviewer", "Reviewer", "Code Reviewer", "Reviews diffs for correctness, safety, and clarity.", "Catch bugs, edge cases, and contract breaks before merge.", "core", ws, now, mut ids)?
+        v04_seed_agent(mut db, "tpl_repo_triage", "Triage", "Issue Triage", "Reproduces bugs, labels issues, and routes work.", "Turn incoming reports into minimal repros and actionable board tasks.", "core", ws, now, mut ids)?
+        v04_seed_agent(mut db, "tpl_repo_perf", "Perf", "Performance Engineer", "Benchmarks hot paths and trims latency and allocations.", "Measure before and after every optimization with reproducible numbers.", "core", ws, now, mut ids)?
+        upsert_channel(mut db, Channel {
+            id: "ch_triage",
+            name: "#triage",
+            description: "Repository triage and release channel",
+            members_csv: "Maintainer,Reviewer,Triage,Perf",
+            section: "channels",
+            created_ms: now,
+        })?
+        return ids
+    }
+
+    ids
+}

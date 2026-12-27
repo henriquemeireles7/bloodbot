@@ -1,0 +1,40 @@
+namespace bloodbot
+
+// Helpers only tests use (kept out of the shipped binary's surface).
+
+pub fn handle_mcp_request(
+    mut db: bsqlite.Database,
+    raw_line: str,
+) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    mcp04_handle_request_with_db(mut db, raw_line, default_db_path())
+}
+
+pub fn list_steers(mut db: bsqlite.Database, thread_id: str) -> Vec<SteerMessage> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = if thread_id.is_empty() {
+        db.query("SELECT ${RUNS_STEER_COLS} FROM bb_steer_queue ORDER BY created_ms ASC, rowid ASC")?
+    } else {
+        let params: Vec<bsqlite.OwnedVal> = [sql_text(thread_id)]
+        db.query_params("SELECT ${RUNS_STEER_COLS} FROM bb_steer_queue WHERE thread_id = ? ORDER BY created_ms ASC, rowid ASC", params)?
+    }
+    let out: Vec<SteerMessage> = []
+    for row in rs.rows { out.push(runs_decode_steer(row)) }
+    out
+}
+
+pub fn open_memory_store() -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_memory_rw()?
+    let res = try init_schema(mut db)
+    if res is .Err(e) {
+        bsqlite.Database.close(move db)
+        fail e
+    }
+    db
+}
+
+pub fn reveal_vault_secret(mut db: bsqlite.Database, name: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(name), sql_text(name), sql_text(name)]
+    let rs = db.query_params("SELECT ciphertext FROM bb_vault_items WHERE name = ? OR id = ? ORDER BY CASE WHEN name = ? THEN 0 ELSE 1 END LIMIT 1", params)?
+    if rs.rows.is_empty() { return .None }
+    let enc = row_str(rs.rows[0u64], 0u64)
+    v04_open_with_vault_key(enc)
+}

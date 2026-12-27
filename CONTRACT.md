@@ -15,7 +15,7 @@ $BLOOD test
 
 ### Module 1 (`src/store.blood`, `src/board.blood`, `src/tables.blood`, `src/migrate.blood`)
 - `pub fn open_store(db_path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error }`
-- `pub fn open_memory_store() -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error }`
+- (test support, `src/support_tests.blood`) `pub fn open_memory_store() -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error }`
 - `pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error }`
 - `pub fn upsert_agent(mut db: bsqlite.Database, a: Agent) needs { std.sys.Fs } fails { bsqlite.Error }`
 - `pub fn get_agent(mut db: bsqlite.Database, id: str) -> Option<Agent> needs { std.sys.Fs } fails { bsqlite.Error }`
@@ -86,3 +86,60 @@ $BLOOD test
 
 ### Module 4 (`src/server.blood`, `web/index.html`, `desktop/`)
 - `pub fn start_http_server(host: str, port: u16, db_path: str, repo_dir: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random }`
+
+## v0.4.0 Frozen Additions
+
+### Module 1 v0.4 (`src/runs_store.blood`, `src/v04_store.blood`, `src/store.blood`, `src/migrate.blood`)
+- Runs, Steer, Attachments, Thread Controls (`src/runs_store.blood`):
+  - `pub fn create_active_run(mut db: bsqlite.Database, r: ActiveRun) needs { std.sys.Fs } fails { bsqlite.Error }`
+  - `pub fn update_active_run_pid(mut db: bsqlite.Database, run_id: str, pid: i64, updated_ms: i64) needs { std.sys.Fs } fails { bsqlite.Error }`
+  - `pub fn update_active_run_state(mut db: bsqlite.Database, run_id: str, status: str, trace_id: str, reply_preview: str, error_msg: str, updated_ms: i64, ended_ms: i64) needs { std.sys.Fs } fails { bsqlite.Error }`
+  - `pub fn get_active_run(mut db: bsqlite.Database, run_id: str) -> Option<ActiveRun> needs { std.sys.Fs } fails { bsqlite.Error }`
+  - `pub fn list_active_runs(mut db: bsqlite.Database, status: str, parent_run_id: str, limit: i64) -> Vec<ActiveRun> needs { std.sys.Fs } fails { bsqlite.Error }`
+  - `pub fn enqueue_steer(mut db: bsqlite.Database, m: SteerMessage) needs { std.sys.Fs } fails { bsqlite.Error }`
+  - `pub fn pop_pending_steers(mut db: bsqlite.Database, run_id: str, thread_id: str) -> Vec<SteerMessage> needs { std.sys.Fs } fails { bsqlite.Error }`
+  - (test support, `src/support_tests.blood`) `pub fn list_steers(mut db: bsqlite.Database, thread_id: str) -> Vec<SteerMessage> needs { std.sys.Fs } fails { bsqlite.Error }`
+  - `pub fn create_attachment(mut db: bsqlite.Database, a: Attachment) needs { std.sys.Fs } fails { bsqlite.Error }`
+  - `pub fn get_attachment(mut db: bsqlite.Database, id: str) -> Option<Attachment> needs { std.sys.Fs } fails { bsqlite.Error }`
+  - `pub fn list_attachments(mut db: bsqlite.Database, thread_id: str) -> Vec<Attachment> needs { std.sys.Fs } fails { bsqlite.Error }`
+  - `pub fn set_thread_pinned(mut db: bsqlite.Database, thread_id: str, pinned: bool, updated_ms: i64) -> bool needs { std.sys.Fs } fails { bsqlite.Error }`
+  - `pub fn set_thread_archived(mut db: bsqlite.Database, thread_id: str, archived: bool, updated_ms: i64) -> bool needs { std.sys.Fs } fails { bsqlite.Error }`
+  - `pub fn rename_thread(mut db: bsqlite.Database, thread_id: str, title: str, updated_ms: i64) -> bool needs { std.sys.Fs } fails { bsqlite.Error }`
+  - `pub fn delete_thread(mut db: bsqlite.Database, thread_id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error }`
+  - `pub fn append_stream_event(stream_path: str, ev: StreamEvent) needs { std.sys.Fs }`
+  - `pub fn read_stream_events(stream_path: str, after_seq: i64) -> Vec<StreamEvent> needs { std.sys.Fs }`
+- Companions, Encrypted Vault, External MCP Servers, Group Channels, Team Templates (`src/v04_store.blood`):
+  - `pub fn upsert_companion(mut db: bsqlite.Database, c: CompanionNode, token: str) needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { bsqlite.Error }`
+  - `pub fn list_companions(mut db: bsqlite.Database) -> Vec<CompanionNode> needs { std.sys.Fs } fails { bsqlite.Error }`
+  - `pub fn get_companion_secret(mut db: bsqlite.Database, id: str) -> Option<(CompanionNode, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { bsqlite.Error }`
+  - `pub fn delete_companion(mut db: bsqlite.Database, id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error }`
+  - `pub fn save_vault_secret(mut db: bsqlite.Database, id: str, name: str, kind: str, scope: str, secret_value: str, ts: i64) -> VaultItemMeta needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { bsqlite.Error }`
+  - `pub fn list_vault_meta(mut db: bsqlite.Database, kind: str) -> Vec<VaultItemMeta> needs { std.sys.Fs } fails { bsqlite.Error }`
+  - (test support, `src/support_tests.blood`; not in the shipped binary) `pub fn reveal_vault_secret(mut db: bsqlite.Database, name: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { bsqlite.Error }`
+  - `pub fn delete_vault_secret(mut db: bsqlite.Database, id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error }`
+  - `pub fn upsert_mcp_server(mut db: bsqlite.Database, s: McpServerConfig) needs { std.sys.Fs } fails { bsqlite.Error }`
+  - `pub fn list_mcp_servers(mut db: bsqlite.Database, only_enabled: bool) -> Vec<McpServerConfig> needs { std.sys.Fs } fails { bsqlite.Error }`
+  - `pub fn toggle_mcp_server(mut db: bsqlite.Database, id: str, enabled: bool) -> bool needs { std.sys.Fs } fails { bsqlite.Error }`
+  - `pub fn delete_mcp_server(mut db: bsqlite.Database, id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error }`
+  - `pub fn upsert_channel(mut db: bsqlite.Database, ch: Channel) needs { std.sys.Fs } fails { bsqlite.Error }`
+  - `pub fn list_channels(mut db: bsqlite.Database) -> Vec<Channel> needs { std.sys.Fs } fails { bsqlite.Error }`
+  - `pub fn post_channel_message(mut db: bsqlite.Database, m: ChannelMessage) needs { std.sys.Fs } fails { bsqlite.Error }`
+  - `pub fn list_channel_messages(mut db: bsqlite.Database, channel_id: str, limit: i64) -> Vec<ChannelMessage> needs { std.sys.Fs } fails { bsqlite.Error }`
+  - `pub fn apply_team_template(mut db: bsqlite.Database, template_name: str, workspace: str, ts: i64) -> Vec<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error }`
+
+### Module 2 v0.4 (`src/worker.blood`, `src/companion.blood`)
+- `pub fn start_async_run(mut db: bsqlite.Database, self_bin: str, db_path: str, agent_id: str, thread_id: str, prompt: str, parent_run_id: str, role: str) -> Result<ActiveRun, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random }`
+- `pub fn exec_run_worker(db_path: str, run_id: str, repo_dir: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random }`
+- `pub fn stop_active_run(mut db: bsqlite.Database, run_id: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock }`
+- `pub fn host_load_1m() -> f64 needs { std.sys.Fs }`
+- `pub fn trigger_webhook_routine(mut db: bsqlite.Database, self_bin: str, db_path: str, routine_id: str, payload: str) -> Result<ActiveRun, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random }`
+- `pub fn start_companion_server(host: str, port: u16, token: str, workspace: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Net }`
+- `pub fn companion_exec_remote(host: str, port: u16, token: str, action: str, payload_json: str) -> (bool, str) needs { std.sys.Net }`
+
+### Module 3 v0.4 (`src/mcp.blood`, `src/cli.blood`, `src/cli_ops.blood`, `src/cli_v04.blood`)
+- `pub fn write_mcp_config_with_db(mut db: bsqlite.Database, data_dir: str, self_bin: str, db_path: str, browser_enabled: bool) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process }`
+- `pub fn cmd_v04_dispatch(cmd: str, opts: CliOpts) -> Option<u8> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random }`
+
+### Module 4 v0.4 (`src/server.blood`, `src/server_v04.blood`, `web/index.html`, `web/app.js`, `web/manifest.webmanifest`, `web/sw.js`, `desktop/src/main.blood`)
+- `pub fn handle_v04_route(mut db: bsqlite.Database, req: HttpRequest, db_path: str, repo_dir: str) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } fails { bsqlite.Error }`
+- `pub fn save_base64_attachment(mut db: bsqlite.Database, data_dir: str, thread_id: str, filename: str, mime_type: str, data_b64: str) -> Result<Attachment, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error }`

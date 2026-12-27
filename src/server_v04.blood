@@ -1,0 +1,626 @@
+namespace bloodbot
+
+const S04_MAX_ATTACH_BYTES: u64 = 5_242_880u64
+
+@derive(std.Json, Eq, Show)
+pub struct AttachmentDataPayload {
+    pub id: str
+    pub thread_id: str
+    pub filename: str
+    pub mime_type: str
+    pub size_bytes: i64
+    pub data_base64: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CompanionRunPayload {
+    pub ok: bool
+    pub companion_id: str
+    pub action: str
+    pub output: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TemplateApplyPayload {
+    pub ok: bool
+    pub template: str
+    pub created: Vec<str>
+}
+
+// ---------------------------------------------------------------------------
+// Private Helpers (s04_-prefixed to avoid collisions with server.blood)
+// ---------------------------------------------------------------------------
+
+priv fn s04_ok_json<T: std.Json>(val: T) -> HttpResponse {
+    http_json(200u16, "OK", std.json.encode(val))
+}
+
+priv fn s04_strip_prefix(s: str, prefix: str) -> Option<str> {
+    try { .Some(s.strip_prefix(prefix)?) } catch { NotFound { .. } => .None }
+}
+
+priv fn s04_strip_suffix(s: str, suffix: str) -> Option<str> {
+    try { .Some(s.strip_suffix(suffix)?) } catch { NotFound { .. } => .None }
+}
+
+priv fn s04_seg_after(s: str, prefix: str) -> Option<str> {
+    if s04_strip_prefix(s, prefix) is .Some(rest) {
+        if !rest.is_empty() && !rest.contains("/") { return .Some(rest.clone()) }
+    }
+    .None
+}
+
+priv fn s04_seg_between(s: str, prefix: str, suffix: str) -> Option<str> {
+    if s04_strip_prefix(s, prefix) is .Some(rest) {
+        if s04_strip_suffix(rest, suffix) is .Some(mid) {
+            if !mid.is_empty() && !mid.contains("/") { return .Some(mid.clone()) }
+        }
+    }
+    .None
+}
+
+priv fn s04_json_str(body: str, key: str, fallback: str) -> str {
+    if body.is_empty() { return fallback.clone() }
+    let raw = std.bytes.of_str(body)
+    let cur = std.json.Cursor.new(raw.view_of())
+    try { cur.str_or(key, fallback)? } catch { std.json.Bad { .. } => fallback.clone() }
+}
+
+priv fn s04_json_i64(body: str, key: str, fallback: i64) -> i64 {
+    if body.is_empty() { return fallback }
+    let raw = std.bytes.of_str(body)
+    let cur = std.json.Cursor.new(raw.view_of())
+    try { cur.i64_or(key, fallback)? } catch { std.json.Bad { .. } => fallback }
+}
+
+priv fn s04_json_bool(body: str, key: str, fallback: bool) -> bool {
+    if body.is_empty() { return fallback }
+    let raw = std.bytes.of_str(body)
+    let cur = std.json.Cursor.new(raw.view_of())
+    try { cur.bool_or(key, fallback)? } catch { std.json.Bad { .. } => fallback }
+}
+
+priv fn s04_parse_i64_or(s: str, fallback: i64) -> i64 {
+    if s.is_empty() { return fallback }
+    try { std.num.parse_i64(s.trim())? } catch { std.Malformed { .. } | std.Overflow { .. } => fallback }
+}
+
+priv fn s04_token_hint(tok: str) -> str {
+    if tok.len() <= 4u64 { return "****" }
+    let start = tok.floor_char_boundary(tok.len() - 4u64)
+    let tail = tok[start..tok.len()].clone()
+    "***${tail}"
+}
+
+priv fn s04_safe_content_type(mime: str) -> str {
+    let m = mime.trim()
+    if m == "image/png" || m == "image/jpeg" || m == "image/webp" || m == "image/gif" {
+        return m.clone()
+    }
+    if m == "text/plain" || m == "text/plain; charset=utf-8" { return "text/plain; charset=utf-8" }
+    if m == "text/csv" || m == "text/markdown" { return "text/plain; charset=utf-8" }
+    if m == "application/json" || m == "application/pdf" { return m.clone() }
+    "application/octet-stream"
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Blood Base64 Decoder & Filename Sanitizer (Attachments)
+// ---------------------------------------------------------------------------
+
+priv fn s04_b64_val(b: u8) -> i32 {
+    if b >= 'A' && b <= 'Z' { return (b - 'A').to_i32() }
+    if b >= 'a' && b <= 'z' { return 26i32 + (b - 'a').to_i32() }
+    if b >= '0' && b <= '9' { return 52i32 + (b - '0').to_i32() }
+    if b == '+' || b == '-' { return 62i32 }
+    if b == '/' || b == '_' { return 63i32 }
+    if b == '=' { return -2i32 }
+    if b == ' ' || b == '\t' || b == '\r' || b == '\n' { return -3i32 }
+    -1i32
+}
+
+priv fn s04_base64_decode(input: str) -> Result<Vec<u8>, str> {
+    let src = input.trim()
+    if src.starts_with("data:") {
+        let marker_opt: Option<u64> = try { .Some(src.find(";base64,")?) } catch { NotFound { .. } => .None }
+        if marker_opt is .Some(pos) {
+            src = src[(pos + 8u64)..src.len()].clone()
+        }
+    }
+    let out: Vec<u8> = []
+    let acc: u32 = 0u32
+    let bits: u32 = 0u32
+    let pad_seen = false
+    for i in 0u64..src.len() {
+        let v = s04_b64_val(src.byte(i))
+        if v == -3i32 { continue }
+        if v == -2i32 {
+            pad_seen = true
+            continue
+        }
+        if v < 0i32 || pad_seen {
+            return .Err("Invalid base64 payload")
+        }
+        acc = (acc << 6u32) | v.to_u32()
+        bits += 6u32
+        if bits >= 8u32 {
+            bits -= 8u32
+            if out.len() >= S04_MAX_ATTACH_BYTES {
+                return .Err("Attachment exceeds 5 MB decoded limit")
+            }
+            out.push(((acc >> bits) & 0xFFu32).to_u8())
+        }
+    }
+    if bits == 6u32 {
+        return .Err("Truncated base64 quantum")
+    }
+    .Ok(out)
+}
+
+priv fn s04_is_safe_name_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '-' || b == '_'
+}
+
+priv fn s04_sanitize_filename(raw: str) -> Result<str, str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .Err("Filename is required") }
+    if trimmed.contains("..") || trimmed.contains("/") || trimmed.contains("\\") {
+        return .Err("Filename contains disallowed path characters")
+    }
+    let buf = std.bytes.Bytes.with_capacity(trimmed.len())
+    for i in 0u64..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == 0u8 { return .Err("Filename contains null byte") }
+        if buf.len() >= 120u64 { break }
+        if s04_is_safe_name_byte(b) {
+            if buf.is_empty() && b == '.' { continue }
+            buf.push_byte(b)
+        } else {
+            buf.push_byte('_')
+        }
+    }
+    let clean = std.text.from_utf8_lossy(buf.view_of())
+    if clean.is_empty() || clean.contains("..") {
+        return .Err("Filename is invalid after sanitization")
+    }
+    .Ok(clean)
+}
+
+pub fn save_base64_attachment(
+    mut db: bsqlite.Database,
+    data_dir: str,
+    thread_id: str,
+    filename: str,
+    mime_type: str,
+    data_b64: str,
+) -> Result<Attachment, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let safe_name = match s04_sanitize_filename(filename) {
+        .Ok(n) => n
+        .Err(e) => return .Err(e)
+    }
+    let bytes = match s04_base64_decode(data_b64) {
+        .Ok(bs) => bs
+        .Err(e) => return .Err(e)
+    }
+    let size_bytes = bytes.len().to_i64()
+    let attach_dir = std.path.join(data_dir, "attachments")
+    let dir_ok: Result<bool, str> = try {
+        std.sys.Fs.make_dir_all(attach_dir)?
+        .Ok(true)
+    } catch {
+        std.sys.IoError { path, .. } => .Err("Failed to create attachment dir: ${path}")
+    }
+    if dir_ok is .Err(msg) { return .Err(msg) }
+
+    let id = make_id("att")
+    let storage_path = std.path.join(attach_dir, "${id}_${safe_name}")
+    let write_ok: Result<bool, str> = try {
+        std.sys.Fs.write(storage_path, bytes)?
+        .Ok(true)
+    } catch {
+        std.sys.IoError { path, .. } => .Err("Failed to write attachment: ${path}")
+    }
+    if write_ok is .Err(msg) { return .Err(msg) }
+
+    let final_mime = if mime_type.trim().is_empty() { "application/octet-stream" } else { mime_type.trim() }
+    let att = Attachment {
+        id: id,
+        thread_id: thread_id.clone(),
+        filename: safe_name,
+        mime_type: final_mime,
+        size_bytes: size_bytes,
+        storage_path: storage_path,
+        created_ms: now_ms(),
+    }
+    create_attachment(mut db, att)?
+    .Ok(att)
+}
+
+// ---------------------------------------------------------------------------
+// Static PWA Assets & Periodic Async Routine Ticker
+// ---------------------------------------------------------------------------
+
+pub fn serve_static_asset(repo_dir: str, rel_path: str, content_type: str, fallback: str) -> HttpResponse needs { std.sys.Fs } {
+    let full = if repo_dir.is_empty() { rel_path.clone() } else { std.path.join(repo_dir, rel_path) }
+    let body = try {
+        std.sys.Fs.read_text(full)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => fallback.clone()
+    }
+    HttpResponse { status: 200u16, status_text: "OK", content_type: content_type.clone(), body: body, is_sse: false }
+}
+
+priv fn s04_routine_due(r: Routine, cur_min: i64, now_secs: i64) -> bool {
+    if !r.enabled { return false }
+    if r.last_run_ms > 0 && (r.last_run_ms / 60_000) >= cur_min { return false }
+    cron_matches(r.schedule, now_secs)
+}
+
+// "" runs, "board" runs only when the agent has board work; any other gate is shell-only and skipped here.
+priv fn s04_routine_gate_ok(mut db: bsqlite.Database, r: Routine, now: i64) -> bool needs { std.sys.Fs } {
+    let gate = r.gate_cmd.trim()
+    if gate.is_empty() { return true }
+    if gate != "board" { return false }
+    let ok_gate: bool = try { board_gate(mut db, r.agent_id)?.0 } catch { _ => false }
+    if !ok_gate {
+        let _s: bool = try { update_routine_run(mut db, r.id, "skipped:board_gate", now)?; true } catch { _ => false }
+    }
+    ok_gate
+}
+
+pub fn tick_due_routines_async(
+    mut db: bsqlite.Database,
+    db_path: str,
+) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let now = now_ms()
+    let now_secs = now / 1_000
+    let cur_min = now_secs / 60
+    let routines: Vec<Routine> = try { list_routines(mut db)? } catch { _ => [] }
+    let self_bin = resolve_self_bin()
+    let started: Vec<str> = []
+    for r in routines {
+        if !s04_routine_due(r, cur_min, now_secs) { continue }
+        if !s04_routine_gate_ok(mut db, r, now) { continue }
+        let run_res = start_async_run(mut db, self_bin, db_path, r.agent_id, "", r.prompt, "", "routine")
+        let outcome = if run_res is .Ok(run) { started.push(run.id.clone()); "queued" } else { "error" }
+        let _u: bool = try { update_routine_run(mut db, r.id, outcome, now)?; true } catch { _ => false }
+    }
+    started
+}
+
+// ---------------------------------------------------------------------------
+// Sub-Routers: Runs, Steer, Stop, Subagents, Thread Controls
+// ---------------------------------------------------------------------------
+
+priv fn s04_list_runs(mut db: bsqlite.Database, req: HttpRequest) -> HttpResponse needs { std.sys.Fs } fails { bsqlite.Error } {
+    let lim = s04_parse_i64_or(query_param(req.query, "limit"), 50)
+    s04_ok_json(list_active_runs(mut db, query_param(req.query, "status"), query_param(req.query, "parent_run_id"), lim)?)
+}
+
+priv fn s04_runs_get(mut db: bsqlite.Database, req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if req.path == "/api/runs" || req.path == "/api/subagents" { return .Some(s04_list_runs(mut db, req)?) }
+    if s04_seg_between(req.path, "/api/runs/", "/events") is .Some(rid) {
+        let .Some(run) = get_active_run(mut db, rid)? else { return .Some(http_error(404u16, "Run not found: ${rid}")) }
+        let after = s04_parse_i64_or(query_param(req.query, "after"), 0)
+        return .Some(s04_ok_json(read_stream_events(run.stream_path, after)))
+    }
+    let .Some(rid) = s04_seg_after(req.path, "/api/runs/") else { return .None }
+    let .Some(run) = get_active_run(mut db, rid)? else { return .Some(http_error(404u16, "Run not found: ${rid}")) }
+    .Some(s04_ok_json(run))
+}
+
+priv fn s04_next_seq(stream_path: str) -> i64 needs { std.sys.Fs } {
+    let next_seq: i64 = 1
+    for ev in read_stream_events(stream_path, 0) {
+        if ev.seq >= next_seq { next_seq = ev.seq + 1 }
+    }
+    next_seq
+}
+
+priv fn s04_steer(mut db: bsqlite.Database, req: HttpRequest) -> HttpResponse needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let rid = s04_json_str(req.body, "run_id", "")
+    let tid = s04_json_str(req.body, "thread_id", "")
+    let content = s04_json_str(req.body, "content", "")
+    if content.trim().is_empty() { return http_error(400u16, "content is required") }
+    if rid.is_empty() && tid.is_empty() { return http_error(400u16, "run_id or thread_id is required") }
+    let ts = now_ms()
+    let stream_path = ""
+    let resolved_tid = tid.clone()
+    if !rid.is_empty() {
+        if get_active_run(mut db, rid)? is .Some(run) {
+            if resolved_tid.is_empty() { resolved_tid = run.thread_id.clone() }
+            stream_path = run.stream_path.clone()
+        }
+    }
+    let sm = SteerMessage { id: make_id("str"), run_id: rid.clone(), thread_id: resolved_tid.clone(), content: content.clone(), delivered: false, created_ms: ts }
+    enqueue_steer(mut db, sm)?
+    if !stream_path.is_empty() {
+        append_stream_event(stream_path, StreamEvent { seq: s04_next_seq(stream_path), run_id: rid.clone(), thread_id: resolved_tid, kind: "steer", text: content, meta: sm.id.clone(), ts_ms: ts })
+    }
+    s04_ok_json(sm)
+}
+
+priv fn s04_stop(mut db: bsqlite.Database, req: HttpRequest) -> HttpResponse needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let rid = s04_json_str(req.body, "run_id", "")
+    if rid.is_empty() { return http_error(400u16, "run_id is required") }
+    let stopped = stop_active_run(mut db, rid)
+    s04_ok_json(OkPayload { ok: stopped, id: rid, message: if stopped { "stopped" } else { "not_running" } })
+}
+
+priv fn s04_spawn(mut db: bsqlite.Database, req: HttpRequest, db_path: str) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random } fails { bsqlite.Error } {
+    let aid = s04_json_str(req.body, "agent_id", "")
+    let prompt = s04_json_str(req.body, "prompt", "")
+    if aid.is_empty() || prompt.is_empty() { return http_error(400u16, "agent_id and prompt are required") }
+    let ag_opt = get_agent(mut db, aid)?
+    let ag_found = if ag_opt.is_some() { ag_opt } else { find_agent_by_name(mut db, aid)? }
+    let resolved_id = if ag_found is .Some(a) { a.id } else { aid }
+    let role = s04_json_str(req.body, "role", "subagent")
+    let parent_id = s04_json_str(req.body, "parent_run_id", "")
+    let tid = s04_json_str(req.body, "thread_id", "")
+    match move start_async_run(mut db, resolve_self_bin(), db_path, resolved_id, tid, prompt, parent_id, role) {
+        .Ok(run) => s04_ok_json(run)
+        .Err(msg) => http_error(400u16, msg)
+    }
+}
+
+priv fn s04_thread_rename(mut db: bsqlite.Database, tid: str, body: str) -> HttpResponse needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let title = s04_json_str(body, "title", "")
+    if title.trim().is_empty() { return http_error(400u16, "title is required") }
+    let ok = rename_thread(mut db, tid, title.trim(), now_ms())?
+    s04_ok_json(OkPayload { ok: ok, id: tid.clone(), message: title.trim() })
+}
+
+priv fn s04_threads_post(mut db: bsqlite.Database, req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if s04_seg_between(req.path, "/api/threads/", "/pin") is .Some(tid) {
+        let ok = set_thread_pinned(mut db, tid, s04_json_bool(req.body, "pinned", true), now_ms())?
+        return .Some(s04_ok_json(OkPayload { ok: ok, id: tid }))
+    }
+    if s04_seg_between(req.path, "/api/threads/", "/archive") is .Some(tid) {
+        let ok = set_thread_archived(mut db, tid, s04_json_bool(req.body, "archived", true), now_ms())?
+        return .Some(s04_ok_json(OkPayload { ok: ok, id: tid }))
+    }
+    let .Some(tid) = s04_seg_between(req.path, "/api/threads/", "/rename") else { return .None }
+    .Some(s04_thread_rename(mut db, tid, req.body)?)
+}
+
+priv fn s04_runs_post(mut db: bsqlite.Database, req: HttpRequest, db_path: str) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random } fails { bsqlite.Error } {
+    if req.path == "/api/chat/steer" { return .Some(s04_steer(mut db, req)?) }
+    if req.path == "/api/chat/stop" { return .Some(s04_stop(mut db, req)) }
+    if req.path == "/api/subagents" { return .Some(s04_spawn(mut db, req, db_path)?) }
+    s04_threads_post(mut db, req)?
+}
+
+priv fn s04_handle_runs_threads(
+    mut db: bsqlite.Database, req: HttpRequest, db_path: str,
+) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random } fails { bsqlite.Error } {
+    if req.method == "GET" { return s04_runs_get(mut db, req)? }
+    if req.method == "POST" { return s04_runs_post(mut db, req, db_path)? }
+    if req.method != "DELETE" { return .None }
+    let .Some(tid) = s04_seg_after(req.path, "/api/threads/") else { return .None }
+    .Some(s04_ok_json(DeletePayload { ok: true, deleted: delete_thread(mut db, tid)? }))
+}
+
+// ---------------------------------------------------------------------------
+// Sub-Routers: Attachments & Webhooks
+// ---------------------------------------------------------------------------
+
+priv fn s04_attachment_bytes(att: Attachment) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    try { .Ok(std.sys.Fs.read(att.storage_path)?) } catch { std.sys.IoError { .. } => .Err("Attachment file missing on disk") }
+}
+
+priv fn s04_attachment_json(mut db: bsqlite.Database, aid: str) -> HttpResponse needs { std.sys.Fs } fails { bsqlite.Error } {
+    let .Some(att) = get_attachment(mut db, aid)? else { return http_error(404u16, "Attachment not found") }
+    match move s04_attachment_bytes(att) {
+        .Ok(bs) => {
+            let b64 = std.enc.base64_str(bs.view_of(), std.enc.Base64.Standard)
+            s04_ok_json(AttachmentDataPayload { id: att.id, thread_id: att.thread_id, filename: att.filename, mime_type: att.mime_type, size_bytes: att.size_bytes, data_base64: b64 })
+        }
+        .Err(msg) => http_error(404u16, msg)
+    }
+}
+
+priv fn s04_attachment_raw(mut db: bsqlite.Database, aid: str) -> HttpResponse needs { std.sys.Fs } fails { bsqlite.Error } {
+    let .Some(att) = get_attachment(mut db, aid)? else { return http_error(404u16, "Attachment not found") }
+    match move s04_attachment_bytes(att) {
+        .Ok(bs) => HttpResponse {
+            status: 200u16,
+            status_text: "OK",
+            content_type: s04_safe_content_type(att.mime_type),
+            body: "",
+            body_bytes: bs,
+            is_sse: false,
+        }
+        .Err(msg) => http_error(404u16, msg)
+    }
+}
+
+priv fn s04_attachments_get(mut db: bsqlite.Database, req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if req.path == "/api/attachments" { return .Some(s04_ok_json(list_attachments(mut db, query_param(req.query, "thread_id"))?)) }
+    let json_id_opt = s04_seg_between(req.path, "/api/attachments/", "/json")
+    let data_id_opt = if json_id_opt.is_some() { json_id_opt } else { s04_seg_between(req.path, "/api/attachments/", "/data") }
+    if data_id_opt is .Some(aid) { return .Some(s04_attachment_json(mut db, aid)?) }
+    let .Some(aid) = s04_seg_after(req.path, "/api/attachments/") else { return .None }
+    .Some(s04_attachment_raw(mut db, aid)?)
+}
+
+priv fn s04_attachment_post(mut db: bsqlite.Database, req: HttpRequest) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let tid = s04_json_str(req.body, "thread_id", "")
+    let fname = s04_json_str(req.body, "filename", "")
+    let mime = s04_json_str(req.body, "mime_type", "application/octet-stream")
+    let b64 = s04_json_str(req.body, "data_base64", "")
+    match move save_base64_attachment(mut db, default_data_dir(), tid, fname, mime, b64)? {
+        .Ok(att) => s04_ok_json(att)
+        .Err(msg) => http_error(400u16, msg)
+    }
+}
+
+priv fn s04_webhook(mut db: bsqlite.Database, rtn_id: str, body: str, db_path: str) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    match move trigger_webhook_routine(mut db, resolve_self_bin(), db_path, rtn_id, body) {
+        .Ok(run) => s04_ok_json(run)
+        .Err(msg) => http_error(404u16, msg)
+    }
+}
+
+priv fn s04_handle_attachments_webhooks(
+    mut db: bsqlite.Database, req: HttpRequest, db_path: str,
+) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random } fails { bsqlite.Error } {
+    if req.method == "GET" { return s04_attachments_get(mut db, req)? }
+    if req.method != "POST" { return .None }
+    if req.path == "/api/attachments" { return .Some(s04_attachment_post(mut db, req)?) }
+    let .Some(rtn_id) = s04_seg_after(req.path, "/api/webhooks/") else { return .None }
+    .Some(s04_webhook(mut db, rtn_id, req.body, db_path))
+}
+
+// ---------------------------------------------------------------------------
+// Sub-Routers: Companions, Vault, External MCP, Channels, Team Templates
+// ---------------------------------------------------------------------------
+
+priv fn s04_id_or_new(raw_id: str, prefix: str) -> str needs { std.sys.Clock, std.sys.Random } {
+    if raw_id.is_empty() { make_id(prefix) } else { raw_id.clone() }
+}
+
+priv fn s04_companion_post(mut db: bsqlite.Database, body: str) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let name = s04_json_str(body, "name", "")
+    let host = s04_json_str(body, "host", "")
+    if name.is_empty() || host.is_empty() { return http_error(400u16, "name and host are required") }
+    let token = s04_json_str(body, "token", "")
+    let ts = now_ms()
+    let node = CompanionNode {
+        id: s04_id_or_new(s04_json_str(body, "id", ""), "cmp"),
+        name: name, host: host, port: s04_json_i64(body, "port", 7778),
+        token_hint: s04_token_hint(token), os_name: s04_json_str(body, "os_name", "macos"),
+        status: "registered", last_seen_ms: ts, created_ms: ts,
+    }
+    upsert_companion(mut db, node, token)?
+    s04_ok_json(node)
+}
+
+priv fn s04_companion_run(mut db: bsqlite.Database, cid: str, body: str) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Random } fails { bsqlite.Error } {
+    let .Some(pair) = get_companion_secret(mut db, cid)? else { return http_error(404u16, "Companion not found: ${cid}") }
+    let node = pair.0
+    let action = s04_json_str(body, "action", "exec")
+    let payload = s04_json_str(body, "payload", "")
+    let final_payload = if payload.is_empty() { body.clone() } else { payload }
+    let port_u16 = if node.port > 0 && node.port <= 65535 { node.port.to_u16() } else { 7778u16 }
+    let res = companion_exec_remote(node.host, port_u16, pair.1, action, final_payload)
+    s04_ok_json(CompanionRunPayload { ok: res.0, companion_id: cid.clone(), action: action, output: res.1 })
+}
+
+priv fn s04_ops_delete(mut db: bsqlite.Database, path: str) -> Option<HttpResponse> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if s04_seg_after(path, "/api/companions/") is .Some(cid) { return .Some(s04_ok_json(DeletePayload { ok: true, deleted: delete_companion(mut db, cid)? })) }
+    if s04_seg_after(path, "/api/vault/") is .Some(vid) { return .Some(s04_ok_json(DeletePayload { ok: true, deleted: delete_vault_secret(mut db, vid)? })) }
+    let .Some(mid) = s04_seg_after(path, "/api/mcp/") else { return .None }
+    .Some(s04_ok_json(DeletePayload { ok: true, deleted: delete_mcp_server(mut db, mid)? }))
+}
+
+priv fn s04_vault_post(mut db: bsqlite.Database, body: str) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let name = s04_json_str(body, "name", "")
+    let val = s04_json_str(body, "value", "")
+    if name.is_empty() || val.is_empty() { return http_error(400u16, "name and value are required") }
+    let id = s04_id_or_new(s04_json_str(body, "id", ""), "vlt")
+    s04_ok_json(save_vault_secret(mut db, id, name, s04_json_str(body, "kind", "api_key"), s04_json_str(body, "scope", "global"), val, now_ms())?)
+}
+
+priv fn s04_mcp_post(mut db: bsqlite.Database, body: str) -> HttpResponse needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let name = s04_json_str(body, "name", "")
+    let cmd = s04_json_str(body, "command", "")
+    if name.is_empty() || cmd.is_empty() { return http_error(400u16, "name and command are required") }
+    let cfg = McpServerConfig {
+        id: s04_id_or_new(s04_json_str(body, "id", ""), "mcp"), name: name, command: cmd,
+        args_json: s04_json_str(body, "args_json", "[]"), env_keys_json: s04_json_str(body, "env_keys_json", "[]"),
+        enabled: s04_json_bool(body, "enabled", true), scope: s04_json_str(body, "scope", "global"), created_ms: now_ms(),
+    }
+    upsert_mcp_server(mut db, cfg)?
+    s04_ok_json(cfg)
+}
+
+priv fn s04_channel_post(mut db: bsqlite.Database, body: str) -> HttpResponse needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let name = s04_json_str(body, "name", "")
+    if name.is_empty() { return http_error(400u16, "name is required") }
+    let ch = Channel {
+        id: s04_id_or_new(s04_json_str(body, "id", ""), "chn"), name: name,
+        description: s04_json_str(body, "description", ""), members_csv: s04_json_str(body, "members_csv", ""),
+        section: s04_json_str(body, "section", "channels"), created_ms: now_ms(),
+    }
+    upsert_channel(mut db, ch)?
+    s04_ok_json(ch)
+}
+
+priv fn s04_channel_msg_post(mut db: bsqlite.Database, cid: str, body: str) -> HttpResponse needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let body_txt = s04_json_str(body, "body", "")
+    if body_txt.trim().is_empty() { return http_error(400u16, "body is required") }
+    let msg = ChannelMessage { id: make_id("chm"), channel_id: cid.clone(), author: s04_json_str(body, "author", "founder"), body: body_txt, created_ms: now_ms() }
+    post_channel_message(mut db, msg)?
+    s04_ok_json(msg)
+}
+
+priv fn s04_template_apply(mut db: bsqlite.Database, body: str) -> HttpResponse needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let tmpl = s04_json_str(body, "template", "solo-founder")
+    let ws = s04_json_str(body, "workspace", ".")
+    let created = apply_team_template(mut db, tmpl, ws, now_ms())?
+    s04_ok_json(TemplateApplyPayload { ok: true, template: tmpl, created: created })
+}
+
+priv fn s04_ops_get(mut db: bsqlite.Database, req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if req.path == "/api/companions" { return .Some(s04_ok_json(list_companions(mut db)?)) }
+    if req.path == "/api/vault" { return .Some(s04_ok_json(list_vault_meta(mut db, query_param(req.query, "kind"))?)) }
+    if req.path == "/api/mcp" {
+        let en = query_param(req.query, "enabled")
+        return .Some(s04_ok_json(list_mcp_servers(mut db, en == "1" || en == "true")?))
+    }
+    if req.path == "/api/channels" { return .Some(s04_ok_json(list_channels(mut db)?)) }
+    let .Some(cid) = s04_seg_between(req.path, "/api/channels/", "/messages") else { return .None }
+    let lim = s04_parse_i64_or(query_param(req.query, "limit"), 100)
+    .Some(s04_ok_json(list_channel_messages(mut db, cid, lim)?))
+}
+
+priv fn s04_ops_post_sub(mut db: bsqlite.Database, req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Random } fails { bsqlite.Error } {
+    if s04_seg_between(req.path, "/api/companions/", "/run") is .Some(cid) { return .Some(s04_companion_run(mut db, cid, req.body)?) }
+    if s04_seg_between(req.path, "/api/mcp/", "/toggle") is .Some(mid) {
+        let ok = toggle_mcp_server(mut db, mid, s04_json_bool(req.body, "enabled", true))?
+        return .Some(s04_ok_json(OkPayload { ok: ok, id: mid }))
+    }
+    let .Some(cid) = s04_seg_between(req.path, "/api/channels/", "/messages") else { return .None }
+    .Some(s04_channel_msg_post(mut db, cid, req.body)?)
+}
+
+priv fn s04_ops_post(mut db: bsqlite.Database, req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Random } fails { bsqlite.Error } {
+    if req.path == "/api/companions" { return .Some(s04_companion_post(mut db, req.body)?) }
+    if req.path == "/api/vault" { return .Some(s04_vault_post(mut db, req.body)?) }
+    if req.path == "/api/mcp" { return .Some(s04_mcp_post(mut db, req.body)?) }
+    if req.path == "/api/channels" { return .Some(s04_channel_post(mut db, req.body)?) }
+    if req.path == "/api/templates/apply" { return .Some(s04_template_apply(mut db, req.body)?) }
+    s04_ops_post_sub(mut db, req)?
+}
+
+priv fn s04_handle_ops(
+    mut db: bsqlite.Database, req: HttpRequest,
+) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Random } fails { bsqlite.Error } {
+    if req.method == "GET" { return s04_ops_get(mut db, req)? }
+    if req.method == "POST" { return s04_ops_post(mut db, req)? }
+    if req.method == "DELETE" { return s04_ops_delete(mut db, req.path)? }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Exported v0.4.0 Router Entrypoint (Frozen CONTRACT.md Signature)
+// ---------------------------------------------------------------------------
+
+pub fn handle_v04_route(
+    mut db: bsqlite.Database,
+    req: HttpRequest,
+    db_path: str,
+    repo_dir: str,
+) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } fails { bsqlite.Error } {
+    if req.method == "GET" && req.path == "/app.js" {
+        return .Some(serve_static_asset(repo_dir, "web/app.js", "application/javascript; charset=utf-8", "// bloodbot app.js missing\n"))
+    }
+    if req.method == "GET" && req.path == "/manifest.webmanifest" {
+        return .Some(serve_static_asset(repo_dir, "web/manifest.webmanifest", "application/manifest+json; charset=utf-8", "{\"name\":\"BloodBot\",\"short_name\":\"BloodBot\",\"start_url\":\"/\",\"display\":\"standalone\",\"theme_color\":\"#dc1f3a\",\"background_color\":\"#090a0f\"}"))
+    }
+    if req.method == "GET" && req.path == "/sw.js" {
+        return .Some(serve_static_asset(repo_dir, "web/sw.js", "application/javascript; charset=utf-8", "self.addEventListener('install',()=>self.skipWaiting());\n"))
+    }
+    match move s04_handle_runs_threads(mut db, req, db_path)? { .Some(r) => return .Some(r), .None => {} }
+    match move s04_handle_attachments_webhooks(mut db, req, db_path)? { .Some(r) => return .Some(r), .None => {} }
+    s04_handle_ops(mut db, req)?
+}
