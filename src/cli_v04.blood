@@ -83,7 +83,7 @@ priv fn cliv4_exec_run(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std
         write_stderr("usage: bloodbot _exec-run --run-id <id>")
         return 2u8
     }
-    exec_run_worker(opts.db_path, run_id, opts.repo_dir)
+    exec_run_worker_for(opts.db_path, run_id, opts.repo_dir, flag_str(opts.rest, "--thread-id", ""))
 }
 
 // Look up an agent by id or name; prints the reason when there is none.

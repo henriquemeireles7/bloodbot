@@ -292,3 +292,46 @@ test "companion endpoints enforce auth, workspace path jail, and high-risk comma
         assert r_safe.body.contains("companion_ok")
     }
 }
+
+priv fn wtest_sh_pid(script: str) -> i64 needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, script)
+    let out = try { std.sys.Process.run_status(cmd)? } catch { _ => { return 0 } }
+    parse_i64_or(out.stdout.trim(), 0)
+}
+
+test "reap_dead_runs fails runs whose worker died and keeps live or fresh ones" {
+    provide { std.sys.Host } {
+        let stream_path = "/tmp/bloodbot_reap_${make_id("s")}.jsonl"
+        defer wtest_cleanup_file(stream_path)
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        init_schema(mut db)?
+
+        // A shell that printed its own pid and exited: that pid is now dead.
+        let dead_pid = wtest_sh_pid("echo $$$$")
+        // The shell's parent is this test process: alive.
+        let live_pid = wtest_sh_pid("echo $$PPID")
+        assert dead_pid > 0 && live_pid > 0
+        let old = now_ms() - 60_000
+
+        create_active_run(mut db, ActiveRun { id: "run_dead", thread_id: "th_r1", agent_id: "ag_r", prompt: "x", status: "running", pid: dead_pid, stream_path: stream_path.clone(), started_ms: old, updated_ms: old })?
+        create_active_run(mut db, ActiveRun { id: "run_live", thread_id: "th_r2", agent_id: "ag_r", prompt: "x", status: "running", pid: live_pid, stream_path: stream_path.clone(), started_ms: old, updated_ms: old })?
+        create_active_run(mut db, ActiveRun { id: "run_fresh", thread_id: "th_r3", agent_id: "ag_r", prompt: "x", status: "running", pid: dead_pid, stream_path: stream_path.clone(), started_ms: now_ms(), updated_ms: now_ms() })?
+
+        assert reap_dead_runs(mut db) == 1
+
+        let .Some(d) = get_active_run(mut db, "run_dead")? else { assert false; return }
+        assert d.status == "failed" && d.ended_ms > 0 && d.error_msg.contains("exited")
+        let .Some(l) = get_active_run(mut db, "run_live")? else { assert false; return }
+        assert l.status == "running"
+        let .Some(f) = get_active_run(mut db, "run_fresh")? else { assert false; return }
+        assert f.status == "running"
+
+        let evs = read_stream_events(stream_path, 0)
+        assert evs.len() == 1u64 && evs[0].kind == "error"
+        // A second sweep has nothing left to do.
+        assert reap_dead_runs(mut db) == 0
+    }
+}

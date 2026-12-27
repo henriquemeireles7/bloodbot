@@ -278,13 +278,7 @@ pub fn start_async_run(
         updated_ms: now,
         ended_ms: 0,
     }
-    let saved: bool = try {
-        create_active_run(mut db, run)?
-        true
-    } catch {
-        _ => false
-    }
-    if !saved {
+    if !wrk_create_run(mut db, run) {
         return .Err("database error creating active run")
     }
 
@@ -299,54 +293,124 @@ pub fn start_async_run(
     })
 
     let bin = wrk_self_bin(self_bin)
-    let cmd = std.sys.command(bin)
+    // The worker's own error lines land next to its event stream (owner-only dir).
+    match wrk_launch(bin, db_path, run_id, eff_tid, "${runs_dir}/${run_id}.log") {
+        .Err(err_msg) => wrk_record_spawn_fail(mut db, run_id, eff_tid, stream_path, err_msg)
+        .Ok(pid_i64) => {
+            run.pid = pid_i64
+            run.updated_ms = now_ms()
+            wrk_save_pid(mut db, run_id, pid_i64)
+            .Ok(run)
+        }
+    }
+}
+
+// Start the worker through a short-lived sh (a double fork). The worker is
+// adopted by init, so a long-running server never collects zombie workers;
+// `set -m` still gives it its own process group. Arguments are passed as
+// positional parameters, never spliced into the script.
+const WRK_LAUNCH_SH: str = "set -m; log=\"$1\"; shift; \"$@\" </dev/null >/dev/null 2>>\"$$log\" & echo $!"
+const WRK_LAUNCH_TIMEOUT_NS: u64 = 5_000_000_000u64
+
+priv fn wrk_launch(bin: str, db_path: str, run_id: str, thread_id: str, log_path: str) -> Result<i64, str> needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, WRK_LAUNCH_SH)
+    std.sys.arg(mut cmd, "bloodbot-launch")
+    std.sys.arg(mut cmd, log_path)
+    std.sys.arg(mut cmd, bin)
     std.sys.arg(mut cmd, "_exec-run")
     std.sys.arg(mut cmd, "--db")
     std.sys.arg(mut cmd, db_path)
     std.sys.arg(mut cmd, "--run-id")
     std.sys.arg(mut cmd, run_id)
-
-    let spawn_opts = std.sys.SpawnOptions {
+    if !thread_id.is_empty() {
+        std.sys.arg(mut cmd, "--thread-id")
+        std.sys.arg(mut cmd, thread_id)
+    }
+    let opts = std.sys.SpawnOptions {
         stdin: std.sys.StdinMode.Null,
-        stdout: std.sys.Stream.Null,
+        stdout: std.sys.Stream.Capture,
         stderr: std.sys.Stream.Null,
         own_group: true,
         reset_sigpipe: true,
-        detached: true,
     }
-
-    let spawned: Result<std.sys.IoChild, str> = try {
-        .Ok(std.sys.spawn_io(cmd, spawn_opts)?)
-    } catch {
+    let spawned: Result<std.sys.IoChild, str> = try { .Ok(std.sys.spawn_io(cmd, opts)?) } catch {
         std.sys.IoError { kind, path } => .Err("failed to spawn worker (${bin}: ${kind} ${path})")
     }
-
     match move spawned {
-        .Err(err_msg) => wrk_record_spawn_fail(mut db, run_id, eff_tid, stream_path, err_msg)
+        .Err(msg) => .Err(msg)
         .Ok(child) => {
-            let detach_res = std.sys.IoChild.detach(move child)
-            match move detach_res {
-                .Ok(pid_u32) => {
-                    let pid_i64 = pid_u32.to_i64()
-                    let upd_ms = now_ms()
-                    run.pid = pid_i64
-                    run.updated_ms = upd_ms
-                    let _p: bool = try {
-                        update_active_run_pid(mut db, run_id, pid_i64, upd_ms)?
-                        true
-                    } catch {
-                        _ => false
-                    }
-                    .Ok(run)
-                }
-                .Err(std.sys.IoDetachError { child: derr_child, error: derr_err }) => {
-                    let err_msg = "failed to detach worker (${derr_err.kind})"
-                    std.sys.IoChild.abort(move derr_child)
-                    wrk_record_spawn_fail(mut db, run_id, eff_tid, stream_path, err_msg)
-                }
-            }
+            // Read until the pipe closes (sh exits right after printing the pid;
+            // the worker's stdout is /dev/null), then reap sh with a blocking
+            // wait. This avoids run_status's 10 ms exit polling on every spawn.
+            let pid_text = wrk_read_launch_pid(mut child)
+            let _ = try std.sys.IoChild.wait(move child)
+            let pid = parse_i64_or(pid_text.trim(), 0)
+            if pid <= 0 { .Err("failed to start worker (${bin})") } else { .Ok(pid) }
         }
     }
+}
+
+priv fn wrk_read_launch_pid(mut child: std.sys.IoChild) -> str {
+    let buf = std.bytes.Bytes.with_capacity(32u64)
+    let reads: i64 = 0
+    while reads < 16 {
+        let n: u64 = try { child.read_stdout_within(mut buf, WRK_LAUNCH_TIMEOUT_NS)? } catch { std.sys.IoError { .. } => 0u64 }
+        if n == 0u64 { break }
+        reads = reads + 1
+    }
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+// bsqlite refuses a contended write lock at once instead of waiting, so the
+// run's own bookkeeping backs off and retries (about 1.8 s at most). Without
+// this a run could strand in "running" when another process held the lock.
+const WRK_BUSY_TRIES: i64 = 40
+
+priv fn wrk_backoff(attempt: i64) needs { std.sys.Clock } {
+    // 1, 2, 4 ... 32 ms, then 50 ms: a lock holder usually lets go within a
+    // millisecond or two, so the first retries are short.
+    let ms = if attempt < 6 { 1i64 << attempt } else { 50 }
+    std.time.sleep(std.time.millis(ms))
+}
+
+priv fn wrk_create_run(mut db: bsqlite.Database, run: ActiveRun) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let attempt: i64 = 0
+    while attempt <= WRK_BUSY_TRIES {
+        match try create_active_run(mut db, run.clone()) {
+            .Ok(_) => { return true }
+            .Err(.Busy) => wrk_backoff(attempt)
+            .Err(_) => { return false }
+        }
+        attempt = attempt + 1
+    }
+    false
+}
+
+priv fn wrk_save_pid(mut db: bsqlite.Database, run_id: str, pid: i64) needs { std.sys.Fs, std.sys.Clock } {
+    let attempt: i64 = 0
+    while attempt <= WRK_BUSY_TRIES {
+        match try update_active_run_pid(mut db, run_id, pid, now_ms()) {
+            .Ok(_) => { return }
+            .Err(.Busy) => wrk_backoff(attempt)
+            .Err(_) => { return }
+        }
+        attempt = attempt + 1
+    }
+}
+
+priv fn wrk_open(db_path: str) -> Result<bsqlite.Database, str> needs { std.sys.Fs, std.sys.Clock } {
+    let attempt: i64 = 0
+    while attempt <= WRK_BUSY_TRIES {
+        match move try open_store(db_path) {
+            .Ok(db) => { return .Ok(move db) }
+            .Err(.Busy) => wrk_backoff(attempt)
+            .Err(e) => { return .Err("${e}") }
+        }
+        attempt = attempt + 1
+    }
+    .Err("database busy")
 }
 
 // ---------------------------------------------------------------------------
@@ -380,16 +444,19 @@ priv fn wrk_lock_key(db_path: str, run_id: str) -> str needs { std.sys.Fs } {
     wrk_safe_key(if tid.is_empty() { run_id } else { tid })
 }
 
-pub fn exec_run_worker(
+// `thread_id` comes from the launcher; when given, the worker skips a whole
+// extra database read just to learn its lock key.
+pub fn exec_run_worker_for(
     db_path: str,
     run_id: str,
     repo_dir: str,
+    thread_id: str,
 ) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random } {
     // One run per chat thread at a time (they share a provider session); runs on
     // different threads, e.g. parallel subagents, proceed concurrently.
     let lock_dir = "${db_path}.locks"
     wrk_ensure_dir(lock_dir)
-    let lock_path = std.path.join(lock_dir, "thread-${wrk_lock_key(db_path, run_id)}.lock")
+    let lock_path = std.path.join(lock_dir, "thread-${if thread_id.is_empty() { wrk_lock_key(db_path, run_id) } else { wrk_safe_key(thread_id) }}.lock")
     try {
         std.sys.Fs.with_lock(lock_path, .Exclusive, { => exec_run_worker_inner(db_path, run_id, repo_dir) })?
     } catch {
@@ -407,21 +474,34 @@ pub struct WrkResult {
     pub trace_id: str
 }
 
-priv fn wrk_load_run(mut db: bsqlite.Database, run_id: str) -> Option<ActiveRun> needs { std.sys.Fs, std.sys.Stdio } {
-    let run_opt: Option<ActiveRun> = try { get_active_run(mut db, run_id)? } catch {
-        e => {
-            write_stderr("bloodbot worker: failed to load run ${run_id}: ${e}")
-            return .None
+priv fn wrk_load_run(mut db: bsqlite.Database, run_id: str) -> Option<ActiveRun> needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let attempt: i64 = 0
+    while attempt <= WRK_BUSY_TRIES {
+        match try get_active_run(mut db, run_id) {
+            .Ok(.Some(r)) => { return .Some(r) }
+            .Ok(.None) => { write_stderr("bloodbot worker: active run not found: ${run_id}"); return .None }
+            .Err(.Busy) => wrk_backoff(attempt)
+            .Err(e) => { write_stderr("bloodbot worker: failed to load run ${run_id}: ${e}"); return .None }
         }
+        attempt = attempt + 1
     }
-    if run_opt.is_none() { write_stderr("bloodbot worker: active run not found: ${run_id}") }
-    run_opt
+    write_stderr("bloodbot worker: database busy loading run ${run_id}")
+    .None
 }
 
 priv fn wrk_set_state(mut db: bsqlite.Database, run_id: str, status: str, trace_id: str, reply: str, err: str, done: bool) needs { std.sys.Fs, std.sys.Clock } {
     let ts = now_ms()
     let fin = if done { ts } else { 0 }
-    let _u: bool = try { update_active_run_state(mut db, run_id, status, trace_id, truncate_preview(reply, 240u64), err, ts, fin)?; true } catch { _ => false }
+    let preview = truncate_preview(reply, 240u64)
+    let attempt: i64 = 0
+    while attempt <= WRK_BUSY_TRIES {
+        match try update_active_run_state(mut db, run_id, status, trace_id, preview, err, ts, fin) {
+            .Ok(_) => { return }
+            .Err(.Busy) => wrk_backoff(attempt)
+            .Err(_) => { return }
+        }
+        attempt = attempt + 1
+    }
 }
 
 // Run the turn, then fold in any steering messages that arrived meanwhile (bounded cycles).
@@ -481,11 +561,10 @@ priv fn exec_run_worker_inner(
     run_id: str,
     repo_dir: str,
 ) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random } {
-    let db = try { open_store(db_path)? } catch {
-        e => {
-            write_stderr("bloodbot worker: failed to open database ${db_path}: ${e}")
-            return 1u8
-        }
+    let opened = wrk_open(db_path)
+    let .Ok(db) = move opened else {
+        write_stderr("bloodbot worker: failed to open database ${db_path}")
+        return 1u8
     }
     defer bsqlite.Database.close(move db)
 
@@ -519,6 +598,35 @@ priv fn exec_run_worker_inner(
 // ---------------------------------------------------------------------------
 // Real PID Stop / Cancel
 // ---------------------------------------------------------------------------
+
+// A worker that died (killed, crashed, out of memory) can't mark its own run.
+// The server sweeps "running" runs whose process is gone, so every run ends in
+// a final state instead of showing "running" forever.
+const WRK_REAP_GRACE_MS: i64 = 15_000
+
+priv fn wrk_pid_alive(pid: i64) -> bool needs { std.sys.Process } {
+    if pid <= 0 { return true }
+    let res = try std.sys.Process.kill(pid.to_u64(), 0i32)
+    match res {
+        .Ok(_) => true
+        .Err(e) => e.code != std.os.ESRCH
+    }
+}
+
+pub fn reap_dead_runs(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let runs: Vec<ActiveRun> = try { list_active_runs(mut db, "running", "", 200)? } catch { _ => [] }
+    let now = now_ms()
+    let reaped: i64 = 0
+    for r in runs {
+        if r.pid <= 0 || now - r.updated_ms < WRK_REAP_GRACE_MS || wrk_pid_alive(r.pid) { continue }
+        let msg = "worker process exited before finishing"
+        wrk_set_state(mut db, r.id, "failed", r.trace_id, r.reply_preview, msg, true)
+        let seq = wrk_last_stream_seq(r.stream_path)
+        wrk_emit(r.stream_path, mut seq, r.id, r.thread_id, "error", msg, "")
+        reaped = reaped + 1
+    }
+    reaped
+}
 
 pub fn stop_active_run(
     mut db: bsqlite.Database,
@@ -556,14 +664,27 @@ pub fn stop_active_run(
     let seq = wrk_last_stream_seq(run.stream_path)
     wrk_emit(run.stream_path, mut seq, run.id, run.thread_id, "cancelled", "Stopped by user", "")
 
-    if run.pid > 0 {
-        try {
-            std.sys.Process.kill(run.pid.to_u64(), 15i32)?
-        } catch {
-            std.os.Errno { .. } => ()
-        }
-    }
+    if run.pid > 0 { wrk_terminate(run.pid) }
     true
+}
+
+// Stop the worker and the provider CLI it started (claude, codex, ...), so a
+// stopped run stops spending the subscription. Children are listed before the
+// worker dies: after that they are re-parented and no longer findable by
+// parent. The pid goes in as a positional parameter, never into the script.
+const WRK_TERM_SH: str = "kids=$$(pgrep -P \"$$1\" 2>/dev/null); kill -TERM \"$$1\" 2>/dev/null; [ -n \"$$kids\" ] && kill -TERM $$kids 2>/dev/null; exit 0"
+
+priv fn wrk_terminate(pid: i64) needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, WRK_TERM_SH)
+    std.sys.arg(mut cmd, "bloodbot-stop")
+    std.sys.arg(mut cmd, "${pid}")
+    std.sys.timeout(mut cmd, WRK_LAUNCH_TIMEOUT_NS)
+    let ran = try std.sys.Process.run_status(cmd)
+    if ran is .Ok(_) { return }
+    // No shell: at least stop the worker itself.
+    let _ = try std.sys.Process.kill(pid.to_u64(), 15i32)
 }
 
 // ---------------------------------------------------------------------------

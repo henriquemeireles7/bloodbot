@@ -4,6 +4,13 @@
 
 One compiled native binary. Embedded pure-Blood SQLite (`bsqlite`). Zero Electron. Zero LLM API keys required — runs directly on your existing **Claude**, **OpenAI Codex**, and **Google Gemini** subscriptions.
 
+## What's new in v0.4.1
+
+- **No stranded runs:** workers retry when the database is briefly busy, and the server marks runs whose worker died as failed (checked every minute, 15 s grace).
+- **No zombie processes:** workers start detached through a short shell launcher; their errors go to the per-run log.
+- **Stop really stops:** stopping a run also ends the provider process it started (for example `claude`).
+- **Faster spawn:** about 54 ms to 44 ms per spawn, and 10 to 20% faster under 3 parallel clients.
+
 ## What's new in v0.4.0
 
 - **Background runs & subagents** (`bloodbot spawn`, `bloodbot runs`): agents run as separate worker processes with a live event stream, **steer** (send a message into a running turn) and **stop** (kills the real process). Runs on different threads now execute in parallel; turns on the same thread stay in order (per-thread lock).

@@ -38,3 +38,13 @@ pub fn reveal_vault_secret(mut db: bsqlite.Database, name: str) -> Option<str> n
     let enc = row_str(rs.rows[0u64], 0u64)
     v04_open_with_vault_key(enc)
 }
+
+// Frozen CONTRACT.md entry point; the CLI passes the thread id through
+// exec_run_worker_for, so only tests call this form.
+pub fn exec_run_worker(
+    db_path: str,
+    run_id: str,
+    repo_dir: str,
+) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    exec_run_worker_for(db_path, run_id, repo_dir, "")
+}

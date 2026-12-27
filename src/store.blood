@@ -32,6 +32,10 @@ pub fn open_store(db_path: str) -> bsqlite.Database needs { std.sys.Fs } fails {
 }
 
 priv fn enable_wal(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    // Setting the mode takes the write lock; reading it does not. Once a file
+    // is in WAL mode it stays there, so most opens skip the locking statement.
+    let cur = db.query("PRAGMA journal_mode")?
+    if !cur.rows.is_empty() && ascii_lower_str(row_str(cur.rows[0u64], 0u64)) == "wal" { return }
     let _ = db.exec("PRAGMA journal_mode=WAL")?
 }
 

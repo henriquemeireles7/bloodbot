@@ -728,6 +728,7 @@ pub fn start_http_server(
                 if now - cache.last_routine_check_ms >= 60_000 {
                     cache.last_routine_check_ms = now
                     let _ran = tick_due_routines_async(mut db, db_path)
+                    let _reaped = reap_dead_runs(mut db)
                 }
             }
             .None => {}
