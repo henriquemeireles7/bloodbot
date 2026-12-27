@@ -123,6 +123,7 @@ function renderApprovalCard(a, compact) {
 // a rebuild would wipe an answer being typed into a card.
 function setHtml(node, html) { if (node && node._h !== html) { node.innerHTML = html; node._h = html; } }
 function renderPulse(p) {
+  window.bbNotify?.onPulse(p);
   S.approvals = p.pending_approval_items || [];
   el('b-apr').textContent = p.pending_approvals || 0;
   el('b-ag').textContent = p.agents_total || 0;
@@ -398,6 +399,7 @@ async function setReact(mid, emoji) {
 }
 async function openThread(id) {
   S.curThread = id;
+  window.bbNotify?.seen();
   const th = S.threads.find((x) => x.id === id), agId = th?.agent_id || S.curAgent, ag = S.agents.find((x) => x.id === agId);
   el('c-head').textContent = th ? th.title : id;
   el('c-prov').textContent = ag ? `${ag.name} · ${ag.provider}${ag.model ? '/' + ag.model : ''}` : '—';
@@ -426,6 +428,7 @@ function finishActiveStream() {
 }
 async function stopActiveChatRun() { if (!S.activeRunId) return; await stopRunById(S.activeRunId); if (S.curThread) openThread(S.curThread); }
 async function sendOrSteer() {
+  window.bbNotify?.askOnce();
   const prompt = el('c-in').value.trim(); if (!prompt && (S.activeRunId || !S.pendingAtts.length)) return;
   if (S.uploading && !S.activeRunId) { toast('Wait for the upload to finish'); return; }
   if (S.activeRunId) {
