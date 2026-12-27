@@ -73,11 +73,16 @@ priv fn write_files(files: Vec<(str, str)>) -> str needs { std.sys.Fs } {
 
 // SVG -> 1024 px PNG (Quick Look) -> iconset (sips) -> .icns (iconutil).
 // Best effort: the app still works with the generic icon if a step fails.
+// The .icns is cached next to the SVG it came from, so reinstalls skip it.
 priv fn build_mac_icon(work: str, out_icns: str) -> bool needs { std.sys.Fs, std.sys.Process } {
     let svg = std.path.join(work, "bloodbot.svg")
+    let cached = std.path.join(work, "bloodbot.icns")
+    let same = try { std.sys.Fs.read_text(svg)? == APP_ICON_SVG } catch { std.sys.IoError { .. } | std.Malformed { .. } => false }
+    if same && path_exists(cached) && copy_ok(cached, out_icns) { return true }
     let set = std.path.join(work, "bloodbot.iconset")
     let ok = try {
         std.sys.Fs.make_dir_all(set)?
+        if path_exists(cached) { std.sys.Fs.remove(cached)? }
         std.sys.write_text(svg, APP_ICON_SVG)?
         true
     } catch { std.sys.IoError { .. } => false }
@@ -85,13 +90,27 @@ priv fn build_mac_icon(work: str, out_icns: str) -> bool needs { std.sys.Fs, std
     if !svc_run(["qlmanage", "-t", "-s", "1024", "-o", work.clone(), svg.clone()]).ok { return false }
     let png = std.path.join(work, "bloodbot.svg.png")
     if !path_exists(png) { return false }
+    // Six resizes; each @2x slot is the next size up, so it is a copy.
     for sz in [16u64, 32u64, 128u64, 256u64, 512u64] {
-        let s = "${sz}"
-        svc_run(["sips", "-z", s.clone(), s.clone(), png.clone(), "--out", std.path.join(set, "icon_${sz}x${sz}.png")])
-        let d = "${sz * 2u64}"
-        svc_run(["sips", "-z", d.clone(), d.clone(), png.clone(), "--out", std.path.join(set, "icon_${sz}x${sz}@2x.png")])
+        let n = "${sz}"
+        svc_run(["sips", "-z", n.clone(), n.clone(), png.clone(), "--out", std.path.join(set, "icon_${sz}x${sz}.png")])
     }
-    svc_run(["iconutil", "-c", "icns", set.clone(), "-o", out_icns.clone()]).ok
+    svc_run(["sips", "-z", "64", "64", png.clone(), "--out", std.path.join(set, "icon_32x32@2x.png")])
+    let pairs: Vec<(str, str)> = [
+        ("icon_32x32.png", "icon_16x16@2x.png"), ("icon_256x256.png", "icon_128x128@2x.png"),
+        ("icon_512x512.png", "icon_256x256@2x.png"),
+    ]
+    for p in pairs {
+        let (from, to) = p
+        copy_ok(std.path.join(set, from), std.path.join(set, to))
+    }
+    copy_ok(png, std.path.join(set, "icon_512x512@2x.png"))
+    if !svc_run(["iconutil", "-c", "icns", set.clone(), "-o", cached.clone()]).ok { return false }
+    copy_ok(cached, out_icns)
+}
+
+priv fn copy_ok(from: str, to: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.copy_file(from, to)?; true } catch { std.sys.IoError { .. } => false }
 }
 
 priv fn install_mac_app(bin: str, port: u16, dry: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
