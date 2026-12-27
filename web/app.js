@@ -1,4 +1,4 @@
-// BloodBot v0.4.0 Mission Control & Streaming Chat Frontend (Zero-CDN Pure JS)
+// BloodBot Mission Control & Streaming Chat Frontend (Zero-CDN Pure JS)
 const S = {
   tab: 'chat', agents: [], threads: [], curThread: '', curAgent: '', boardStatus: '',
   selTable: '', skills: [], lastTrace: '', traces: [], approvals: [], runs: [],
@@ -175,7 +175,7 @@ async function loadMission() {
   const [p, doc, ags] = await Promise.all([api('/api/pulse'), api('/api/doctor'), api('/api/agents')]);
   S.agents = Array.isArray(ags) ? ags : [];
   await loadRuns(); renderPulse(p);
-  el('ver').textContent = 'pure blood · v' + (doc.version || '0.4.0');
+  if (doc.version) el('ver').textContent = 'pure blood · v' + doc.version;
   el('m-db').textContent = doc.db_path || '';
   const provs = doc.providers || [];
   let html = provs.map((pr) => `<div class="item" style="min-width:165px;flex:1;overflow:hidden"><div class="row sp"><strong>${esc(pr.name)}</strong><span class="badge ${pr.available ? 'ok' : 'red'}">${pr.available ? (pr.auth_detected ? 'ready' : 'cli only') : 'missing'}</span></div><div class="muted mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(pr.binary_path || pr.note || '')}">${esc(pr.version || pr.binary_path || pr.note || 'not found')}</div></div>`).join('');
@@ -611,3 +611,4 @@ function startSSE() {
 }
 loadChatTab();
 startSSE();
+api('/api/health').then((h) => { if (h && h.version) el('ver').textContent = 'pure blood · v' + h.version; }).catch(() => {});
