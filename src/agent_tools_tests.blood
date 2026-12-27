@@ -1,0 +1,121 @@
+namespace bloodbot
+
+priv fn agtest_call(mut db: bsqlite.Database, tool: str, json: str) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let raw = std.bytes.of_str(json)
+    agt_call_tool(mut db, tool, .Some(std.json.Cursor.new(raw.view_of()))) ?? (false, "not an agent tool")
+}
+
+priv fn agtest_req(method: str, path: str, body: str) -> HttpRequest {
+    HttpRequest { method: method.clone(), path: path.clone(), query: "", content_length: body.len(), body: body.clone() }
+}
+
+test "names are trimmed, bounded and free of control characters" {
+    assert agt_clean_name("  Ops  ", 80u64, "Name") is .Ok(n) && n == "Ops"
+    assert agt_clean_name("   ", 80u64, "Name") is .Err(_)
+    assert agt_clean_name("a\nb", 80u64, "Name") is .Err(_)
+    assert agt_clean_name("abcdef", 5u64, "Name") is .Err(_)
+    assert agt_provider_ok("codex") && agt_provider_ok("mock") && !agt_provider_ok("gpt")
+}
+
+test "agents create, read, patch and delete agents over MCP" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        let made = agtest_call(mut db, "create_agent", r#"{"name":"Ops","title":"Operator","provider":"codex","model":"gpt-5","section":"Engineering","instructions":"Be brief"}"#)
+        assert made.0 && made.1.contains("\"provider\":\"codex\"") && made.1.contains("\"section\":\"Engineering\"")
+        let ops = find_agent_by_name(mut db, "ops")?
+        assert ops is .Some(a) && a.title == "Operator" && a.created_ms > 0i64
+        assert !agtest_call(mut db, "create_agent", r#"{"name":"OPS"}"#).0
+        assert !agtest_call(mut db, "create_agent", r#"{"name":"X","provider":"gpt"}"#).0
+        assert !agtest_call(mut db, "create_agent", r#"{"title":"no name"}"#).0
+        let id = match move ops { .Some(a) => a.id, .None => "" }
+
+        let read = agtest_call(mut db, "read_agent", r#"{"name":"OPS"}"#)
+        assert read.0 && read.1.contains("Be brief")
+        let up = agtest_call(mut db, "update_profile", "{\"agent_id\":\"${id}\",\"model\":\"o4\",\"paused\":true}")
+        assert up.0 && up.1.contains("\"model\":\"o4\"") && up.1.contains("\"paused\":true")
+        assert get_agent(mut db, id)? is .Some(b) && b.title == "Operator" && b.instructions == "Be brief" && b.provider == "codex"
+        assert !agtest_call(mut db, "update_profile", "{\"agent_id\":\"${id}\",\"name\":\"  \"}").0
+        assert !agtest_call(mut db, "update_profile", r#"{"agent_id":"ag_missing","title":"x"}"#).0
+
+        assert !agtest_call(mut db, "delete_agent", "{\"agent_id\":\"${id}\"}").0
+        let gone = agtest_call(mut db, "delete_agent", "{\"agent_id\":\"Ops\",\"confirm\":true}")
+        assert gone.0 && gone.1.contains("\"deleted\":true")
+        assert get_agent(mut db, id)? is .None
+    }
+}
+
+test "sections list named and used sections with their agents" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        assert agtest_call(mut db, "create_agent", r#"{"name":"Zed","section":"founders"}"#).0
+        assert agtest_call(mut db, "create_agent", r#"{"name":"Amy","section":"founders"}"#).0
+        assert agtest_call(mut db, "create_agent", r#"{"name":"Bob"}"#).0
+        assert agtest_call(mut db, "create_section", r#"{"name":"Later"}"#).0
+        assert !agtest_call(mut db, "create_section", r#"{"name":""}"#).0
+        let secs = list_sections(mut db)?
+        assert secs.len() == 3u64
+        assert secs[0].name == "founders" && secs[0].count == 2i64 && secs[0].agents[0] == "Amy" && secs[0].agents[1] == "Zed"
+        assert secs[1].name == "general" && secs[1].agents[0] == "Bob"
+        assert secs[2].name == "Later" && secs[2].count == 0i64
+
+        let mv = agtest_call(mut db, "assign_agent_section", r#"{"agent_id":"Bob","section":"Later"}"#)
+        assert mv.0 && mv.1.contains("\"section\":\"Later\"")
+        assert !agtest_call(mut db, "delete_section", r#"{"name":"founders"}"#).0
+        assert agtest_call(mut db, "assign_agent_section", r#"{"agent_id":"Bob","section":"Ops"}"#).0
+        assert agtest_call(mut db, "delete_section", r#"{"name":"Later"}"#).0
+        assert !agtest_call(mut db, "delete_section", r#"{"name":"Later"}"#).0
+        let names = agtest_call(mut db, "list_sections", "{}")
+        assert names.0 && names.1.contains("\"Ops\"") && !names.1.contains("Later")
+    }
+}
+
+test "list_models refuses unknown providers and lists known ones" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        assert !agtest_call(mut db, "list_models", r#"{"provider":"gpt"}"#).0
+        let m = agtest_call(mut db, "list_models", r#"{"provider":"claude"}"#)
+        assert m.0 && m.1.contains("\"provider\":\"claude\"") && m.1.contains("\"models\":[{")
+    }
+}
+
+test "sections and patches work over HTTP too" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        upsert_agent(mut db, Agent { id: "ag_1", name: "Ops", title: "Old" })?
+        let r1 = handle_agent_tools_route(mut db, agtest_req("POST", "/api/sections", r#"{"name":"Infra"}"#))?
+        assert r1 is .Some(a) && a.status == 200u16
+        let r2 = handle_agent_tools_route(mut db, agtest_req("POST", "/api/agents/ag_1/section", r#"{"section":"Infra"}"#))?
+        assert r2 is .Some(b) && b.status == 200u16
+        let r3 = handle_agent_tools_route(mut db, agtest_req("POST", "/api/agents/ag_1/patch", r#"{"model":"opus"}"#))?
+        assert r3 is .Some(c) && c.status == 200u16 && c.body.contains("\"title\":\"Old\"")
+        assert get_agent(mut db, "ag_1")? is .Some(ag) && ag.section == "Infra" && ag.model == "opus"
+        let r4 = handle_agent_tools_route(mut db, agtest_req("POST", "/api/agents/ag_1/patch", "not json"))?
+        assert r4 is .Some(d) && d.status == 400u16
+        let r5 = handle_agent_tools_route(mut db, agtest_req("GET", "/api/sections", ""))?
+        assert r5 is .Some(e) && e.body.contains("\"agents\":[\"Ops\"]")
+        let r6 = handle_agent_tools_route(mut db, agtest_req("POST", "/api/agents/new", r#"{"name":"ops"}"#))?
+        assert r6 is .Some(f) && f.status == 400u16 && f.body.contains("already exists")
+        assert handle_agent_tools_route(mut db, agtest_req("GET", "/api/other", ""))? is .None
+    }
+}
+
+test "the lite agent list drops instructions and one agent reads in full" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        upsert_agent(mut db, Agent { id: "ag_1", name: "Ops", title: "T", instructions: "long secret-free prompt", section: "Infra" })?
+        let lite = list_agents_lite(mut db)?
+        assert lite.len() == 1u64 && lite[0].instructions == "" && lite[0].title == "T" && lite[0].section == "Infra"
+        let req = HttpRequest { method: "GET", path: "/api/agents", query: "lite=1" }
+        let r = handle_agent_tools_route(mut db, req)?
+        assert r is .Some(a) && a.status == 200u16 && !a.body.contains("long secret-free prompt")
+        let one = handle_agent_tools_route(mut db, HttpRequest { method: "GET", path: "/api/agents/ag_1", query: "" })?
+        assert one is .Some(b) && b.body.contains("long secret-free prompt")
+        let none = handle_agent_tools_route(mut db, HttpRequest { method: "GET", path: "/api/agents/ag_x", query: "" })?
+        assert none is .Some(c) && c.status == 404u16
+    }
+}

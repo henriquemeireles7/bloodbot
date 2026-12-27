@@ -3,7 +3,7 @@ namespace bloodbot
 // Fails when web/ changed but `bun tools/gen-web-assets.ts` was not re-run.
 test "baked web assets match web/ on disk" {
     provide { std.sys.Host } {
-        let names: Vec<str> = ["index.html", "app.js", "blocks.js", "library.js", "onboard.js", "notify.js", "sw.js", "manifest.webmanifest"]
+        let names: Vec<str> = ["index.html", "app.js", "blocks.js", "library.js", "agents.js", "onboard.js", "notify.js", "sw.js", "manifest.webmanifest"]
         for n in names {
             let rel = "web/${n}"
             let disk = try { std.sys.Fs.read_text(rel)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
@@ -94,4 +94,21 @@ test "the library tab lists folders, moves files by drag or menu and previews sa
     assert index.contains("id=\"v-library\"")
     assert index.contains("<script src=\"/library.js\"></script>")
     assert embedded_web_asset("web/sw.js").contains("'/library.js'")
+}
+
+test "the agents page edits agents, picks models and moves agents between sections" {
+    let ag = embedded_web_asset("web/agents.js")
+    assert ag.contains("/api/sections")
+    assert ag.contains("/api/agents/new")
+    assert ag.contains("/patch`")
+    assert ag.contains("/models`")
+    assert ag.contains("'text/x-bb-agent'")
+    assert ag.contains("box.addEventListener('click'")
+    assert !ag.contains("onclick=\"pickAgent(")
+    assert ag.contains("/api/agents?lite=1")
+    assert !embedded_web_asset("web/app.js").contains("function renderAgentList")
+    let index = embedded_web_asset("web/index.html")
+    assert index.contains("<script src=\"/agents.js\"></script>")
+    assert index.contains("list=\"af-models\"") && index.contains("id=\"af-cancel\"")
+    assert embedded_web_asset("web/sw.js").contains("'/agents.js'")
 }

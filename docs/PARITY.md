@@ -32,9 +32,9 @@ Rules for ticking an item:
 
 ## 3. Agents and settings (everything a person can do, an agent can do)
 - [x] Create, update and delete agents (API)
-- [ ] Agent tools for agents: `create_agent`, `read_agent`, `update_profile`, `delete_agent`
-- [ ] Sections in the sidebar (UI + MCP `list_sections`, `create_section`, `assign_agent_section`)
-- [ ] Model and provider picker per agent in Settings, also by MCP (`list_models`)
+- [x] Agent tools for agents: `create_agent`, `read_agent`, `update_profile`, `delete_agent`
+- [x] Sections in the sidebar (UI + MCP `list_sections`, `create_section`, `assign_agent_section`)
+- [x] Model and provider picker per agent in Settings, also by MCP (`list_models`)
 - [ ] MCP servers: add, test, enable, remove from UI and by MCP (`save_mcp_server`, `test_mcp_server`)
 - [ ] API keys: save, list (names only), remove from UI and by MCP; never echoed
 - [ ] Commit co-author setting (MCP `set_commit_co_author`)

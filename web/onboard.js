@@ -176,7 +176,7 @@ async function obMaybeStart() {
   // A fresh install (no agents) opens the welcome at once. The server answers
   // one request at a time and a cold provider check can take a second, so the
   // agent list and the OpenBot scan go first and the provider check goes last.
-  const agents = await api('/api/agents');
+  const agents = await api('/api/agents?lite=1');
   const list = Array.isArray(agents) ? agents : [];
   if (list.length) {
     const cards = await api('/api/providers');

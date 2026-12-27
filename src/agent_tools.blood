@@ -1,0 +1,343 @@
+namespace bloodbot
+
+// Agents managing agents, the same way a person does in Settings:
+// create_agent, read_agent, update_profile, delete_agent, sidebar sections
+// (list_sections, create_section, assign_agent_section, delete_section) and
+// list_models. Each tool has an HTTP twin, so the UI and an agent over MCP
+// run the same code.
+
+priv const AGT_NAME_MAX: u64 = 80u64
+priv const AGT_SECTION_MAX: u64 = 40u64
+
+@derive(std.Json, Eq, Show)
+pub struct SectionInfo {
+    pub name: str
+    pub count: i64 = 0
+    pub agents: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ModelList {
+    pub provider: str
+    pub models: Vec<ModelInfo> = []
+}
+
+pub fn ensure_sections_table(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS bb_sections (name TEXT PRIMARY KEY, created_ms INTEGER NOT NULL DEFAULT 0)")?
+}
+
+/// A display name: trimmed, 1..max bytes, no control characters.
+pub fn agt_clean_name(raw: str, max: u64, what: str) -> Result<str, str> {
+    let n = raw.trim()
+    if n.is_empty() { return .Err("${what} is empty") }
+    if n.len() > max { return .Err("${what} is longer than ${max} bytes") }
+    for i in 0u64..n.len() {
+        if n.byte(i) < 0x20u8 { return .Err("${what} may not hold control characters") }
+    }
+    .Ok(n)
+}
+
+pub fn agt_provider_ok(p: str) -> bool {
+    known_provider(p) || p == "mock"
+}
+
+// ---------------------------------------------------------------------------
+// Sections
+// ---------------------------------------------------------------------------
+
+/// Every section with its agents: named sections plus any section an agent
+/// sits in, sorted by name (case-insensitive), agents sorted inside each.
+/// Two plain scans and one in-memory sort: bsqlite's compound ORDER BY with
+/// a NOT IN subquery cost several times more.
+pub fn list_sections(mut db: bsqlite.Database) -> Vec<SectionInfo> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let keys: Vec<str> = []
+    for row in db.query("SELECT lower(section), section, lower(name), name FROM bb_agents")?.rows {
+        keys.push("${row_str(row, 0u64)}\t${row_str(row, 1u64)}\t${row_str(row, 2u64)}\t${row_str(row, 3u64)}")
+    }
+    for row in db.query("SELECT lower(name), name FROM bb_sections")?.rows {
+        keys.push("${row_str(row, 0u64)}\t${row_str(row, 1u64)}\t\t")
+    }
+    keys.sort()
+    let out: Vec<SectionInfo> = []
+    let cur = SectionInfo { name: "" }
+    let open = false
+    for key in keys {
+        let parts = key.splitn("\t", 4u64)
+        if parts.len() < 4u64 { continue }
+        let s = parts[1u64].clone()
+        if open && cur.name != s { out.push(cur.clone()) }
+        if !open || cur.name != s { cur = SectionInfo { name: s.clone() } }
+        open = true
+        let n = parts[3u64].clone()
+        if !n.is_empty() {
+            cur.agents.push(n)
+            cur.count = cur.count + 1i64
+        }
+    }
+    if open { out.push(cur) }
+    out
+}
+
+/// Add a named section (no-op when it exists). Returns the clean name.
+pub fn create_section(mut db: bsqlite.Database, raw: str, ts: i64) -> Result<str, str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let name = match agt_clean_name(raw, AGT_SECTION_MAX, "Section name") {
+        .Err(m) => return .Err(m)
+        .Ok(n) => n
+    }
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(name), sql_int(ts)]
+    let _ = db.exec_params("INSERT OR IGNORE INTO bb_sections (name, created_ms) VALUES (?, ?)", params)?
+    .Ok(name)
+}
+
+/// Remove a section that has no agents.
+pub fn delete_section(mut db: bsqlite.Database, name: str) -> Result<bool, str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p1: Vec<bsqlite.OwnedVal> = [sql_text(name)]
+    let used = db.query_params("SELECT COUNT(*) FROM bb_agents WHERE section = ?", p1)?
+    let n = if used.rows.is_empty() { 0i64 } else { row_i64(used.rows[0u64], 0u64) }
+    if n > 0i64 { return .Err("Section ${name} still has ${n} agent(s); move them first") }
+    let p2: Vec<bsqlite.OwnedVal> = [sql_text(name)]
+    .Ok(db.exec_params("DELETE FROM bb_sections WHERE name = ?", p2)? > 0i64)
+}
+
+// ---------------------------------------------------------------------------
+// Profiles
+// ---------------------------------------------------------------------------
+
+/// An agent by id, else by name (case-insensitive).
+pub fn agt_resolve(mut db: bsqlite.Database, key: str) -> Option<Agent> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if key.is_empty() { return .None }
+    if get_agent(mut db, key)? is .Some(a) { return .Some(a) }
+    find_agent_by_name(mut db, key)?
+}
+
+priv fn agt_patch_text(mut a: Agent, c: std.json.Cursor) fails { std.json.Bad } {
+    if c.opt_str("title")? is .Some(v) { a.title = v.trim() }
+    if c.opt_str("description")? is .Some(v) { a.description = v.trim() }
+    if c.opt_str("model")? is .Some(v) { a.model = v.trim() }
+    if c.opt_str("workspace")? is .Some(v) { a.workspace = if v.trim().is_empty() { "." } else { v.trim() } }
+    if c.opt_str("instructions")? is .Some(v) { a.instructions = v }
+    if c.opt_str("skills_csv")? is .Some(v) { a.skills_csv = v.trim() }
+    if c.opt_bool("paused")? is .Some(b) { a.paused = b }
+    if c.opt_bool("browser_enabled")? is .Some(b) { a.browser_enabled = b }
+}
+
+/// Apply only the fields present in `c` to `a`, checking name, provider and
+/// section.
+pub fn agt_patch(move a: Agent, c: std.json.Cursor) -> Result<Agent, str> fails { std.json.Bad } {
+    let out = a
+    agt_patch_text(mut out, c)?
+    if c.opt_str("name")? is .Some(v) {
+        match agt_clean_name(v, AGT_NAME_MAX, "Name") { .Err(m) => return .Err(m), .Ok(n) => out.name = n }
+    }
+    if c.opt_str("section")? is .Some(v) {
+        match agt_clean_name(v, AGT_SECTION_MAX, "Section name") { .Err(m) => return .Err(m), .Ok(n) => out.section = n }
+    }
+    if c.opt_str("provider")? is .Some(v) {
+        if !agt_provider_ok(v.trim()) { return .Err("Unknown provider ${v}; use claude, codex, gemini, opencode or mock") }
+        out.provider = v.trim()
+    }
+    if out.name.is_empty() { return .Err("name is required") }
+    .Ok(out)
+}
+
+/// Save a patched agent: the name stays unique and its section exists. A
+/// patch that keeps the name and section skips those two lookups.
+pub fn agt_save(mut db: bsqlite.Database, move a: Agent, old_name: str, old_section: str, ts: i64) -> Result<Agent, str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if a.name != old_name {
+        if find_agent_by_name(mut db, a.name)? is .Some(other) {
+            if other.id != a.id { return .Err("An agent named ${other.name} already exists (${other.id})") }
+        }
+    }
+    let out = a
+    out.updated_ms = ts
+    if out.section != old_section { let _sec = create_section(mut db, out.section, ts)? }
+    upsert_agent(mut db, out)?
+    .Ok(out)
+}
+
+/// Create (when `existing` is .None) or patch an agent from JSON arguments.
+pub fn agt_apply(mut db: bsqlite.Database, move existing: Option<Agent>, args: Option<std.json.Cursor>) -> Result<Agent, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let c = match args { .Some(c) => c, .None => return .Err("missing arguments") }
+    let ts = now_ms()
+    let base = match move existing {
+        .Some(a) => a
+        .None => Agent { id: make_id("ag"), name: "", created_ms: ts }
+    }
+    let old_name = base.name.clone()
+    let old_section = base.section.clone()
+    let patched: Result<Agent, str> = try { agt_patch(move base, c)? } catch { std.json.Bad { .. } => .Err("arguments are not valid JSON") }
+    match move patched {
+        .Err(m) => .Err(m)
+        .Ok(p) => agt_save(mut db, move p, old_name, old_section, ts)?
+    }
+}
+
+/// Delete agent `key` unless it is `me` (the caller). Its chats stay.
+pub fn agt_delete(mut db: bsqlite.Database, key: str, me: str) -> Result<Agent, str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    match move agt_resolve(mut db, key)? {
+        .None => .Err("No agent ${key}")
+        .Some(a) => {
+            if a.id == me { return .Err("An agent cannot delete itself") }
+            let _gone = delete_agent(mut db, a.id)?
+            .Ok(a)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MCP tools and their HTTP twins
+// ---------------------------------------------------------------------------
+
+priv fn agt_specs(mut w: std.json.Writer) {
+    push_tool_spec(mut w, "create_agent", "Create a teammate agent. name is required and unique; provider is claude, codex, gemini, opencode or mock (default claude); a new section is created", r#"{"type":"object","properties":{"name":{"type":"string"},"title":{"type":"string"},"description":{"type":"string"},"provider":{"type":"string"},"model":{"type":"string","description":"Model id from list_models; empty uses the provider default"},"instructions":{"type":"string"},"section":{"type":"string"},"workspace":{"type":"string"},"browser_enabled":{"type":"boolean"}},"required":["name"]}"#)
+    push_tool_spec(mut w, "read_agent", "Read an agent's full profile (title, description, provider, model, section, instructions). Without agent_id or name it reads your own", r#"{"type":"object","properties":{"agent_id":{"type":"string"},"name":{"type":"string"}}}"#)
+    push_tool_spec(mut w, "update_profile", "Change an agent profile; only the fields you pass change. Without agent_id it changes your own", r#"{"type":"object","properties":{"agent_id":{"type":"string"},"name":{"type":"string"},"title":{"type":"string"},"description":{"type":"string"},"provider":{"type":"string"},"model":{"type":"string"},"instructions":{"type":"string"},"section":{"type":"string"},"workspace":{"type":"string"},"paused":{"type":"boolean"},"browser_enabled":{"type":"boolean"}}}"#)
+    push_tool_spec(mut w, "delete_agent", "Delete another agent (never yourself); its chats stay. Needs confirm:true", r#"{"type":"object","properties":{"agent_id":{"type":"string","description":"Id or name"},"confirm":{"type":"boolean"}},"required":["agent_id","confirm"]}"#)
+    push_tool_spec(mut w, "list_sections", "List the sidebar sections with the agents in each", r#"{"type":"object","properties":{}}"#)
+    push_tool_spec(mut w, "create_section", "Add a sidebar section (no-op when it exists)", r#"{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}"#)
+    push_tool_spec(mut w, "assign_agent_section", "Move an agent to a section (created when new). Without agent_id it moves you", r#"{"type":"object","properties":{"agent_id":{"type":"string"},"section":{"type":"string"}},"required":["section"]}"#)
+    push_tool_spec(mut w, "delete_section", "Remove an empty sidebar section", r#"{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}"#)
+    push_tool_spec(mut w, "list_models", "List the models a provider offers; use an id as model in create_agent or update_profile", r#"{"type":"object","properties":{"provider":{"type":"string"},"refresh":{"type":"boolean"}},"required":["provider"]}"#)
+}
+
+priv fn agt_res(move r: Result<Agent, str>) -> (bool, str) {
+    match move r {
+        .Ok(a) => (true, std.json.encode(a))
+        .Err(m) => (false, m)
+    }
+}
+
+// The agent a tool acts on: agent_id, else the owner of this run.
+priv fn agt_key(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> str needs { std.sys.Fs, std.sys.Env } {
+    let k = arg_str(args, "agent_id", "").trim()
+    if !k.is_empty() { return k }
+    fleet_caller(mut db, args).0
+}
+
+priv fn agt_t_create(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> (bool, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let r = try { agt_apply(mut db, .None, args)? } catch { e => return (false, "db error: ${e}") }
+    agt_res(move r)
+}
+
+priv fn agt_update_key(mut db: bsqlite.Database, key: str, args: Option<std.json.Cursor>) -> (bool, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if key.is_empty() { return (false, "missing argument: agent_id (no current run to default to)") }
+    let r: Result<Agent, str> = try {
+        match move agt_resolve(mut db, key)? {
+            .None => .Err("No agent ${key}")
+            .Some(a) => agt_apply(mut db, .Some(a), args)?
+        }
+    } catch { e => return (false, "db error: ${e}") }
+    agt_res(move r)
+}
+
+priv fn agt_assign_key(mut db: bsqlite.Database, key: str, section: str) -> (bool, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if section.trim().is_empty() { return (false, "missing required argument: section") }
+    let raw = std.bytes.of_str("{\"section\":${std.json.encode(section.trim())}}")
+    agt_update_key(mut db, key, .Some(std.json.Cursor.new(raw.view_of())))
+}
+
+priv fn agt_t_read(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> (bool, str) needs { std.sys.Fs, std.sys.Env } {
+    let by_name = arg_str(args, "name", "").trim()
+    let key = if by_name.is_empty() { agt_key(mut db, args) } else { by_name }
+    if key.is_empty() { return (false, "missing argument: agent_id or name") }
+    let found = try { agt_resolve(mut db, key)? } catch { e => return (false, "db error: ${e}") }
+    match move found {
+        .Some(a) => (true, std.json.encode(a))
+        .None => (false, "No agent ${key}")
+    }
+}
+
+priv fn agt_t_delete(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> (bool, str) needs { std.sys.Fs, std.sys.Env } {
+    let key = arg_str(args, "agent_id", "").trim()
+    if key.is_empty() { return (false, "missing required argument: agent_id") }
+    if !arg_bool(args, "confirm", false) { return (false, "delete_agent needs confirm:true; deleting an agent cannot be undone") }
+    let me = fleet_caller(mut db, .None).0
+    let r = try { agt_delete(mut db, key, me)? } catch { e => return (false, "db error: ${e}") }
+    match move r {
+        .Ok(a) => (true, "{\"deleted\":true,\"agent_id\":${std.json.encode(a.id)},\"name\":${std.json.encode(a.name)}}")
+        .Err(m) => (false, m)
+    }
+}
+
+priv fn agt_t_sections(mut db: bsqlite.Database) -> (bool, str) needs { std.sys.Fs } {
+    try { (true, std.json.encode(list_sections(mut db)?)) } catch { e => (false, "db error: ${e}") }
+}
+
+priv fn agt_t_create_section(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> (bool, str) needs { std.sys.Fs, std.sys.Clock } {
+    let r = try { create_section(mut db, arg_str(args, "name", ""), now_ms())? } catch { e => return (false, "db error: ${e}") }
+    match move r {
+        .Ok(n) => (true, "{\"ok\":true,\"name\":${std.json.encode(n)}}")
+        .Err(m) => (false, m)
+    }
+}
+
+priv fn agt_t_delete_section(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> (bool, str) needs { std.sys.Fs } {
+    let name = arg_str(args, "name", "").trim()
+    let r = try { delete_section(mut db, name)? } catch { e => return (false, "db error: ${e}") }
+    match move r {
+        .Ok(true) => (true, "{\"deleted\":true,\"name\":${std.json.encode(name)}}")
+        .Ok(false) => (false, "No section ${name}")
+        .Err(m) => (false, m.clone())
+    }
+}
+
+priv fn agt_t_models(args: Option<std.json.Cursor>) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let p = arg_str(args, "provider", "claude").trim()
+    if !agt_provider_ok(p) { return (false, "Unknown provider ${p}; use claude, codex, gemini, opencode or mock") }
+    (true, std.json.encode(ModelList { provider: p.clone(), models: list_provider_models(p, arg_bool(args, "refresh", false)) }))
+}
+
+priv fn agt_call_sections(mut db: bsqlite.Database, tool_name: str, args: Option<std.json.Cursor>) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if tool_name == "list_sections" { return .Some(agt_t_sections(mut db)) }
+    if tool_name == "create_section" { return .Some(agt_t_create_section(mut db, args)) }
+    if tool_name == "assign_agent_section" { return .Some(agt_assign_key(mut db, agt_key(mut db, args), arg_str(args, "section", ""))) }
+    if tool_name == "delete_section" { return .Some(agt_t_delete_section(mut db, args)) }
+    if tool_name == "list_models" { return .Some(agt_t_models(args)) }
+    .None
+}
+
+priv fn agt_call_tool(mut db: bsqlite.Database, tool_name: str, args: Option<std.json.Cursor>) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if tool_name == "create_agent" { return .Some(agt_t_create(mut db, args)) }
+    if tool_name == "read_agent" { return .Some(agt_t_read(mut db, args)) }
+    if tool_name == "update_profile" { return .Some(agt_update_key(mut db, agt_key(mut db, args), args)) }
+    if tool_name == "delete_agent" { return .Some(agt_t_delete(mut db, args)) }
+    agt_call_sections(mut db, tool_name, args)
+}
+
+priv fn agt_http(r: (bool, str)) -> HttpResponse {
+    if r.0 { http_json(200u16, "OK", r.1) } else { http_error(400u16, r.1) }
+}
+
+/// Agents without their instructions (the longest field), for lists: the
+/// sidebar and the agents page fetch one agent in full only to edit it.
+pub fn list_agents_lite(mut db: bsqlite.Database) -> Vec<Agent> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query("SELECT id, name, title, description, provider, model, workspace, '', section, paused, skills_csv, browser_enabled, created_ms, updated_ms FROM bb_agents ORDER BY section ASC, name ASC")?
+    let out: Vec<Agent> = []
+    for row in rs.rows { out.push(store_decode_agent(row)) }
+    out
+}
+
+priv fn agt_http_get(mut db: bsqlite.Database, req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if req.path == "/api/sections" { return .Some(http_json(200u16, "OK", std.json.encode(list_sections(mut db)?))) }
+    if req.path == "/api/agents" && query_param(req.query, "lite") == "1" { return .Some(http_json(200u16, "OK", std.json.encode(list_agents_lite(mut db)?))) }
+    if seg_after(req.path, "/api/agents/") is .Some(id) {
+        return .Some(match move get_agent(mut db, id)? {
+            .Some(a) => http_json(200u16, "OK", std.json.encode(a))
+            .None => http_error(404u16, "No agent ${id}")
+        })
+    }
+    .None
+}
+
+pub fn handle_agent_tools_route(mut db: bsqlite.Database, req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    if req.method == "GET" { return agt_http_get(mut db, req)? }
+    if req.method != "POST" { return .None }
+    let raw = std.bytes.of_str(req.body)
+    let args: Option<std.json.Cursor> = .Some(std.json.Cursor.new(raw.view_of()))
+    if req.path == "/api/agents/new" { return .Some(agt_http(agt_t_create(mut db, args))) }
+    if req.path == "/api/sections" { return .Some(agt_http(agt_t_create_section(mut db, args))) }
+    if req.path == "/api/sections/delete" { return .Some(agt_http(agt_t_delete_section(mut db, args))) }
+    if seg_between(req.path, "/api/agents/", "/patch") is .Some(id) { return .Some(agt_http(agt_update_key(mut db, id, args))) }
+    if seg_between(req.path, "/api/agents/", "/section") is .Some(id) { return .Some(agt_http(agt_assign_key(mut db, id, arg_str(args, "section", "")))) }
+    .None
+}

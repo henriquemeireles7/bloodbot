@@ -175,7 +175,7 @@ async function applyTemplate() {
   closeModal(); toast(r.ok ? `Applied ${r.template}: ${(r.created || []).length} created` : (r.error || 'Template error')); refreshAll();
 }
 async function loadMission() {
-  const [p, doc, ags] = await Promise.all([api('/api/pulse'), api('/api/doctor'), api('/api/agents')]);
+  const [p, doc, ags] = await Promise.all([api('/api/pulse'), api('/api/doctor'), api('/api/agents?lite=1')]);
   S.agents = Array.isArray(ags) ? ags : [];
   await loadRuns(); renderPulse(p);
   if (doc.version && !bootVersion) bootVersion = doc.version;
@@ -246,7 +246,7 @@ async function runMigrate(dry) {
 // 2. CHAT & THREADS (Streaming, Steer, Stop, Pin/Archive, Attachments, Inline Cards)
 function jumpThread(tid, aid) { S.curThread = tid; if (aid) S.curAgent = aid; go('chat'); }
 async function loadChatTab() {
-  S.agents = await api('/api/agents');
+  S.agents = await api('/api/agents?lite=1');
   if (!Array.isArray(S.agents)) S.agents = [];
   const sel = el('c-agent');
   sel.innerHTML = '<option value="">All agents</option>' + S.agents.map((a) => `<option value="${esc(a.id)}">${esc(a.name)}</option>`).join('');
@@ -254,15 +254,6 @@ async function loadChatTab() {
   const keep = S.curAgent && S.agents.some((a) => a.id === S.curAgent);
   sel.value = keep ? S.curAgent : (S.agents[0]?.id || '');
   S.curAgent = sel.value; renderAgentList(); await loadThreads();
-}
-// Sidebar of agents grouped by section (OpenBot's home layout).
-function renderAgentList() {
-  const box = el('c-agents'); if (!box) return;
-  if (!S.agents.length) { box.innerHTML = '<div class="muted">No agents yet. Click + Agent.</div>'; return; }
-  const bySec = {};
-  S.agents.forEach((a) => { const k = (a.section || 'general').trim() || 'general'; (bySec[k] = bySec[k] || []).push(a); });
-  box.innerHTML = Object.keys(bySec).sort().map((sec) => `<div class="sec">${esc(sec)}</div>` + bySec[sec].map((a) =>
-    `<div class="agentrow${a.id === S.curAgent ? ' on' : ''}${a.paused ? ' paused' : ''}" onclick="pickAgent(${ja(a.id)})"><span class="av">${esc((a.name || '?').slice(0, 1).toUpperCase())}</span><span class="nm"><strong>${esc(a.name)}</strong><small>${esc(a.title || a.provider)}${a.paused ? ' · paused' : ''}</small></span></div>`).join('')).join('');
 }
 function pickAgent(id) { S.curAgent = id; S.curThread = ''; el('c-agent').value = id; renderAgentList(); loadThreads(); }
 // keepCur: stay on the current chat even when the list filter hides it.
@@ -563,7 +554,7 @@ async function pollActiveRun() {
 
 // 3. GROUP CHANNELS
 async function loadChannelsTab() {
-  const [chs, ags] = await Promise.all([api('/api/channels'), api('/api/agents')]);
+  const [chs, ags] = await Promise.all([api('/api/channels'), api('/api/agents?lite=1')]);
   S.channels = Array.isArray(chs) ? chs : []; S.agents = Array.isArray(ags) ? ags : [];
   el('b-chn').textContent = S.channels.length;
   el('ch-author').innerHTML = '<option value="founder">founder</option>' + S.agents.map((a) => `<option value="${esc(a.name)}">${esc(a.name)}</option>`).join('');
@@ -596,20 +587,7 @@ async function postChannelMsg() {
   loadChannelMsgs();
 }
 
-// 4. AGENTS (Grouped by Section)
-async function loadAgents() {
-  S.agents = await api('/api/agents'); el('b-ag').textContent = S.agents.length;
-  if (!S.agents.length) { el('ag-grid').innerHTML = '<div class="muted">No agents configured yet. Create one above or apply a Team Template.</div>'; return; }
-  const groups = {}; S.agents.forEach((a) => { (groups[a.section || 'general'] ??= []).push(a); });
-  el('ag-grid').innerHTML = Object.keys(groups).sort().map((sec) => `<div class="col"><div class="sec-hdr">${esc(sec)} (${groups[sec].length})</div><div class="grid g3">${groups[sec].map((a) => `<div class="card"><div class="row sp"><strong>${esc(a.name)}</strong><span class="badge ${a.paused ? 'wr' : 'ok'}">${a.paused ? 'paused' : esc(a.provider)}</span></div><div class="muted">${esc(a.title || 'General Agent')}</div><div class="mono muted">id: ${esc(a.id)}<br>ws: ${esc(a.workspace)}<br>browser: ${a.browser_enabled ? 'on' : 'off'}</div><div class="row"><button class="sm" onclick="togglePause(${ja(a.id)})">${a.paused ? 'Resume' : 'Pause'}</button><button class="sm" onclick="openMemories(${ja(a.id)})">Memories</button><button class="sm bad" onclick="delAgent(${ja(a.id)})">Delete</button></div></div>`).join('')}</div></div>`).join('');
-}
-async function saveAgent() {
-  const name = el('af-name').value.trim(); if (!name) { toast('Agent name required'); return; }
-  await api('/api/agents', { method: 'POST', body: JSON.stringify({ name, title: el('af-title').value, section: el('af-sec').value || 'general', provider: el('af-prov').value, model: el('af-model').value, workspace: el('af-ws').value || '.', instructions: el('af-inst').value, browser_enabled: el('af-br').checked }) });
-  el('af-name').value = ''; el('af-title').value = ''; el('af-inst').value = ''; toast('Agent saved'); loadAgents();
-}
-async function togglePause(id) { const a = S.agents.find((x) => x.id === id); if (!a) return; await api('/api/agents', { method: 'POST', body: JSON.stringify({ ...a, paused: !a.paused }) }); toast(a.paused ? 'Agent resumed' : 'Agent paused'); loadAgents(); }
-async function delAgent(id) { await api(`/api/agents/${encodeURIComponent(id)}`, { method: 'DELETE' }); toast('Agent deleted'); loadAgents(); }
+// 4. AGENTS: page, sections and model picker live in agents.js
 async function openMemories(aid) {
   const mems = await api(`/api/memories?agent_id=${encodeURIComponent(aid)}`);
   showModal(`<h3>Memories — ${esc(aid)}</h3><div class="row nw"><input id="mm-lbl" placeholder="Label" style="max-width:130px"><input id="mm-txt" placeholder="Remember fact…"><button class="sm pri" onclick="addMem(${ja(aid)})">Add</button></div><div class="col">${mems.length ? mems.map((m) => `<div class="item"><div class="row sp"><strong>${esc(m.label || m.scope)}</strong><button class="xs bad" onclick="delMem(${ja(aid)},${ja(m.id)})">×</button></div><div>${esc(m.content)}</div></div>`).join('') : '<div class="muted">No memories yet.</div>'}</div><button onclick="closeModal()">Close</button>`);
@@ -708,7 +686,7 @@ function pickSkill(i) { const s = S.skills[i]; if (!s) return; el('sk-name').tex
 function copyWebhook(id) { const url = `${location.origin}/api/webhooks/${encodeURIComponent(id)}`; navigator.clipboard?.writeText(url).then(() => toast('Copied webhook: ' + url)).catch(() => prompt('Webhook URL:', url)); }
 async function triggerWebhookUI(id) { const r = await api(`/api/webhooks/${encodeURIComponent(id)}`, { method: 'POST', body: JSON.stringify({ trigger: 'manual-ui' }) }); toast(r.ok === false ? (r.error || 'Webhook error') : 'Triggered run ' + r.id); }
 async function loadRoutinesTab() {
-  const [rtns, ags] = await Promise.all([api('/api/routines'), api('/api/agents')]);
+  const [rtns, ags] = await Promise.all([api('/api/routines'), api('/api/agents?lite=1')]);
   S.agents = ags; el('b-rtn').textContent = rtns.length;
   el('rf-ag').innerHTML = ags.map((a) => `<option value="${esc(a.id)}">${esc(a.name)}</option>`).join('') || '<option value="default">default</option>';
   el('r-list').innerHTML = rtns.length ? rtns.map((r) => `<div class="item"><div class="row sp"><strong>${esc(r.name)}</strong><span class="badge ${r.enabled ? 'ok' : 'wr'}">${esc(r.schedule)}</span></div><div class="muted">${esc(r.prompt)}</div><div class="row sp"><span class="mono muted">agent: ${esc(r.agent_id)} · gate: ${esc(r.gate_cmd || 'none')} · runs: ${r.run_count}</span><div class="row"><button class="xs" onclick="copyWebhook(${ja(r.id)})">Copy Webhook</button><button class="xs pri" onclick="triggerWebhookUI(${ja(r.id)})">Trigger</button></div></div></div>`).join('') : '<div class="muted">No cron routines configured yet.</div>';
