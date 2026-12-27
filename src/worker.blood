@@ -686,8 +686,14 @@ pub fn stop_active_run(
     true
 }
 
-// Stop the worker process group (own_group: true) and any direct children.
-const WRK_TERM_SH: str = "kids=$$(pgrep -P \"$$1\" 2>/dev/null); kill -TERM -- -\"$$1\" 2>/dev/null; kill -TERM \"$$1\" 2>/dev/null; [ -n \"$$kids\" ] && kill -TERM $$kids 2>/dev/null; exit 0"
+// Stop the worker process group (own_group: true) and its direct children
+// (the provider CLI), so a stopped run stops spending the subscription.
+// Children are listed before the worker dies, while they are still findable
+// by parent. OpenCode ignores TERM while it waits on the model, so 2 s later
+// whatever is left gets KILL, from a detached subshell so Stop does not wait.
+// `kill -SIG -PID` targets the group; dash (Linux /bin/sh) rejects the
+// `kill -SIG -- -PID` form. The pid goes in as a positional parameter.
+const WRK_TERM_SH: str = "kids=$$(pgrep -P \"$$1\" 2>/dev/null); kill -TERM -\"$$1\" 2>/dev/null; kill -TERM \"$$1\" 2>/dev/null; [ -n \"$$kids\" ] && kill -TERM $$kids 2>/dev/null; (sleep 2; kill -KILL -\"$$1\" 2>/dev/null; [ -n \"$$kids\" ] && kill -KILL $$kids 2>/dev/null) >/dev/null 2>&1 </dev/null & exit 0"
 
 priv fn wrk_terminate(pid: i64) needs { std.sys.Process } {
     let cmd = std.sys.command("/bin/sh")

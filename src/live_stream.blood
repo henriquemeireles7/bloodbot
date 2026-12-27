@@ -217,6 +217,7 @@ pub fn live_map_line(mut sink: LiveSink, provider: str, line: str) needs { std.s
         if provider == "claude" { live_claude_line(mut sink, obj)? }
         else if provider == "codex" { live_codex_line(mut sink, obj)? }
         else if provider == "gemini" { live_gemini_line(mut sink, obj)? }
+        else if provider == "opencode" { live_opencode_line(mut sink, obj)? }
         true
     } catch { std.json.Bad { .. } => false }
 }

@@ -55,3 +55,25 @@ test "opencode json without events keeps raw text as reply" {
     assert res.ok
     assert res.reply == "plain output"
 }
+
+test "a lost opencode session is spotted from its stderr before any event" {
+    let empty = ProviderTurnResult { provider: "opencode" }
+    assert opencode_resume_failed(empty, "\u{1b}[91m\u{1b}[1mError: \u{1b}[0mSession not found\n", "")
+    assert !opencode_resume_failed(empty, "Error: rate limited", "")
+    assert !opencode_resume_failed(empty, "Session not found", "{\"type\":\"step_start\"}\n")
+    let replied = ProviderTurnResult { provider: "opencode", reply: "hi" }
+    assert !opencode_resume_failed(replied, "Session not found", "")
+}
+
+test "opencode 2.x tool events carry the call id in id" {
+    let out = std.text.join([
+        r#"{"type":"tool_use","sessionID":"ses_v2","part":{"partID":"prt_1","type":"tool","id":"297c0072","tool":"shell","state":{"status":"completed","input":{"command":"ls"},"output":"note.txt\n","title":"shell"}}}"#,
+        r#"{"type":"text","sessionID":"ses_v2","part":{"id":"prt_2","type":"text","text":"Done."}}"#,
+    ], "\n")
+    let res = parse_opencode_json(out)
+    assert res.reply == "Done."
+    assert res.session_id == "ses_v2"
+    assert res.tool_calls.len() == 1u64
+    assert res.tool_calls[0].id == "297c0072"
+    assert res.tool_calls[0].name == "shell"
+}
