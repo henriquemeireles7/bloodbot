@@ -154,13 +154,13 @@ pub fn pop_pending_steers(mut db: bsqlite.Database, run_id: str, thread_id: str)
     db.transaction_immediate(|mut tx: bsqlite.Database| -> Vec<SteerMessage> {
         let rs = if has_run && has_thread {
             let params: Vec<bsqlite.OwnedVal> = [sql_text(run_id), sql_text(thread_id)]
-            tx.query_params("SELECT ${RUNS_STEER_COLS} FROM bb_steer_queue WHERE delivered = 0 AND (run_id = ? OR thread_id = ?) ORDER BY created_ms ASC, id ASC", params)?
+            tx.query_params("SELECT ${RUNS_STEER_COLS} FROM bb_steer_queue WHERE delivered = 0 AND (run_id = ? OR thread_id = ?) ORDER BY created_ms ASC, rowid ASC", params)?
         } else if has_run {
             let params: Vec<bsqlite.OwnedVal> = [sql_text(run_id)]
-            tx.query_params("SELECT ${RUNS_STEER_COLS} FROM bb_steer_queue WHERE delivered = 0 AND run_id = ? ORDER BY created_ms ASC, id ASC", params)?
+            tx.query_params("SELECT ${RUNS_STEER_COLS} FROM bb_steer_queue WHERE delivered = 0 AND run_id = ? ORDER BY created_ms ASC, rowid ASC", params)?
         } else {
             let params: Vec<bsqlite.OwnedVal> = [sql_text(thread_id)]
-            tx.query_params("SELECT ${RUNS_STEER_COLS} FROM bb_steer_queue WHERE delivered = 0 AND thread_id = ? ORDER BY created_ms ASC, id ASC", params)?
+            tx.query_params("SELECT ${RUNS_STEER_COLS} FROM bb_steer_queue WHERE delivered = 0 AND thread_id = ? ORDER BY created_ms ASC, rowid ASC", params)?
         }
         let out: Vec<SteerMessage> = []
         for row in rs.rows {
@@ -171,18 +171,6 @@ pub fn pop_pending_steers(mut db: bsqlite.Database, run_id: str, thread_id: str)
         }
         out
     })?
-}
-
-pub fn list_steers(mut db: bsqlite.Database, thread_id: str) -> Vec<SteerMessage> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rs = if thread_id.is_empty() {
-        db.query("SELECT ${RUNS_STEER_COLS} FROM bb_steer_queue ORDER BY created_ms ASC, id ASC")?
-    } else {
-        let params: Vec<bsqlite.OwnedVal> = [sql_text(thread_id)]
-        db.query_params("SELECT ${RUNS_STEER_COLS} FROM bb_steer_queue WHERE thread_id = ? ORDER BY created_ms ASC, id ASC", params)?
-    }
-    let out: Vec<SteerMessage> = []
-    for row in rs.rows { out.push(runs_decode_steer(row)) }
-    out
 }
 
 // ---------------------------------------------------------------------------

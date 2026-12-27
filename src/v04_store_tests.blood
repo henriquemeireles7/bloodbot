@@ -147,6 +147,18 @@ test "v04 steer queue pop is atomic and idempotent" {
     }
 }
 
+test "v04 steers in the same millisecond pop in insertion order" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        enqueue_steer(mut db, SteerMessage { id: "st_z", run_id: "run_t", thread_id: "th_t", content: "first", delivered: false, created_ms: 500i64 })?
+        enqueue_steer(mut db, SteerMessage { id: "st_a", run_id: "run_t", thread_id: "th_t", content: "second", delivered: false, created_ms: 500i64 })?
+        let popped = pop_pending_steers(mut db, "run_t", "th_t")?
+        assert popped.len() == 2u64
+        assert popped[0u64].content == "first" && popped[1u64].content == "second"
+    }
+}
+
 test "v04 attachments and thread controls" {
     provide { std.sys.Host } {
         let db = open_memory_store()?

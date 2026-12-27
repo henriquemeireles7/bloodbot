@@ -88,18 +88,10 @@ pub fn comp_tokens_equal(a: str, b: str) -> bool {
     diff == 0u64 && la > 0u64
 }
 
-priv fn comp_ascii_lower(s: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(s.len())
-    for i in 0u64..s.len() {
-        out.push_byte(std.text.ascii_lower(s.byte(i)))
-    }
-    std.text.from_utf8_lossy(out.view_of())
-}
-
 pub fn comp_check_bearer(auth_header: str, expected_token: str) -> bool {
     let hdr = auth_header.trim()
     if hdr.len() < 7u64 { return false }
-    let prefix = comp_ascii_lower(hdr[0u64..7u64].clone())
+    let prefix = ascii_lower_str(hdr[0u64..7u64].clone())
     if prefix != "bearer " { return false }
     let provided = hdr[7u64..hdr.len()].trim()
     comp_tokens_equal(provided, expected_token)

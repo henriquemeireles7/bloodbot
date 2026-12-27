@@ -1,12 +1,16 @@
 // BloodBot v0.4.0 Mission Control & Streaming Chat Frontend (Zero-CDN Pure JS)
 const S = {
-  tab: 'mission', agents: [], threads: [], curThread: '', curAgent: '', boardStatus: '',
+  tab: 'chat', agents: [], threads: [], curThread: '', curAgent: '', boardStatus: '',
   selTable: '', skills: [], lastTrace: '', traces: [], approvals: [], runs: [],
   channels: [], curChannel: '', activeRunId: '', activeRunSeq: 0, activeRunTimer: null,
   activeStreamText: '', activeSteers: [], attImgCache: {},
 };
 const el = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+// Safe JS string argument inside an inline handler attribute: JSON-quote, then
+// HTML-escape. The browser decodes the entities back to a valid JS string literal,
+// so quotes in titles/ids can never break out into code.
+const ja = (v) => esc(JSON.stringify(String(v ?? '')));
 const fmtT = (ms) => (ms ? new Date(ms).toLocaleTimeString() : '—');
 const fmtN = (n) => Number(n || 0).toLocaleString();
 function toast(m) { const t = el('toast'); t.textContent = m; t.classList.add('on'); clearTimeout(t._t); t._t = setTimeout(() => t.classList.remove('on'), 3200); }
@@ -109,10 +113,10 @@ function renderApprovalCard(a, compact) {
   try { const p = JSON.parse(a.options_json || '[]'); if (Array.isArray(p)) opts = p; } catch {}
   const kind = a.kind || 'action', isTake = kind === 'takeover', isQ = kind === 'question' || opts.length > 0;
   const actions = isQ && opts.length
-    ? `<div class="row">${opts.map((o) => `<button class="sm pri" onclick="decideApr('${esc(a.id)}','approved','${esc(o)}')">${esc(o)}</button>`).join('')}<button class="sm bad" onclick="decideApr('${esc(a.id)}','denied','Declined')">Dismiss</button></div>`
+    ? `<div class="row">${opts.map((o) => `<button class="sm pri" onclick="decideApr(${ja(a.id)},'approved',${ja(o)})">${esc(o)}</button>`).join('')}<button class="sm bad" onclick="decideApr(${ja(a.id)},'denied','Declined')">Dismiss</button></div>`
     : isTake
-      ? `<div class="row"><button class="sm ok" onclick="decideApr('${esc(a.id)}','approved','Takeover completed')">Done — Resume Agent</button><button class="sm bad" onclick="decideApr('${esc(a.id)}','denied','Skipped takeover')">Skip</button></div>`
-      : `<div class="row"><button class="sm ok" onclick="decideApr('${esc(a.id)}','approved','Approved')">Approve</button><button class="sm bad" onclick="decideApr('${esc(a.id)}','denied','Denied')">Deny</button></div>`;
+      ? `<div class="row"><button class="sm ok" onclick="decideApr(${ja(a.id)},'approved','Takeover completed')">Done — Resume Agent</button><button class="sm bad" onclick="decideApr(${ja(a.id)},'denied','Skipped takeover')">Skip</button></div>`
+      : `<div class="row"><button class="sm ok" onclick="decideApr(${ja(a.id)},'approved','Approved')">Approve</button><button class="sm bad" onclick="decideApr(${ja(a.id)},'denied','Denied')">Deny</button></div>`;
   return `<div class="${compact ? 'inline-card ' + (isTake ? 'takeover' : '') : 'item'}"><div class="row sp"><strong>${esc(a.title)}</strong><div class="row"><span class="badge in">${esc(kind)}</span><span class="badge ${a.risk === 'high' ? 'red' : 'wr'}">${esc(a.risk)}</span></div></div><div class="muted">${esc(a.detail || 'Awaiting your input')}</div><div class="row sp"><span class="mono muted">${esc(a.agent_id)} · ${fmtT(a.created_ms)}</span>${actions}</div></div>`;
 }
 
@@ -141,7 +145,7 @@ async function loadRuns() {
   const box = el('m-runs'); if (!box) return;
   box.innerHTML = S.runs.length ? S.runs.map((r) => {
     const live = r.status === 'running' || r.status === 'queued';
-    return `<div class="item"><div class="row sp"><div class="row">${live ? '<span class="stream-dot"></span>' : ''}<strong>${esc(r.agent_id)}</strong><span class="badge ${live ? 'in' : r.status === 'done' ? 'ok' : 'red'}">${esc(r.status)}</span><span class="badge">${esc(r.role || 'agent')}</span>${r.parent_run_id ? `<span class="mono muted">parent:${esc(r.parent_run_id)}</span>` : ''}</div><div class="row">${live ? `<button class="xs bad" onclick="stopRunById('${esc(r.id)}')">■ Stop</button>` : ''}${r.thread_id ? `<button class="xs" onclick="jumpThread('${esc(r.thread_id)}','${esc(r.agent_id)}')">Open Chat</button>` : ''}</div></div><div class="muted">${esc((r.prompt || '').slice(0, 160))}</div><div class="mono muted">${esc(r.id)} · pid:${r.pid || 0} · ${fmtT(r.started_ms)}${r.reply_preview ? ' · ' + esc(r.reply_preview.slice(0, 90)) : ''}</div></div>`;
+    return `<div class="item"><div class="row sp"><div class="row">${live ? '<span class="stream-dot"></span>' : ''}<strong>${esc(r.agent_id)}</strong><span class="badge ${live ? 'in' : r.status === 'done' ? 'ok' : 'red'}">${esc(r.status)}</span><span class="badge">${esc(r.role || 'agent')}</span>${r.parent_run_id ? `<span class="mono muted">parent:${esc(r.parent_run_id)}</span>` : ''}</div><div class="row">${live ? `<button class="xs bad" onclick="stopRunById(${ja(r.id)})">■ Stop</button>` : ''}${r.thread_id ? `<button class="xs" onclick="jumpThread(${ja(r.thread_id)},${ja(r.agent_id)})">Open Chat</button>` : ''}</div></div><div class="muted">${esc((r.prompt || '').slice(0, 160))}</div><div class="mono muted">${esc(r.id)} · pid:${r.pid || 0} · ${fmtT(r.started_ms)}${r.reply_preview ? ' · ' + esc(r.reply_preview.slice(0, 90)) : ''}</div></div>`;
   }).join('') : '<div class="muted">No runs recorded yet. Start a chat or spawn a subagent.</div>';
 }
 
@@ -205,11 +209,24 @@ async function runMigrate(dry) {
 function jumpThread(tid, aid) { S.curThread = tid; if (aid) S.curAgent = aid; go('chat'); }
 async function loadChatTab() {
   S.agents = await api('/api/agents');
+  if (!Array.isArray(S.agents)) S.agents = [];
   const sel = el('c-agent');
-  sel.innerHTML = '<option value="">All agents</option>' + S.agents.map((a) => `<option value="${esc(a.id)}">${esc(a.name)} (${esc(a.provider)})</option>`).join('');
-  sel.value = S.curAgent && S.agents.some((a) => a.id === S.curAgent) ? S.curAgent : '';
-  S.curAgent = sel.value; await loadThreads();
+  sel.innerHTML = '<option value="">All agents</option>' + S.agents.map((a) => `<option value="${esc(a.id)}">${esc(a.name)}</option>`).join('');
+  // Agent-first, like OpenBot: there is always one agent selected.
+  const keep = S.curAgent && S.agents.some((a) => a.id === S.curAgent);
+  sel.value = keep ? S.curAgent : (S.agents[0]?.id || '');
+  S.curAgent = sel.value; renderAgentList(); await loadThreads();
 }
+// Sidebar of agents grouped by section (OpenBot's home layout).
+function renderAgentList() {
+  const box = el('c-agents'); if (!box) return;
+  if (!S.agents.length) { box.innerHTML = '<div class="muted">No agents yet. Click + Agent.</div>'; return; }
+  const bySec = {};
+  S.agents.forEach((a) => { const k = (a.section || 'general').trim() || 'general'; (bySec[k] = bySec[k] || []).push(a); });
+  box.innerHTML = Object.keys(bySec).sort().map((sec) => `<div class="sec">${esc(sec)}</div>` + bySec[sec].map((a) =>
+    `<div class="agentrow${a.id === S.curAgent ? ' on' : ''}${a.paused ? ' paused' : ''}" onclick="pickAgent(${ja(a.id)})"><span class="av">${esc((a.name || '?').slice(0, 1).toUpperCase())}</span><span class="nm"><strong>${esc(a.name)}</strong><small>${esc(a.title || a.provider)}${a.paused ? ' · paused' : ''}</small></span></div>`).join('')).join('');
+}
+function pickAgent(id) { S.curAgent = id; S.curThread = ''; el('c-agent').value = id; renderAgentList(); loadThreads(); }
 async function loadThreads() {
   S.curAgent = el('c-agent').value;
   const all = await api('/api/threads' + (S.curAgent ? `?agent_id=${encodeURIComponent(S.curAgent)}` : ''));
@@ -217,9 +234,10 @@ async function loadThreads() {
   const vis = (Array.isArray(all) ? all : []).filter((t) => showArch || !t.archived);
   vis.sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0) || (b.updated_ms || 0) - (a.updated_ms || 0));
   S.threads = vis; el('b-thr').textContent = vis.length;
-  el('c-list').innerHTML = vis.length ? vis.map((t) => `<div class="item" style="cursor:pointer;border-color:${t.id === S.curThread ? 'var(--ac)' : 'var(--bd)'}" onclick="openThread('${esc(t.id)}')"><div class="row sp"><strong>${t.pinned ? '📌 ' : ''}${esc(t.title)}</strong>${t.archived ? '<span class="badge wr">archived</span>' : ''}</div><div class="row sp"><span class="mono muted">${esc(t.id)} · ${fmtT(t.updated_ms)}</span><div class="row" onclick="event.stopPropagation()"><button class="xs" onclick="pinThread('${esc(t.id)}',${!t.pinned})">${t.pinned ? 'Unpin' : 'Pin'}</button><button class="xs" onclick="renameThreadUI('${esc(t.id)}','${esc(t.title)}')">✎</button><button class="xs" onclick="archiveThread('${esc(t.id)}',${!t.archived})">${t.archived ? 'Restore' : 'Arch'}</button><button class="xs bad" onclick="deleteThreadUI('${esc(t.id)}')">×</button></div></div></div>`).join('') : '<div class="muted">No threads yet. Click + New.</div>';
+  el('c-list').innerHTML = vis.length ? vis.map((t) => `<div class="item" style="cursor:pointer;border-color:${t.id === S.curThread ? 'var(--ac)' : 'var(--bd)'}" onclick="openThread(${ja(t.id)})"><div class="row sp"><strong>${t.pinned ? '📌 ' : ''}${esc(t.title)}</strong>${t.archived ? '<span class="badge wr">archived</span>' : ''}</div><div class="row sp"><span class="muted">${fmtT(t.updated_ms)}</span><div class="row" onclick="event.stopPropagation()"><button class="xs" onclick="pinThread(${ja(t.id)},${!t.pinned})">${t.pinned ? 'Unpin' : 'Pin'}</button><button class="xs" onclick="renameThreadUI(${ja(t.id)},${ja(t.title)})">✎</button><button class="xs" onclick="archiveThread(${ja(t.id)},${!t.archived})">${t.archived ? 'Restore' : 'Arch'}</button><button class="xs bad" onclick="deleteThreadUI(${ja(t.id)})">×</button></div></div></div>`).join('') : '<div class="muted">No chats yet. Type below to start one.</div>';
   if (S.curThread && vis.some((t) => t.id === S.curThread)) openThread(S.curThread);
   else if (vis[0]) openThread(vis[0].id);
+  else { S.curThread = ''; el('c-head').textContent = 'New chat'; el('c-msgs').innerHTML = '<div class="muted">Say hello to start a chat.</div>'; el('c-tracebtn').style.display = 'none'; }
 }
 async function pinThread(id, pinned) { await api(`/api/threads/${encodeURIComponent(id)}/pin`, { method: 'POST', body: JSON.stringify({ pinned }) }); loadThreads(); }
 async function archiveThread(id, archived) { await api(`/api/threads/${encodeURIComponent(id)}/archive`, { method: 'POST', body: JSON.stringify({ archived }) }); loadThreads(); }
@@ -229,7 +247,7 @@ async function newThread() {
   const ag = el('c-agent').value || S.agents[0]?.id;
   if (!ag) { toast('Create an agent first'); go('agents'); return; }
   el('c-agent').value = ag;
-  const t = await api('/api/threads', { method: 'POST', body: JSON.stringify({ agent_id: ag, title: 'Thread ' + new Date().toLocaleTimeString() }) });
+  const t = await api('/api/threads', { method: 'POST', body: JSON.stringify({ agent_id: ag, title: 'New chat' }) });
   S.curThread = t.id; await loadThreads(); openThread(t.id);
 }
 async function loadThreadAttachments(tid) {
@@ -271,7 +289,7 @@ async function openThread(id) {
   const last = [...(msgs || [])].reverse().find((m) => m.trace_id);
   S.lastTrace = last ? last.trace_id : ''; el('c-tracebtn').style.display = S.lastTrace ? 'inline-flex' : 'none';
   const inlineAprs = (Array.isArray(aprs) ? aprs : []).filter((a) => a.thread_id === id || (agId && a.agent_id === agId && !a.thread_id));
-  let html = (msgs || []).length ? msgs.map((m) => `<div class="msg ${m.role === 'user' ? 'user' : ''}"><div class="meta"><strong>${esc(m.role)}</strong><span>${fmtT(m.created_ms)}</span>${m.trace_id ? `<a href="#" style="color:var(--in)" onclick="event.preventDefault();jumpTrace('${esc(m.trace_id)}')">trace:${esc(m.trace_id)}</a>` : ''}</div>${m.role === 'user' ? esc(m.content) : renderMarkdown(m.content)}</div>`).join('') : '<div class="muted">Empty thread — send the first message below.</div>';
+  let html = (msgs || []).length ? msgs.map((m) => `<div class="msg ${m.role === 'user' ? 'user' : ''}"><div class="meta"><strong>${m.role === 'user' ? 'You' : esc(ag ? ag.name : m.role)}</strong><span>${fmtT(m.created_ms)}</span>${m.trace_id ? `<a href="#" class="muted" title="Inspect trace" onclick="event.preventDefault();jumpTrace(${ja(m.trace_id)})">⋯</a>` : ''}</div>${m.role === 'user' ? esc(m.content) : renderMarkdown(m.content)}</div>`).join('') : '<div class="muted">Empty thread — send the first message below.</div>';
   if (inlineAprs.length) html += inlineAprs.map((a) => renderApprovalCard(a, true)).join('');
   el('c-msgs').innerHTML = html; el('c-msgs').scrollTop = el('c-msgs').scrollHeight;
   loadThreadAttachments(id);
@@ -279,7 +297,7 @@ async function openThread(id) {
 async function searchMsgs() {
   const q = el('c-q').value.trim(); if (!q) return loadThreads();
   const hits = await api(`/api/messages/search?q=${encodeURIComponent(q)}`);
-  el('c-list').innerHTML = hits.length ? hits.map((m) => `<div class="item" style="cursor:pointer" onclick="openThread('${esc(m.thread_id)}')"><strong>${esc(m.role)}</strong><div class="muted">${esc(m.content.slice(0, 120))}</div></div>`).join('') : '<div class="muted">No matching messages.</div>';
+  el('c-list').innerHTML = hits.length ? hits.map((m) => `<div class="item" style="cursor:pointer" onclick="openThread(${ja(m.thread_id)})"><strong>${esc(m.role)}</strong><div class="muted">${esc(m.content.slice(0, 120))}</div></div>`).join('') : '<div class="muted">No matching messages.</div>';
 }
 function setComposerStreaming(on) {
   el('c-stop').style.display = on ? 'inline-flex' : 'none';
@@ -305,13 +323,20 @@ async function sendOrSteer() {
   if (!ag) { toast('Select or create an agent first'); return; }
   if (!S.curThread) await newThread();
   el('c-in').value = '';
+  // Name a fresh chat after its first message, as OpenBot does.
+  const cur = S.threads.find((x) => x.id === S.curThread);
+  if (S.curThread && (!cur || cur.title === 'New chat' || /^Thread \d/.test(cur.title || ''))) {
+    const title = prompt.replace(/[*_`#>~]/g, '').replace(/\s+/g, ' ').trim().slice(0, 60) + (prompt.length > 60 ? '…' : '');
+    api(`/api/threads/${encodeURIComponent(S.curThread)}/rename`, { method: 'POST', body: JSON.stringify({ title }) }).then(() => { el('c-head').textContent = title; });
+  }
+  const agObj = S.agents.find((x) => x.id === ag);
   const r = await api('/api/chat/send', { method: 'POST', body: JSON.stringify({ agent_id: ag, thread_id: S.curThread, prompt, async: true }) });
   if (r.ok === false) { toast('Run error: ' + (r.error || 'failed')); return; }
   const run = r.run; if (!run || !run.id) { await loadThreads(); return; }
   if (run.thread_id) S.curThread = run.thread_id;
   S.activeRunId = run.id; S.activeRunSeq = 0; S.activeStreamText = ''; S.activeSteers = []; setComposerStreaming(true);
   const box = el('c-msgs');
-  box.insertAdjacentHTML('beforeend', `<div class="msg user"><div class="meta"><strong>user</strong><span>${fmtT(Date.now())}</span></div>${esc(prompt)}</div><div class="msg stream" id="stream-msg"><div class="meta"><span class="stream-dot"></span><strong>assistant</strong><span class="mono" id="stream-st">streaming (${esc(run.id)})</span></div><div id="stream-steers" class="row" style="margin-bottom:4px"></div><div id="stream-body" class="muted">Waiting for provider tokens…</div></div>`);
+  box.insertAdjacentHTML('beforeend', `<div class="msg user"><div class="meta"><strong>You</strong><span>${fmtT(Date.now())}</span></div>${esc(prompt)}</div><div class="msg stream" id="stream-msg"><div class="meta"><span class="stream-dot"></span><strong>${esc(agObj ? agObj.name : 'Agent')}</strong><span class="muted" id="stream-st">working…</span></div><div id="stream-steers" class="row" style="margin-bottom:4px"></div><div id="stream-body" class="muted">Thinking…</div></div>`);
   box.scrollTop = box.scrollHeight;
   S.activeRunTimer = setInterval(pollActiveRun, 400);
 }
@@ -341,7 +366,7 @@ async function loadChannelsTab() {
   S.channels = Array.isArray(chs) ? chs : []; S.agents = Array.isArray(ags) ? ags : [];
   el('b-chn').textContent = S.channels.length;
   el('ch-author').innerHTML = '<option value="founder">founder</option>' + S.agents.map((a) => `<option value="${esc(a.name)}">${esc(a.name)}</option>`).join('');
-  el('ch-list').innerHTML = S.channels.length ? S.channels.map((c) => `<div class="item" style="cursor:pointer;border-color:${c.id === S.curChannel ? 'var(--ac)' : 'var(--bd)'}" onclick="openChannel('${esc(c.id)}')"><strong>#${esc(String(c.name || '').replace(/^#+/, ''))}</strong><div class="muted">${esc(c.description || c.members_csv || 'Shared channel')}</div></div>`).join('') : '<div class="muted">No group channels yet. Click + New.</div>';
+  el('ch-list').innerHTML = S.channels.length ? S.channels.map((c) => `<div class="item" style="cursor:pointer;border-color:${c.id === S.curChannel ? 'var(--ac)' : 'var(--bd)'}" onclick="openChannel(${ja(c.id)})"><strong>#${esc(String(c.name || '').replace(/^#+/, ''))}</strong><div class="muted">${esc(c.description || c.members_csv || 'Shared channel')}</div></div>`).join('') : '<div class="muted">No group channels yet. Click + New.</div>';
   if (S.curChannel && S.channels.some((c) => c.id === S.curChannel)) openChannel(S.curChannel);
   else if (S.channels[0]) openChannel(S.channels[0].id);
 }
@@ -375,7 +400,7 @@ async function loadAgents() {
   S.agents = await api('/api/agents'); el('b-ag').textContent = S.agents.length;
   if (!S.agents.length) { el('ag-grid').innerHTML = '<div class="muted">No agents configured yet. Create one above or apply a Team Template.</div>'; return; }
   const groups = {}; S.agents.forEach((a) => { (groups[a.section || 'general'] ??= []).push(a); });
-  el('ag-grid').innerHTML = Object.keys(groups).sort().map((sec) => `<div class="col"><div class="sec-hdr">${esc(sec)} (${groups[sec].length})</div><div class="grid g3">${groups[sec].map((a) => `<div class="card"><div class="row sp"><strong>${esc(a.name)}</strong><span class="badge ${a.paused ? 'wr' : 'ok'}">${a.paused ? 'paused' : esc(a.provider)}</span></div><div class="muted">${esc(a.title || 'General Agent')}</div><div class="mono muted">id: ${esc(a.id)}<br>ws: ${esc(a.workspace)}<br>browser: ${a.browser_enabled ? 'on' : 'off'}</div><div class="row"><button class="sm" onclick="togglePause('${esc(a.id)}')">${a.paused ? 'Resume' : 'Pause'}</button><button class="sm" onclick="openMemories('${esc(a.id)}')">Memories</button><button class="sm bad" onclick="delAgent('${esc(a.id)}')">Delete</button></div></div>`).join('')}</div></div>`).join('');
+  el('ag-grid').innerHTML = Object.keys(groups).sort().map((sec) => `<div class="col"><div class="sec-hdr">${esc(sec)} (${groups[sec].length})</div><div class="grid g3">${groups[sec].map((a) => `<div class="card"><div class="row sp"><strong>${esc(a.name)}</strong><span class="badge ${a.paused ? 'wr' : 'ok'}">${a.paused ? 'paused' : esc(a.provider)}</span></div><div class="muted">${esc(a.title || 'General Agent')}</div><div class="mono muted">id: ${esc(a.id)}<br>ws: ${esc(a.workspace)}<br>browser: ${a.browser_enabled ? 'on' : 'off'}</div><div class="row"><button class="sm" onclick="togglePause(${ja(a.id)})">${a.paused ? 'Resume' : 'Pause'}</button><button class="sm" onclick="openMemories(${ja(a.id)})">Memories</button><button class="sm bad" onclick="delAgent(${ja(a.id)})">Delete</button></div></div>`).join('')}</div></div>`).join('');
 }
 async function saveAgent() {
   const name = el('af-name').value.trim(); if (!name) { toast('Agent name required'); return; }
@@ -386,7 +411,7 @@ async function togglePause(id) { const a = S.agents.find((x) => x.id === id); if
 async function delAgent(id) { await api(`/api/agents/${encodeURIComponent(id)}`, { method: 'DELETE' }); toast('Agent deleted'); loadAgents(); }
 async function openMemories(aid) {
   const mems = await api(`/api/memories?agent_id=${encodeURIComponent(aid)}`);
-  showModal(`<h3>Memories — ${esc(aid)}</h3><div class="row nw"><input id="mm-lbl" placeholder="Label" style="max-width:130px"><input id="mm-txt" placeholder="Remember fact…"><button class="sm pri" onclick="addMem('${esc(aid)}')">Add</button></div><div class="col">${mems.length ? mems.map((m) => `<div class="item"><div class="row sp"><strong>${esc(m.label || m.scope)}</strong><button class="xs bad" onclick="delMem('${esc(aid)}','${esc(m.id)}')">×</button></div><div>${esc(m.content)}</div></div>`).join('') : '<div class="muted">No memories yet.</div>'}</div><button onclick="closeModal()">Close</button>`);
+  showModal(`<h3>Memories — ${esc(aid)}</h3><div class="row nw"><input id="mm-lbl" placeholder="Label" style="max-width:130px"><input id="mm-txt" placeholder="Remember fact…"><button class="sm pri" onclick="addMem(${ja(aid)})">Add</button></div><div class="col">${mems.length ? mems.map((m) => `<div class="item"><div class="row sp"><strong>${esc(m.label || m.scope)}</strong><button class="xs bad" onclick="delMem(${ja(aid)},${ja(m.id)})">×</button></div><div>${esc(m.content)}</div></div>`).join('') : '<div class="muted">No memories yet.</div>'}</div><button onclick="closeModal()">Close</button>`);
 }
 async function addMem(aid) { await api('/api/memories', { method: 'POST', body: JSON.stringify({ agent_id: aid, label: el('mm-lbl').value, content: el('mm-txt').value }) }); openMemories(aid); }
 async function delMem(aid, id) { await api(`/api/memories/${encodeURIComponent(id)}`, { method: 'DELETE' }); openMemories(aid); }
@@ -397,7 +422,7 @@ async function loadBoard() { renderBoard(await api('/api/board' + (S.boardStatus
 async function searchBoard() { const q = el('b-q').value.trim(); if (!q) return loadBoard(); renderBoard(await api(`/api/board/search?q=${encodeURIComponent(q)}`)); }
 function renderBoard(tasks) {
   el('b-brd').textContent = tasks.filter((t) => t.status !== 'done').length;
-  el('b-list').innerHTML = tasks.length ? tasks.map((t) => `<div class="card"><div class="row sp"><div><strong>${esc(t.title)}</strong> <span class="mono muted">${esc(t.id)}</span></div><span class="badge ${t.status === 'done' ? 'ok' : t.status === 'in_progress' ? 'in' : 'wr'}">${esc(t.status)}</span></div><div class="muted">${esc(t.why || t.proof_plan || '')}</div><div class="row sp"><span class="mono muted">owner: ${esc(t.owner || '—')} · ${esc(t.project)} · ${esc(t.tags_csv)} · P${t.priority}</span><div class="row">${t.status === 'open' ? `<button class="sm" onclick="claimTask('${esc(t.id)}')">Claim</button>` : ''}${t.status !== 'done' ? `<button class="sm ok" onclick="openDoneModal('${esc(t.id)}')">Complete</button>` : ''}<button class="sm" onclick="showTree('${esc(t.id)}')">Lineage</button></div></div>${t.result ? `<div class="mono muted">Result: ${esc(t.result)} · Proof: ${esc(t.proof_ref)}</div>` : ''}</div>`).join('') : '<div class="card muted">No tasks match this filter.</div>';
+  el('b-list').innerHTML = tasks.length ? tasks.map((t) => `<div class="card"><div class="row sp"><div><strong>${esc(t.title)}</strong> <span class="mono muted">${esc(t.id)}</span></div><span class="badge ${t.status === 'done' ? 'ok' : t.status === 'in_progress' ? 'in' : 'wr'}">${esc(t.status)}</span></div><div class="muted">${esc(t.why || t.proof_plan || '')}</div><div class="row sp"><span class="mono muted">owner: ${esc(t.owner || '—')} · ${esc(t.project)} · ${esc(t.tags_csv)} · P${t.priority}</span><div class="row">${t.status === 'open' ? `<button class="sm" onclick="claimTask(${ja(t.id)})">Claim</button>` : ''}${t.status !== 'done' ? `<button class="sm ok" onclick="openDoneModal(${ja(t.id)})">Complete</button>` : ''}<button class="sm" onclick="showTree(${ja(t.id)})">Lineage</button></div></div>${t.result ? `<div class="mono muted">Result: ${esc(t.result)} · Proof: ${esc(t.proof_ref)}</div>` : ''}</div>`).join('') : '<div class="card muted">No tasks match this filter.</div>';
 }
 async function openTask() {
   const title = el('bt-title').value.trim(); if (!title) { toast('Title required'); return; }
@@ -405,7 +430,7 @@ async function openTask() {
   el('bt-title').value = ''; el('b-open-card').style.display = 'none'; toast('Task opened'); loadBoard();
 }
 async function claimTask(id) { const owner = prompt('Claim as owner:', S.agents[0]?.id || 'founder'); if (!owner) return; await api(`/api/board/${encodeURIComponent(id)}/claim`, { method: 'POST', body: JSON.stringify({ owner }) }); toast('Task claimed'); loadBoard(); }
-function openDoneModal(id) { showModal(`<h3>Complete Task ${esc(id)}</h3><input id="dn-res" placeholder="Result summary *"><input id="dn-prf" placeholder="Proof ref *"><input id="dn-chg" placeholder="What changed *"><input id="dn-unc" placeholder="Unchecked *"><input id="dn-les" placeholder="Lesson learned *"><input id="dn-spd" placeholder="Speed note"><div class="row sp"><button onclick="closeModal()">Cancel</button><button class="pri" onclick="submitDone('${esc(id)}')">Mark Done</button></div>`); }
+function openDoneModal(id) { showModal(`<h3>Complete Task ${esc(id)}</h3><input id="dn-res" placeholder="Result summary *"><input id="dn-prf" placeholder="Proof ref *"><input id="dn-chg" placeholder="What changed *"><input id="dn-unc" placeholder="Unchecked *"><input id="dn-les" placeholder="Lesson learned *"><input id="dn-spd" placeholder="Speed note"><div class="row sp"><button onclick="closeModal()">Cancel</button><button class="pri" onclick="submitDone(${ja(id)})">Mark Done</button></div>`); }
 async function submitDone(id) {
   const r = await api(`/api/board/${encodeURIComponent(id)}/done`, { method: 'POST', body: JSON.stringify({ result: el('dn-res').value, proof_ref: el('dn-prf').value, what_changed: el('dn-chg').value, unchecked: el('dn-unc').value, lesson: el('dn-les').value, speed_note: el('dn-spd').value }) });
   if (!r.ok) { toast(r.error || 'Missing proof fields'); return; }
@@ -442,7 +467,7 @@ async function loadTraces() {
   el('t-list').innerHTML = ids.length ? ids.map((tid) => {
     const arr = grp[tid], minT = Math.min(...arr.map((x) => x.started_ms || 0));
     const maxT = Math.max(minT + 1, ...arr.map((x) => x.ended_ms || (x.started_ms + Math.max(1, x.duration_ms)))), spanT = Math.max(1, maxT - minT);
-    return `<div class="card"><h3><span class="mono">${esc(tid)}</span><span class="muted">${arr.length} spans · ${spanT}ms</span></h3><div class="col">${arr.map((sp) => { const left = ((sp.started_ms - minT) / spanT) * 100, w = Math.max(3, (Math.max(1, sp.duration_ms) / spanT) * 100), cls = sp.status !== 'ok' ? 'err' : (sp.kind === 'provider' ? 'provider' : sp.kind === 'tool' ? 'tool' : 'turn'); return `<div class="item" style="cursor:pointer" onclick="inspectSpan('${esc(sp.id)}')"><div class="row sp"><span><span class="badge ${sp.status === 'ok' ? 'ok' : 'red'}">${esc(sp.kind)}</span> <strong>${esc(sp.name)}</strong></span><span class="mono muted">${sp.duration_ms}ms</span></div><div class="barwrap"><div class="bar ${cls}" style="left:${left.toFixed(1)}%;width:${Math.min(100 - left, w).toFixed(1)}%"></div></div></div>`; }).join('')}</div></div>`;
+    return `<div class="card"><h3><span class="mono">${esc(tid)}</span><span class="muted">${arr.length} spans · ${spanT}ms</span></h3><div class="col">${arr.map((sp) => { const left = ((sp.started_ms - minT) / spanT) * 100, w = Math.max(3, (Math.max(1, sp.duration_ms) / spanT) * 100), cls = sp.status !== 'ok' ? 'err' : (sp.kind === 'provider' ? 'provider' : sp.kind === 'tool' ? 'tool' : 'turn'); return `<div class="item" style="cursor:pointer" onclick="inspectSpan(${ja(sp.id)})"><div class="row sp"><span><span class="badge ${sp.status === 'ok' ? 'ok' : 'red'}">${esc(sp.kind)}</span> <strong>${esc(sp.name)}</strong></span><span class="mono muted">${sp.duration_ms}ms</span></div><div class="barwrap"><div class="bar ${cls}" style="left:${left.toFixed(1)}%;width:${Math.min(100 - left, w).toFixed(1)}%"></div></div></div>`; }).join('')}</div></div>`;
   }).join('') : '<div class="card muted">No trace spans found yet.</div>';
 }
 function inspectSpan(id) {
@@ -453,7 +478,7 @@ function inspectSpan(id) {
 async function loadTables() {
   const tbls = await api('/api/tables' + (el('tb-sys').checked ? '?system=1' : ''));
   el('b-tbl').textContent = tbls.length;
-  el('tb-list').innerHTML = tbls.length ? tbls.map((t) => `<div class="item" style="cursor:pointer;border-color:${t.name === S.selTable ? 'var(--ac)' : 'var(--bd)'}" onclick="pickTable('${esc(t.name)}',${t.is_system})"><div class="row sp"><strong class="mono">${esc(t.name)}</strong><span class="badge">${t.row_count}</span></div><div class="muted mono">${esc((t.columns || []).slice(0, 5).join(', '))}</div></div>`).join('') : '<div class="muted">No user tables yet. Toggle bb_* or run CREATE TABLE.</div>';
+  el('tb-list').innerHTML = tbls.length ? tbls.map((t) => `<div class="item" style="cursor:pointer;border-color:${t.name === S.selTable ? 'var(--ac)' : 'var(--bd)'}" onclick="pickTable(${ja(t.name)},${t.is_system})"><div class="row sp"><strong class="mono">${esc(t.name)}</strong><span class="badge">${t.row_count}</span></div><div class="muted mono">${esc((t.columns || []).slice(0, 5).join(', '))}</div></div>`).join('') : '<div class="muted">No user tables yet. Toggle bb_* or run CREATE TABLE.</div>';
 }
 function pickTable(name, isSys) { S.selTable = name; el('tb-sel').textContent = name + (isSys ? ' (system)' : ' (user)'); el('tb-drop').style.display = isSys ? 'none' : 'inline-flex'; el('tb-sql').value = `SELECT * FROM "${name}" LIMIT 100`; runSql(false); }
 async function runSql(exec) {
@@ -485,7 +510,7 @@ async function loadRoutinesTab() {
   const [rtns, ags] = await Promise.all([api('/api/routines'), api('/api/agents')]);
   S.agents = ags; el('b-rtn').textContent = rtns.length;
   el('rf-ag').innerHTML = ags.map((a) => `<option value="${esc(a.id)}">${esc(a.name)}</option>`).join('') || '<option value="default">default</option>';
-  el('r-list').innerHTML = rtns.length ? rtns.map((r) => `<div class="item"><div class="row sp"><strong>${esc(r.name)}</strong><span class="badge ${r.enabled ? 'ok' : 'wr'}">${esc(r.schedule)}</span></div><div class="muted">${esc(r.prompt)}</div><div class="row sp"><span class="mono muted">agent: ${esc(r.agent_id)} · gate: ${esc(r.gate_cmd || 'none')} · runs: ${r.run_count}</span><div class="row"><button class="xs" onclick="copyWebhook('${esc(r.id)}')">Copy Webhook</button><button class="xs pri" onclick="triggerWebhookUI('${esc(r.id)}')">Trigger</button></div></div></div>`).join('') : '<div class="muted">No cron routines configured yet.</div>';
+  el('r-list').innerHTML = rtns.length ? rtns.map((r) => `<div class="item"><div class="row sp"><strong>${esc(r.name)}</strong><span class="badge ${r.enabled ? 'ok' : 'wr'}">${esc(r.schedule)}</span></div><div class="muted">${esc(r.prompt)}</div><div class="row sp"><span class="mono muted">agent: ${esc(r.agent_id)} · gate: ${esc(r.gate_cmd || 'none')} · runs: ${r.run_count}</span><div class="row"><button class="xs" onclick="copyWebhook(${ja(r.id)})">Copy Webhook</button><button class="xs pri" onclick="triggerWebhookUI(${ja(r.id)})">Trigger</button></div></div></div>`).join('') : '<div class="muted">No cron routines configured yet.</div>';
   loadMailbox(); loadMission();
 }
 async function saveRoutine() { await api('/api/routines', { method: 'POST', body: JSON.stringify({ name: el('rf-name').value || 'Routine', agent_id: el('rf-ag').value, schedule: el('rf-sched').value || '*/30 * * * *', gate_cmd: el('rf-gate').value, prompt: el('rf-prompt').value, enabled: true }) }); el('rf-name').value = ''; el('rf-prompt').value = ''; toast('Routine saved'); loadRoutinesTab(); }
@@ -498,9 +523,9 @@ async function loadVaultTab() {
   const [vault, mcps, comps] = await Promise.all([api('/api/vault'), api('/api/mcp'), api('/api/companions')]);
   const vArr = Array.isArray(vault) ? vault : [], mArr = Array.isArray(mcps) ? mcps : [], cArr = Array.isArray(comps) ? comps : [];
   el('b-vlt').textContent = vArr.length + mArr.length + cArr.length;
-  el('vl-list').innerHTML = vArr.length ? vArr.map((v) => `<div class="item"><div class="row sp"><strong>${esc(v.name)}</strong><div class="row"><span class="badge in">${esc(v.kind)}</span><span class="badge">${esc(v.scope)}</span><button class="xs bad" onclick="delVault('${esc(v.id)}')">×</button></div></div><div class="mono muted">hint: ${esc(v.hint || '****')} · updated ${fmtT(v.updated_ms)}</div></div>`).join('') : '<div class="muted">No secrets stored yet. Values are encrypted at rest and never returned by GET.</div>';
-  el('mc-list').innerHTML = mArr.length ? mArr.map((m) => `<div class="item"><div class="row sp"><strong>${esc(m.name)}</strong><div class="row"><span class="badge ${m.enabled ? 'ok' : 'wr'}">${m.enabled ? 'enabled' : 'disabled'}</span><button class="xs" onclick="toggleMcp('${esc(m.id)}',${!m.enabled})">${m.enabled ? 'Disable' : 'Enable'}</button><button class="xs bad" onclick="delMcp('${esc(m.id)}')">×</button></div></div><div class="mono muted">${esc(m.command)} ${esc(m.args_json)} · env: ${esc(m.env_keys_json)}</div></div>`).join('') : '<div class="muted">No external MCP servers configured yet.</div>';
-  el('cm-list').innerHTML = cArr.length ? cArr.map((c) => `<div class="item"><div class="row sp"><strong>${esc(c.name)}</strong><div class="row"><span class="badge in">${esc(c.os_name)}</span><span class="badge ok">${esc(c.status)}</span><button class="xs bad" onclick="delCompanion('${esc(c.id)}')">×</button></div></div><div class="mono muted">${esc(c.host)}:${c.port} · token ${esc(c.token_hint || '****')}</div><div class="row nw"><input id="cm-cmd-${esc(c.id)}" placeholder="Remote command (e.g. uname -a)"><button class="sm pri" onclick="runCompanion('${esc(c.id)}')">Run</button></div><pre class="code" id="cm-out-${esc(c.id)}" style="display:none;max-height:140px"></pre></div>`).join('') : '<div class="muted">No companion nodes paired yet. Pair a Mac or cloud box above.</div>';
+  el('vl-list').innerHTML = vArr.length ? vArr.map((v) => `<div class="item"><div class="row sp"><strong>${esc(v.name)}</strong><div class="row"><span class="badge in">${esc(v.kind)}</span><span class="badge">${esc(v.scope)}</span><button class="xs bad" onclick="delVault(${ja(v.id)})">×</button></div></div><div class="mono muted">hint: ${esc(v.hint || '****')} · updated ${fmtT(v.updated_ms)}</div></div>`).join('') : '<div class="muted">No secrets stored yet. Values are encrypted at rest and never returned by GET.</div>';
+  el('mc-list').innerHTML = mArr.length ? mArr.map((m) => `<div class="item"><div class="row sp"><strong>${esc(m.name)}</strong><div class="row"><span class="badge ${m.enabled ? 'ok' : 'wr'}">${m.enabled ? 'enabled' : 'disabled'}</span><button class="xs" onclick="toggleMcp(${ja(m.id)},${!m.enabled})">${m.enabled ? 'Disable' : 'Enable'}</button><button class="xs bad" onclick="delMcp(${ja(m.id)})">×</button></div></div><div class="mono muted">${esc(m.command)} ${esc(m.args_json)} · env: ${esc(m.env_keys_json)}</div></div>`).join('') : '<div class="muted">No external MCP servers configured yet.</div>';
+  el('cm-list').innerHTML = cArr.length ? cArr.map((c) => `<div class="item"><div class="row sp"><strong>${esc(c.name)}</strong><div class="row"><span class="badge in">${esc(c.os_name)}</span><span class="badge ok">${esc(c.status)}</span><button class="xs bad" onclick="delCompanion(${ja(c.id)})">×</button></div></div><div class="mono muted">${esc(c.host)}:${c.port} · token ${esc(c.token_hint || '****')}</div><div class="row nw"><input id="cm-cmd-${esc(c.id)}" placeholder="Remote command (e.g. uname -a)"><button class="sm pri" onclick="runCompanion(${ja(c.id)})">Run</button></div><pre class="code" id="cm-out-${esc(c.id)}" style="display:none;max-height:140px"></pre></div>`).join('') : '<div class="muted">No companion nodes paired yet. Pair a Mac or cloud box above.</div>';
 }
 async function saveVault() {
   const name = el('vl-name').value.trim(), value = el('vl-val').value; if (!name || !value) { toast('Name and secret value required'); return; }
@@ -537,5 +562,5 @@ function startSSE() {
   es.addEventListener('pulse', (e) => { lastPulse = Date.now(); el('sse-dot').classList.add('live'); el('sse-txt').textContent = 'Live pulse active'; try { renderPulse(JSON.parse(e.data)); } catch {} });
   es.onerror = () => { if (Date.now() - lastPulse > 10000) { el('sse-dot').classList.remove('live'); el('sse-txt').textContent = 'Reconnecting…'; } };
 }
-loadMission();
+loadChatTab();
 startSSE();

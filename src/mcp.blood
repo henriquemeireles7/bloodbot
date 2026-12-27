@@ -516,13 +516,6 @@ priv fn mcp04_handle_request_with_db(
     .Some(mcp_jsonrpc_err(id_raw, -32601, "Method not found: ${method}"))
 }
 
-pub fn handle_mcp_request(
-    mut db: bsqlite.Database,
-    raw_line: str,
-) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
-    mcp04_handle_request_with_db(mut db, raw_line, default_db_path())
-}
-
 pub fn run_mcp_bridge(db_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process } {
     let target_db = if db_path.is_empty() { default_db_path() } else { db_path.clone() }
     let db = try {

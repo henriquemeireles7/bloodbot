@@ -15,7 +15,7 @@ $BLOOD test
 
 ### Module 1 (`src/store.blood`, `src/board.blood`, `src/tables.blood`, `src/migrate.blood`)
 - `pub fn open_store(db_path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error }`
-- `pub fn open_memory_store() -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error }`
+- (test support, `src/support_tests.blood`) `pub fn open_memory_store() -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error }`
 - `pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error }`
 - `pub fn upsert_agent(mut db: bsqlite.Database, a: Agent) needs { std.sys.Fs } fails { bsqlite.Error }`
 - `pub fn get_agent(mut db: bsqlite.Database, id: str) -> Option<Agent> needs { std.sys.Fs } fails { bsqlite.Error }`
@@ -98,7 +98,7 @@ $BLOOD test
   - `pub fn list_active_runs(mut db: bsqlite.Database, status: str, parent_run_id: str, limit: i64) -> Vec<ActiveRun> needs { std.sys.Fs } fails { bsqlite.Error }`
   - `pub fn enqueue_steer(mut db: bsqlite.Database, m: SteerMessage) needs { std.sys.Fs } fails { bsqlite.Error }`
   - `pub fn pop_pending_steers(mut db: bsqlite.Database, run_id: str, thread_id: str) -> Vec<SteerMessage> needs { std.sys.Fs } fails { bsqlite.Error }`
-  - `pub fn list_steers(mut db: bsqlite.Database, thread_id: str) -> Vec<SteerMessage> needs { std.sys.Fs } fails { bsqlite.Error }`
+  - (test support, `src/support_tests.blood`) `pub fn list_steers(mut db: bsqlite.Database, thread_id: str) -> Vec<SteerMessage> needs { std.sys.Fs } fails { bsqlite.Error }`
   - `pub fn create_attachment(mut db: bsqlite.Database, a: Attachment) needs { std.sys.Fs } fails { bsqlite.Error }`
   - `pub fn get_attachment(mut db: bsqlite.Database, id: str) -> Option<Attachment> needs { std.sys.Fs } fails { bsqlite.Error }`
   - `pub fn list_attachments(mut db: bsqlite.Database, thread_id: str) -> Vec<Attachment> needs { std.sys.Fs } fails { bsqlite.Error }`
@@ -115,7 +115,7 @@ $BLOOD test
   - `pub fn delete_companion(mut db: bsqlite.Database, id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error }`
   - `pub fn save_vault_secret(mut db: bsqlite.Database, id: str, name: str, kind: str, scope: str, secret_value: str, ts: i64) -> VaultItemMeta needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { bsqlite.Error }`
   - `pub fn list_vault_meta(mut db: bsqlite.Database, kind: str) -> Vec<VaultItemMeta> needs { std.sys.Fs } fails { bsqlite.Error }`
-  - `pub fn reveal_vault_secret(mut db: bsqlite.Database, name: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { bsqlite.Error }`
+  - (test support, `src/support_tests.blood`; not in the shipped binary) `pub fn reveal_vault_secret(mut db: bsqlite.Database, name: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { bsqlite.Error }`
   - `pub fn delete_vault_secret(mut db: bsqlite.Database, id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error }`
   - `pub fn upsert_mcp_server(mut db: bsqlite.Database, s: McpServerConfig) needs { std.sys.Fs } fails { bsqlite.Error }`
   - `pub fn list_mcp_servers(mut db: bsqlite.Database, only_enabled: bool) -> Vec<McpServerConfig> needs { std.sys.Fs } fails { bsqlite.Error }`

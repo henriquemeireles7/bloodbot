@@ -129,7 +129,9 @@ test "exec_run_worker runs mock turn, streams NDJSON events, and executes queued
         let saw_steer = false
         let saw_done = false
         let delta_count: i64 = 0
+        let status_count: i64 = 0
         for ev in evs {
+            if ev.kind == "status" { status_count += 1 }
             if ev.kind == "start" { saw_start = true }
             if ev.kind == "steer" && ev.text.contains("also verify edge cases") { saw_steer = true }
             if ev.kind == "done" { saw_done = true }
@@ -138,7 +140,9 @@ test "exec_run_worker runs mock turn, streams NDJSON events, and executes queued
         assert saw_start
         assert saw_steer
         assert saw_done
-        assert delta_count >= 3
+        // Progress notes are status events, never glued onto the reply text.
+        assert status_count >= 1
+        assert delta_count >= 2
     }
 }
 

@@ -62,7 +62,16 @@ textarea{resize:vertical;min-height:74px;font-family:var(--mono);font-size:12.5p
 .muted{color:var(--tx2);font-size:12.5px}
 .mono{font-family:var(--mono);font-size:12px;word-break:break-word}
 .split{display:grid;grid-template-columns:minmax(250px,290px) minmax(0,1fr);gap:14px;min-height:70vh}
-.chatbox{display:flex;flex-direction:column;height:75vh;min-width:0}
+.chatbox{display:flex;flex-direction:column;height:calc(100vh - 110px);min-width:0}
+.agentlist{gap:4px;max-height:34vh;overflow-y:auto}
+.agentlist .sec{font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--mu,#8a8f98);margin:6px 2px 2px}
+.agentrow{display:flex;align-items:center;gap:8px;padding:7px 9px;border-radius:9px;cursor:pointer;border:1px solid transparent}
+.agentrow:hover{background:rgba(255,255,255,.04)}
+.agentrow.on{border-color:var(--ac);background:rgba(255,255,255,.05)}
+.agentrow .av{width:26px;height:26px;border-radius:8px;display:grid;place-items:center;font-weight:700;font-size:12px;background:var(--ac);color:#fff;flex:none}
+.agentrow .nm{display:flex;flex-direction:column;min-width:0}
+.agentrow .nm small{color:var(--mu,#8a8f98);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.agentrow.paused{opacity:.55}
 .msgs{flex:1;overflow-y:auto;display:flex;flex-direction:column;gap:10px;padding-right:4px;min-width:0}
 .msg{padding:11px 13px;border-radius:11px;border:1px solid var(--bd);background:var(--bg3);max-width:92%;word-break:break-word;overflow-wrap:anywhere}
 .msg.user{align-self:flex-end;background:var(--acg);border-color:rgba(220,31,58,.38)}
@@ -110,7 +119,7 @@ pre.code{background:var(--bg);border:1px solid var(--bd);border-radius:8px;paddi
   .side.open{left:0}
   .mob{display:inline-flex}
   .split{grid-template-columns:1fr;min-height:auto}
-  .chatbox{height:68vh}
+  .chatbox{height:calc(100vh - 150px)}
   .view{padding:12px}
   .top{padding:10px 12px}
 }
@@ -124,8 +133,8 @@ pre.code{background:var(--bg);border:1px solid var(--bd);border-radius:8px;paddi
     <div><h1>BloodBot</h1><small id="ver">pure blood · v0.4.0</small></div>
   </div>
   <nav class="nav" id="nav">
-    <button class="on" data-tab="mission"><span>Mission Control</span><span class="badge red" id="b-apr">0</span></button>
-    <button data-tab="chat"><span>Chat &amp; Threads</span><span class="badge" id="b-thr">0</span></button>
+    <button class="on" data-tab="chat"><span>Chats</span><span class="badge" id="b-thr">0</span></button>
+    <button data-tab="mission"><span>Mission Control</span><span class="badge red" id="b-apr">0</span></button>
     <button data-tab="channels"><span>Channels</span><span class="badge" id="b-chn">0</span></button>
     <button data-tab="agents"><span>Agents</span><span class="badge" id="b-ag">0</span></button>
     <button data-tab="board"><span>Work Board</span><span class="badge" id="b-brd">0</span></button>
@@ -143,7 +152,7 @@ pre.code{background:var(--bg);border:1px solid var(--bd);border-radius:8px;paddi
   <header class="top">
     <div class="row">
       <button class="mob sm" onclick="toggleSide()">☰</button>
-      <h2 id="title">Mission Control</h2>
+      <h2 id="title">Chats</h2>
     </div>
     <div class="row">
       <button class="sm" onclick="openTemplateModal()">+ Team Template</button>
@@ -153,7 +162,7 @@ pre.code{background:var(--bg);border:1px solid var(--bd);border-radius:8px;paddi
   </header>
 
   <!-- 1. MISSION CONTROL -->
-  <section class="view on" id="v-mission">
+  <section class="view" id="v-mission">
     <div class="grid g5" id="kpis"></div>
     <div class="card">
       <h3><span>Live Active Runs &amp; Subagents</span><div class="row"><button class="sm pri" onclick="openSubagentModal()">+ Spawn Subagent</button><button class="sm" onclick="loadRuns()">Refresh Runs</button></div></h3>
@@ -176,14 +185,16 @@ pre.code{background:var(--bg);border:1px solid var(--bd);border-radius:8px;paddi
   </section>
 
   <!-- 2. CHAT & THREADS -->
-  <section class="view" id="v-chat">
+  <section class="view on" id="v-chat">
     <div class="split">
       <div class="card">
-        <h3><span>Threads</span><button class="sm pri" onclick="newThread()">+ New</button></h3>
-        <select id="c-agent" onchange="loadThreads()"></select>
+        <h3><span>Agents</span><button class="sm" onclick="go('agents')" title="Add or edit agents">+ Agent</button></h3>
+        <select id="c-agent" onchange="loadThreads()" style="display:none"></select>
+        <div class="col agentlist" id="c-agents"></div>
+        <h3 style="margin-top:6px"><span>Chats</span><button class="sm pri" onclick="newThread()">+ New chat</button></h3>
         <div class="row nw"><input id="c-q" placeholder="Search messages…" onkeydown="if(event.key==='Enter')searchMsgs()"><button class="sm" onclick="searchMsgs()">Go</button></div>
         <label class="row muted" style="font-size:12px"><input type="checkbox" id="c-arch" onchange="loadThreads()" style="width:auto"> Show archived</label>
-        <div class="col" id="c-list" style="overflow-y:auto;max-height:54vh"></div>
+        <div class="col" id="c-list" style="overflow-y:auto;max-height:40vh"></div>
       </div>
       <div class="card chatbox">
         <div class="row sp">
@@ -193,12 +204,12 @@ pre.code{background:var(--bg);border:1px solid var(--bd);border-radius:8px;paddi
             <button class="sm" id="c-tracebtn" style="display:none" onclick="jumpTrace(S.lastTrace)">Inspect Trace →</button>
           </div>
         </div>
-        <div class="msgs" id="c-msgs"><div class="muted">Pick an agent and start chatting. Streaming runs, mid-run steering, inline approvals, markdown tables, SVG charts, and attachments all live here.</div></div>
+        <div class="msgs" id="c-msgs"><div class="muted">Pick an agent on the left and say hello.</div></div>
         <div class="att-row" id="c-atts"></div>
         <div class="row nw">
           <input type="file" id="c-file" style="display:none" onchange="uploadAttachment(this)">
           <button class="sm" title="Attach file or image" onclick="el('c-file').click()">📎</button>
-          <input id="c-in" placeholder="Message agent… (Enter to stream)" onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();sendOrSteer()}">
+          <input id="c-in" placeholder="Message… (Enter to send, Shift+Enter for a new line)" onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();sendOrSteer()}">
           <button class="pri" id="c-send" onclick="sendOrSteer()">Send</button>
         </div>
       </div>

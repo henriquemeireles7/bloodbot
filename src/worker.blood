@@ -353,16 +353,126 @@ pub fn start_async_run(
 // Detached Background Worker Execution + Mid-Turn Steer Loop
 // ---------------------------------------------------------------------------
 
+priv fn wrk_safe_key(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 || b == 45u8
+        if ok && out.len() < 96u64 { out.push_byte(b) }
+    }
+    let key = std.text.from_utf8_lossy(out.view_of())
+    if key.is_empty() { "run" } else { key }
+}
+
+// Lock key: the run's thread (or the run itself when it has none yet).
+priv fn wrk_lock_key(db_path: str, run_id: str) -> str needs { std.sys.Fs } {
+    let tid: str = try {
+        let db = open_store_ro(db_path)?
+        let run_opt = try get_active_run(mut db, run_id)
+        bsqlite.Database.close(move db)
+        match run_opt {
+            .Ok(.Some(r)) => r.thread_id
+            _ => ""
+        }
+    } catch {
+        _ => ""
+    }
+    wrk_safe_key(if tid.is_empty() { run_id } else { tid })
+}
+
 pub fn exec_run_worker(
     db_path: str,
     run_id: str,
     repo_dir: str,
 ) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random } {
-    let lock_path = "${db_path}.worker.lock"
+    // One run per chat thread at a time (they share a provider session); runs on
+    // different threads, e.g. parallel subagents, proceed concurrently.
+    let lock_dir = "${db_path}.locks"
+    wrk_ensure_dir(lock_dir)
+    let lock_path = std.path.join(lock_dir, "thread-${wrk_lock_key(db_path, run_id)}.lock")
     try {
         std.sys.Fs.with_lock(lock_path, .Exclusive, { => exec_run_worker_inner(db_path, run_id, repo_dir) })?
     } catch {
         std.sys.IoError { .. } => exec_run_worker_inner(db_path, run_id, repo_dir)
+    }
+}
+
+// How a worker run ended: one explicit state instead of ok/cancelled flags.
+pub enum WrkEnd { Done, Failed, Cancelled }
+
+pub struct WrkResult {
+    pub end: WrkEnd
+    pub reply: str
+    pub error: str
+    pub trace_id: str
+}
+
+priv fn wrk_load_run(mut db: bsqlite.Database, run_id: str) -> Option<ActiveRun> needs { std.sys.Fs, std.sys.Stdio } {
+    let run_opt: Option<ActiveRun> = try { get_active_run(mut db, run_id)? } catch {
+        e => {
+            write_stderr("bloodbot worker: failed to load run ${run_id}: ${e}")
+            return .None
+        }
+    }
+    if run_opt.is_none() { write_stderr("bloodbot worker: active run not found: ${run_id}") }
+    run_opt
+}
+
+priv fn wrk_set_state(mut db: bsqlite.Database, run_id: str, status: str, trace_id: str, reply: str, err: str, done: bool) needs { std.sys.Fs, std.sys.Clock } {
+    let ts = now_ms()
+    let fin = if done { ts } else { 0 }
+    let _u: bool = try { update_active_run_state(mut db, run_id, status, trace_id, truncate_preview(reply, 240u64), err, ts, fin)?; true } catch { _ => false }
+}
+
+// Run the turn, then fold in any steering messages that arrived meanwhile (bounded cycles).
+priv fn wrk_steer_loop(
+    mut db: bsqlite.Database,
+    run: ActiveRun,
+    agent: Agent,
+    mut seq: i64,
+    mcp_cfg: str,
+    skills_prompt: str,
+) -> WrkResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let current_prompt = run.prompt.clone()
+    let res = WrkResult { end: .Done, reply: "", error: "", trace_id: "" }
+    let cycle: i64 = 0
+    while cycle <= WRK_MAX_STEER_CYCLES {
+        if wrk_is_cancelled(mut db, run.id) { res.end = .Cancelled; return res }
+        let outcome = run_agent_turn(mut db, agent.id, run.thread_id, current_prompt, mcp_cfg, skills_prompt)
+        if wrk_is_cancelled(mut db, run.id) { res.end = .Cancelled; return res }
+        res.trace_id = outcome.trace_id.clone()
+        res.reply = outcome.reply.clone()
+        if !outcome.ok {
+            res.end = .Failed
+            res.error = if outcome.error.is_empty() { "agent turn failed" } else { outcome.error.clone() }
+            return res
+        }
+        wrk_emit_reply_deltas(run.stream_path, mut seq, run.id, run.thread_id, outcome.reply, outcome.trace_id)
+        wrk_set_state(mut db, run.id, "running", res.trace_id, res.reply, "", false)
+        if cycle >= WRK_MAX_STEER_CYCLES { return res }
+        let steers: Vec<SteerMessage> = try { pop_pending_steers(mut db, run.id, run.thread_id)? } catch { _ => [] }
+        if steers.is_empty() { return res }
+        let combined = wrk_combine_steers(steers)
+        wrk_emit(run.stream_path, mut seq, run.id, run.thread_id, "steer", combined, res.trace_id)
+        current_prompt = combined
+        cycle += 1
+    }
+    res
+}
+
+priv fn wrk_finish(mut db: bsqlite.Database, run: ActiveRun, mut seq: i64, res: WrkResult) -> u8 needs { std.sys.Fs, std.sys.Clock } {
+    match res.end {
+        .Cancelled => 0u8
+        .Done => {
+            wrk_set_state(mut db, run.id, "completed", res.trace_id, res.reply, "", true)
+            wrk_emit(run.stream_path, mut seq, run.id, run.thread_id, "done", truncate_preview(res.reply, 240u64), res.trace_id)
+            0u8
+        }
+        .Failed => {
+            wrk_set_state(mut db, run.id, "failed", res.trace_id, res.reply, res.error, true)
+            wrk_emit(run.stream_path, mut seq, run.id, run.thread_id, "error", res.error, res.trace_id)
+            1u8
+        }
     }
 }
 
@@ -371,9 +481,7 @@ priv fn exec_run_worker_inner(
     run_id: str,
     repo_dir: str,
 ) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random } {
-    let db = try {
-        open_store(db_path)?
-    } catch {
+    let db = try { open_store(db_path)? } catch {
         e => {
             write_stderr("bloodbot worker: failed to open database ${db_path}: ${e}")
             return 1u8
@@ -381,160 +489,31 @@ priv fn exec_run_worker_inner(
     }
     defer bsqlite.Database.close(move db)
 
-    let run_opt: Option<ActiveRun> = try {
-        get_active_run(mut db, run_id)?
-    } catch {
-        e => {
-            write_stderr("bloodbot worker: failed to load run ${run_id}: ${e}")
-            return 1u8
-        }
-    }
-    let .Some(run) = run_opt else {
-        write_stderr("bloodbot worker: active run not found: ${run_id}")
-        return 1u8
-    }
-    if run.status == "cancelled" {
-        return 0u8
-    }
+    let .Some(run) = wrk_load_run(mut db, run_id) else { return 1u8 }
+    if run.status == "cancelled" { return 0u8 }
 
     let seq = wrk_last_stream_seq(run.stream_path)
     if seq == 0 {
         wrk_emit(run.stream_path, mut seq, run.id, run.thread_id, "start", truncate_preview(run.prompt, 200u64), run.agent_id)
     }
 
-    let agent_res = wrk_find_agent(mut db, run.agent_id)
-    let agent = match agent_res {
-        .Ok(.Some(ag)) => ag
-        _ => {
-            let err_msg = "agent not found: ${run.agent_id}"
-            let fail_ms = now_ms()
-            let _u: bool = try {
-                update_active_run_state(mut db, run.id, "failed", "", "", err_msg, fail_ms, fail_ms)?
-                true
-            } catch {
-                _ => false
-            }
-            wrk_emit(run.stream_path, mut seq, run.id, run.thread_id, "error", err_msg, "")
-            return 1u8
-        }
+    let found: Option<Agent> = match wrk_find_agent(mut db, run.agent_id) {
+        .Ok(opt) => opt
+        .Err(_) => .None
+    }
+    let .Some(agent) = found else {
+        let err_msg = "agent not found: ${run.agent_id}"
+        wrk_set_state(mut db, run.id, "failed", "", "", err_msg, true)
+        wrk_emit(run.stream_path, mut seq, run.id, run.thread_id, "error", err_msg, "")
+        return 1u8
     }
 
-    let self_bin = wrk_self_bin("")
-    let mcp_cfg = write_mcp_config_with_db(mut db, default_data_dir(), self_bin, db_path, agent.browser_enabled)
-    let skills = discover_skills(repo_dir)
-    let skills_prompt = render_skills_prompt(skills, agent.skills_csv)
+    let mcp_cfg = write_mcp_config_with_db(mut db, default_data_dir(), wrk_self_bin(""), db_path, agent.browser_enabled)
+    let skills_prompt = render_skills_prompt(discover_skills(repo_dir), agent.skills_csv)
+    wrk_emit(run.stream_path, mut seq, run.id, run.thread_id, "status", "Starting ${agent.provider} turn...", agent.model)
 
-    wrk_emit(
-        run.stream_path,
-        mut seq,
-        run.id,
-        run.thread_id,
-        "delta",
-        "Starting ${agent.provider} turn...",
-        agent.model,
-    )
-
-    let current_prompt = run.prompt.clone()
-    let last_trace_id = ""
-    let last_reply = ""
-    let last_error = ""
-    let final_ok = true
-    let cancelled = false
-    let cycle: i64 = 0
-
-    while cycle <= WRK_MAX_STEER_CYCLES {
-        if wrk_is_cancelled(mut db, run.id) {
-            cancelled = true
-            break
-        }
-
-        let outcome = run_agent_turn(
-            mut db,
-            agent.id,
-            run.thread_id,
-            current_prompt,
-            mcp_cfg,
-            skills_prompt,
-        )
-
-        if wrk_is_cancelled(mut db, run.id) {
-            cancelled = true
-            break
-        }
-
-        last_trace_id = outcome.trace_id.clone()
-        if !outcome.ok {
-            final_ok = false
-            last_reply = outcome.reply.clone()
-            last_error = if outcome.error.is_empty() { "agent turn failed" } else { outcome.error.clone() }
-            break
-        }
-
-        last_reply = outcome.reply.clone()
-        wrk_emit_reply_deltas(run.stream_path, mut seq, run.id, run.thread_id, outcome.reply, outcome.trace_id)
-
-        let prog_ms = now_ms()
-        let _prog: bool = try {
-            update_active_run_state(
-                mut db,
-                run.id,
-                "running",
-                last_trace_id,
-                truncate_preview(last_reply, 240u64),
-                "",
-                prog_ms,
-                0,
-            )?
-            true
-        } catch {
-            _ => false
-        }
-
-        if cycle >= WRK_MAX_STEER_CYCLES {
-            break
-        }
-
-        let steers: Vec<SteerMessage> = try {
-            pop_pending_steers(mut db, run.id, run.thread_id)?
-        } catch {
-            _ => []
-        }
-        if steers.is_empty() {
-            break
-        }
-
-        let combined = wrk_combine_steers(steers)
-        wrk_emit(run.stream_path, mut seq, run.id, run.thread_id, "steer", combined, last_trace_id)
-        current_prompt = combined
-        cycle += 1
-    }
-
-    if cancelled {
-        return 0u8
-    }
-
-    let done_ms = now_ms()
-    if final_ok {
-        let preview = truncate_preview(last_reply, 240u64)
-        let _fin: bool = try {
-            update_active_run_state(mut db, run.id, "completed", last_trace_id, preview, "", done_ms, done_ms)?
-            true
-        } catch {
-            _ => false
-        }
-        wrk_emit(run.stream_path, mut seq, run.id, run.thread_id, "done", preview, last_trace_id)
-        0u8
-    } else {
-        let preview = truncate_preview(last_reply, 240u64)
-        let _fin: bool = try {
-            update_active_run_state(mut db, run.id, "failed", last_trace_id, preview, last_error, done_ms, done_ms)?
-            true
-        } catch {
-            _ => false
-        }
-        wrk_emit(run.stream_path, mut seq, run.id, run.thread_id, "error", last_error, last_trace_id)
-        1u8
-    }
+    let res = wrk_steer_loop(mut db, run, agent, mut seq, mcp_cfg, skills_prompt)
+    wrk_finish(mut db, run, mut seq, res)
 }
 
 // ---------------------------------------------------------------------------

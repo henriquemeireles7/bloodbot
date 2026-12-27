@@ -52,16 +52,6 @@ pub fn open_store_ro(db_path: str) -> bsqlite.Database needs { std.sys.Fs } fail
     open_store(db_path)?
 }
 
-pub fn open_memory_store() -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_memory_rw()?
-    let res = try init_schema(mut db)
-    if res is .Err(e) {
-        bsqlite.Database.close(move db)
-        fail e
-    }
-    db
-}
-
 pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
     let probe = db.query("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'bb_channels'")?
     if !probe.rows.is_empty() && row_i64(probe.rows[0u64], 0u64) > 0i64 {
