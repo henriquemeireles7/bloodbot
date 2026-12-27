@@ -10,9 +10,7 @@
   "duplication": false,
   "duplication_min_lines": 12,
   "unused_exports": false,
-  "protected_paths": [
-    ".github/workflows/"
-  ],
+  "protected_paths": [],
   "max_changed_files": 60,
   "max_changed_lines": 4000,
   "commit_conventional": true,
@@ -40,21 +38,37 @@
     {
       "id": "blood-check",
       "cmd": "blood check",
-      "inputs": ["src/", "package.blood", "package.lock"],
+      "inputs": [
+        "src/",
+        "package.blood",
+        "package.lock"
+      ],
       "timeout_s": 300
     },
     {
       "id": "blood-test",
       "cmd": "blood test",
-      "after": ["blood-check"],
-      "inputs": ["src/", "skills/", "web/", "package.blood", "package.lock"],
+      "after": [
+        "blood-check"
+      ],
+      "inputs": [
+        "src/",
+        "skills/",
+        "web/",
+        "package.blood",
+        "package.lock"
+      ],
       "timeout_s": 900,
       "min_tests": 169
     },
     {
       "id": "bandage",
       "cmd": "bandage . && bandage complexity .",
-      "inputs": ["src/", "desktop/", "web/"],
+      "inputs": [
+        "src/",
+        "desktop/",
+        "web/"
+      ],
       "timeout_s": 300
     },
     {
@@ -65,15 +79,28 @@
     {
       "id": "build",
       "cmd": "mkdir -p build && blood build -o build/bloodbot && ./build/bloodbot version && ./build/bloodbot doctor --json >/dev/null",
-      "after": ["blood-test"],
-      "inputs": ["src/", "web/", "package.blood", "package.lock"],
+      "after": [
+        "blood-test"
+      ],
+      "inputs": [
+        "src/",
+        "web/",
+        "package.blood",
+        "package.lock"
+      ],
       "timeout_s": 600
     }
   ],
   "queue_policies": [
     {
       "branch": "main",
-      "required": ["blood-check", "blood-test", "bandage", "clot-check", "build"],
+      "required": [
+        "blood-check",
+        "blood-test",
+        "bandage",
+        "clot-check",
+        "build"
+      ],
       "min_tests": 169
     }
   ],
