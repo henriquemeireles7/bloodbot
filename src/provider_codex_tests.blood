@@ -1,0 +1,25 @@
+namespace bloodbot
+
+test "bloodbot's MCP file becomes codex -c overrides; env values stay off the command line" {
+    let src = r#"{"mcpServers":{"bloodbot":{"command":"/bin/b \"q\"","args":["mcp-bridge","--db","/x/bb.db"],"env":{"BLOODBOT_RUN_ID":"run_1","SECRET_TOKEN":"s3cr3t","bad key":"x"}},"blank":{"command":""},"bad.name":{"command":"/bin/x"},"web-2":{"command":"/bin/bro"}}}"#
+    let m = codex_mcp_args(src)?
+    let all = std.text.join(m.args, " ")
+    assert m.args[0u64] == "-c"
+    assert m.args[1u64] == r#"mcp_servers.bloodbot.command="/bin/b \"q\"""#
+    assert m.args[3u64] == r#"mcp_servers.bloodbot.args=["mcp-bridge","--db","/x/bb.db"]"#
+    assert m.args[5u64] == r#"mcp_servers.bloodbot.env_vars=["BLOODBOT_RUN_ID","SECRET_TOKEN"]"#
+    assert all.contains(r#"mcp_servers.bloodbot.default_tools_approval_mode="approve""#)
+    assert all.contains(r#"mcp_servers.web-2.command="/bin/bro""#)
+    assert !all.contains("s3cr3t") && !all.contains("blank") && !all.contains("bad.name")
+    assert m.env.len() == 2u64 && m.env[1u64] == "SECRET_TOKEN=s3cr3t"
+    assert codex_mcp_args("{}")?.args.is_empty()
+}
+
+test "codex lost thread is noticed only when nothing came back" {
+    let empty = ProviderTurnResult { provider: "codex" }
+    let err = "Error: thread/resume: thread/resume failed: no rollout found for thread id 0000 (code -32600)"
+    assert codex_resume_failed(empty, err, "")
+    assert !codex_resume_failed(empty, "some other failure", "")
+    let got = ProviderTurnResult { provider: "codex", reply: "hi" }
+    assert !codex_resume_failed(got, err, "")
+}

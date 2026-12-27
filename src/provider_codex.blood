@@ -1,0 +1,175 @@
+namespace bloodbot
+
+// Codex turns (`codex exec --json`, then `codex exec ... resume <thread>`).
+// Checked against codex-cli 0.172 and 0.173:
+//   - a resumed thread keeps its instructions, so only the new message is sent
+//   - a lost thread exits 1 with "no rollout found for thread id" and no events
+//   - MCP servers come in as `-c mcp_servers.<name>.*` overrides; their env
+//     values go only into the child's environment (named in `env_vars`), never
+//     on the command line, where other programs could read them
+//   - `codex exec` never asks, so an MCP call is refused unless the server
+//     says `default_tools_approval_mode="approve"`; BloodBot passes only the
+//     servers the user turned on, so those are approved
+//   - unknown settings are ignored with a warning item, so older versions
+//     still run
+
+pub const CODEX_LOST_SESSION: str = "codex session was lost; starting a new one"
+
+/// `-c` arguments and child env entries that give Codex the MCP servers of
+/// BloodBot's Claude-shaped file. Servers whose name is not a plain TOML key
+/// or with no command are skipped.
+pub struct CodexMcp {
+    args: Vec<str> = []
+    env: Vec<str> = []
+}
+
+// Server names: letters, digits, "_" and "-" (a bare TOML key). Env keys:
+// a letter or "_" first, then letters, digits and "_".
+priv fn codex_key_ok(name: str, env_key: bool) -> bool {
+    if name.is_empty() || name.len() > 64u64 { return false }
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        let alpha = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+        let digit = b >= '0' && b <= '9'
+        let ok = if env_key { alpha || (digit && i > 0u64) } else { alpha || digit || b == '-' }
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn codex_cfg(mut out: CodexMcp, name: str, rest: str) {
+    out.args.push("-c")
+    out.args.push("mcp_servers.${name}.${rest}")
+}
+
+priv fn codex_mcp_env(mut out: CodexMcp, name: str, env: std.json.Cursor) fails { std.json.Bad } {
+    let keys: Vec<str> = []
+    let e = env
+    while e.next_field()? is .Some(f) {
+        let k = std.text.from_utf8_lossy(f.key_raw)
+        if !codex_key_ok(k, true) { continue }
+        let v = f.value.as_str()?
+        if v.contains("\u{0}") { continue }
+        out.env.push("${k}=${v}")
+        keys.push(k)
+    }
+    if !keys.is_empty() { codex_cfg(mut out, name, "env_vars=${std.json.encode(keys)}") }
+}
+
+pub fn codex_mcp_args(claude_json: str) -> CodexMcp fails { std.json.Bad } {
+    let out = CodexMcp {}
+    let c = std.json.Cursor.new(claude_json)
+    let .Some(servers) = c.opt_field("mcpServers")? else { return out }
+    while servers.next_field()? is .Some(f) {
+        let name = std.text.from_utf8_lossy(f.key_raw)
+        let cmd = f.value.str_or("command", "")?
+        if cmd.is_empty() || !codex_key_ok(name, false) { continue }
+        let args: Vec<str> = []
+        if f.value.opt_field("args")? is .Some(found) {
+            let a = found
+            while a.next_elem()? is .Some(x) { args.push(x.as_str()?) }
+        }
+        // JSON strings and string arrays are valid TOML values.
+        codex_cfg(mut out, name, "command=${std.json.encode(cmd)}")
+        codex_cfg(mut out, name, "args=${std.json.encode(args)}")
+        if f.value.opt_field("env")? is .Some(env) { codex_mcp_env(mut out, name, env)? }
+        codex_cfg(mut out, name, "default_tools_approval_mode=\"approve\"")
+    }
+    out
+}
+
+pub fn codex_mcp_from_file(path: str) -> CodexMcp needs { std.sys.Fs } {
+    if path.is_empty() || !path_exists(path) { return CodexMcp {} }
+    let body = try { std.sys.Fs.read_text(path)? } catch { _ => return CodexMcp {} }
+    try { codex_mcp_args(body)? } catch { std.json.Bad { .. } => CodexMcp {} }
+}
+
+priv fn env_key_of(kv: str) -> str {
+    let i = try { kv.find("=")? } catch { std.NotFound { .. } => return kv.clone() }
+    kv[0u64..i].clone()
+}
+
+/// The scrubbed environment with the MCP env entries on top.
+pub fn codex_child_env(extra: [str]) -> Vec<str> needs { std.sys.Env } {
+    let set: Vec<str> = []
+    for kv in extra { set.push(env_key_of(kv)) }
+    let out: Vec<str> = []
+    for kv in std.sys.Env.vars() {
+        let (k, v) = kv
+        if is_scrubbed_child_env(k) || set.contains(k) { continue }
+        out.push("${k}=${v}")
+    }
+    for kv in extra { out.push(kv.clone()) }
+    out
+}
+
+/// Codex says this when the thread to resume is gone (0.17x), with no events.
+pub fn codex_resume_failed(parsed: ProviderTurnResult, err_txt: str, stdout: str) -> bool {
+    parsed.reply.is_empty() && stdout.trim().is_empty()
+        && (err_txt.contains("no rollout found") || err_txt.contains("thread/resume failed"))
+}
+
+struct CodexCall {
+    bin: str = ""
+    cwd: str = ""
+    model: str = ""
+    opts: TurnOpts = TurnOpts {}
+    mcp: CodexMcp = CodexMcp {}
+    env: Vec<str> = []
+    start_ms: i64 = 0
+}
+
+priv fn codex_once(call: CodexCall, prompt: str, session_id: str, mut sink: LiveSink) -> ProviderTurnResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let model = call.model
+    let cmd = std.sys.command(call.bin)
+    cmd.env = .Some(call.env.clone())
+    arg2(mut cmd, "exec", "--json")
+    std.sys.arg(mut cmd, "--skip-git-repo-check")
+    if !call.cwd.is_empty() { arg2(mut cmd, "-C", call.cwd) }
+    if !model.is_empty() { arg2(mut cmd, "-m", model) }
+    for a in codex_opt_args(call.opts) { std.sys.arg(mut cmd, a) }
+    for a in call.mcp.args { std.sys.arg(mut cmd, a) }
+    if !session_id.is_empty() { arg2(mut cmd, "resume", session_id) }
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, prompt)
+    std.sys.timeout(mut cmd, DEFAULT_TURN_TIMEOUT_NS)
+    match run_cli_live(cmd, "codex", mut sink) {
+        .Err(msg) => err_turn("codex", model, now_ms() - call.start_ms, msg)
+        .Ok(out) => {
+            let parsed = parse_codex_jsonl(out.stdout)
+            if !session_id.is_empty() && codex_resume_failed(parsed, out.stderr, out.stdout) {
+                return err_turn("codex", model, now_ms() - call.start_ms, CODEX_LOST_SESSION)
+            }
+            finalize_cli_turn("codex", model, call.start_ms, out, mut parsed)
+            parsed
+        }
+    }
+}
+
+pub fn run_codex_turn(prompt: str, system_prompt: str, cwd: str, model: str, session_id: str, mcp_config_path: str, opts: TurnOpts, mut sink: LiveSink) -> ProviderTurnResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let bin = find_codex_bin()
+    if bin.is_empty() { return err_turn("codex", model, 0, "codex subscription cli not found") }
+    if !session_id.is_empty() && !is_safe_cli_token(session_id) { return err_turn("codex", model, 0, "invalid session_id") }
+    if !model.is_empty() && !is_safe_cli_token(model) { return err_turn("codex", model, 0, "invalid model name") }
+    let mcp = codex_mcp_from_file(mcp_config_path)
+    let call = CodexCall {
+        bin: bin, cwd: if !cwd.is_empty() && path_exists(cwd) { cwd.clone() } else { "" },
+        model: model.clone(), opts: opts.clone(), env: codex_child_env(mcp.env.view_of()), mcp: mcp, start_ms: now_ms(),
+    }
+    // codex exec has no system-prompt flag: the first message carries it and
+    // the thread keeps it, so a resume sends only the new message.
+    let full = combine_system_and_prompt(system_prompt, prompt)
+    if session_id.is_empty() { return codex_once(call, full, "", mut sink) }
+    let first = codex_once(call, prompt, session_id, mut sink)
+    if first.error != CODEX_LOST_SESSION { return first }
+    codex_once(call, full, "", mut sink)
+}
+
+// The ChatGPT desktop app for Mac ships the Codex CLI inside its bundle, so a
+// Mac with only ChatGPT installed can still run Codex agents.
+priv fn codex_in_chatgpt_app(home: str) -> str needs { std.sys.Fs } {
+    let rel = "ChatGPT.app/Contents/Resources/codex-cli/bin/codex"
+    if path_exists("/Applications/${rel}") { return "/Applications/${rel}" }
+    if !home.is_empty() && path_exists("${home}/Applications/${rel}") { return "${home}/Applications/${rel}" }
+    ""
+}

@@ -25,6 +25,8 @@ In this order:
 3. Common install folders: Homebrew, `/usr/local/bin`, `~/.local/bin`,
    `~/.bun/bin`, `~/.npm-global/bin`, `~/.volta/bin` and `~/.opencode/bin`.
 4. Tools that OpenBot already installed on this computer.
+5. Codex only: the copy inside the ChatGPT app for Mac
+   (`ChatGPT.app/Contents/Resources/codex-cli`), so ChatGPT alone is enough.
 
 The version on the card comes from the install folder (for example
 `Caskroom/claude-code/2.1.193` or a `package.json`), so checking providers
@@ -38,7 +40,7 @@ does not start every tool. Only when that fails does BloodBot run
 | Live reply text | ✓ | ✓ | ✓ | ✓ |
 | Live tool cards | ✓ | ✓ | ✓ | ✓ |
 | Chat keeps its memory (session resume) | ✓ | ✓ | ✓ | ✓ |
-| BloodBot tools (MCP: board, memory, tables, browser) | ✓ | — | — | ✓ |
+| BloodBot tools (MCP: board, memory, tables, browser) | ✓ | ✓ | — | ✓ |
 | Model picker | built-in list | built-in list | built-in list | live list from `opencode models` |
 
 What runs under the hood, for each turn:
@@ -46,7 +48,11 @@ What runs under the hood, for each turn:
 - **Claude:** `claude -p --output-format stream-json`, with `--resume <session>`
   for the next message, `--append-system-prompt` for the agent's instructions
   and `--mcp-config` for BloodBot's tools.
-- **Codex:** `codex exec --json`, then `codex exec resume <session>`.
+- **Codex:** `codex exec --json`, then `codex exec resume <session>`. The
+  instructions go with the first message only, and a lost session is replaced
+  by a new one. BloodBot's tools go in as `-c mcp_servers.<name>...` settings,
+  approved ahead (`codex exec` cannot ask); their secret env values travel
+  only in the environment, never on the command line.
 - **Gemini:** `gemini -o stream-json`, then `--resume <session>`. If Gemini
   lost the old session, BloodBot starts a new one by itself instead of
   failing the message. The agent's instructions go with the first message

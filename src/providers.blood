@@ -115,7 +115,9 @@ priv fn find_codex_bin() -> str needs { std.sys.Fs, std.sys.Env } {
     if !ov.is_empty() && path_exists(ov) { return ov }
     let p = find_cli("codex")
     if !p.is_empty() { return p }
-    find_in_openbot_runtimes("codex", "codex")
+    let rt = find_in_openbot_runtimes("codex", "codex")
+    if !rt.is_empty() { return rt }
+    codex_in_chatgpt_app(default_home_dir())
 }
 
 priv fn find_gemini_bin() -> str needs { std.sys.Fs, std.sys.Env } {
@@ -572,33 +574,6 @@ pub fn run_claude_turn(prompt: str, system_prompt: str, cwd: str, model: str, se
         .Ok(out) => {
             let parsed = parse_claude_stream_json(out.stdout)
             finalize_cli_turn("claude", model, start_ms, out, mut parsed)
-            parsed
-        }
-    }
-}
-
-pub fn run_codex_turn(prompt: str, system_prompt: str, cwd: str, model: str, session_id: str, _mcp_config_path: str, opts: TurnOpts, mut sink: LiveSink) -> ProviderTurnResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
-    let bin = find_codex_bin()
-    if bin.is_empty() { return err_turn("codex", model, 0, "codex subscription cli not found") }
-    if !session_id.is_empty() && !is_safe_cli_token(session_id) { return err_turn("codex", model, 0, "invalid session_id") }
-    if !model.is_empty() && !is_safe_cli_token(model) { return err_turn("codex", model, 0, "invalid model name") }
-    let start_ms = now_ms()
-    let cmd = std.sys.command(bin)
-    scrub_child_env(mut cmd)
-    arg2(mut cmd, "exec", "--json")
-    std.sys.arg(mut cmd, "--skip-git-repo-check")
-    if !cwd.is_empty() && path_exists(cwd) { arg2(mut cmd, "-C", cwd) }
-    if !model.is_empty() { arg2(mut cmd, "-m", model) }
-    for a in codex_opt_args(opts) { std.sys.arg(mut cmd, a) }
-    if !session_id.is_empty() { arg2(mut cmd, "resume", session_id) }
-    std.sys.arg(mut cmd, "--")
-    std.sys.arg(mut cmd, combine_system_and_prompt(system_prompt, prompt))
-    std.sys.timeout(mut cmd, DEFAULT_TURN_TIMEOUT_NS)
-    match run_cli_live(cmd, "codex", mut sink) {
-        .Err(msg) => err_turn("codex", model, now_ms() - start_ms, msg)
-        .Ok(out) => {
-            let parsed = parse_codex_jsonl(out.stdout)
-            finalize_cli_turn("codex", model, start_ms, out, mut parsed)
             parsed
         }
     }
