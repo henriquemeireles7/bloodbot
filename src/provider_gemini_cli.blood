@@ -1,0 +1,214 @@
+namespace bloodbot
+
+// Gemini CLI driver (the `gemini` binary, not Antigravity ACP).
+// Runs `gemini --prompt=... -o stream-json`, which prints one JSON event per
+// line: init (session_id, model), message (assistant deltas), tool_use,
+// tool_result, error and result (status, stats). Turns resume with
+// `--resume <uuid>`; a lost session starts a fresh one instead of failing.
+
+const GEMINI_LOST_SESSION: str = "gemini session not found"
+
+// Gemini tool ids look like "<tool>__<tool>_<ms>_<n>"; tool_result events
+// carry only the id, so the name comes from its prefix.
+pub fn gemini_tool_name_from_id(id: str) -> str {
+    let n = id.len()
+    let i = 0u64
+    while i + 1u64 < n {
+        if id.byte(i) == '_' && id.byte(i + 1u64) == '_' { return id[0u64..i].clone() }
+        i += 1u64
+    }
+    ""
+}
+
+priv fn gemini_error_text(c: std.json.Cursor, fallback: str) -> str fails { std.json.Bad } {
+    if c.opt_field("error")? is .Some(e) {
+        let m = e.str_or("message", "")?
+        if !m.is_empty() { return m }
+    }
+    first_nonempty(c.str_or("message", "")?, fallback)
+}
+
+priv fn gemini_result_line(mut res: ProviderTurnResult, c: std.json.Cursor, last_err: str) fails { std.json.Bad } {
+    if c.opt_field("stats")? is .Some(s) {
+        res.input_tokens = s.i64_or("input_tokens", 0)?
+        res.output_tokens = s.i64_or("output_tokens", 0)?
+        res.cached_tokens = s.i64_or("cached", 0)?
+    }
+    if c.str_or("status", "success")? == "error" {
+        res.ok = false
+        res.error = gemini_error_text(c, if last_err.is_empty() { "gemini turn failed" } else { last_err })?
+    }
+}
+
+priv fn gemini_tool_result(mut res: ProviderTurnResult, c: std.json.Cursor) fails { std.json.Bad } {
+    let id = c.str_or("tool_id", "")?
+    let st = failed_status(c.str_or("status", "success")?)
+    let out = first_nonempty(truncate_preview(c.str_or("output", "")?, 240u64), if st == "error" { gemini_error_text(c, "")? } else { "" })
+    upsert_tool_call(mut res.tool_calls, id, gemini_tool_name_from_id(id), "", out, st)
+}
+
+// Returns the event type ("" for a line that is not a Gemini event).
+priv fn gemini_stream_line(mut res: ProviderTurnResult, mut reply: std.bytes.Bytes, mut last_err: str, line: str) -> str fails { std.json.Bad } {
+    let c = std.json.Cursor.new(line)
+    let t = c.str_or("type", "")?
+    if t == "init" {
+        let sid = c.str_or("session_id", "")?
+        if !sid.is_empty() { res.session_id = sid }
+        let m = c.str_or("model", "")?
+        if !m.is_empty() && m != "auto" { res.model = m }
+    } else if t == "message" {
+        if c.str_or("role", "")? == "assistant" { reply.push_str(c.str_or("content", "")?) }
+    } else if t == "tool_use" {
+        let id = c.str_or("tool_id", "")?
+        upsert_tool_call(mut res.tool_calls, id, c.str_or("tool_name", "tool")?, opt_field_preview(c, "parameters", false)?, "", "running")
+    } else if t == "tool_result" {
+        gemini_tool_result(mut res, c)?
+    } else if t == "error" {
+        let m = c.str_or("message", "")?
+        if !m.is_empty() { last_err = m }
+    } else if t == "result" {
+        gemini_result_line(mut res, c, last_err)?
+    } else {
+        return ""
+    }
+    t
+}
+
+pub fn parse_gemini_stream_json(raw: str) -> ProviderTurnResult {
+    let res = ProviderTurnResult { provider: "gemini" }
+    let reply = std.bytes.Bytes.new()
+    let last_err = ""
+    let typed = false
+    for line in raw.lines() {
+        let obj = json_object_line(line)
+        if obj.is_empty() { continue }
+        let t = try { gemini_stream_line(mut res, mut reply, mut last_err, obj)? } catch { std.json.Bad { .. } => "" }
+        if !t.is_empty() { typed = true }
+    }
+    // Older CLIs print one JSON object (or plain text) instead of events.
+    if !typed { return parse_gemini_cli_json(raw) }
+    res.reply = std.text.from_utf8_lossy(reply.view_of()).trim()
+    if res.reply.is_empty() && res.ok && !last_err.is_empty() {
+        res.ok = false
+        res.error = last_err
+    }
+    res
+}
+
+pub fn parse_gemini_cli_json(raw: str) -> ProviderTurnResult {
+    let res = ProviderTurnResult { provider: "gemini" }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return res }
+    let ok: bool = try {
+        let c = std.json.Cursor.new(trimmed)
+        let r1 = c.str_or("response", "")?
+        let r2 = if !r1.is_empty() { r1 } else { c.str_or("text", "")? }
+        res.reply = if !r2.is_empty() { r2 } else { c.str_or("result", "")? }
+        let sid = c.str_or("session_id", "")?
+        if !sid.is_empty() { res.session_id = sid }
+        if c.opt_field("usage")? is .Some(u) {
+            res.input_tokens = u.i64_or("input_tokens", u.i64_or("promptTokenCount", 0)?)?
+            res.cached_tokens = u.i64_or("cached_tokens", u.i64_or("cachedContentTokenCount", 0)?)?
+            res.output_tokens = u.i64_or("output_tokens", u.i64_or("candidatesTokenCount", 0)?)?
+        }
+        if c.opt_field("error")? is .Some(eo) {
+            res.ok = false
+            res.error = cursor_preview(eo, 240u64, false)
+        }
+        true
+    } catch { std.json.Bad { .. } => false }
+    if !ok { res.reply = trimmed }
+    res
+}
+
+// Live chat events: reply deltas and tool cards while the turn runs.
+priv fn live_gemini_line(mut sink: LiveSink, line: str) needs { std.sys.Fs, std.sys.Clock } fails { std.json.Bad } {
+    let c = std.json.Cursor.new(line)
+    let t = c.str_or("type", "")?
+    if t == "message" {
+        if c.str_or("role", "")? == "assistant" { live_delta(mut sink, c.str_or("content", "")?) }
+        return
+    }
+    let id = c.str_or("tool_id", "")?
+    if t == "tool_use" {
+        let name = c.str_or("tool_name", "tool")?
+        live_emit(mut sink, "tool_start", name, live_tool_meta(id, name, opt_field_preview(c, "parameters", false)?, "", "running"))
+    } else if t == "tool_result" {
+        let st = failed_status(c.str_or("status", "success")?)
+        let out = first_nonempty(truncate_preview(c.str_or("output", "")?, 240u64), if st == "error" { gemini_error_text(c, "")? } else { "" })
+        live_emit(mut sink, "tool_done", st, live_tool_meta(id, gemini_tool_name_from_id(id), "", out, st))
+    }
+}
+
+// Gemini reads `@path` in a prompt as "attach this file". Skill lists and
+// memories in the system prompt are text, so their @ signs are escaped; the
+// user's own message keeps @file working.
+pub fn gemini_escape_at(s: str) -> str {
+    if !s.contains("@") { return s.clone() }
+    std.text.replace(std.text.replace(s, "\\@", "@"), "@", "\\@")
+}
+
+// Drops the CLI's terminal warnings so a real error reaches the chat.
+pub fn gemini_clean_stderr(err: str) -> str {
+    let kept: Vec<str> = []
+    for line in err.lines() {
+        let t = line.trim()
+        if t.is_empty() || t.starts_with("Warning: 256-color") || t.starts_with("Ripgrep is not available") { continue }
+        kept.push(t)
+    }
+    std.text.join(kept, "\n")
+}
+
+// The inherited environment plus GEMINI_CLI_TRUST_WORKSPACE=true: headless
+// Gemini refuses untrusted folders, and older CLIs reject --skip-trust.
+priv fn gemini_child_env() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for kv in std.sys.Env.vars() {
+        let (k, v) = kv
+        if k == "GEMINI_CLI_TRUST_WORKSPACE" { continue }
+        out.push("${k}=${v}")
+    }
+    out.push("GEMINI_CLI_TRUST_WORKSPACE=true")
+    out
+}
+
+// A resume that found no saved session: Gemini prints "Error resuming
+// session" and exits 42 (bad input) before any event.
+pub fn gemini_resume_failed(parsed: ProviderTurnResult, err_txt: str, code: i64, stdout: str) -> bool {
+    if !parsed.reply.is_empty() { return false }
+    err_txt.contains("Error resuming session") || (code == 42 && stdout.trim().is_empty())
+}
+
+priv fn gemini_cli_once(bin: str, prompt: str, cwd: str, model: str, session_id: str, mut sink: LiveSink, start_ms: i64) -> ProviderTurnResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let cmd = std.sys.command(bin)
+    std.sys.arg(mut cmd, "--prompt=${prompt}")
+    arg2(mut cmd, "--output-format", "stream-json")
+    if !model.is_empty() { arg2(mut cmd, "-m", model) }
+    if !session_id.is_empty() { arg2(mut cmd, "--resume", session_id) }
+    if !cwd.is_empty() && path_exists(cwd) { std.sys.in_dir(mut cmd, cwd) }
+    cmd.env = .Some(gemini_child_env())
+    std.sys.timeout(mut cmd, DEFAULT_TURN_TIMEOUT_NS)
+    match run_cli_live(cmd, "gemini", mut sink) {
+        .Err(msg) => err_turn("gemini", model, now_ms() - start_ms, msg)
+        .Ok(out) => {
+            let parsed = parse_gemini_stream_json(out.stdout)
+            let err_txt = gemini_clean_stderr(out.stderr)
+            if !session_id.is_empty() && gemini_resume_failed(parsed, err_txt, exit_code_i64(out.status), out.stdout) {
+                return err_turn("gemini", model, now_ms() - start_ms, GEMINI_LOST_SESSION)
+            }
+            let clean = std.sys.Output { status: out.status, stdout: "", stderr: err_txt, timed_out: out.timed_out, elapsed_ms: out.elapsed_ms }
+            finalize_cli_turn("gemini", model, start_ms, clean, mut parsed)
+            parsed
+        }
+    }
+}
+
+pub fn run_gemini_cli_turn(bin: str, prompt: str, system_prompt: str, cwd: str, model: str, session_id: str, mut sink: LiveSink, start_ms: i64) -> ProviderTurnResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    // A resumed session already holds the system prompt from its first turn;
+    // sending it again would add ~20 KB to the history on every turn.
+    let full = combine_system_and_prompt(gemini_escape_at(system_prompt), prompt)
+    if session_id.is_empty() { return gemini_cli_once(bin, full, cwd, model, "", mut sink, start_ms) }
+    let first = gemini_cli_once(bin, prompt, cwd, model, session_id, mut sink, start_ms)
+    if first.error != GEMINI_LOST_SESSION { return first }
+    gemini_cli_once(bin, full, cwd, model, "", mut sink, start_ms)
+}

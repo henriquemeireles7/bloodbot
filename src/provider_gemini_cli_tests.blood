@@ -1,0 +1,75 @@
+namespace bloodbot
+
+// Lines below were captured from Gemini CLI 0.74.1 `-o stream-json` runs.
+
+test "gemini stream-json gives reply, session, model, tokens and tool cards" {
+    let lines: Vec<str> = [
+        "Warning: 256-color support not detected.",
+        r#"{"type":"init","timestamp":"2026-12-27T06:08:12.573Z","session_id":"ecbd80c4-a4fd-4e3e-8088-a214633a2f2a","model":"gemini-2.5-flash"}"#,
+        r#"{"type":"message","timestamp":"2026-12-27T06:08:12.583Z","role":"user","content":"list"}"#,
+        r#"{"type":"tool_use","timestamp":"2026-12-27T06:08:12.884Z","tool_name":"list_directory","tool_id":"list_directory__list_directory_1798351692654_0","parameters":{"dir_path":"."}}"#,
+        r#"{"type":"tool_result","timestamp":"2026-12-27T06:08:13.037Z","tool_id":"list_directory__list_directory_1798351692654_0","status":"success"}"#,
+        r#"{"type":"tool_use","timestamp":"2026-12-27T06:08:13.045Z","tool_name":"run_shell_command","tool_id":"run_shell_command__run_shell_command_1798351693044_0","parameters":{"command":"echo hi"}}"#,
+        r#"{"type":"tool_result","timestamp":"2026-12-27T06:08:13.055Z","tool_id":"run_shell_command__run_shell_command_1798351693044_0","status":"error","output":"Tool not found","error":{"type":"tool_not_registered","message":"Tool not found"}}"#,
+        r#"{"type":"message","timestamp":"2026-12-27T06:08:13.070Z","role":"assistant","content":"Done ","delta":true}"#,
+        r#"{"type":"message","timestamp":"2026-12-27T06:08:13.071Z","role":"assistant","content":"listing.","delta":true}"#,
+        r#"{"type":"result","timestamp":"2026-12-27T06:08:13.072Z","status":"success","stats":{"total_tokens":203,"input_tokens":190,"output_tokens":13,"cached":20,"input":170,"duration_ms":502,"tool_calls":2}}"#,
+    ]
+    let res = parse_gemini_stream_json(std.text.join(lines, "\n"))
+    assert res.ok
+    assert res.provider == "gemini"
+    assert res.session_id == "ecbd80c4-a4fd-4e3e-8088-a214633a2f2a"
+    assert res.model == "gemini-2.5-flash"
+    assert res.reply == "Done listing."
+    assert res.input_tokens == 190
+    assert res.output_tokens == 13
+    assert res.cached_tokens == 20
+    assert res.tool_calls.len() == 2u64
+    assert res.tool_calls[0].name == "list_directory"
+    assert res.tool_calls[0].status == "ok"
+    assert res.tool_calls[0].input_preview.contains("dir_path")
+    assert res.tool_calls[1].name == "run_shell_command"
+    assert res.tool_calls[1].status == "error"
+    assert res.tool_calls[1].output_preview == "Tool not found"
+}
+
+test "gemini stream-json reports a failed turn and keeps older formats working" {
+    let failed: Vec<str> = [
+        r#"{"type":"init","session_id":"s1","model":"auto"}"#,
+        r#"{"type":"error","severity":"error","message":"quota exceeded"}"#,
+        r#"{"type":"result","status":"error","error":{"type":"FatalError","message":"You have exhausted your daily quota."},"stats":{"input_tokens":5,"output_tokens":0,"cached":0}}"#,
+    ]
+    let res = parse_gemini_stream_json(std.text.join(failed, "\n"))
+    assert !res.ok
+    assert res.error == "You have exhausted your daily quota."
+    assert res.session_id == "s1"
+    assert res.model == ""
+    let only_err = parse_gemini_stream_json(r#"{"type":"error","severity":"error","message":"boom"}"#)
+    assert !only_err.ok
+    assert only_err.error == "boom"
+    let old = parse_gemini_stream_json(r#"{"response":"hi there","session_id":"old1","usage":{"input_tokens":3,"output_tokens":2}}"#)
+    assert old.ok
+    assert old.reply == "hi there"
+    assert old.session_id == "old1"
+    assert parse_gemini_stream_json("plain words").reply == "plain words"
+}
+
+test "gemini helpers name tools from ids and drop terminal warnings" {
+    assert gemini_tool_name_from_id("read_file__read_file_1798351692654_0") == "read_file"
+    assert gemini_tool_name_from_id("plain") == ""
+    assert gemini_tool_name_from_id("") == ""
+    assert gemini_escape_at("Covers @algo and \\@done, mail a@b") == "Covers \\@algo and \\@done, mail a\\@b"
+    assert gemini_escape_at("no signs") == "no signs"
+    let err = "Warning: 256-color support not detected. Using a terminal...\nRipgrep is not available. Falling back to GrepTool.\nError resuming session: Invalid session identifier \"x\".\n"
+    assert gemini_clean_stderr(err) == "Error resuming session: Invalid session identifier \"x\"."
+}
+
+test "a lost gemini session is spotted from stderr or exit 42 with no events" {
+    let empty = ProviderTurnResult { provider: "gemini" }
+    assert gemini_resume_failed(empty, "Error resuming session: Invalid session identifier", 42, "")
+    assert gemini_resume_failed(empty, "", 42, "  \n")
+    assert !gemini_resume_failed(empty, "", 1, "")
+    assert !gemini_resume_failed(empty, "", 42, r#"{"type":"init","session_id":"s"}"#)
+    let replied = ProviderTurnResult { provider: "gemini", reply: "hi" }
+    assert !gemini_resume_failed(replied, "Error resuming session", 42, "")
+}

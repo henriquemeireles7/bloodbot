@@ -533,32 +533,6 @@ pub fn parse_acp_lines(raw: str) -> ProviderTurnResult {
     res
 }
 
-priv fn parse_gemini_cli_json(raw: str) -> ProviderTurnResult {
-    let res = ProviderTurnResult { provider: "gemini" }
-    let trimmed = raw.trim()
-    if trimmed.is_empty() { return res }
-    let ok: bool = try {
-        let c = std.json.Cursor.new(trimmed)
-        let r1 = c.str_or("response", "")?
-        let r2 = if !r1.is_empty() { r1 } else { c.str_or("text", "")? }
-        res.reply = if !r2.is_empty() { r2 } else { c.str_or("result", "")? }
-        let sid = c.str_or("session_id", "")?
-        if !sid.is_empty() { res.session_id = sid }
-        if c.opt_field("usage")? is .Some(u) {
-            res.input_tokens = u.i64_or("input_tokens", u.i64_or("promptTokenCount", 0)?)?
-            res.cached_tokens = u.i64_or("cached_tokens", u.i64_or("cachedContentTokenCount", 0)?)?
-            res.output_tokens = u.i64_or("output_tokens", u.i64_or("candidatesTokenCount", 0)?)?
-        }
-        if c.opt_field("error")? is .Some(eo) {
-            res.ok = false
-            res.error = cursor_preview(eo, 240u64, false)
-        }
-        true
-    } catch { std.json.Bad { .. } => false }
-    if !ok { res.reply = trimmed }
-    res
-}
-
 // ---------------------------------------------------------------------------
 // Execution Adapters: Claude, Codex, Gemini/Antigravity ACP, Mock
 // ---------------------------------------------------------------------------
@@ -741,7 +715,7 @@ priv fn run_antigravity_acp_inner(bin: str, prompt: str, system_prompt: str, cwd
     res
 }
 
-pub fn run_gemini_turn(prompt: str, system_prompt: str, cwd: str, model: str, session_id: str, _mcp_config_path: str) -> ProviderTurnResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+pub fn run_gemini_turn(prompt: str, system_prompt: str, cwd: str, model: str, session_id: str, _mcp_config_path: str, mut sink: LiveSink) -> ProviderTurnResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let bin = find_gemini_bin()
     if bin.is_empty() { return err_turn("gemini", model, 0, "gemini/antigravity subscription cli not found") }
     let start_ms = now_ms()
@@ -749,20 +723,7 @@ pub fn run_gemini_turn(prompt: str, system_prompt: str, cwd: str, model: str, se
         return try { run_antigravity_acp_inner(bin, prompt, system_prompt, cwd, model, session_id, start_ms)? }
             catch { std.sys.IoError { path, .. } => err_turn("gemini", model, now_ms() - start_ms, "failed to spawn antigravity acp (${path})") }
     }
-    let cmd = std.sys.command(bin)
-    arg2(mut cmd, "-p", combine_system_and_prompt(system_prompt, prompt))
-    arg2(mut cmd, "--output-format", "json")
-    if !model.is_empty() { arg2(mut cmd, "-m", model) }
-    if !cwd.is_empty() && path_exists(cwd) { std.sys.in_dir(mut cmd, cwd) }
-    std.sys.timeout(mut cmd, DEFAULT_TURN_TIMEOUT_NS)
-    match run_cli_status(cmd, "gemini") {
-        .Err(msg) => err_turn("gemini", model, now_ms() - start_ms, msg)
-        .Ok(out) => {
-            let parsed = parse_gemini_cli_json(out.stdout)
-            finalize_cli_turn("gemini", model, start_ms, out, mut parsed)
-            parsed
-        }
-    }
+    run_gemini_cli_turn(bin, prompt, system_prompt, cwd, model, session_id, mut sink, start_ms)
 }
 
 pub fn run_mock_turn(prompt: str, system_prompt: str, model: str, session_id: str) -> ProviderTurnResult {
