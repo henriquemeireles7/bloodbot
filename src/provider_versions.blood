@@ -1,0 +1,55 @@
+namespace bloodbot
+
+// Provider CLI versions, remembered per binary.
+//
+// The server runs on one thread, and the Providers page used to start every
+// CLI with --version on each load. Node CLIs take 0.3-2 s to print it, and a
+// CLI that hangs (a login prompt, a broken install) froze every request until
+// it exited. Now the answer is kept in a small file next to the models cache,
+// keyed by the binary's path, size and change time, so a new install or an
+// upgrade is probed again and nothing else is.
+
+/// Cache key for one binary: changes when it is replaced or upgraded.
+priv fn version_cache_key(bin: str) -> str needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.lstat(bin)? } catch { std.sys.IoError { .. } => return "" }
+    "${bin}|${st.len}|${st.modified.ns}"
+}
+
+priv fn version_cache_path(dir: str, name: str) -> str {
+    std.path.join(dir, "cache/version-${name}.txt")
+}
+
+/// The saved version when the file's first line is `key`. Pure, for tests.
+pub fn version_from_cache(text: str, key: str) -> Option<str> {
+    if key.is_empty() { return .None }
+    let nl = try { text.find("\n")? } catch { NotFound { .. } => return .None }
+    if text[0u64..nl] != key { return .None }
+    .Some(text[(nl + 1u64)..text.len()].trim().clone())
+}
+
+/// A version saved for this exact binary, if any.
+pub fn cached_cli_version(name: str, bin: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    cached_cli_version_in(default_data_dir(), name, bin)
+}
+
+pub fn cached_cli_version_in(dir: str, name: str, bin: str) -> Option<str> needs { std.sys.Fs } {
+    let key = version_cache_key(bin)
+    if key.is_empty() { return .None }
+    let text = try { std.sys.Fs.read_text(version_cache_path(dir, name))? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return .None }
+    version_from_cache(text, key)
+}
+
+/// Remembers what the probe printed (also an empty answer, so a CLI that
+/// never answers is not started again on every page load).
+pub fn save_cli_version(name: str, bin: str, version: str) needs { std.sys.Fs, std.sys.Env } {
+    save_cli_version_in(default_data_dir(), name, bin, version)
+}
+
+pub fn save_cli_version_in(dir: str, name: str, bin: str, version: str) needs { std.sys.Fs } {
+    let key = version_cache_key(bin)
+    if key.is_empty() { return }
+    try {
+        std.sys.Fs.make_dir_all(std.path.join(dir, "cache"))?
+        std.sys.write_text(version_cache_path(dir, name), "${key}\n${version}\n")?
+    } catch { std.sys.IoError { .. } => {} }
+}

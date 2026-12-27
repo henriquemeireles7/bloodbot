@@ -1,0 +1,49 @@
+namespace bloodbot
+
+test "silent sockets expire after the limit and over the cap" {
+    let idle: Vec<IdleConn> = [IdleConn { raw: 7i32, since_ms: 1_000i64 }, IdleConn { raw: 8i32, since_ms: 10_000i64 }]
+    assert idle_expired(idle.view_of(), 15_999i64).is_empty()
+    let gone = idle_expired(idle.view_of(), 16_000i64)
+    assert gone.len() == 1u64
+    assert gone[0u64] == 7i32
+    let many: Vec<IdleConn> = []
+    let i = 0i32
+    while i < 66i32 { many.push(IdleConn { raw: i, since_ms: 0i64 }); i = i + 1i32 }
+    let over = idle_expired(many.view_of(), 1i64)
+    assert over.len() == 2u64
+    assert over[0u64] == 0i32 && over[1u64] == 1i32
+}
+
+test "the loop sleeps until the next silent socket expires or the routine tick" {
+    let none: Vec<IdleConn> = []
+    assert wait_budget_ns(none.view_of(), 100_000i64, 100_000i64) == 60_000_000_000u64
+    assert wait_budget_ns(none.view_of(), 170_000i64, 100_000i64) == 1_000_000u64
+    let one: Vec<IdleConn> = [IdleConn { raw: 9i32, since_ms: 95_000i64 }]
+    assert wait_budget_ns(one.view_of(), 100_000i64, 100_000i64) == 10_000_000_000u64
+    assert idle_index(one.view_of(), 9i32) == .Some(0u64)
+    assert idle_index(one.view_of(), 3i32) == .None
+}
+
+test "a cached CLI version is used only for the same binary" {
+    let text = "/usr/bin/codex|100|5\ncodex-cli 0.40.0\n"
+    assert version_from_cache(text, "/usr/bin/codex|100|5") == .Some("codex-cli 0.40.0")
+    assert version_from_cache(text, "/usr/bin/codex|101|5") == .None
+    assert version_from_cache(text, "") == .None
+    assert version_from_cache("no newline", "no newline") == .None
+    assert version_from_cache("k\n\n", "k") == .Some("")
+}
+
+test "a saved CLI version follows the binary it came from" {
+    provide { std.sys.Host } {
+        let base = "/tmp/bloodbot_vtest_${make_id("d")}"
+        let bin = std.path.join(base, "fakecli")
+        std.sys.Fs.make_dir_all(base)?
+        std.sys.write_text(bin, "#!/bin/sh\necho 9.9.9\n")?
+        assert cached_cli_version_in(base, "fake", bin) == .None
+        save_cli_version_in(base, "fake", bin, "9.9.9")
+        assert cached_cli_version_in(base, "fake", bin) == .Some("9.9.9")
+        std.sys.write_text(bin, "#!/bin/sh\necho 10.0.0 newer\n")?
+        assert cached_cli_version_in(base, "fake", bin) == .None
+        std.sys.Fs.remove_tree(base)?
+    }
+}

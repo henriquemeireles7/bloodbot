@@ -735,21 +735,16 @@ pub fn start_http_server(
     let display_host = if host.trim().is_empty() { "127.0.0.1" } else { host.trim() }
     write_stdout("BloodBot v${VERSION} Mission Control listening on http://${display_host}:${port}\n")
 
-    let running = true
+    // Poll every socket at once; the plain blocking loop below is only the
+    // fallback for a system without readiness polling.
+    let polled = provide { std.sys.Poll.Live } { serve_poll_loop(mut db, mut cache, listener, db_path, repo_dir) }
+    let running = !polled
     while running {
         let accepted: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch {
             std.sys.IoError { kind, .. } => { if kind is .Invalid { running = false }; .None }
         }
         match move accepted {
-            .Some(conn) => {
-                handle_connection(mut db, mut cache, move conn, db_path, repo_dir)
-                let now = now_ms()
-                if now - cache.last_routine_check_ms >= 60_000 {
-                    cache.last_routine_check_ms = now
-                    let _ran = tick_due_routines_async(mut db, db_path)
-                    let _reaped = reap_dead_runs(mut db)
-                }
-            }
+            .Some(conn) => { handle_connection(mut db, mut cache, move conn, db_path, repo_dir); routine_tick(mut db, mut cache, db_path) }
             .None => {}
         }
     }
