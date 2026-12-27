@@ -41,12 +41,12 @@ Rules for ticking an item:
 - [x] Settings page that covers every setting above in one place (`read_settings` gives agents the same view)
 - [x] Run settings per agent: reasoning effort, access (full or workspace), Computer Use, notifications, avatar colour, extra folders, backup models, browser profile (API + MCP `update_profile`; an agent may only narrow them; they reach the claude and codex command lines)
 - [x] One change to many agents (MCP `update_agents`, `POST /api/agents/bulk`), each agent reported on its own
-- [ ] Web UI controls for the run settings above (frontend owner)
-- [ ] Live status in the agent list: idle or working, queued messages and why, turn start, last activity, open waits (MCP `list_agents`)
-- [ ] Start a fresh chat for an agent (MCP `start_new_chat`)
-- [ ] Extra folders asked for by an agent, granted by the user through an approval (MCP `add_agent_folders`)
-- [ ] Named browser profiles that really keep cookies apart (MCP `set_browser_profile`)
-- [ ] Install and switch skills per agent (`read_agent` lists skills with state and version)
+- [x] Web UI controls for the run settings above (frontend owner)
+- [x] Live status in the agent list: idle or working, queued messages and why, turn start, last activity, open waits (MCP `list_agents`)
+- [x] Start a fresh chat for an agent (MCP `start_new_chat`)
+- [x] Extra folders asked for by an agent, granted by the user through an approval (MCP `add_agent_folders`)
+- [x] Named browser profiles that really keep cookies apart (MCP `set_browser_profile`)
+- [x] Install and switch skills per agent (`read_agent` lists skills with state and version)
 
 ## 4. Skills
 - [x] SKILL.md loader across providers
@@ -61,10 +61,10 @@ Rules for ticking an item:
 ## 6. Routines, waits and tasks
 - [x] Cron routines with a $0 gate command
 - [x] Webhook routines
-- [ ] Routine CRUD by MCP (`create_routine`, `update_routine`, `delete_routine`, `test_routine`)
-- [ ] Wait for an event and wake on it (MCP `await_event`, `close_wait`, `list_waits`)
-- [ ] Background tasks (threads) an agent starts and follows (MCP `start_task`, `message_task`, `close_task`)
-- [ ] History search across chats (MCP `history_search`, `history_read`)
+- [x] Routine CRUD by MCP (`create_routine`, `update_routine`, `delete_routine`, `test_routine`)
+- [x] Wait for an event and wake on it (MCP `await_event`, `close_wait`, `list_waits`)
+- [x] Background tasks (threads) an agent starts and follows (MCP `start_task`, `message_task`, `close_task`)
+- [x] History search across chats (MCP `history_search`, `history_read`)
 
 ## 7. Team
 - [x] Async mailbox between agents (`send_message`)
@@ -81,12 +81,12 @@ Rules for ticking an item:
 
 ## 9. Browser and vault
 - [x] Vault store (API)
-- [ ] Browser tools for agents (open, snapshot, click, type, run_script) through blood-browser
-- [ ] Saved logins: list logins and submit a secret into a page without the agent seeing it
+- [x] Browser tools for agents (open, snapshot, click, type, run_script) through blood-browser
+- [x] Saved logins: list logins and submit a secret into a page without the agent seeing it
 
 ## 10. Outputs
-- [ ] Dashboards: cards an agent writes and the UI shows
-- [ ] Static sites: publish, replace, list, delete
+- [x] Dashboards: cards an agent writes and the UI shows
+- [x] Static sites: publish, replace, list, delete
 
 ## 11. Platforms
 - [x] Linux x86-64 and macOS arm64 binaries with SHA256SUMS
