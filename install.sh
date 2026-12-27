@@ -49,6 +49,10 @@ case "$OS-$ARCH" in
   *) die "no prebuilt $ASSET yet; build from source: https://github.com/$REPO" ;;
 esac
 
+if [ "$VERSION" != "latest" ]; then
+  printf '%s\n' "$VERSION" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z._-]+)?$' || die "invalid --version '$VERSION' (expected vX.Y.Z)"
+fi
+
 if [ -n "${BLOODBOT_RELEASE_BASE:-}" ]; then
   BASE="$BLOODBOT_RELEASE_BASE"   # a mirror, or file:///path/to/dist for testing
 elif [ "$VERSION" = "latest" ]; then
@@ -73,15 +77,21 @@ trap 'rm -rf "$TMP"' EXIT INT TERM
 # Plain HTTPS first; if that fails (for example a private repo) and the
 # GitHub CLI is signed in, fetch the same release files through it.
 fetch_release() {
-  curl -fsSL --retry 3 -o "$TMP/$ASSET" "$BASE/$ASSET" 2>/dev/null &&
-    curl -fsSL --retry 3 -o "$TMP/SHA256SUMS" "$BASE/SHA256SUMS" 2>/dev/null && return 0
-  [ -z "${BLOODBOT_RELEASE_BASE:-}" ] || return 1
+  if [ -z "${BLOODBOT_RELEASE_BASE:-}" ]; then
+    curl -fsSL --proto '=https' --tlsv1.2 --retry 3 -o "$TMP/$ASSET" "$BASE/$ASSET" 2>/dev/null &&
+      curl -fsSL --proto '=https' --tlsv1.2 --retry 3 -o "$TMP/SHA256SUMS" "$BASE/SHA256SUMS" 2>/dev/null && return 0
+  else
+    curl -fsSL --retry 3 -o "$TMP/$ASSET" "$BASE/$ASSET" 2>/dev/null &&
+      curl -fsSL --retry 3 -o "$TMP/SHA256SUMS" "$BASE/SHA256SUMS" 2>/dev/null && return 0
+    return 1
+  fi
   command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1 || return 1
   say "Plain download failed; trying the signed-in GitHub CLI ..."
-  TAG=""
-  [ "$VERSION" = "latest" ] || TAG="$VERSION"
-  # shellcheck disable=SC2086
-  gh release download $TAG --repo "$REPO" --pattern "$ASSET" --pattern SHA256SUMS --dir "$TMP" --clobber
+  if [ "$VERSION" = "latest" ]; then
+    gh release download --repo "$REPO" --pattern "$ASSET" --pattern SHA256SUMS --dir "$TMP" --clobber
+  else
+    gh release download "$VERSION" --repo "$REPO" --pattern "$ASSET" --pattern SHA256SUMS --dir "$TMP" --clobber
+  fi
 }
 
 say "Downloading $ASSET ..."
@@ -96,17 +106,21 @@ else
 fi
 [ "$WANT" = "$GOT" ] || die "checksum mismatch for $ASSET (want $WANT, got $GOT)"
 
-tar -xzf "$TMP/$ASSET" -C "$TMP"
-[ -x "$TMP/bloodbot" ] || die "archive has no bloodbot binary"
-mkdir -p "$BIN_DIR"
-# Replace by rename so a running server keeps its old file until restart.
-cp "$TMP/bloodbot" "$BIN_DIR/.bloodbot.new"
-chmod 755 "$BIN_DIR/.bloodbot.new"
-if [ "$OS" = darwin ]; then
-  xattr -d com.apple.quarantine "$BIN_DIR/.bloodbot.new" 2>/dev/null || true
-  codesign --force --sign - "$BIN_DIR/.bloodbot.new" 2>/dev/null || true
+if tar -tzf "$TMP/$ASSET" | grep -Eq '(^/|^\.\./|/\.\./|/\.\.$)'; then
+  die "archive contains unsafe path entries"
 fi
-mv -f "$BIN_DIR/.bloodbot.new" "$BIN_DIR/bloodbot"
+tar -xzf "$TMP/$ASSET" -C "$TMP"
+[ -f "$TMP/bloodbot" ] && [ ! -L "$TMP/bloodbot" ] && [ -x "$TMP/bloodbot" ] || die "archive has no regular bloodbot binary"
+mkdir -p "$BIN_DIR"
+# Replace by rename via an exclusive temp file so symlinks or races cannot redirect writes.
+STAGED="$(mktemp "$BIN_DIR/.bloodbot.new.XXXXXX")"
+cp -- "$TMP/bloodbot" "$STAGED"
+chmod 755 -- "$STAGED"
+if [ "$OS" = darwin ]; then
+  xattr -d com.apple.quarantine "$STAGED" 2>/dev/null || true
+  codesign --force --sign - "$STAGED" 2>/dev/null || true
+fi
+mv -f -- "$STAGED" "$BIN_DIR/bloodbot"
 say "Installed $("$BIN_DIR/bloodbot" version) to $BIN_DIR/bloodbot"
 
 if [ "$SERVICE" = 1 ]; then

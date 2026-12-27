@@ -428,11 +428,23 @@ priv fn s04_handle_runs_threads(
 // Sub-Routers: Attachments & Webhooks
 // ---------------------------------------------------------------------------
 
-priv fn s04_attachment_bytes(att: Attachment) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
-    try { .Ok(std.sys.Fs.read(att.storage_path)?) } catch { std.sys.IoError { .. } => .Err("Attachment file missing on disk") }
+priv fn s04_attachment_bytes(att: Attachment) -> Result<Vec<u8>, str> needs { std.sys.Fs, std.sys.Env } {
+    let real_file = try { std.sys.Fs.resolve(att.storage_path)? } catch { std.sys.IoError { .. } => return .Err("Attachment file missing on disk") }
+    let data_dir = default_data_dir()
+    let real_data = try { std.sys.Fs.resolve(data_dir)? } catch { std.sys.IoError { .. } => data_dir.clone() }
+    let att_root = std.path.join(real_data, "attachments")
+    let in_att_root = is_path_within_workspace(att_root, real_file)
+    if !in_att_root {
+        if is_path_within_workspace(real_data, real_file) { return .Err("Attachment path outside attachments root") }
+        let low = std.text.ascii_lower_str(real_file)
+        if att_secret_dir(low) || att_secret_name(std.text.ascii_lower_str(att_base(real_file))) {
+            return .Err("Attachment path blocked")
+        }
+    }
+    try { .Ok(std.sys.Fs.read(real_file)?) } catch { std.sys.IoError { .. } => .Err("Attachment file missing on disk") }
 }
 
-priv fn s04_attachment_json(mut db: bsqlite.Database, aid: str) -> HttpResponse needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn s04_attachment_json(mut db: bsqlite.Database, aid: str) -> HttpResponse needs { std.sys.Fs, std.sys.Env } fails { bsqlite.Error } {
     let .Some(att) = get_attachment(mut db, aid)? else { return http_error(404u16, "Attachment not found") }
     match move s04_attachment_bytes(att) {
         .Ok(bs) => {
@@ -447,27 +459,33 @@ priv fn s04_attachment_json(mut db: bsqlite.Database, aid: str) -> HttpResponse 
 // good; a revalidation (If-None-Match) answers 304 without reading the file.
 const S04_FILE_CACHE: str = "private, max-age=31536000, immutable"
 
-priv fn s04_attachment_raw(mut db: bsqlite.Database, aid: str, inm: str) -> HttpResponse needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn s04_attachment_raw(mut db: bsqlite.Database, aid: str, inm: str) -> HttpResponse needs { std.sys.Fs, std.sys.Env } fails { bsqlite.Error } {
     let .Some(att) = get_attachment(mut db, aid)? else { return http_error(404u16, "Attachment not found") }
+    let ctype = s04_safe_content_type(att.mime_type)
     let tag = "\"a-${att.id}\""
     if etag_matches(inm, tag) {
-        return HttpResponse { status: 304u16, status_text: "Not Modified", content_type: s04_safe_content_type(att.mime_type), etag: tag, cache: S04_FILE_CACHE.clone() }
+        return HttpResponse { status: 304u16, status_text: "Not Modified", content_type: ctype, etag: tag, cache: S04_FILE_CACHE.clone(), sandbox_csp: true }
     }
+    let safe_fn = match s04_sanitize_filename(att.filename) { .Ok(n) => n, .Err(_) => "attachment.bin" }
+    let disp = if ctype.starts_with("image/") { "" } else { "Content-Disposition: attachment; filename=\"${safe_fn}\"\r\n" }
     match move s04_attachment_bytes(att) {
         .Ok(bs) => HttpResponse {
             status: 200u16,
             status_text: "OK",
-            content_type: s04_safe_content_type(att.mime_type),
+            content_type: ctype,
             body: "",
             body_bytes: bs,
             etag: tag,
             cache: S04_FILE_CACHE.clone(),
+            extra_headers: disp,
+            sandbox_csp: true,
+            is_sse: false,
         }
         .Err(msg) => http_error(404u16, msg)
     }
 }
 
-priv fn s04_attachments_get(mut db: bsqlite.Database, req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn s04_attachments_get(mut db: bsqlite.Database, req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env } fails { bsqlite.Error } {
     if req.path == "/api/attachments" { return .Some(s04_ok_json(list_attachments(mut db, query_param(req.query, "thread_id"))?)) }
     let json_id_opt = s04_seg_between(req.path, "/api/attachments/", "/json")
     let data_id_opt = if json_id_opt.is_some() { json_id_opt } else { s04_seg_between(req.path, "/api/attachments/", "/data") }
@@ -477,7 +495,8 @@ priv fn s04_attachments_get(mut db: bsqlite.Database, req: HttpRequest) -> Optio
 }
 
 priv fn s04_attachment_post(mut db: bsqlite.Database, req: HttpRequest) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
-    let tid = s04_json_str(req.body, "thread_id", "")
+    let tid = s04_json_str(req.body, "thread_id", "").trim()
+    if tid.is_empty() { return http_error(400u16, "thread_id is required for attachments") }
     let fname = s04_json_str(req.body, "filename", "")
     let mime = s04_json_str(req.body, "mime_type", "application/octet-stream")
     let b64 = s04_json_str(req.body, "data_base64", "")

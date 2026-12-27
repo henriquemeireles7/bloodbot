@@ -98,35 +98,91 @@ priv struct HeaderMeta {
     origin: str = ""
     fetch_site: str = ""
     inm: str = ""
+    bad: bool = false
+    too_large: bool = false
+}
+
+priv struct HeaderSeen {
+    cl: bool = false
+    host: bool = false
+    auth: bool = false
+    orig: bool = false
+    fs: bool = false
+}
+
+priv fn parse_cl_header(mut m: HeaderMeta, mut seen: HeaderSeen, raw_cl: str) {
+    if seen.cl { m.bad = true }
+    seen.cl = true
+    let parsed_opt: Option<u64> = try { .Some(std.num.parse_u64(raw_cl)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+    match parsed_opt {
+        .Some(n) => if n > MAX_HTTP_BODY_BYTES { m.too_large = true } else { m.clen = n }
+        .None => { m.bad = true }
+    }
+}
+
+priv fn parse_header_line(mut m: HeaderMeta, mut seen: HeaderSeen, line: str) {
+    let lower = ascii_lower_str(line)
+    if lower.starts_with("transfer-encoding:") { m.bad = true; return }
+    if lower.starts_with("content-length:") { parse_cl_header(mut m, mut seen, line[15u64..line.len()].trim()); return }
+    if lower.starts_with("authorization:") { if seen.auth { m.bad = true }; seen.auth = true; m.auth = line[14u64..line.len()].trim(); return }
+    if lower.starts_with("host:") { if seen.host { m.bad = true }; seen.host = true; m.host = lower[5u64..lower.len()].trim(); return }
+    if lower.starts_with("origin:") { if seen.orig { m.bad = true }; seen.orig = true; m.origin = lower[7u64..lower.len()].trim(); return }
+    if lower.starts_with("sec-fetch-site:") { if seen.fs { m.bad = true }; seen.fs = true; m.fetch_site = lower[15u64..lower.len()].trim(); return }
+    if lower.starts_with("if-none-match:") { m.inm = line[14u64..line.len()].trim() }
 }
 
 priv fn parse_headers_meta(hdr_block: str) -> HeaderMeta {
-    let clen: u64 = 0u64
-    let auth = ""
-    let host = ""
-    let origin = ""
-    let fetch_site = ""
-    let inm = ""
+    let m = HeaderMeta {}
+    let seen = HeaderSeen {}
     let lines = hdr_block.lines()
     for i in 1u64..lines.len() {
         let line = lines[i].trim()
-        let lower = ascii_lower_str(line)
-        if lower.starts_with("content-length:") {
-            let parsed = try { std.num.parse_u64(line[15u64..line.len()].trim())? } catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
-            clen = if parsed > MAX_HTTP_BODY_BYTES { MAX_HTTP_BODY_BYTES } else { parsed }
-        } else if lower.starts_with("authorization:") {
-            auth = line[14u64..line.len()].trim()
-        } else if lower.starts_with("host:") {
-            host = lower[5u64..lower.len()].trim()
-        } else if lower.starts_with("origin:") {
-            origin = lower[7u64..lower.len()].trim()
-        } else if lower.starts_with("sec-fetch-site:") {
-            fetch_site = lower[15u64..lower.len()].trim()
-        } else if lower.starts_with("if-none-match:") {
-            inm = line[14u64..line.len()].trim()
+        if !line.is_empty() { parse_header_line(mut m, mut seen, line) }
+    }
+    m
+}
+
+// Non-blocking recv with a bounded wall-clock deadline so one stalled client
+// can never freeze the single-threaded HTTP or companion accept loop.
+priv fn recv_upto_deadline(
+    fd: std.os.Fd, mut buf: std.bytes.Bytes, chunk: u64, deadline_ms: i64,
+) -> i64 needs { std.sys.Net, std.sys.Clock } {
+    loop {
+        let got: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.recv_upto(fd, mut buf, chunk)?) } catch { e => .Err(e) }
+        match got {
+            .Ok(n) => return n.to_i64()
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind is .WouldBlock {
+                    if now_ms() >= deadline_ms { return -1 }
+                    std.time.sleep(std.time.millis(2))
+                    continue
+                }
+                return 0
+            }
         }
     }
-    HeaderMeta { clen: clen, auth: auth, host: host, origin: origin, fetch_site: fetch_site, inm: inm }
+}
+
+priv fn srv_allowed_host_names(bind_host: str, extra_csv: str) -> Vec<str> {
+    let names: Vec<str> = ["127.0.0.1", "localhost", "[::1]"]
+    let b = bind_host.trim()
+    if !b.is_empty() && b != "0.0.0.0" { names.push(ascii_lower_str(b)) }
+    for e in extra_csv.split(",") {
+        let t = e.trim()
+        if !t.is_empty() { names.push(ascii_lower_str(t)) }
+    }
+    names
+}
+
+priv fn api_origin_allowed(origin: str, port: u16, bind_host: str, extra_csv: str) -> bool {
+    if !origin.starts_with("http://") { return false }
+    let authority = origin[7u64..origin.len()].trim()
+    if authority.is_empty() || authority.contains("/") || authority.contains("@") { return false }
+    for n in srv_allowed_host_names(bind_host, extra_csv) {
+        if authority == "${n}:${port}" { return true }
+        if port == 80u16 && authority == n { return true }
+    }
+    false
 }
 
 priv fn find_crlf_crlf(bs: [u8]) -> Option<u64> {

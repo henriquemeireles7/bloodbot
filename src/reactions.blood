@@ -110,17 +110,17 @@ pub fn react_t_react(mut db: bsqlite.Database, args: Option<std.json.Cursor>) ->
 
 /// `GET /api/threads/<id>/reactions` and `POST /api/messages/<id>/reaction` {emoji}.
 pub fn handle_reactions_route(mut db: bsqlite.Database, req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
-    if req.method == "GET" && req.path.starts_with("/api/threads/") && req.path.ends_with("/reactions") {
-        let tid = req.path["/api/threads/".len()..req.path.len() - "/reactions".len()].clone()
-        if tid.is_empty() || tid.contains("/") { return .None }
-        return .Some(http_json(200u16, "OK", std.json.encode(list_reactions(mut db, tid)?)))
+    if req.method == "GET" {
+        if s04_seg_between(req.path, "/api/threads/", "/reactions") is .Some(tid) {
+            return .Some(http_json(200u16, "OK", std.json.encode(list_reactions(mut db, tid)?)))
+        }
     }
-    if req.method == "POST" && req.path.starts_with("/api/messages/") && req.path.ends_with("/reaction") {
-        let mid = req.path["/api/messages/".len()..req.path.len() - "/reaction".len()].clone()
-        if mid.is_empty() || mid.contains("/") { return .None }
-        return match move set_reaction(mut db, mid, REACT_BY_USER, json_str(req.body, "emoji", ""), now_ms())? {
-            .Ok(r) => .Some(http_json(200u16, "OK", std.json.encode(r)))
-            .Err(msg) => .Some(http_error(400u16, msg))
+    if req.method == "POST" {
+        if s04_seg_between(req.path, "/api/messages/", "/reaction") is .Some(mid) {
+            return match move set_reaction(mut db, mid, REACT_BY_USER, json_str(req.body, "emoji", ""), now_ms())? {
+                .Ok(r) => .Some(http_json(200u16, "OK", std.json.encode(r)))
+                .Err(msg) => .Some(http_error(400u16, msg))
+            }
         }
     }
     .None

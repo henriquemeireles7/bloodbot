@@ -39,19 +39,22 @@ pub struct AppState {
     pub poll_count: i64 = 0
 }
 
-priv fn http_get_body(port: u16, path: str) -> Option<str> needs { std.sys.Net } {
+priv fn http_get_body(port: u16, path: str) -> Option<str> needs { std.sys.Net, std.sys.Env } {
     let addr = std.sys.SocketAddr.V4 {
         ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 },
         port: port,
     }
+    let timeout: Option<std.os.Timespec> = .Some(std.os.Timespec { sec: 3, nsec: 0 })
     let fd = try {
-        std.sys.Net.connect(addr, .None)?
+        std.sys.Net.connect(addr, timeout)?
     } catch {
         std.sys.IoError { .. } => return .None
     }
     defer std.sys.Net.close_quiet(move fd)
 
-    let req_bytes = std.bytes.of_str("GET ${path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+    let tok = (std.sys.Env.var("BLOODBOT_API_TOKEN") ?? "").trim().replace("\r", "").replace("\n", "")
+    let auth_hdr = if tok.is_empty() { "" } else { "Authorization: Bearer ${tok}\r\n" }
+    let req_bytes = std.bytes.of_str("GET ${path} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n${auth_hdr}Connection: close\r\n\r\n")
     try {
         std.sys.Net.send(fd, req_bytes.view_of())?
     } catch {
@@ -74,29 +77,26 @@ priv fn http_get_body(port: u16, path: str) -> Option<str> needs { std.sys.Net }
     } catch {
         NotFound { .. } => return .None
     }
+    let head = text[0u64..sep]
+    if !head.starts_with("HTTP/1.1 200") && !head.starts_with("HTTP/1.0 200") { return .None }
     let body_start = sep + 4u64
     if body_start > text.len() { return .None }
     .Some(text[body_start..text.len()].clone())
 }
 
 priv fn count_json_items(body: str) -> i64 {
+    let raw = std.bytes.of_str(body)
+    let cur = std.json.Cursor.new(raw.view_of())
     let count: i64 = 0
-    let pos: u64 = 0u64
-    let needle = "\"id\":"
-    while pos < body.len() {
-        let rest = body[pos..body.len()].clone()
-        let found: Option<u64> = try { .Some(rest.find(needle)?) } catch { NotFound { .. } => .None }
-        if found is .Some(rel) {
-            count += 1
-            pos = pos + rel + needle.len()
-        } else {
-            break
-        }
-    }
+    let _ok: bool = try {
+        if !(cur.kind()? is .Array) { return 0 }
+        while cur.next_elem()? is .Some(_) { count += 1 }
+        true
+    } catch { std.json.Bad { .. } => false }
     count
 }
 
-priv fn fetch_active_runs_count(port: u16) -> i64 needs { std.sys.Net } {
+priv fn fetch_active_runs_count(port: u16) -> i64 needs { std.sys.Net, std.sys.Env } {
     if http_get_body(port, "/api/runs?status=running") is .Some(body) {
         return count_json_items(body)
     }
@@ -127,7 +127,7 @@ priv fn parse_pulse(body: str, active_runs: i64) -> PulseSnapshot {
     }
 }
 
-priv fn load_pulse() -> PulseSnapshot needs { std.sys.Net } {
+priv fn load_pulse() -> PulseSnapshot needs { std.sys.Net, std.sys.Env } {
     if http_get_body(DAEMON_PORT, "/api/pulse") is .Some(body) {
         let active_runs = fetch_active_runs_count(DAEMON_PORT)
         return parse_pulse(body, active_runs)

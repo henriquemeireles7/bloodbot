@@ -80,13 +80,13 @@ priv fn v04_load_or_create_key() -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.
     v04_read_key(key_path)
 }
 
-priv fn v04_encrypt_secret(key: [u8], plaintext: str) -> Option<str> needs { std.sys.Random } {
+priv fn v04_encrypt_secret(key: [u8], aad_label: str, plaintext: str) -> Option<str> needs { std.sys.Random } {
     let nonce: Vec<u8> = try {
         std.sys.Random.bytes(12u64)?
     } catch {
         std.os.Errno { .. } => return .None
     }
-    let aad: Vec<u8> = []
+    let aad = std.bytes.of_str(aad_label)
     let pt = std.bytes.of_str(plaintext)
     let sealed = std.bytes.Bytes.with_capacity(pt.len() + 16u64)
     try {
@@ -99,7 +99,7 @@ priv fn v04_encrypt_secret(key: [u8], plaintext: str) -> Option<str> needs { std
     .Some("v2:${nonce_hex}:${sealed_hex}")
 }
 
-priv fn v04_decrypt_secret(key: [u8], payload: str) -> Option<str> {
+priv fn v04_decrypt_secret(key: [u8], aad_label: str, payload: str) -> Option<str> {
     let parts: Vec<str> = []
     for p in payload.split(":") {
         parts.push(p.clone())
@@ -110,7 +110,7 @@ priv fn v04_decrypt_secret(key: [u8], payload: str) -> Option<str> {
     try {
         let nonce = std.enc.hex_decode_vec(parts[1u64])?
         let sealed = std.enc.hex_decode_vec(parts[2u64])?
-        let aad: Vec<u8> = []
+        let aad = std.bytes.of_str(aad_label)
         let plain = std.bytes.Bytes.with_capacity(sealed.len())
         std.crypto.aes_gcm_open(key, nonce.view_of(), aad.view_of(), sealed.view_of(), mut plain)?
         .Some(plain.to_str()?)
@@ -119,16 +119,16 @@ priv fn v04_decrypt_secret(key: [u8], payload: str) -> Option<str> {
     }
 }
 
-priv fn v04_seal_with_vault_key(secret: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
+priv fn v04_seal_with_vault_key(aad_label: str, secret: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
     match v04_load_or_create_key() {
-        .Some(key) => v04_encrypt_secret(key.view_of(), secret)
+        .Some(key) => v04_encrypt_secret(key.view_of(), aad_label, secret)
         .None => .None
     }
 }
 
-priv fn v04_open_with_vault_key(enc: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
+priv fn v04_open_with_vault_key(aad_label: str, enc: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
     match v04_load_or_create_key() {
-        .Some(key) => v04_decrypt_secret(key.view_of(), enc)
+        .Some(key) => v04_decrypt_secret(key.view_of(), aad_label, enc)
         .None => .None
     }
 }
@@ -204,19 +204,27 @@ priv fn v04_decode_channel_msg(row: bsqlite.OutRow) -> ChannelMessage {
 pub fn upsert_companion(mut db: bsqlite.Database, c: CompanionNode, token: str) needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { bsqlite.Error } {
     let token_enc: str = ""
     let token_hint: str = c.token_hint.clone()
+    let aad = "bb_companions:${c.id}"
     if !token.is_empty() {
-        token_enc = match v04_seal_with_vault_key(token) {
+        token_enc = match v04_seal_with_vault_key(aad, token) {
             .Some(enc) => enc
             .None => fail bsqlite.Error.Io
         }
         token_hint = v04_mask_hint(token)
     } else {
         let p_old: Vec<bsqlite.OwnedVal> = [sql_text(c.id)]
-        let old_rs = db.query_params("SELECT token_enc, token_hint FROM bb_companions WHERE id = ? LIMIT 1", p_old)?
+        let old_rs = db.query_params("SELECT host, port, token_enc, token_hint FROM bb_companions WHERE id = ? LIMIT 1", p_old)?
         if !old_rs.rows.is_empty() {
-            token_enc = row_str(old_rs.rows[0u64], 0u64)
-            if token_hint.is_empty() {
-                token_hint = row_str(old_rs.rows[0u64], 1u64)
+            let old_host = row_str(old_rs.rows[0u64], 0u64)
+            let old_port = row_i64(old_rs.rows[0u64], 1u64)
+            // Never carry a stored token across a host/port change (prevents redirect token theft).
+            if old_host == c.host && old_port == c.port {
+                token_enc = row_str(old_rs.rows[0u64], 2u64)
+                if token_hint.is_empty() {
+                    token_hint = row_str(old_rs.rows[0u64], 3u64)
+                }
+            } else {
+                token_hint = ""
             }
         }
     }
@@ -252,7 +260,7 @@ pub fn get_companion_secret(mut db: bsqlite.Database, id: str) -> Option<(Compan
     if enc.is_empty() {
         return .Some((node, ""))
     }
-    match v04_open_with_vault_key(enc) {
+    match v04_open_with_vault_key("bb_companions:${node.id}", enc) {
         .Some(plain) => .Some((node, plain))
         .None => .None
     }
@@ -271,7 +279,7 @@ pub fn delete_companion(mut db: bsqlite.Database, id: str) -> bool needs { std.s
 pub fn save_vault_secret(mut db: bsqlite.Database, id: str, name: str, kind: str, scope: str, secret_value: str, ts: i64) -> VaultItemMeta needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { bsqlite.Error } {
     let k = if kind.trim().is_empty() { "api_key" } else { kind }
     let sc = if scope.trim().is_empty() { "global" } else { scope }
-    let ciphertext = match v04_seal_with_vault_key(secret_value) {
+    let ciphertext = match v04_seal_with_vault_key("bb_vault_items:${id}", secret_value) {
         .Some(enc) => enc
         .None => fail bsqlite.Error.Io
     }

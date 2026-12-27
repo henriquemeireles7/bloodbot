@@ -9,10 +9,10 @@ priv fn cliv4_join_from(xs: [str], start: u64) -> str {
 }
 
 priv fn cliv4_mask_hint(secret: str) -> str {
-    if secret.len() <= 4u64 { return "***" }
-    let start = secret.floor_char_boundary(secret.len() - 4u64)
-    let tail = secret[start..secret.len()].clone()
-    "***${tail}"
+    let t = secret.trim()
+    if t.len() < 8u64 { return "***" }
+    let start = t.floor_char_boundary(t.len() - 4u64)
+    "***${t[start..t.len()]}"
 }
 
 priv fn cliv4_json_flag(key: str, ok: bool, id_key: str, id_val: str) -> str {
@@ -248,9 +248,10 @@ priv fn cliv4_runs(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys
 
 priv fn cliv4_companion_serve(opts: CliOpts, port_u16: u16) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
     let token = flag_str(opts.rest, "--token", "")
+    if token == "-" { token = cliv4_read_secret_stdin() }
     if token.is_empty() { token = std.sys.Env.var("BLOODBOT_COMPANION_TOKEN") ?? "" }
     if token.is_empty() {
-        write_stderr("usage: bloodbot companion serve [--host 127.0.0.1] [--port 7778] --token <tok> [--workspace <dir>]")
+        write_stderr("usage: BLOODBOT_COMPANION_TOKEN=<tok> bloodbot companion serve [--host 127.0.0.1] [--port 7778] [--token -|<tok>] [--workspace <dir>]")
         return 2u8
     }
     let ws = flag_str(opts.rest, "--workspace", ".")
@@ -279,8 +280,10 @@ priv fn cliv4_companion_list(mut db: bsqlite.Database, json: bool) -> u8 needs {
 priv fn cliv4_companion_add(mut db: bsqlite.Database, pos: Vec<str>, opts: CliOpts, port_u16: u16) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
     let name = if !pos.is_empty() { pos[0u64].clone() } else { flag_str(opts.rest, "--name", "") }
     let token = flag_str(opts.rest, "--token", "")
+    if token == "-" { token = cliv4_read_secret_stdin() }
+    if token.is_empty() { token = std.sys.Env.var("BLOODBOT_COMPANION_TOKEN") ?? "" }
     if name.trim().is_empty() || token.is_empty() {
-        write_stderr("usage: bloodbot companion add <name> [--host H] [--port 7778] --token <tok> [--os macos|linux|windows]")
+        write_stderr("usage: BLOODBOT_COMPANION_TOKEN=<tok> bloodbot companion add <name> [--host H] [--port 7778] [--token -|<tok>] [--os macos|linux|windows]")
         return 2u8
     }
     let node = CompanionNode {

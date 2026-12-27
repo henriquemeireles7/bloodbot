@@ -1,0 +1,234 @@
+namespace bloodbot
+
+// Adversarial security regression tests covering every confirmed finding from
+// the v0.5.0 security audit (j_5cedbab923).
+
+priv fn sec_rm_tree(path: str) needs { std.sys.Fs } {
+    let _rm = try std.sys.Fs.remove_tree(path)
+}
+
+test "security: SQL tables guard blocks /* */ comment bypass, system reads, mutating pragmas, and multi-stmt" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        init_schema(mut db)?
+        assert execute_table_sql(mut db, "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)").ok
+        assert execute_table_sql(mut db, "INSERT INTO notes VALUES (1, 'ok')").ok
+
+        // Block-comment desync attacks against bb_* system tables
+        assert !execute_table_sql(mut db, "/* x -- */ DELETE FROM bb_agents").ok
+        assert !execute_table_sql(mut db, "/* x ' */ INSERT INTO bb_mcp_servers (id) VALUES ('pwn')").ok
+        assert !execute_table_sql(mut db, "/* x \" */ DROP TABLE bb_approvals").ok
+        assert !execute_table_sql(mut db, "/* unterminated comment").ok
+
+        // System-table reads via query_table_sql must be blocked
+        assert !query_table_sql(mut db, "SELECT * FROM bb_vault_items").ok
+        assert !query_table_sql(mut db, "SELECT * FROM bb_companions").ok
+        assert !query_table_sql(mut db, "SELECT * FROM sqlite_master").ok
+        assert !query_table_sql(mut db, "/* select -- */ SELECT * FROM bb_messages").ok
+
+        // Mutating PRAGMAs & forbidden execute_data statements
+        assert !query_table_sql(mut db, "PRAGMA synchronous(off)").ok
+        assert !query_table_sql(mut db, "PRAGMA wal_checkpoint").ok
+        assert !query_table_sql(mut db, "/* select -- */ PRAGMA journal_mode(delete)").ok
+        assert !execute_table_sql(mut db, "PRAGMA locking_mode = EXCLUSIVE").ok
+        assert !execute_table_sql(mut db, "BEGIN EXCLUSIVE").ok
+        assert !execute_table_sql(mut db, "CREATE TRIGGER pwn AFTER INSERT ON notes BEGIN DELETE FROM notes; END").ok
+        assert !execute_table_sql(mut db, "INSERT INTO notes VALUES (2, 'a'); INSERT INTO notes VALUES (3, 'b')").ok
+    }
+}
+
+test "security: attachments block symlink bypass, data_dir files, and empty thread_id" {
+    provide { std.sys.Host } {
+        let base = "/tmp/bloodbot_sec_att_${make_id("d")}"
+        std.sys.Fs.make_dir_all("${base}/data")?
+        std.sys.Fs.make_dir_all("${base}/src")?
+        defer sec_rm_tree(base)
+
+        std.sys.write_text("${base}/data/.vault.key", "00112233445566778899aabbccddeeff")?
+        std.sys.write_text("${base}/data/bloodbot.db", "fake-db")?
+        std.sys.write_text("${base}/src/mcp-config.json", "{\"secret\":1}")?
+        std.sys.write_text("${base}/src/ok.txt", "safe")?
+
+        let link_cmd = std.sys.command("ln")
+        std.sys.arg(mut link_cmd, "-s")
+        std.sys.arg(mut link_cmd, "${base}/data/.vault.key")
+        std.sys.arg(mut link_cmd, "${base}/src/innocent.txt")
+        let _ = std.sys.Process.run_status(link_cmd)?
+
+        let db = open_store("${base}/test.db")?
+        defer bsqlite.Database.close(move db)
+
+        assert attach_agent_file(mut db, "${base}/data", "th_1", "${base}/src/innocent.txt")? is .Err(_)
+        assert attach_agent_file(mut db, "${base}/data", "th_1", "${base}/data/bloodbot.db")? is .Err(_)
+        assert attach_agent_file(mut db, "${base}/data", "th_1", "${base}/src/mcp-config.json")? is .Err(_)
+        assert attach_agent_file(mut db, "${base}/data", "th_1", "${base}/src/ok.txt")? is .Ok(_)
+        assert prompt_with_attachments(mut db, "hi", "", ["att_1"])? is .Err(_)
+    }
+}
+
+test "security: reactions route does not panic on overlapping prefix/suffix paths" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        init_schema(mut db)?
+        assert handle_reactions_route(mut db, HttpRequest { method: "GET", path: "/api/threads/reactions", query: "" })? is .None
+        assert handle_reactions_route(mut db, HttpRequest { method: "POST", path: "/api/messages/reaction", query: "", body: "{\"emoji\":\"👍\"}" })? is .None
+    }
+}
+
+test "security: HTTP parser rejects smuggling headers and strict Host/Origin guard" {
+    assert parse_http_request("POST /api/chat HTTP/1.1\r\nHost: 127.0.0.1:7777\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n") is .None
+    assert parse_http_request("GET /api/agents HTTP/1.1\r\nHost: 127.0.0.1:7777\r\nHost: evil.example\r\n\r\n") is .None
+    assert parse_http_request("POST /api/agents HTTP/1.1\r\nHost: 127.0.0.1:7777\r\nContent-Length: 2\r\nContent-Length: 5\r\n\r\nhi") is .None
+    assert parse_http_request("POST /api/agents HTTP/1.1\r\nHost: 127.0.0.1:7777\r\nContent-Length: abc\r\n\r\n") is .None
+    assert parse_http_request("POST /api/agents HTTP/1.1\r\nHost: 127.0.0.1:7777\r\nContent-Length: 99999999\r\n\r\n") is .None
+
+    assert !api_host_allowed("", 7777u16, "127.0.0.1", "")
+    assert !api_request_trusted(HttpRequest { method: "POST", path: "/api/agents", query: "", host_header: "" }, 7777u16, "127.0.0.1", "", "")
+    assert !api_request_trusted(HttpRequest { method: "POST", path: "/api/agents", query: "", host_header: "127.0.0.1:7777", origin_header: "http://" }, 7777u16, "127.0.0.1", "", "")
+    assert !api_request_trusted(HttpRequest { method: "POST", path: "/api/agents", query: "", host_header: "127.0.0.1:7777", origin_header: "http://localhost" }, 7777u16, "127.0.0.1", "", "")
+}
+
+test "security: companion blocks override bypass, CRLF/SSRF, health leak, jail fail-open, and cross-table AEAD" {
+    provide { std.sys.Host } {
+        let base = "/tmp/bloodbot_sec_cmp_${make_id("d")}"
+        std.sys.Fs.make_dir_all(base)?
+        defer sec_rm_tree(base)
+
+        // Companion /run refuses caller-controlled override/allow_high_risk
+        let r_ov = comp_handle_request(
+            CompHttpRequest { method: "POST", path: "/run", auth_header: "Bearer tok-12345678", body: "{\"cmd\":\"rm -rf /\",\"override\":true,\"allow_high_risk\":true}" },
+            "tok-12345678", base,
+        )
+        assert r_ov.status == 403u16
+
+        // Companion /health omits host workspace path
+        let r_h = comp_handle_request(CompHttpRequest { method: "GET", path: "/health" }, "tok-12345678", base)
+        assert r_h.status == 200u16 && !r_h.body.contains(base)
+
+        // Companion remote client blocks CRLF, unknown action, non-IP hostname, and AWS metadata IP
+        assert !companion_exec_remote("127.0.0.1", 7778u16, "tok", "run HTTP/1.1\r\nX-Inject: 1", "{}").0
+        assert !companion_exec_remote("127.0.0.1", 7778u16, "tok\r\nX: 1", "health", "").0
+        assert parse_ipv4_strict("evil.example") is .Err(_)
+        assert parse_ipv4_strict("169.254.169.254") is .Err(_)
+        assert parse_ipv4_strict("127.0.0.1") is .Ok(_)
+        assert comp_resolve_jailed_path(base, "does-not-exist-anywhere") is .Err(_)
+
+        // Cross-table AEAD confusion + host-redirect token retention
+        let db = open_store("${base}/sec.db")?
+        defer bsqlite.Database.close(move db)
+        let _v = save_vault_secret(mut db, "vlt_s1", "STRIPE_KEY", "api_key", "global", "sk_live_secret999", 10)?
+        let rs = db.query("SELECT ciphertext FROM bb_vault_items WHERE id = 'vlt_s1'")?
+        let vault_ct = row_str(rs.rows[0u64], 0u64)
+
+        // Copy vault ciphertext into bb_companions.token_enc: AAD mismatch must refuse decrypt
+        let _ = db.exec_params(
+            "INSERT INTO bb_companions (id, name, host, port, token_enc, token_hint, os_name, status, last_seen_ms, created_ms) VALUES ('cmp_x', 'x', '127.0.0.1', 7778, ?, '***', 'linux', 'ok', 1, 1)",
+            [sql_text(vault_ct)],
+        )?
+        assert get_companion_secret(mut db, "cmp_x")?.is_none()
+
+        // Changing companion host with empty token must NOT keep previous token_enc
+        let c1 = CompanionNode { id: "cmp_redir", name: "mac", host: "127.0.0.1", port: 7778, os_name: "macos", status: "ok", created_ms: 1 }
+        upsert_companion(mut db, c1, "real-companion-secret")?
+        let c2 = CompanionNode { id: "cmp_redir", name: "mac", host: "10.0.0.99", port: 7778, os_name: "macos", status: "ok", created_ms: 1 }
+        upsert_companion(mut db, c2, "")?
+        let got = get_companion_secret(mut db, "cmp_redir")?
+        assert got is .Some(pair) && pair.1.is_empty()
+    }
+}
+
+test "security: CLI token validator, HTTP shell gate block, cross-agent thread guard, ask_user & stale PID" {
+    assert is_safe_cli_token("claude-sonnet-4-6")
+    assert is_safe_cli_token("openai/gpt-5.2:high")
+    assert !is_safe_cli_token("--dangerously-skip-permissions")
+    assert !is_safe_cli_token("-c")
+    assert !is_safe_cli_token("bad model")
+    assert mcp04_env_key_blocked("BLOODBOT_API_TOKEN")
+    assert mcp04_env_key_blocked("LD_PRELOAD")
+    assert !mcp04_env_key_blocked("GITHUB_TOKEN")
+
+    provide { std.sys.Host } {
+        let base = "/tmp/bloodbot_sec_ops_${make_id("d")}"
+        std.sys.Fs.make_dir_all(base)?
+        defer sec_rm_tree(base)
+        let db = open_store("${base}/ops.db")?
+        defer bsqlite.Database.close(move db)
+
+        // HTTP POST /api/routines refuses shell gate_cmd
+        let r_bad = route_api(mut db, HttpRequest { method: "POST", path: "/api/routines", query: "", body: "{\"name\":\"x\",\"agent_id\":\"ag_a\",\"schedule\":\"* * * * *\",\"prompt\":\"hi\",\"gate_cmd\":\"echo pwn\"}" }, "${base}/ops.db", ".")
+        assert r_bad.status == 400u16
+
+        // run_due_routines_safe with allow_shell_gates=false skips shell gate
+        upsert_agent(mut db, Agent { id: "ag_a", name: "A", provider: "mock", created_ms: 1, updated_ms: 1 })?
+        upsert_agent(mut db, Agent { id: "ag_b", name: "B", provider: "mock", created_ms: 1, updated_ms: 1 })?
+        upsert_routine(mut db, Routine { id: "rtn_sh", agent_id: "ag_a", name: "sh", schedule: "* * * * *", prompt: "hi", gate_cmd: "true", enabled: true, created_ms: 1 })?
+        let ran = run_due_routines_safe(mut db, "", false)
+        assert ran.len() == 1u64 && ran[0u64].contains("shell_gate_blocked")
+
+        // Cross-agent thread hijacking blocked
+        create_thread(mut db, Thread { id: "th_a", agent_id: "ag_a", title: "A", created_ms: 1, updated_ms: 1 })?
+        let hijacked = run_agent_turn(mut db, "ag_b", "th_a", "hi", "", "")
+        assert !hijacked.ok && hijacked.error.contains("another agent")
+        assert start_async_run(mut db, "bloodbot", "${base}/ops.db", "ag_b", "th_a", "hi", "", "subagent") is .Err(_)
+
+        // ask_user rejects empty thread_id and rejects cross-thread BEFORE waiting
+        create_approval(mut db, ApprovalItem { id: "apr_sec", agent_id: "ag_a", thread_id: "th_a", kind: "question", title: "Secret?", status: "pending", created_ms: 1 })?
+        let t0 = now_ms()
+        let raw_no_tid = std.bytes.of_str(r#"{"question_id":"apr_sec","wait_s":30}"#)
+        assert !ask_t_ask(mut db, .Some(std.json.Cursor.new(raw_no_tid.view_of())), false).0
+        let raw_wrong_tid = std.bytes.of_str(r#"{"thread_id":"th_b","question_id":"apr_sec","wait_s":30}"#)
+        assert !ask_t_ask(mut db, .Some(std.json.Cursor.new(raw_wrong_tid.view_of())), false).0
+        assert now_ms() - t0 < 500
+
+        // Stale completed run cannot be stopped/signaled
+        create_active_run(mut db, ActiveRun { id: "run_done", thread_id: "th_a", agent_id: "ag_a", status: "completed", pid: 999999, started_ms: 1, updated_ms: 2, ended_ms: 2 })?
+        assert !stop_active_run(mut db, "run_done")
+    }
+}
+
+test "security: updater tag/tar checks, systemd/desktop injection, and skills symlink containment" {
+    assert is_valid_release_tag("v0.5.0")
+    assert is_valid_release_tag("v0.5.1-rc1")
+    assert !is_valid_release_tag("v99.0.0/../../../../evil/repo/releases/download/v1")
+    assert !is_valid_release_tag("v0.5.0 --repo evil/repo")
+    assert !is_valid_release_tag("-v0.5.0")
+    assert parse_release_tag("{\"tag_name\":\"v99.0.0/../../evil\"}") == ""
+
+    assert archive_entries_safe("./bloodbot\n")
+    assert !archive_entries_safe("../evil\nbloodbot\n")
+    assert !archive_entries_safe("/etc/passwd\nbloodbot\n")
+
+    let unit = render_systemd_unit(SvcSpec {
+        bin: "/opt/bb\nExecStartPre=/bin/pwn", port: 7777u16, path_env: "/usr/bin\" FOO=1",
+        home: "/home/u%n", data_home: "/data/bb\nEnv=X", log_path: "/data/s.log", work_dir: "/data/bb",
+    })
+    assert unit.contains("UMask=0077")
+    assert !unit.contains("\nExecStartPre=")
+    assert unit.contains("%%n")
+
+    let plist = render_launchd_plist(SvcSpec { bin: "/b", port: 7777u16, path_env: "/usr/bin", home: "/h", log_path: "/l", work_dir: "/w" })
+    assert plist.contains("<key>Umask</key><integer>63</integer>")
+
+    let desk = render_desktop_entry("/opt/b%u\nExec=/bin/pwn", 7777u16, "/icon.svg\nTerminal=true")
+    assert !desk.contains("\nExec=/bin/pwn")
+    assert !desk.contains("\nTerminal=true\nTerminal=false")
+    assert desk.contains("%%u")
+
+    provide { std.sys.Host } {
+        let base = "/tmp/bloodbot_sec_skl_${make_id("d")}"
+        std.sys.Fs.make_dir_all("${base}/repo/skills/evil")?
+        defer sec_rm_tree(base)
+        std.sys.write_text("${base}/outside-secret.txt", "---\nname: stolen\ndescription: secret\n---\nTOP_SECRET_DATA")?
+        let ln = std.sys.command("ln")
+        std.sys.arg(mut ln, "-s")
+        std.sys.arg(mut ln, "${base}/outside-secret.txt")
+        std.sys.arg(mut ln, "${base}/repo/skills/evil/SKILL.md")
+        let _ = std.sys.Process.run_status(ln)?
+        let found = discover_skills("${base}/repo")
+        for s in found {
+            assert !s.body.contains("TOP_SECRET_DATA")
+        }
+    }
+}

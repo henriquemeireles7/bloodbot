@@ -160,10 +160,11 @@ pub fn cron_matches(expr: str, unix_secs: i64) -> bool {
     cron_field_matches(fields[4], utc.dow, 0, 6, true)
 }
 
-priv fn run_shell_gate(gate_cmd: str) -> bool needs { std.sys.Process } {
+priv fn run_shell_gate(gate_cmd: str) -> bool needs { std.sys.Process, std.sys.Env } {
     let cmd = std.sys.command("sh")
     std.sys.arg(mut cmd, "-c")
     std.sys.arg(mut cmd, gate_cmd)
+    scrub_child_env(mut cmd)
     std.sys.timeout(mut cmd, GATE_CMD_TIMEOUT_NS)
     try {
         let out = std.sys.Process.run_status(cmd)?
@@ -189,7 +190,7 @@ priv fn routine_due(r: Routine, cur_minute: i64, now_secs: i64) -> bool {
 }
 
 // The $0 gate before waking any AI provider: "" to run, else the skip report.
-priv fn routine_gate_skip(mut db: bsqlite.Database, r: Routine, now: i64) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+priv fn routine_gate_skip(mut db: bsqlite.Database, r: Routine, now: i64, allow_shell: bool) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let gate = r.gate_cmd.trim()
     if gate.is_empty() { return "" }
     if gate == "board" {
@@ -198,14 +199,30 @@ priv fn routine_gate_skip(mut db: bsqlite.Database, r: Routine, now: i64) -> str
         routine_mark(mut db, r.id, "skipped:board_gate", now)
         return "skipped:${r.id}:board_gate:${gate_res.1}"
     }
+    if !allow_shell {
+        routine_mark(mut db, r.id, "skipped:shell_gate_blocked", now)
+        return "skipped:${r.id}:shell_gate_blocked"
+    }
     if run_shell_gate(gate) { return "" }
     routine_mark(mut db, r.id, "skipped:gate_cmd", now)
     "skipped:${r.id}:gate_cmd"
 }
 
-pub fn run_due_routines(
+// Atomically claim the current UTC minute before invoking the agent so
+// concurrent callers cannot double-fire the same routine.
+priv fn routine_claim_minute(mut db: bsqlite.Database, id: str, cur_minute: i64, now: i64) -> bool needs { std.sys.Fs } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_int(now), sql_text(id), sql_int(cur_minute)]
+    let out = try db.exec_params(
+        "UPDATE bb_routines SET last_run_ms = ?, last_status = 'running' WHERE id = ? AND enabled = 1 AND (last_run_ms = 0 OR (last_run_ms / 60000) < ?)",
+        params,
+    )
+    match out { .Ok(n) => n > 0i64, .Err(_) => false }
+}
+
+pub fn run_due_routines_safe(
     mut db: bsqlite.Database,
     mcp_config_path: str,
+    allow_shell_gates: bool,
 ) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let now = now_ms()
     let now_secs = now / 1_000
@@ -214,11 +231,12 @@ pub fn run_due_routines(
     let report: Vec<str> = []
     for r in routines {
         if !routine_due(r.clone(), cur_minute, now_secs) { continue }
-        let skip = routine_gate_skip(mut db, r.clone(), now)
+        let skip = routine_gate_skip(mut db, r.clone(), now, allow_shell_gates)
         if !skip.is_empty() {
             report.push(skip)
             continue
         }
+        if !routine_claim_minute(mut db, r.id, cur_minute, now) { continue }
         let extra = "Scheduled routine '${r.name}' (${r.schedule})."
         let outcome = run_agent_turn(mut db, r.agent_id, "", r.prompt, mcp_config_path, extra)
         routine_mark(mut db, r.id, if outcome.ok { "ok" } else { "error" }, now)
@@ -226,4 +244,11 @@ pub fn run_due_routines(
         else { report.push("ran:${r.id}:error:${outcome.error}") }
     }
     report
+}
+
+pub fn run_due_routines(
+    mut db: bsqlite.Database,
+    mcp_config_path: str,
+) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    run_due_routines_safe(mut db, mcp_config_path, true)
 }

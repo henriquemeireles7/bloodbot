@@ -157,13 +157,19 @@ priv fn read_skill_text(path: str, mode: SkillRead) -> Option<str> needs { std.s
 }
 
 priv fn try_add_skill_file(
+    real_root: str,
     path: str,
     scope: str,
     mode: SkillRead,
     mut seen: Set<str>,
     mut out: Vec<SkillInfo>,
 ) -> bool needs { std.sys.Fs } {
-    let .Some(text) = read_skill_text(path, mode) else {
+    // Reject symlinks escaping the scanned skills directory.
+    let real_path = try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { .. } => return false }
+    if !real_root.is_empty() && !is_path_within_workspace(real_root, real_path) {
+        return false
+    }
+    let .Some(text) = read_skill_text(real_path, mode) else {
         return false
     }
     let info = parse_skill_md(path, scope, text)
@@ -183,8 +189,9 @@ priv fn scan_skills_dir(
     mut seen: Set<str>,
     mut out: Vec<SkillInfo>,
 ) needs { std.sys.Fs } {
+    let real_dir = try { std.sys.Fs.resolve(dir)? } catch { std.sys.IoError { .. } => return }
     let entries = try {
-        std.sys.Fs.list(dir)?
+        std.sys.Fs.list(real_dir)?
     } catch {
         std.sys.IoError { .. } => return
     }
@@ -193,14 +200,14 @@ priv fn scan_skills_dir(
         if entry.kind is .Dir {
             // Open directly instead of stat-then-open: one syscall less per
             // skill folder; a missing SKILL.md falls back to skill.md.
-            if !try_add_skill_file(std.path.join(full, "SKILL.md"), scope, mode, mut seen, mut out) {
-                let _ = try_add_skill_file(std.path.join(full, "skill.md"), scope, mode, mut seen, mut out)
+            if !try_add_skill_file(real_dir, std.path.join(full, "SKILL.md"), scope, mode, mut seen, mut out) {
+                let _ = try_add_skill_file(real_dir, std.path.join(full, "skill.md"), scope, mode, mut seen, mut out)
             }
         } else if entry.kind is .File {
             if entry.name.len() > 3u64 && !std.text.eq_ignore_ascii_case(entry.name, "README.md") {
                 let tail: view str = entry.name[(entry.name.len() - 3u64)..]
                 if std.text.eq_ignore_ascii_case(tail, ".md") {
-                    let _ = try_add_skill_file(full, scope, mode, mut seen, mut out)
+                    let _ = try_add_skill_file(real_dir, full, scope, mode, mut seen, mut out)
                 }
             }
         }

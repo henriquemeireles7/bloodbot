@@ -76,16 +76,14 @@ pub struct CompListPayload {
 // ---------------------------------------------------------------------------
 
 pub fn comp_tokens_equal(a: str, b: str) -> bool {
-    let la = a.len()
-    let lb = b.len()
-    let max_len = if la > lb { la } else { lb }
-    let diff: u64 = la ^ lb
-    for i in 0u64..max_len {
-        let ba: u8 = if i < la { a.byte(i) } else { 0u8 }
-        let bb: u8 = if i < lb { b.byte(i) } else { 0u8 }
-        diff = diff | (ba ^ bb).to_u64()
+    if a.is_empty() || b.is_empty() { return false }
+    let ha = std.crypto.sha256(std.bytes.of_str(a).view_of())
+    let hb = std.crypto.sha256(std.bytes.of_str(b).view_of())
+    let diff: u8 = 0u8
+    for i in 0u64..32u64 {
+        diff = diff | (ha[i] ^ hb[i])
     }
-    diff == 0u64 && la > 0u64
+    diff == 0u8
 }
 
 pub fn comp_check_bearer(auth_header: str, expected_token: str) -> bool {
@@ -111,15 +109,16 @@ pub fn comp_resolve_jailed_path(workspace: str, target: str) -> Result<str, str>
         std.path.normalize(std.path.join(ws_norm, tg))
     }
 
-    // Also guard against symlinks resolving outside the real workspace root.
-    let real_ws = try { std.sys.Fs.resolve(ws_norm)? } catch { std.sys.IoError { .. } => "" }
-    let real_tg = try { std.sys.Fs.resolve(resolved)? } catch { std.sys.IoError { .. } => "" }
-    if !real_ws.is_empty() && !real_tg.is_empty() {
-        if !is_path_within_workspace(real_ws, real_tg) {
-            return .Err("symlink resolves outside workspace")
-        }
+    // Fail closed on symlink canonicalization and non-existent target, and
+    // return the resolved real path to eliminate TOCTOU symlink swaps.
+    let real_ws = try { std.sys.Fs.resolve(ws_norm)? } catch { std.sys.IoError { .. } => return .Err("workspace cannot be resolved") }
+    let real_tg = try { std.sys.Fs.resolve(resolved)? } catch { std.sys.IoError { .. } => return .Err("target path cannot be resolved") }
+    let tg_ok = try { std.sys.Fs.exists(real_tg)? } catch { std.sys.IoError { .. } => false }
+    if !tg_ok { return .Err("target path does not exist") }
+    if !is_path_within_workspace(real_ws, real_tg) {
+        return .Err("symlink resolves outside workspace")
     }
-    .Ok(resolved)
+    .Ok(real_tg)
 }
 
 // ---------------------------------------------------------------------------
@@ -131,13 +130,6 @@ priv fn comp_json_str(body: str, key: str, fallback: str) -> str {
     let raw = std.bytes.of_str(body)
     let cur = std.json.Cursor.new(raw.view_of())
     try { cur.str_or(key, fallback)? } catch { std.json.Bad { .. } => fallback.clone() }
-}
-
-priv fn comp_json_bool(body: str, key: str, fallback: bool) -> bool {
-    if body.is_empty() { return fallback }
-    let raw = std.bytes.of_str(body)
-    let cur = std.json.Cursor.new(raw.view_of())
-    try { cur.bool_or(key, fallback)? } catch { std.json.Bad { .. } => fallback }
 }
 
 priv fn comp_resp_json(status: u16, status_text: str, body: str) -> CompHttpResponse {
@@ -173,7 +165,9 @@ pub fn comp_parse_request(raw: str) -> Option<CompHttpRequest> {
     })
 }
 
-priv fn comp_read_http_request(fd: std.os.Fd) -> Option<CompHttpRequest> needs { std.sys.Net } {
+priv fn comp_read_http_request(fd: std.os.Fd) -> Option<CompHttpRequest> needs { std.sys.Net, std.sys.Clock } {
+    let _nb = try std.sys.Net.set_nonblocking(fd, true)
+    let deadline = now_ms() + 5_000
     let buf = std.bytes.Bytes.with_capacity(4096)
     let hdr_end: u64 = 0u64
     let content_len: u64 = 0u64
@@ -184,26 +178,22 @@ priv fn comp_read_http_request(fd: std.os.Fd) -> Option<CompHttpRequest> needs {
         if buf.len() >= max_total { break }
         let space = max_total - buf.len()
         let chunk = if space > 16_384u64 { 16_384u64 } else { space }
-        let n = try {
-            std.sys.Net.recv_upto(fd, mut buf, chunk)?
-        } catch {
-            std.sys.IoError { .. } => 0u64
-        }
-        if n == 0u64 { break }
+        let n = recv_upto_deadline(fd, mut buf, chunk, deadline)
+        if n <= 0 { break }
         if !have_headers {
-            let preview = std.text.from_utf8_lossy(buf.view_of())
-            let sep_opt: Option<u64> = try { .Some(preview.find("\r\n\r\n")?) } catch { NotFound { .. } => .None }
-            if sep_opt is .Some(pos) {
+            if find_crlf_crlf(buf.view_of()) is .Some(pos) {
                 have_headers = true
                 hdr_end = pos + 4u64
-                content_len = parse_headers_meta(preview[0u64..pos].clone()).clen
+                let meta = parse_headers_meta(std.text.from_utf8_lossy(buf.view_of()[0u64..pos]))
+                if meta.bad || meta.too_large { return .None }
+                content_len = meta.clen
             } else if buf.len() >= COMP_MAX_HEADER_BYTES {
-                break
+                return .None
             }
         }
         if have_headers && buf.len() >= hdr_end + content_len { break }
     }
-    if buf.is_empty() { return .None }
+    if buf.is_empty() || !have_headers { return .None }
     comp_parse_request(std.text.from_utf8_lossy(buf.view_of()))
 }
 
@@ -248,7 +238,7 @@ priv fn comp_read_capped(path: str, max_bytes: u64) -> Result<(str, bool), str> 
     .Ok((std.text.from_utf8_lossy(buf.view_of()), truncated))
 }
 
-priv fn comp_handle_run(body: str, workspace: str) -> CompHttpResponse needs { std.sys.Fs, std.sys.Process } {
+priv fn comp_handle_run(body: str, workspace: str) -> CompHttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let cmd_str = comp_json_str(body, "cmd", "").trim()
     if cmd_str.is_empty() {
         return comp_resp_err(400u16, "cmd is required")
@@ -260,14 +250,14 @@ priv fn comp_handle_run(body: str, workspace: str) -> CompHttpResponse needs { s
     }
 
     let risk = classify_command_risk(cmd_str)
-    let allow_high = comp_json_bool(body, "allow_high_risk", false) || comp_json_bool(body, "override", false)
-    if risk == "high" && !allow_high {
+    if risk == "high" {
         return comp_resp_err(403u16, "blocked high-risk command")
     }
 
     let cmd = std.sys.command("sh")
     std.sys.arg(mut cmd, "-c")
     std.sys.arg(mut cmd, cmd_str)
+    scrub_child_env(mut cmd)
     std.sys.in_dir(mut cmd, resolved_cwd)
     std.sys.timeout(mut cmd, COMP_CMD_TIMEOUT_NS)
 
@@ -347,13 +337,13 @@ pub fn comp_handle_request(
     req: CompHttpRequest,
     token: str,
     workspace: str,
-) -> CompHttpResponse needs { std.sys.Fs, std.sys.Process } {
+) -> CompHttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     if req.method == "GET" && req.path == "/health" {
         return comp_resp_json(200u16, "OK", std.json.encode(CompHealthPayload {
             ok: true,
             role: "companion",
             version: VERSION,
-            workspace: workspace.clone(),
+            workspace: "",
         }))
     }
 
@@ -377,7 +367,7 @@ priv fn comp_serve_conn(
     move conn: std.os.Fd,
     token: str,
     workspace: str,
-) needs { std.sys.Fs, std.sys.Process, std.sys.Net } {
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock } {
     defer std.sys.Net.close_quiet(move conn)
     let res = match comp_read_http_request(conn) {
         .Some(req) => comp_handle_request(req, token, workspace)
@@ -401,7 +391,7 @@ pub fn start_companion_server(
     port: u16,
     token: str,
     workspace: str,
-) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Net } {
+) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Clock } {
     let clean_token = token.trim()
     if clean_token.is_empty() {
         write_stderr("bloodbot companion: refusing to start with empty bearer token")
@@ -457,6 +447,54 @@ priv fn comp_parse_http_status(header_line: str) -> u16 {
     if code > 999u64 { 0u16 } else { code.to_u16() }
 }
 
+priv fn comp_has_ctl(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 { return true }
+    }
+    false
+}
+
+pub fn parse_ipv4_strict(host: str) -> Result<std.sys.Ipv4Addr, str> {
+    let h = host.trim()
+    if h.is_empty() || comp_has_ctl(h) { return .Err("companion host is empty or invalid") }
+    if h == "localhost" || h == "127.0.0.1" { return .Ok(std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }) }
+    let parts = h.split(".")
+    if parts.len() != 4u64 { return .Err("companion host must be a valid IPv4 address: ${h}") }
+    let acc: u32 = 0u32
+    for p in parts {
+        let pt = p.trim()
+        if pt.is_empty() { return .Err("invalid IPv4 address: ${h}") }
+        let oct = try { std.num.parse_u64(pt)? } catch { std.Malformed { .. } | std.Overflow { .. } => return .Err("invalid IPv4 address: ${h}") }
+        if oct > 255u64 { return .Err("invalid IPv4 octet: ${h}") }
+        acc = (acc << 8u32) | oct.to_u32()
+    }
+    // Block cloud metadata / link-local 169.254.0.0/16 and 0.0.0.0/8.
+    if (acc & 0xffff_0000u32) == 0xa9fe_0000u32 || (acc & 0xff00_0000u32) == 0u32 {
+        return .Err("companion host address is blocked: ${h}")
+    }
+    .Ok(std.sys.Ipv4Addr { addr: acc })
+}
+
+priv fn comp_read_remote_resp(fd: std.os.Fd) -> (bool, str) needs { std.sys.Net } {
+    let resp_buf = std.bytes.Bytes.with_capacity(4096)
+    loop {
+        if resp_buf.len() >= COMP_MAX_RESP_BYTES { break }
+        let rem = COMP_MAX_RESP_BYTES - resp_buf.len()
+        let chunk = if rem > 16_384u64 { 16_384u64 } else { rem }
+        let n = try { std.sys.Net.recv_upto(fd, mut resp_buf, chunk)? } catch { std.sys.IoError { .. } => 0u64 }
+        if n == 0u64 { break }
+    }
+    if resp_buf.is_empty() { return (false, "empty response from companion") }
+    let raw = std.text.from_utf8_lossy(resp_buf.view_of())
+    let sep_pos: u64 = try { raw.find("\r\n\r\n")? } catch { NotFound { .. } => return (false, raw) }
+    let lines = raw[0u64..sep_pos].lines()
+    let status = if lines.is_empty() { 0u16 } else { comp_parse_http_status(lines[0u64]) }
+    let body_start = sep_pos + 4u64
+    let resp_body = if body_start < raw.len() { raw[body_start..raw.len()].clone() } else { "" }
+    (status >= 200u16 && status < 300u16, resp_body)
+}
+
 pub fn companion_exec_remote(
     host: str,
     port: u16,
@@ -468,15 +506,18 @@ pub fn companion_exec_remote(
     if clean_action.starts_with("/") {
         clean_action = clean_action[1u64..clean_action.len()].clone()
     }
-    if clean_action.is_empty() {
-        return (false, "companion action is empty")
+    if clean_action != "health" && clean_action != "run" && clean_action != "read" && clean_action != "list" {
+        return (false, "unsupported companion action: ${clean_action}")
+    }
+    if comp_has_ctl(token) { return (false, "invalid companion bearer token") }
+    let ip = match parse_ipv4_strict(host) {
+        .Ok(v) => v
+        .Err(msg) => return (false, msg)
     }
 
-    let addr = std.sys.SocketAddr.V4 { ip: parse_ipv4(host), port: port }
+    let addr = std.sys.SocketAddr.V4 { ip: ip, port: port }
     let timeout: Option<std.os.Timespec> = .Some(std.os.Timespec { sec: 15, nsec: 0 })
-    let fd = try {
-        std.sys.Net.connect(addr, timeout)?
-    } catch {
+    let fd = try { std.sys.Net.connect(addr, timeout)? } catch {
         std.sys.IoError { kind, path } => return (false, "companion connect failed: ${kind} (${path})")
     }
     defer std.sys.Net.close_quiet(move fd)
@@ -491,47 +532,7 @@ pub fn companion_exec_remote(
         std.sys.Net.send(fd, std.bytes.of_str(req_str).view_of())?
         std.sys.Net.shutdown_write(fd)?
         .Ok(true)
-    } catch {
-        std.sys.IoError { kind, .. } => .Err("companion send failed: ${kind}")
-    }
-    if send_ok is .Err(msg) {
-        return (false, msg)
-    }
-
-    let resp_buf = std.bytes.Bytes.with_capacity(4096)
-    loop {
-        if resp_buf.len() >= COMP_MAX_RESP_BYTES { break }
-        let rem = COMP_MAX_RESP_BYTES - resp_buf.len()
-        let chunk = if rem > 16_384u64 { 16_384u64 } else { rem }
-        let n = try {
-            std.sys.Net.recv_upto(fd, mut resp_buf, chunk)?
-        } catch {
-            std.sys.IoError { .. } => 0u64
-        }
-        if n == 0u64 { break }
-    }
-
-    if resp_buf.is_empty() {
-        return (false, "empty response from companion")
-    }
-    let raw = std.text.from_utf8_lossy(resp_buf.view_of())
-    let sep_len: u64 = 4u64
-    let sep_pos: u64 = try {
-        raw.find("\r\n\r\n")?
-    } catch {
-        NotFound { .. } => {
-            sep_len = 2u64
-            try { raw.find("\n\n")? } catch { NotFound { .. } => return (false, raw) }
-        }
-    }
-    let hdr = raw[0u64..sep_pos].clone()
-    let lines = hdr.lines()
-    let status = if lines.is_empty() { 0u16 } else { comp_parse_http_status(lines[0u64]) }
-    let resp_body = if sep_pos + sep_len < raw.len() {
-        raw[(sep_pos + sep_len)..raw.len()].clone()
-    } else {
-        ""
-    }
-    let ok = status >= 200u16 && status < 300u16
-    (ok, resp_body)
+    } catch { std.sys.IoError { kind, .. } => .Err("companion send failed: ${kind}") }
+    if send_ok is .Err(msg) { return (false, msg) }
+    comp_read_remote_resp(fd)
 }

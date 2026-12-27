@@ -23,6 +23,8 @@ pub struct HttpResponse {
     pub body: str = ""
     pub body_bytes: Vec<u8> = []
     pub etag: str = ""
+    pub extra_headers: str = ""
+    pub sandbox_csp: bool = false
     pub is_sse: bool = false
     /// Cache-Control value; empty means no-cache.
     pub cache: str = ""
@@ -55,7 +57,7 @@ pub fn http_json(status: u16, status_text: str, body: str) -> HttpResponse {
 }
 
 pub fn http_error(status: u16, msg: str) -> HttpResponse {
-    let text = match status { 400u16 => "Bad Request", 401u16 => "Unauthorized", 403u16 => "Forbidden", 404u16 => "Not Found", 405u16 => "Method Not Allowed", _ => "Internal Server Error" }
+    let text = match status { 400u16 => "Bad Request", 401u16 => "Unauthorized", 403u16 => "Forbidden", 404u16 => "Not Found", 405u16 => "Method Not Allowed", 408u16 => "Request Timeout", 413u16 => "Payload Too Large", _ => "Internal Server Error" }
     http_json(status, text, std.json.encode(ErrorPayload { ok: false, error: msg.clone() }))
 }
 
@@ -66,17 +68,19 @@ priv fn http_sse(event_name: str, data_json: str) -> HttpResponse {
 }
 
 const SEC_HEADERS: str = "X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'\r\n"
+const SANDBOX_SEC_HEADERS: str = "X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'; sandbox\r\n"
 
 priv fn send_http_response(conn: std.os.Fd, res: HttpResponse) needs { std.sys.Net } fails { std.sys.IoError } {
+    let sec = if res.sandbox_csp { SANDBOX_SEC_HEADERS } else { SEC_HEADERS }
     if res.is_sse {
-        let hdr = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\n${SEC_HEADERS}Connection: close\r\n\r\n")
+        let hdr = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\n${sec}Connection: close\r\n\r\n")
         let body = std.bytes.of_str(res.body)
         let _ = std.sys.Net.send_vectored2(conn, hdr.view_of(), body.view_of())?
         return
     }
     let use_bin = !res.body_bytes.is_empty()
     let clen = if use_bin { res.body_bytes.len() } else { res.body.len() }
-    let hdr = std.bytes.of_str("HTTP/1.1 ${res.status} ${res.status_text}\r\nContent-Type: ${res.content_type}\r\nContent-Length: ${clen}\r\n${etag_header(res.etag)}${SEC_HEADERS}Cache-Control: ${if res.cache.is_empty() { "no-cache" } else { res.cache.clone() }}\r\nConnection: close\r\n\r\n")
+    let hdr = std.bytes.of_str("HTTP/1.1 ${res.status} ${res.status_text}\r\nContent-Type: ${res.content_type}\r\nContent-Length: ${clen}\r\n${etag_header(res.etag)}${res.extra_headers}${sec}Cache-Control: ${if res.cache.is_empty() { "no-cache" } else { res.cache.clone() }}\r\nConnection: close\r\n\r\n")
     if use_bin {
         let _ = std.sys.Net.send_vectored2(conn, hdr.view_of(), res.body_bytes.view_of())?
     } else {
@@ -161,13 +165,11 @@ priv fn build_http_request(hdr_block: str, move meta: HeaderMeta, body: str) -> 
 
 pub fn parse_http_request(raw: str) -> Option<HttpRequest> {
     if raw.is_empty() { return .None }
-    let sep_len: u64 = 4u64
-    let sep_pos: u64 = try { raw.find("\r\n\r\n")? } catch {
-        NotFound { .. } => { sep_len = 2u64; try { raw.find("\n\n")? } catch { NotFound { .. } => return .None } }
-    }
+    let sep_pos: u64 = try { raw.find("\r\n\r\n")? } catch { NotFound { .. } => return .None }
     let hdr_block = raw[0u64..sep_pos].clone()
     let meta = parse_headers_meta(hdr_block)
-    let body_start = sep_pos + sep_len
+    if meta.bad || meta.too_large { return .None }
+    let body_start = sep_pos + 4u64
     let body = if body_start < raw.len() {
         let rem = raw.len() - body_start
         let take = if meta.clen > 0u64 && rem > meta.clen { meta.clen } else { rem }
@@ -176,7 +178,29 @@ pub fn parse_http_request(raw: str) -> Option<HttpRequest> {
     build_http_request(hdr_block, move meta, body)
 }
 
-priv fn read_http_request(fd: std.os.Fd) -> Option<HttpRequest> needs { std.sys.Net } {
+const HTTP_READ_TIMEOUT_MS: i64 = 5_000
+
+priv fn validate_http_head(fd: std.os.Fd, hdr_block: str, buf_len: u64, hdr_end: u64, cache: ServerCache) -> Result<HeaderMeta, HttpResponse> needs { std.sys.Net } {
+    let meta = parse_headers_meta(hdr_block)
+    if meta.too_large { return .Err(http_error(413u16, "Request body exceeds 8 MB limit")) }
+    if meta.bad { return .Err(http_error(400u16, "Malformed or unsupported HTTP headers")) }
+    if build_http_request(hdr_block, meta.clone(), "") is .Some(pre_req) {
+        if srv_guard(pre_req, cache) is .Some(denied) { return .Err(denied) }
+    }
+    s04_send_continue(fd, hdr_block, buf_len < hdr_end + meta.clen)
+    .Ok(meta)
+}
+
+priv fn extract_http_body(buf: std.bytes.Bytes, hdr_end: u64, clen: u64) -> str {
+    if hdr_end >= buf.len() { return "" }
+    let rem = buf.len() - hdr_end
+    let take = if clen > 0u64 && rem > clen { clen } else { rem }
+    std.text.from_utf8_lossy(buf.view_of()[hdr_end..(hdr_end + take)])
+}
+
+priv fn read_http_request(fd: std.os.Fd, cache: ServerCache) -> Result<HttpRequest, HttpResponse> needs { std.sys.Net, std.sys.Clock } {
+    let _nb = try std.sys.Net.set_nonblocking(fd, true)
+    let deadline = now_ms() + HTTP_READ_TIMEOUT_MS
     let buf = std.bytes.Bytes.with_capacity(4096)
     let hdr_end: u64 = 0u64
     let hdr_block = ""
@@ -184,30 +208,24 @@ priv fn read_http_request(fd: std.os.Fd) -> Option<HttpRequest> needs { std.sys.
     let have_headers = false
     let max_total = MAX_HTTP_HEADER_BYTES + MAX_HTTP_BODY_BYTES
     loop {
-        if buf.len() >= max_total { break }
+        if buf.len() >= max_total { return .Err(http_error(413u16, "Request too large")) }
         let space = max_total - buf.len()
-        let chunk = if space > 32_768u64 { 32_768u64 } else { space }
-        let n = try { std.sys.Net.recv_upto(fd, mut buf, chunk)? } catch { std.sys.IoError { .. } => 0u64 }
-        if n == 0u64 { break }
+        let n = recv_upto_deadline(fd, mut buf, if space > 32_768u64 { 32_768u64 } else { space }, deadline)
+        if n < 0 { return .Err(http_error(408u16, "Request read timed out")) }
+        if n == 0 { break }
         if !have_headers {
             if find_crlf_crlf(buf.view_of()) is .Some(pos) {
                 have_headers = true
                 hdr_end = pos + 4u64
                 hdr_block = std.text.from_utf8_lossy(buf.view_of()[0u64..pos])
-                meta = parse_headers_meta(hdr_block)
-                s04_send_continue(fd, hdr_block, buf.len() < hdr_end + meta.clen)
-            } else if buf.len() >= MAX_HTTP_HEADER_BYTES { break }
+                meta = match validate_http_head(fd, hdr_block, buf.len(), hdr_end, cache) { .Ok(m) => m, .Err(e) => return .Err(e) }
+            } else if buf.len() >= MAX_HTTP_HEADER_BYTES { return .Err(http_error(400u16, "HTTP headers too large")) }
         }
         if have_headers && buf.len() >= hdr_end + meta.clen { break }
     }
-    if buf.is_empty() { return .None }
-    if !have_headers { return parse_http_request(std.text.from_utf8_lossy(buf.view_of())) }
-    let body = if hdr_end < buf.len() {
-        let rem = buf.len() - hdr_end
-        let take = if meta.clen > 0u64 && rem > meta.clen { meta.clen } else { rem }
-        std.text.from_utf8_lossy(buf.view_of()[hdr_end..(hdr_end + take)])
-    } else { "" }
-    build_http_request(hdr_block, move meta, body)
+    if buf.is_empty() || !have_headers { return .Err(http_error(400u16, "Malformed HTTP request")) }
+    let body = extract_http_body(buf, hdr_end, meta.clen)
+    match move build_http_request(hdr_block, move meta, body) { .Some(req) => .Ok(req), .None => .Err(http_error(400u16, "Malformed HTTP request")) }
 }
 
 // ---------------------------------------------------------------------------
@@ -400,11 +418,15 @@ priv fn srv_post_memory(mut db: bsqlite.Database, req: HttpRequest) -> HttpRespo
 }
 
 priv fn srv_post_routine(mut db: bsqlite.Database, req: HttpRequest) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random } fails { bsqlite.Error } {
+    let gate = json_str(req.body, "gate_cmd", "").trim()
+    if !gate.is_empty() && gate != "board" {
+        return http_error(400u16, "HTTP API only allows empty or 'board' gate_cmd; shell gates require the local CLI")
+    }
     let raw_id = json_str(req.body, "id", "")
     let r = Routine {
         id: if raw_id.is_empty() { make_id("rtn") } else { raw_id }, agent_id: json_str(req.body, "agent_id", ""),
         name: json_str(req.body, "name", "Routine"), schedule: json_str(req.body, "schedule", "*/30 * * * *"),
-        prompt: json_str(req.body, "prompt", ""), gate_cmd: json_str(req.body, "gate_cmd", ""),
+        prompt: json_str(req.body, "prompt", ""), gate_cmd: gate,
         enabled: json_bool(req.body, "enabled", true), created_ms: now_ms(),
     }
     upsert_routine(mut db, r)?
@@ -454,8 +476,8 @@ priv fn handle_ops_route(
     if req.method == "POST" && req.path == "/api/routines" { return .Some(srv_post_routine(mut db, req)?) }
     if req.method == "POST" && req.path == "/api/routines/run-due" {
         let self_bin = resolve_self_bin()
-        let mcp_path = write_mcp_config_with_db(mut db, default_data_dir(), self_bin, db_path, true)
-        return .Some(ok_json(RunDuePayload { ok: true, ran: run_due_routines(mut db, mcp_path) }))
+        let mcp_path = write_mcp_config_with_db(mut db, default_data_dir(), self_bin, db_path, false)
+        return .Some(ok_json(RunDuePayload { ok: true, ran: run_due_routines_safe(mut db, mcp_path, false) }))
     }
     if req.method == "GET" && req.path == "/api/approvals" { return .Some(ok_json(list_approvals(mut db, query_param(req.query, "status"))?)) }
     if req.method == "POST" && req.path == "/api/approvals" { return .Some(srv_post_approval(mut db, req)?) }
@@ -532,16 +554,9 @@ pub fn route_api(
 // it carries the API token, or when its Host names this server and any Origin /
 // Sec-Fetch-Site header says it came from this server's own page.
 pub fn api_host_allowed(host_header: str, port: u16, bind_host: str, extra_csv: str) -> bool {
-    if host_header.is_empty() { return true }
     let h = host_header.trim()
-    let names: Vec<str> = ["127.0.0.1", "localhost", "[::1]"]
-    let b = bind_host.trim()
-    if !b.is_empty() && b != "0.0.0.0" { names.push(ascii_lower_str(b)) }
-    for e in extra_csv.split(",") {
-        let t = e.trim()
-        if !t.is_empty() { names.push(ascii_lower_str(t)) }
-    }
-    for n in names {
+    if h.is_empty() { return false }
+    for n in srv_allowed_host_names(bind_host, extra_csv) {
         if h == n || h == "${n}:${port}" { return true }
     }
     false
@@ -552,9 +567,7 @@ pub fn api_request_trusted(req: HttpRequest, port: u16, bind_host: str, api_tok:
     if !api_host_allowed(req.host_header, port, bind_host, extra_hosts_csv) { return false }
     if req.fetch_site == "cross-site" || req.fetch_site == "same-site" { return false }
     if req.origin_header.is_empty() { return true }
-    let o = req.origin_header
-    if !o.starts_with("http://") { return false }
-    api_host_allowed(o[7u64..o.len()], port, bind_host, extra_hosts_csv)
+    api_origin_allowed(req.origin_header, port, bind_host, extra_hosts_csv)
 }
 
 priv struct ServerCache {
@@ -725,9 +738,9 @@ priv fn handle_connection(
     mut db: bsqlite.Database, mut cache: ServerCache, move conn: std.os.Fd, db_path: str, repo_dir: str,
 ) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
     defer std.sys.Net.close_quiet(move conn)
-    let res = match move read_http_request(conn) {
-        .Some(req) => srv_respond(mut db, mut cache, req, db_path, repo_dir)
-        .None => http_error(400u16, "Malformed HTTP request")
+    let res = match move read_http_request(conn, cache) {
+        .Ok(req) => srv_respond(mut db, mut cache, req, db_path, repo_dir)
+        .Err(err_res) => err_res
     }
     try { send_http_response(conn, res)?; std.sys.Net.shutdown_write(conn)? } catch { std.sys.IoError { .. } => () }
 }
@@ -737,8 +750,8 @@ pub fn start_http_server(
 ) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
     let h_trim = host.trim()
     let is_loopback = h_trim.is_empty() || h_trim == "127.0.0.1" || h_trim == "localhost"
-    let api_tok = std.sys.Env.var("BLOODBOT_API_TOKEN") ?? ""
-    if !is_loopback && api_tok.trim().is_empty() {
+    let api_tok = (std.sys.Env.var("BLOODBOT_API_TOKEN") ?? "").trim()
+    if !is_loopback && api_tok.is_empty() {
         write_stderr("bloodbot: refusing to bind non-loopback host '${h_trim}' without BLOODBOT_API_TOKEN set")
         return 2u8
     }

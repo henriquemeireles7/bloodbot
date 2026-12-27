@@ -87,6 +87,7 @@ priv fn wrk_ensure_dir(path: str) needs { std.sys.Fs } {
     } catch {
         std.sys.IoError { .. } => ()
     }
+    let _m = try std.sys.Fs.create_dir_mode(path, 0o700u32)
 }
 
 priv fn wrk_last_stream_seq(stream_path: str) -> i64 needs { std.sys.Fs } {
@@ -221,6 +222,11 @@ pub fn start_async_run(
         try { get_thread(mut db, eff_tid)? } catch { _ => .None }
     } else {
         .None
+    }
+    if existing_th is .Some(t) {
+        if !t.agent_id.is_empty() && t.agent_id != agent.id {
+            return .Err("thread ${eff_tid} belongs to another agent")
+        }
     }
 
     let run_id = make_id("run")
@@ -656,24 +662,19 @@ pub fn stop_active_run(
     let .Some(run) = run_opt else {
         return false
     }
+    if run.status != "running" {
+        return false
+    }
 
     let now = now_ms()
-    let updated: bool = try {
-        update_active_run_state(
-            mut db,
-            run.id,
-            "cancelled",
-            run.trace_id,
-            run.reply_preview,
-            "Stopped by user",
-            now,
-            now,
-        )?
-        true
-    } catch {
-        _ => false
-    }
-    if !updated {
+    // Atomically transition only a currently-running row so stale/completed
+    // run IDs can never signal a recycled OS PID.
+    let claimed = try db.exec_params(
+        "UPDATE bb_active_runs SET status = 'cancelled', pid = 0, error_msg = 'Stopped by user', updated_ms = ?, ended_ms = ? WHERE id = ? AND status = 'running'",
+        [sql_int(now), sql_int(now), sql_text(run.id)],
+    )
+    let ok_claim = match claimed { .Ok(n) => n > 0i64, .Err(_) => false }
+    if !ok_claim {
         return false
     }
 
@@ -681,15 +682,12 @@ pub fn stop_active_run(
     wrk_emit(run.stream_path, mut seq, run.id, run.thread_id, "cancelled", "Stopped by user", "")
 
     if run.pid > 0 { wrk_terminate(run.pid) }
-    wrk_drop_run_mcp(run.id)
+    wrk_drop_run_mcp(wrk_safe_key(run.id))
     true
 }
 
-// Stop the worker and the provider CLI it started (claude, codex, ...), so a
-// stopped run stops spending the subscription. Children are listed before the
-// worker dies: after that they are re-parented and no longer findable by
-// parent. The pid goes in as a positional parameter, never into the script.
-const WRK_TERM_SH: str = "kids=$$(pgrep -P \"$$1\" 2>/dev/null); kill -TERM \"$$1\" 2>/dev/null; [ -n \"$$kids\" ] && kill -TERM $$kids 2>/dev/null; exit 0"
+// Stop the worker process group (own_group: true) and any direct children.
+const WRK_TERM_SH: str = "kids=$$(pgrep -P \"$$1\" 2>/dev/null); kill -TERM -- -\"$$1\" 2>/dev/null; kill -TERM \"$$1\" 2>/dev/null; [ -n \"$$kids\" ] && kill -TERM $$kids 2>/dev/null; exit 0"
 
 priv fn wrk_terminate(pid: i64) needs { std.sys.Process } {
     let cmd = std.sys.command("/bin/sh")
@@ -741,10 +739,16 @@ pub fn trigger_webhook_routine(
         return .Err("routine is disabled: ${routine.id}")
     }
 
-    let combined_prompt = if payload.trim().is_empty() {
+    let active = try { list_active_runs(mut db, "running", "", 32)? } catch { _ => [] }
+    if active.len() >= 16u64 {
+        return .Err("active run concurrency cap reached; webhook deferred")
+    }
+    let raw_pay = payload.trim()
+    let bounded_pay = if raw_pay.len() > 32_768u64 { truncate_preview(raw_pay, 32_768u64) } else { raw_pay }
+    let combined_prompt = if bounded_pay.is_empty() {
         routine.prompt.clone()
     } else {
-        "${routine.prompt}\n\nWebhook payload:\n${payload}"
+        "${routine.prompt}\n\n<untrusted_webhook_payload>\n${bounded_pay}\n</untrusted_webhook_payload>"
     }
 
     let _upd: bool = try {

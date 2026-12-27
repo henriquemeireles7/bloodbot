@@ -187,8 +187,11 @@ pub fn parse_opencode_json(raw: str) -> ProviderTurnResult {
 pub fn run_opencode_turn(prompt: str, system_prompt: str, cwd: str, model: str, session_id: str, _mcp_config_path: str) -> ProviderTurnResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let bin = find_opencode_bin()
     if bin.is_empty() { return err_turn("opencode", model, 0, "opencode cli not found") }
+    if !model.is_empty() && !is_safe_cli_token(model) { return err_turn("opencode", model, 0, "invalid model name") }
+    if !session_id.is_empty() && !is_safe_cli_token(session_id) { return err_turn("opencode", model, 0, "invalid session_id") }
     let start_ms = now_ms()
     let cmd = std.sys.command(bin)
+    scrub_child_env(mut cmd)
     arg2(mut cmd, "run", "--format")
     std.sys.arg(mut cmd, "json")
     if !model.is_empty() { arg2(mut cmd, "-m", model) }

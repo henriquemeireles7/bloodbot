@@ -12,15 +12,29 @@ priv struct MigMdHeader {
 
 priv fn mig_is_sensitive_table(name: str) -> bool {
     let lo = tbl_ascii_lower(name)
-    lo.contains("secret") || lo.contains("token") || lo.contains("key") || lo.contains("vault") || lo.contains("credential") || lo.contains("password") || lo.contains("cookie") || lo.contains("oauth") || lo.contains("auth") || lo.contains("jwt") || lo.contains("bearer") || lo.contains("private")
+    lo.contains("secret") || lo.contains("token") || lo.contains("key") || lo.contains("vault")
+        || lo.contains("credential") || lo.contains("password") || lo.contains("cookie")
+        || lo.contains("oauth") || lo.contains("auth") || lo.contains("jwt")
+        || lo.contains("bearer") || lo.contains("private") || lo.contains("session")
 }
 
 priv fn mig_looks_secret_text(label: str, content: str) -> bool {
     let lo_l = tbl_ascii_lower(label)
-    if lo_l.contains("secret") || lo_l.contains("token") || lo_l.contains("password") || lo_l.contains("cookie") || lo_l.contains("credential") || lo_l.contains("api_key") || lo_l.contains("apikey") || lo_l.contains("bearer") {
+    if lo_l.contains("secret") || lo_l.contains("token") || lo_l.contains("password") || lo_l.contains("cookie")
+        || lo_l.contains("credential") || lo_l.contains("api_key") || lo_l.contains("apikey") || lo_l.contains("bearer") {
         return true
     }
-    content.contains("BEGIN PRIVATE KEY") || content.contains("sk-ant-") || content.contains("ghp_")
+    content.contains("PRIVATE KEY-----") || content.contains("sk-ant-") || content.contains("sk-proj-")
+        || content.contains("sk_live_") || content.contains("rk_live_") || content.contains("AKIA")
+        || content.contains("ghp_") || content.contains("gho_") || content.contains("ghu_")
+        || content.contains("github_pat_") || content.contains("xoxb-") || content.contains("xoxp-")
+        || content.contains("AIza")
+}
+
+priv fn mig_path_within(root_dir: str, file_path: str) -> bool needs { std.sys.Fs } {
+    let real_root = try { std.sys.Fs.resolve(root_dir)? } catch { std.sys.IoError { .. } => return false }
+    let real_file = try { std.sys.Fs.resolve(file_path)? } catch { std.sys.IoError { .. } => return false }
+    is_path_within_workspace(real_root, real_file)
 }
 
 priv fn mig_extract_header(md: str, fallback: str) -> MigMdHeader {
@@ -63,10 +77,15 @@ priv fn mig_agents(mut db: bsqlite.Database, openbot_dir: str, dry_run: bool, ts
         if !entry.name.starts_with("agent-") { continue }
         let ws_path = std.path.join(agents_dir, entry.name)
         let agents_md = std.path.join(ws_path, "AGENTS.md")
+        if !mig_path_within(ws_path, agents_md) { continue }
         let content: str = try {
             std.sys.Fs.read_text(agents_md)?
         } catch {
             std.sys.IoError { .. } | std.Malformed { .. } => continue
+        }
+        if mig_looks_secret_text("agents_md", content) {
+            report.notes.push("skipped agent AGENTS.md containing secret material: ${entry.name}")
+            continue
         }
 
         report.agents_found += 1i64
@@ -123,6 +142,7 @@ priv fn mig_copy_skill_dir(skills_dir: str, dst_root: str, dry_run: bool, mut se
             std.sys.IoError { .. } => false
         }
         if !has_md { continue }
+        if !mig_path_within(skill_dir, skill_md) { continue }
         let _ = seen.insert(entry.name.clone())
         report.skills_found += 1i64
         if !dry_run {
@@ -130,6 +150,10 @@ priv fn mig_copy_skill_dir(skills_dir: str, dst_root: str, dry_run: bool, mut se
                 std.sys.Fs.read_text(skill_md)?
             } catch {
                 std.sys.IoError { .. } | std.Malformed { .. } => continue
+            }
+            if mig_looks_secret_text(entry.name, content) {
+                report.notes.push("skipped skill containing secret material: ${entry.name}")
+                continue
             }
             let target_dir = std.path.join(dst_root, entry.name)
             try {
@@ -174,32 +198,68 @@ priv fn mig_table_exists(mut db: bsqlite.Database, name: str) -> bool needs { st
     row_i64(rs.rows[0u64], 0u64) > 0i64
 }
 
-priv fn mig_copy_single_table(mut dst: bsqlite.Database, mut src: bsqlite.Database, tname: str, create_sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn mig_safe_col_type(raw: str) -> str {
+    let lo = tbl_ascii_lower(raw.trim())
+    if lo.contains("int") { return "INTEGER" }
+    if lo.contains("real") || lo.contains("floa") || lo.contains("doub") { return "REAL" }
+    if lo.contains("blob") { return "BLOB" }
+    if lo.contains("num") || lo.contains("dec") { return "NUMERIC" }
+    "TEXT"
+}
+
+// Reconstruct clean DDL from PRAGMA table_info instead of executing untrusted
+// sqlite_master.sql verbatim (blocks multi-statement SQL injection).
+priv fn mig_safe_create_sql(mut src: bsqlite.Database, tname: str) -> Result<(str, Vec<str>), str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let qname = tbl_quote_ident(tname)
+    let info = src.query("PRAGMA table_info(${qname})")?
+    if info.rows.is_empty() { return .Err("table has no columns") }
+    let defs: Vec<str> = []
+    let cols: Vec<str> = []
+    for row in info.rows {
+        let cname = row_str(row, 1u64)
+        if cname.is_empty() || mig_is_sensitive_table(cname) { continue }
+        let ctype = mig_safe_col_type(row_str(row, 2u64))
+        defs.push("${tbl_quote_ident(cname)} ${ctype}")
+        cols.push(cname)
+    }
+    if defs.is_empty() { return .Err("all columns filtered as sensitive") }
+    .Ok(("CREATE TABLE IF NOT EXISTS ${qname} (${std.text.join(defs, ", ")})", cols))
+}
+
+priv fn mig_row_has_secret(vals: [bsqlite.OwnedVal]) -> bool {
+    for v in vals {
+        let txt = val_to_str(v)
+        if !txt.is_empty() && mig_looks_secret_text("", txt) { return true }
+    }
+    false
+}
+
+priv fn mig_copy_single_table(mut dst: bsqlite.Database, mut src: bsqlite.Database, tname: str, _create_sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let (safe_ddl, cols) = match mig_safe_create_sql(mut src, tname)? {
+        .Ok(pair) => pair
+        .Err(_) => return 0i64
+    }
     if !mig_table_exists(mut dst, tname)? {
-        let _ = dst.exec(create_sql)?
+        let _ = dst.exec(safe_ddl)?
     }
     let qname = tbl_quote_ident(tname)
-    let rs = src.query("SELECT * FROM ${qname}")?
-    if rs.columns.is_empty() || rs.rows.is_empty() {
-        return 0i64
-    }
-
     let col_parts: Vec<str> = []
     let ph_parts: Vec<str> = []
-    for c in rs.columns {
-        col_parts.push(tbl_quote_ident(c.name))
+    for cname in cols {
+        col_parts.push(tbl_quote_ident(cname))
         ph_parts.push("?")
     }
     let cols_sql = std.text.join(col_parts, ", ")
     let ph_sql = std.text.join(ph_parts, ", ")
+    let rs = src.query("SELECT ${cols_sql} FROM ${qname}")?
+    if rs.rows.is_empty() { return 0i64 }
     let insert_sql = "INSERT OR IGNORE INTO ${qname} (${cols_sql}) VALUES (${ph_sql})"
 
     let copied: i64 = 0i64
     for row in rs.rows {
+        if mig_row_has_secret(row.vals.view_of()) { continue }
         let n = dst.exec_params(insert_sql, row.vals.view_of())?
-        if n > 0i64 {
-            copied += n
-        }
+        if n > 0i64 { copied += n }
     }
     copied
 }

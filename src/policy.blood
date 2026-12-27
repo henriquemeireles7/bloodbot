@@ -34,12 +34,49 @@ pub fn detect_clot() -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Pro
         }
     }
     let home = default_home_dir()
-    for p in ["${home}/.local/bin/clot", "${home}/.local/bin/bloodgate", "../clot/build/clot", "../bloodgate/build/bloodgate"] {
+    for p in ["${home}/.local/bin/clot", "${home}/.local/bin/bloodgate"] {
         if file_exists_quiet(p) {
             return (true, p.clone())
         }
     }
     (false, "")
+}
+
+priv fn is_scrubbed_child_env(key: str) -> bool {
+    let k = std.text.ascii_upper_str(key)
+    k == "BLOODBOT_API_TOKEN" || k == "BLOODBOT_COMPANION_TOKEN" || k == "BLOODBOT_ALLOWED_HOSTS"
+        || k == "CLOT_BIN" || k == "BLOODGATE_BIN"
+}
+
+// Strip BloodBot server/companion secrets before spawning provider CLIs,
+// companion commands, or shell gates so lower-trust children cannot call
+// the admin HTTP API using inherited credentials.
+pub fn scrub_child_env(mut cmd: std.sys.Command) needs { std.sys.Env } {
+    let vars = std.sys.Env.vars()
+    let kept: Vec<str> = []
+    for pair in vars {
+        if !is_scrubbed_child_env(pair.0) {
+            kept.push("${pair.0}=${pair.1}")
+        }
+    }
+    cmd.env = .Some(kept)
+}
+
+// Validate CLI identifiers (model names, provider session IDs) so a leading
+// '-' or control byte can never be interpreted as a CLI flag.
+pub fn is_safe_cli_token(val: str) -> bool {
+    let t = val.trim()
+    if t.is_empty() || t.len() > 160u64 { return false }
+    let first = t.byte(0u64)
+    let ok_first = (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || (first >= '0' && first <= '9')
+    if !ok_first { return false }
+    for i in 1u64..t.len() {
+        let b = t.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            || b == '.' || b == '_' || b == ':' || b == '/' || b == '@' || b == '-'
+        if !ok { return false }
+    }
+    true
 }
 
 pub fn is_path_within_workspace(workspace: str, target: str) -> bool {
@@ -203,31 +240,35 @@ echo "Add 'Task: t_<id>' (or 'Task: maintenance') to your commit message, or uns
 exit 1
 "#
 
-    // Remove existing hook so open_mode_os creates it cleanly with 0755 permissions.
-    try {
-        std.sys.Fs.remove(hook_path)?
-    } catch {
-        std.sys.IoError { .. } => ()
-    }
-
-    let os_path = std.path.OsPath.from_str(hook_path)
+    // Write to an exclusive temp path in .git/hooks and rename atomically
+    // so a symlink pre-created at hook_path cannot redirect writes.
+    let seed = std.sys.Fs.temp_seed("hook")
+    let tmp_path = "${hook_path}.tmp.${seed.0}.${seed.1}"
+    let _rm = try std.sys.Fs.remove(tmp_path)
     let fd = try {
-        std.sys.Fs.open_mode_os(os_path, std.sys.OpenHow.Truncate, 493u32)?
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp_path), std.sys.OpenHow.ReadWriteCreateNew, 493u32)?
     } catch {
-        std.sys.IoError { .. } => return .Err("failed to open hook file: ${hook_path}")
+        std.sys.IoError { .. } => return .Err("failed to create hook temp file: ${tmp_path}")
     }
-
     let write_res: Result<bool, str> = try {
         std.sys.Fs.write_all(fd, std.bytes.of_str(script))?
         .Ok(true)
     } catch {
-        std.sys.IoError { .. } => .Err("failed to write hook file: ${hook_path}")
+        std.sys.IoError { .. } => .Err("failed to write hook file: ${tmp_path}")
     }
     std.sys.Fs.close_quiet(move fd)
-
-    match write_res {
-        .Ok(_) => .Ok(hook_path)
-        .Err(msg) => .Err(msg)
+    if write_res is .Err(msg) {
+        let _d = try std.sys.Fs.remove(tmp_path)
+        return .Err(msg)
+    }
+    try {
+        std.sys.Fs.rename(tmp_path, hook_path)?
+        .Ok(hook_path)
+    } catch {
+        std.sys.IoError { .. } => {
+            let _d = try std.sys.Fs.remove(tmp_path)
+            .Err("failed to install hook file: ${hook_path}")
+        }
     }
 }
 
@@ -237,11 +278,15 @@ pub fn run_clot_check(repo_dir: str) -> (bool, str) needs { std.sys.Fs, std.sys.
         return (false, "clot not installed")
     }
     let base = if repo_dir.is_empty() { "." } else { repo_dir }
+    if base.starts_with("-") {
+        return (false, "invalid repository path: ${base}")
+    }
     let cmd = std.sys.command(found.1)
     cmd.args.push("check")
     cmd.args.push(base.clone())
     cmd.args.push("--format")
     cmd.args.push("json")
+    std.sys.timeout(mut cmd, 30_000_000_000u64)
 
     let out = try {
         std.sys.Process.run_status(cmd)?

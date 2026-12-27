@@ -33,10 +33,11 @@ pub fn open_memory_store() -> bsqlite.Database needs { std.sys.Fs } fails { bsql
 
 pub fn reveal_vault_secret(mut db: bsqlite.Database, name: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { bsqlite.Error } {
     let params: Vec<bsqlite.OwnedVal> = [sql_text(name), sql_text(name), sql_text(name)]
-    let rs = db.query_params("SELECT ciphertext FROM bb_vault_items WHERE name = ? OR id = ? ORDER BY CASE WHEN name = ? THEN 0 ELSE 1 END LIMIT 1", params)?
+    let rs = db.query_params("SELECT id, ciphertext FROM bb_vault_items WHERE name = ? OR id = ? ORDER BY CASE WHEN name = ? THEN 0 ELSE 1 END LIMIT 1", params)?
     if rs.rows.is_empty() { return .None }
-    let enc = row_str(rs.rows[0u64], 0u64)
-    v04_open_with_vault_key(enc)
+    let vid = row_str(rs.rows[0u64], 0u64)
+    let enc = row_str(rs.rows[0u64], 1u64)
+    v04_open_with_vault_key("bb_vault_items:${vid}", enc)
 }
 
 // Frozen CONTRACT.md entry point; the CLI passes the thread id through

@@ -172,6 +172,9 @@ priv fn rt_open_thread(
     start_ms: i64,
 ) -> Result<str, str> needs { std.sys.Fs } {
     if existing is .Some(t) {
+        if !t.agent_id.is_empty() && t.agent_id != agent_id {
+            return .Err("thread ${eff_tid} belongs to another agent")
+        }
         let sid = t.provider_session_id.clone()
         let _upd: bool = try { update_thread_session(mut db, eff_tid, sid, "running", start_ms)?; true } catch { _ => false }
         return .Ok(sid)

@@ -94,6 +94,7 @@ pub fn render_launchd_plist(s: SvcSpec) -> str {
     out.push("${i1}<key>RunAtLoad</key><true/>\n")
     out.push("${i1}<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>\n")
     out.push("${i1}<key>ThrottleInterval</key><integer>5</integer>\n")
+    out.push("${i1}<key>Umask</key><integer>63</integer>\n")
     out.push("${i1}<key>ProcessType</key><string>Interactive</string>\n")
     out.push(plist_kv(i1, "StandardOutPath", s.log_path))
     out.push(plist_kv(i1, "StandardErrorPath", s.log_path))
@@ -101,13 +102,26 @@ pub fn render_launchd_plist(s: SvcSpec) -> str {
     out
 }
 
-// systemd splits Environment= on spaces, so each value is quoted.
+priv fn systemd_strip_ctl(s: str) -> str {
+    s.replace("\r", "").replace("\n", "").replace("\0", "")
+}
+
+priv fn systemd_val(s: str) -> str {
+    systemd_strip_ctl(s).replace("%", "%%")
+}
+
+priv fn systemd_quote(s: str) -> str {
+    systemd_strip_ctl(s).replace("\\", "\\\\").replace("\"", "\\\"").replace("%", "%%")
+}
+
+// systemd splits Environment= on spaces, so each value is quoted and escaped
+// against newline directive injection, quote breakout, and % specifier expansion.
 pub fn render_systemd_unit(s: SvcSpec) -> str {
     let out = "[Unit]\nDescription=BloodBot agent server\nAfter=network.target\n\n"
-    out.push("[Service]\nExecStart=\"${s.bin}\" serve --port ${s.port}\nWorkingDirectory=${s.work_dir}\n")
-    out.push("Environment=\"PATH=${s.path_env}\"\nEnvironment=\"HOME=${s.home}\"\n")
-    if !s.data_home.is_empty() { out.push("Environment=\"BLOODBOT_HOME=${s.data_home}\"\n") }
-    out.push("Restart=on-failure\nRestartSec=3\nStandardOutput=append:${s.log_path}\nStandardError=append:${s.log_path}\n\n")
+    out.push("[Service]\nUMask=0077\nExecStart=\"${systemd_quote(s.bin)}\" serve --port ${s.port}\nWorkingDirectory=${systemd_val(s.work_dir)}\n")
+    out.push("Environment=\"PATH=${systemd_quote(s.path_env)}\"\nEnvironment=\"HOME=${systemd_quote(s.home)}\"\n")
+    if !s.data_home.is_empty() { out.push("Environment=\"BLOODBOT_HOME=${systemd_quote(s.data_home)}\"\n") }
+    out.push("Restart=on-failure\nRestartSec=3\nStandardOutput=append:${systemd_val(s.log_path)}\nStandardError=append:${systemd_val(s.log_path)}\n\n")
     out.push("[Install]\nWantedBy=default.target\n")
     out
 }

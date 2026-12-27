@@ -60,8 +60,21 @@ priv fn tbl_skip_line_comment(sql: str, start: u64) -> u64 {
     i
 }
 
-// Index after a 'string' literal that starts at i ('' is an escaped quote).
-priv fn tbl_skip_string(sql: str, start: u64) -> u64 {
+// Index after a "/* comment */" that starts at i, or .None if unterminated.
+priv fn tbl_skip_block_comment(sql: str, start: u64) -> Option<u64> {
+    let n = sql.len()
+    let i = start + 2u64
+    while i + 1u64 < n {
+        if sql.byte(i) == '*' && sql.byte(i + 1u64) == '/' {
+            return .Some(i + 2u64)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+// Index after a 'string' literal that starts at i ('' is an escaped quote), or .None if unterminated.
+priv fn tbl_skip_string(sql: str, start: u64) -> Option<u64> {
     let n = sql.len()
     let i = start + 1u64
     while i < n {
@@ -73,13 +86,13 @@ priv fn tbl_skip_string(sql: str, start: u64) -> u64 {
             i += 2u64
             continue
         }
-        return i + 1u64
+        return .Some(i + 1u64)
     }
-    i
+    .None
 }
 
-// Pushes a "quoted", `quoted` or [bracketed] identifier; returns the index after it.
-priv fn tbl_quoted_ident(mut tokens: Vec<str>, sql: str, start: u64) -> u64 {
+// Pushes a "quoted", `quoted` or [bracketed] identifier; returns .None if unterminated.
+priv fn tbl_quoted_ident(mut tokens: Vec<str>, sql: str, start: u64) -> Option<u64> {
     let n = sql.len()
     let b = sql.byte(start)
     let end_ch: u8 = if b == '[' { ']' } else { b }
@@ -97,11 +110,10 @@ priv fn tbl_quoted_ident(mut tokens: Vec<str>, sql: str, start: u64) -> u64 {
             i += 2u64
             continue
         }
-        i += 1u64
-        break
+        tokens.push(tbl_ascii_lower(std.text.from_utf8_lossy(buf.view_of())))
+        return .Some(i + 1u64)
     }
-    tokens.push(tbl_ascii_lower(std.text.from_utf8_lossy(buf.view_of())))
-    i
+    .None
 }
 
 // Pushes a bare word; returns the index after it.
@@ -118,16 +130,27 @@ priv fn tbl_word(mut tokens: Vec<str>, sql: str, start: u64) -> u64 {
 }
 
 // Extracts bare/quoted SQL identifier & keyword tokens (outside single-quoted
-// string literals and -- line comments), lowercased for policy checks.
-priv fn tbl_tokenize_sql(sql: str) -> Vec<str> {
+// string literals, -- line comments and /* */ block comments), failing closed
+// on unterminated quotes or block comments.
+priv fn tbl_tokenize_sql(sql: str) -> Result<Vec<str>, str> {
     let tokens: Vec<str> = []
     let n = sql.len()
     let i: u64 = 0u64
     while i < n {
         let b = sql.byte(i)
         if b == '-' && i + 1u64 < n && sql.byte(i + 1u64) == '-' { i = tbl_skip_line_comment(sql, i) }
-        else if b == '\'' { i = tbl_skip_string(sql, i) }
-        else if b == '"' || b == '`' || b == '[' { i = tbl_quoted_ident(mut tokens, sql, i) }
+        else if b == '/' && i + 1u64 < n && sql.byte(i + 1u64) == '*' {
+            let .Some(next) = tbl_skip_block_comment(sql, i) else { return .Err("unterminated SQL block comment") }
+            i = next
+        }
+        else if b == '\'' {
+            let .Some(next) = tbl_skip_string(sql, i) else { return .Err("unterminated SQL string literal") }
+            i = next
+        }
+        else if b == '"' || b == '`' || b == '[' {
+            let .Some(next) = tbl_quoted_ident(mut tokens, sql, i) else { return .Err("unterminated SQL identifier") }
+            i = next
+        }
         else if tbl_is_ident_char(b) { i = tbl_word(mut tokens, sql, i) }
         else {
             if b == ';' { tokens.push(";") }
@@ -135,7 +158,7 @@ priv fn tbl_tokenize_sql(sql: str) -> Vec<str> {
             i += 1u64
         }
     }
-    tokens
+    .Ok(tokens)
 }
 
 priv fn tbl_has_trailing_stmt(tokens: Vec<str>) -> bool {
@@ -151,7 +174,31 @@ priv fn tbl_has_trailing_stmt(tokens: Vec<str>) -> bool {
 }
 
 priv fn tbl_is_mutating_kw(tok: str) -> bool {
-    tok == "drop" || tok == "delete" || tok == "update" || tok == "insert" || tok == "alter" || tok == "create" || tok == "replace" || tok == "attach" || tok == "detach" || tok == "vacuum" || tok == "reindex" || tok == "begin" || tok == "commit" || tok == "rollback"
+    tok == "drop" || tok == "delete" || tok == "update" || tok == "insert" || tok == "alter" || tok == "create" || tok == "replace" || tok == "attach" || tok == "detach" || tok == "vacuum" || tok == "reindex" || tok == "begin" || tok == "commit" || tok == "rollback" || tok == "savepoint" || tok == "release"
+}
+
+priv fn tbl_is_readonly_pragma(name: str) -> bool {
+    name == "table_info" || name == "table_xinfo" || name == "index_list" || name == "index_info"
+}
+
+priv fn tbl_is_allowed_exec_verb(first: str) -> bool {
+    first == "create" || first == "insert" || first == "update" || first == "delete" || first == "drop" || first == "alter" || first == "replace"
+}
+
+priv fn tbl_has_forbidden_exec_kw(tokens: Vec<str>) -> Option<str> {
+    let first = tokens[0u64]
+    if first == "create" && tokens.len() >= 2u64 {
+        let obj = tokens[1u64]
+        if obj == "trigger" || obj == "view" || obj == "temp" || obj == "temporary" {
+            return .Some("blocked: CREATE ${tbl_ascii_upper(obj)} is not allowed on user tables")
+        }
+    }
+    for tok in tokens {
+        if tok == "pragma" || tok == "attach" || tok == "detach" || tok == "vacuum" || tok == "reindex" || tok == "begin" || tok == "commit" || tok == "rollback" || tok == "savepoint" || tok == "release" || tok == "trigger" {
+            return .Some("blocked: ${tbl_ascii_upper(tok)} is not allowed in execute_data")
+        }
+    }
+    .None
 }
 
 priv fn tbl_refs_system_table(tokens: Vec<str>) -> bool {
@@ -207,30 +254,41 @@ pub fn list_user_tables(mut db: bsqlite.Database, include_system: bool) -> Vec<T
     out
 }
 
+priv fn tbl_validate_query_tokens(tokens: Vec<str>) -> Result<bool, str> {
+    if tokens.is_empty() { return .Err("empty SQL query") }
+    if tbl_has_trailing_stmt(tokens) { return .Err("read-only query allows a single statement only") }
+    if tbl_refs_system_table(tokens) { return .Err("blocked: cannot query system tables (bb_*)") }
+    let first = tokens[0u64].clone()
+    if first != "select" && first != "pragma" && first != "with" {
+        return .Err("read-only query must start with SELECT, PRAGMA, or WITH")
+    }
+    if first == "pragma" {
+        if tokens.len() < 2u64 || !tbl_is_readonly_pragma(tokens[1u64]) {
+            return .Err("read-only query allows only table_info/table_xinfo/index_list/index_info PRAGMAs")
+        }
+    }
+    for tok in tokens {
+        if tbl_is_mutating_kw(tok) {
+            return .Err("read-only query rejects ${tbl_ascii_upper(tok)}")
+        }
+        if first == "pragma" && tok == "=" {
+            return .Err("read-only query rejects PRAGMA assignment")
+        }
+    }
+    .Ok(true)
+}
+
 pub fn query_table_sql(mut db: bsqlite.Database, sql: str) -> QueryResult needs { std.sys.Fs } {
     let trimmed = sql.trim()
     if trimmed.is_empty() {
         return QueryResult { ok: false, error: "empty SQL query" }
     }
-    let tokens = tbl_tokenize_sql(trimmed)
-    if tokens.is_empty() {
-        return QueryResult { ok: false, error: "empty SQL query" }
+    let tokens = match tbl_tokenize_sql(trimmed) {
+        .Ok(t) => t
+        .Err(msg) => return QueryResult { ok: false, error: msg }
     }
-    if tbl_has_trailing_stmt(tokens) {
-        return QueryResult { ok: false, error: "read-only query allows a single statement only" }
-    }
-    let first = tokens[0u64].clone()
-    if first != "select" && first != "pragma" && first != "with" {
-        return QueryResult { ok: false, error: "read-only query must start with SELECT, PRAGMA, or WITH" }
-    }
-    for tok in tokens {
-        if tbl_is_mutating_kw(tok) {
-            let up = tbl_ascii_upper(tok)
-            return QueryResult { ok: false, error: "read-only query rejects ${up}" }
-        }
-        if first == "pragma" && tok == "=" {
-            return QueryResult { ok: false, error: "read-only query rejects PRAGMA assignment" }
-        }
+    if tbl_validate_query_tokens(tokens) is .Err(msg) {
+        return QueryResult { ok: false, error: msg }
     }
     let res = try db.query(trimmed)
     match res {
@@ -278,9 +336,21 @@ pub fn execute_table_sql(mut db: bsqlite.Database, sql: str) -> QueryResult need
     if trimmed.is_empty() {
         return QueryResult { ok: false, error: "empty SQL statement" }
     }
-    let tokens = tbl_tokenize_sql(trimmed)
+    let tokens = match tbl_tokenize_sql(trimmed) {
+        .Ok(t) => t
+        .Err(msg) => return QueryResult { ok: false, error: msg }
+    }
     if tokens.is_empty() {
         return QueryResult { ok: false, error: "empty SQL statement" }
+    }
+    if tbl_has_trailing_stmt(tokens) {
+        return QueryResult { ok: false, error: "blocked: execute_data allows a single SQL statement only" }
+    }
+    if !tbl_is_allowed_exec_verb(tokens[0u64]) {
+        return QueryResult { ok: false, error: "blocked: statement must be CREATE, INSERT, UPDATE, DELETE, DROP, ALTER, or REPLACE" }
+    }
+    if tbl_has_forbidden_exec_kw(tokens) is .Some(err_msg) {
+        return QueryResult { ok: false, error: err_msg }
     }
     if tbl_refs_system_table(tokens) {
         return QueryResult { ok: false, error: "blocked: cannot modify or target system tables (bb_*)" }

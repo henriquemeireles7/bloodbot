@@ -17,9 +17,10 @@ pub fn sh_quote(s: str) -> str {
     "'${q}'"
 }
 
-/// Quote a value for a .desktop Exec= line (spec: double quotes, escape " ` $ \).
+/// Quote a value for a .desktop Exec= line (strips control chars, escapes % field codes and " ` $ \).
 pub fn desktop_quote(s: str) -> str {
-    let q = s.replace("\\", "\\\\").replace("\"", "\\\"").replace("`", "\\`").replace("$$", "\\$$")
+    let clean = s.replace("\r", "").replace("\n", "").replace("\0", "")
+    let q = clean.replace("\\", "\\\\").replace("\"", "\\\"").replace("`", "\\`").replace("$$", "\\$$").replace("%", "%%")
     "\"${q}\""
 }
 
@@ -47,9 +48,10 @@ pub fn render_app_info_plist(version: str, has_icon: bool) -> str {
 }
 
 pub fn render_desktop_entry(bin: str, port: u16, icon_path: str) -> str {
+    let clean_icon = icon_path.replace("\r", "").replace("\n", "").replace("\0", "")
     let out = "[Desktop Entry]\nType=Application\nName=${APP_NAME}\nComment=Your AI agents, chats and Mission Control\n"
     out.push("Exec=${desktop_quote(bin)} open --window --port ${port}\n")
-    if !icon_path.is_empty() { out.push("Icon=${icon_path}\n") }
+    if !clean_icon.is_empty() { out.push("Icon=${clean_icon}\n") }
     out.push("Terminal=false\nCategories=Utility;Development;\nStartupNotify=false\n")
     out
 }

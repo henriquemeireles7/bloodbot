@@ -33,15 +33,21 @@ function copyCode(btn) {
   const code = btn.closest('.codeblk')?.querySelector('code')?.textContent || '';
   navigator.clipboard?.writeText(code).then(() => toast('Copied code')).catch(() => toast('Copy unavailable'));
 }
-// Each pass runs only when its marker is present: most lines are plain prose.
+// Each pass runs only when its marker is present; emitted HTML is stored in
+// placeholder tokens so later passes never rewrite inside tag attributes.
 function inlineMd(s) {
   let h = esc(s);
-  if (h.includes('`')) h = h.replace(/`([^`]+)`/g, '<code>$1</code>');
+  const toks = [];
+  const hold = (html) => { const idx = toks.length; toks.push(html); return `\u0000M${idx}\u0000`; };
+  if (h.includes('`')) h = h.replace(/`([^`]+)`/g, (_, c) => hold(`<code>${c}</code>`));
+  if (h.includes('](')) {
+    h = h.replace(/\[([^\]]+)\]\((https?:\/\/[^\s<>"')]+)\)/g, (_, lbl, url) => hold(`<a href="${url}" target="_blank" rel="noopener">${lbl}</a>`));
+    h = h.replace(/\[([^\]]+)\]\(&lt;([^&<>"'\s\u0000]+)&gt;\)/g, (_, lbl, ref) => hold(`<code title="${ref}">${lbl}</code>`));
+  }
+  if (h.includes('http')) h = h.replace(/(^|\s)(https?:\/\/[^\s<>"'\u0000]+[^\s<>"'\u0000.,;:!?)])/g, (_, pre, url) => `${pre}${hold(`<a href="${url}" target="_blank" rel="noopener">${url}</a>`)}`);
   if (h.includes('*')) h = h.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>').replace(/(^|[^*])\*([^*]+)\*/g, '$1<em>$2</em>');
   if (h.includes('~~')) h = h.replace(/~~([^~]+)~~/g, '<del>$1</del>');
-  if (h.includes('](')) h = h.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>').replace(/\[([^\]]+)\]\(&lt;([^&]+)&gt;\)/g, '<code title="$2">$1</code>');
-  if (h.includes('http')) h = h.replace(/(^|\s)(https?:\/\/[^\s<]+[^\s<.,;:!?)])/g, '$1<a href="$2" target="_blank" rel="noopener">$2</a>');
-  return h;
+  return toks.length ? h.replace(/\u0000M(\d+)\u0000/g, (_, i) => toks[Number(i)]) : h;
 }
 // One html string per top-level block, so the live view can swap only changed blocks.
 function renderMarkdownParts(src) {
@@ -659,7 +665,7 @@ async function loadTables() {
   el('b-tbl').textContent = tbls.length;
   el('tb-list').innerHTML = tbls.length ? tbls.map((t) => `<div class="item" style="cursor:pointer;border-color:${t.name === S.selTable ? 'var(--ac)' : 'var(--bd)'}" onclick="pickTable(${ja(t.name)},${t.is_system})"><div class="row sp"><strong class="mono">${esc(t.name)}</strong><span class="badge">${t.row_count}</span></div><div class="muted mono">${esc((t.columns || []).slice(0, 5).join(', '))}</div></div>`).join('') : '<div class="muted">No user tables yet. Toggle bb_* or run CREATE TABLE.</div>';
 }
-function pickTable(name, isSys) { S.selTable = name; el('tb-sel').textContent = name + (isSys ? ' (system)' : ' (user)'); el('tb-drop').style.display = isSys ? 'none' : 'inline-flex'; el('tb-sql').value = `SELECT * FROM "${name}" LIMIT 100`; runSql(false); }
+function pickTable(name, isSys) { S.selTable = name; el('tb-sel').textContent = name + (isSys ? ' (system)' : ' (user)'); el('tb-drop').style.display = isSys ? 'none' : 'inline-flex'; el('tb-sql').value = `SELECT * FROM "${String(name).replace(/"/g, '""')}" LIMIT 100`; runSql(false); }
 async function runSql(exec) {
   const sql = el('tb-sql').value.trim(); if (!sql) return;
   const r = await api(exec ? '/api/tables/exec' : '/api/tables/query', { method: 'POST', body: JSON.stringify({ sql }) });

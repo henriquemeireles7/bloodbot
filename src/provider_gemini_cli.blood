@@ -165,7 +165,7 @@ priv fn gemini_child_env() -> Vec<str> needs { std.sys.Env } {
     let out: Vec<str> = []
     for kv in std.sys.Env.vars() {
         let (k, v) = kv
-        if k == "GEMINI_CLI_TRUST_WORKSPACE" { continue }
+        if k == "GEMINI_CLI_TRUST_WORKSPACE" || is_scrubbed_child_env(k) { continue }
         out.push("${k}=${v}")
     }
     out.push("GEMINI_CLI_TRUST_WORKSPACE=true")
@@ -180,6 +180,8 @@ pub fn gemini_resume_failed(parsed: ProviderTurnResult, err_txt: str, code: i64,
 }
 
 priv fn gemini_cli_once(bin: str, prompt: str, cwd: str, model: str, session_id: str, mut sink: LiveSink, start_ms: i64) -> ProviderTurnResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if !model.is_empty() && !is_safe_cli_token(model) { return err_turn("gemini", model, 0, "invalid model name") }
+    if !session_id.is_empty() && !is_safe_cli_token(session_id) { return err_turn("gemini", model, 0, "invalid session_id") }
     let cmd = std.sys.command(bin)
     std.sys.arg(mut cmd, "--prompt=${prompt}")
     arg2(mut cmd, "--output-format", "stream-json")

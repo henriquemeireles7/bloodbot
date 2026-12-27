@@ -154,7 +154,12 @@ pub fn ask_t_ask(mut db: bsqlite.Database, args: Option<std.json.Cursor>, ui: bo
                 .Ok(s) => ask_new_card(mut db, s, tid, arg_str(args, "agent_id", "").trim())?
                 .Err(msg) => { return (false, msg) }
             }
-        } else { resume }
+        } else {
+            if tid.is_empty() { return (false, "thread_id is required to resume a question") }
+            let .Some(pre) = get_approval(mut db, resume)? else { return (false, "question ${resume} not found") }
+            if pre.thread_id != tid { return (false, "question ${resume} belongs to another chat") }
+            resume
+        }
         match move ask_wait(mut db, id, wait_ms)? {
             .Some(a) => if !tid.is_empty() && a.thread_id != tid { .Err("question ${id} belongs to another chat") } else { .Ok(ask_result_of(a)) }
             .None => .Err("question ${id} not found")

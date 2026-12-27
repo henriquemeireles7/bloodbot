@@ -344,10 +344,9 @@ priv fn call_mcp_tool_search_memories(mut db: bsqlite.Database, args: Option<std
     }
 }
 
-priv fn call_mcp_tool_list_tables(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
-    let inc = arg_bool(args, "include_system", false)
+priv fn call_mcp_tool_list_tables(mut db: bsqlite.Database, _args: Option<std.json.Cursor>) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
     return try {
-        let rows = list_user_tables(mut db, inc)?
+        let rows = list_user_tables(mut db, false)?
         (true, std.json.encode(rows))
     } catch {
         e => (false, "db error: ${e}")
