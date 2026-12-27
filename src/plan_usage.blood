@@ -1,0 +1,318 @@
+namespace bloodbot
+
+// Plan usage per provider account: how much of each subscription window is
+// left and when it resets. Claude reports it in its stream
+// (`rate_limit_event`); Codex writes it into its session rollout files.
+// Kept in bb_settings under `plan_usage:<provider>` (no schema change).
+// Only the rate-limit fragment of a rollout line is read; chat text is never
+// stored or logged.
+
+pub const PU_TAIL_BYTES: u64 = 32768u64
+pub const PU_TAIL_MID: u64 = 262144u64
+pub const PU_TAIL_MAX: u64 = 4194304u64
+pub const PU_DAY_DIRS: u64 = 7u64
+
+@derive(std.Json, Eq, Show)
+pub struct PlanWindow {
+    pub provider: str = ""
+    pub window: str = ""
+    /// 0..100, or -1 when the provider did not say.
+    pub percent_left: i64 = -1
+    pub resets_at_ms: i64 = 0
+    /// allowed, allowed_warning, rejected, or reset (passed its reset time).
+    pub status: str = ""
+    pub window_minutes: i64 = 0
+    pub seen_ms: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PlanUsagePayload {
+    pub plans: Vec<PlanWindow> = []
+    pub tokens: UsageSummary
+    pub now_ms: i64 = 0
+}
+
+priv fn pu_left(used_pct: f64) -> i64 {
+    let left = std.f64.round(100.0 - used_pct).to_i64()
+    if left < 0 { 0 } else if left > 100 { 100 } else { left }
+}
+
+priv fn pu_minutes(name: str) -> i64 {
+    if name == "five_hour" { return 300 }
+    if name.starts_with("seven_day") { return 10080 }
+    0
+}
+
+pub fn pu_window_name(minutes: i64) -> str {
+    match minutes {
+        300 => "five_hour"
+        1440 => "day"
+        10080 => "seven_day"
+        _ => "${minutes}_minutes"
+    }
+}
+
+priv fn pu_secs_ms(c: std.json.Cursor, key: str) -> i64 fails { std.json.Bad } {
+    (c.f64_or(key, 0.0)? * 1000.0).to_i64()
+}
+
+priv fn pu_claude_window(mut out: Vec<PlanWindow>, uw: std.json.Cursor, name: str) fails { std.json.Bad } {
+    let .Some(w) = uw.opt_field(name)? else { return }
+    if w.kind()? is .Null { return }
+    let util = w.f64_or("utilization", -1.0)?
+    if util < 0.0 { return }
+    out.push(PlanWindow { provider: "claude", window: name.clone(), percent_left: pu_left(util * 100.0), resets_at_ms: pu_secs_ms(w, "resetsAt")?, status: w.str_or("status", "")?, window_minutes: pu_minutes(name) })
+}
+
+// Older CLIs send one window per event: rateLimitType, status, resetsAt.
+priv fn pu_claude_single(mut out: Vec<PlanWindow>, info: std.json.Cursor) fails { std.json.Bad } {
+    let name = info.str_or("rateLimitType", "")?
+    if name.is_empty() { return }
+    let status = info.str_or("status", "")?
+    let util = info.f64_or("utilization", -1.0)?
+    let left = if util >= 0.0 { pu_left(util * 100.0) } else if status == "rejected" { 0 } else { -1 }
+    out.push(PlanWindow { provider: "claude", window: name.clone(), percent_left: left, resets_at_ms: pu_secs_ms(info, "resetsAt")?, status: status, window_minutes: pu_minutes(name) })
+}
+
+/// Windows in one claude `rate_limit_event` line (already a cursor).
+pub fn pu_claude_windows(c: std.json.Cursor) -> Vec<PlanWindow> fails { std.json.Bad } {
+    let out: Vec<PlanWindow> = []
+    let .Some(info) = c.opt_field("rate_limit_info")? else { return out }
+    if info.opt_field("unifiedWindows")? is .Some(uw) {
+        if uw.kind()? is .Object {
+            pu_claude_window(mut out, uw, "five_hour")?
+            pu_claude_window(mut out, uw, "seven_day")?
+            pu_claude_window(mut out, uw, "seven_day_opus")?
+            pu_claude_window(mut out, uw, "seven_day_sonnet")?
+        }
+    }
+    if out.is_empty() { pu_claude_single(mut out, info)? }
+    out
+}
+
+priv fn pu_codex_window(mut out: Vec<PlanWindow>, rl: std.json.Cursor, slot: str) fails { std.json.Bad } {
+    let .Some(w) = rl.opt_field(slot)? else { return }
+    if !(w.kind()? is .Object) { return }
+    let used = w.f64_or("used_percent", -1.0)?
+    if used < 0.0 { return }
+    let mins = std.f64.round(w.f64_or("window_minutes", 0.0)?).to_i64()
+    let status = if used >= 100.0 { "rejected" } else { "allowed" }
+    out.push(PlanWindow { provider: "codex", window: pu_window_name(mins), percent_left: pu_left(used), resets_at_ms: pu_secs_ms(w, "resets_at")?, status: status, window_minutes: mins })
+}
+
+priv fn pu_codex_line(line: str) -> Vec<PlanWindow> fails { std.json.Bad } {
+    let out: Vec<PlanWindow> = []
+    let c = std.json.Cursor.new(line)
+    let .Some(p) = c.opt_field("payload")? else { return out }
+    let .Some(rl) = p.opt_field("rate_limits")? else { return out }
+    if !(rl.kind()? is .Object) { return out }
+    pu_codex_window(mut out, rl, "primary")?
+    pu_codex_window(mut out, rl, "secondary")?
+    out
+}
+
+/// Windows from the last token_count line with rate limits in rollout text.
+pub fn pu_codex_from_text(text: str) -> Vec<PlanWindow> {
+    let last: str = ""
+    for line in text.lines() {
+        if line.contains("\"rate_limits\":{") && line.contains("\"token_count\"") { last = line.clone() }
+    }
+    if last.is_empty() { return [] }
+    try { pu_codex_line(last)? } catch { _ => [] }
+}
+
+// The last `max` bytes of a file, from the first whole line.
+priv fn pu_read_tail(path: str, max: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let total = std.sys.Fs.size(fd)?
+    let want = if total > max { max } else { total }
+    let start = total - want
+    let buf = std.bytes.Bytes.with_capacity(want)
+    let at: u64 = 0
+    while at < want {
+        let got = std.sys.Fs.read_at(fd, start + at, want - at, mut buf)?
+        if got == 0u64 { break }
+        at = at + got
+    }
+    let from: u64 = 0
+    if start > 0u64 {
+        while from < buf.len() && buf.byte(from) != 10u8 { from = from + 1u64 }
+    }
+    try { buf.to_str_range(from, buf.len())? } catch { _ => "" }
+}
+
+priv fn pu_names_desc(dir: str, want_dir: bool) -> Vec<str> needs { std.sys.Fs } {
+    let ents = try { std.sys.Fs.list(dir)? } catch { _ => { return [] } }
+    let names: Vec<str> = []
+    for e in ents {
+        if (e.kind is .Dir) == want_dir && !e.name.starts_with(".") { names.push(e.name.clone()) }
+    }
+    names.sort()
+    let out: Vec<str> = []
+    let i = names.len()
+    while i > 0u64 {
+        i = i - 1u64
+        out.push(names[i].clone())
+    }
+    out
+}
+
+/// The newest day folders (sessions/YYYY/MM/DD), newest first.
+pub fn pu_recent_days(root: str, limit: u64) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for y in pu_names_desc(root, true) {
+        for m in pu_names_desc("${root}/${y}", true) {
+            for d in pu_names_desc("${root}/${y}/${m}", true) {
+                if out.len() >= limit { return out }
+                out.push("${root}/${y}/${m}/${d}")
+            }
+        }
+    }
+    out
+}
+
+/// The rollout file written last (a resumed session appends to an old day
+/// folder, so mtime decides, not the name) and its mtime in ms.
+pub fn pu_newest_rollout(root: str) -> (str, i64) needs { std.sys.Fs } {
+    let best = ""
+    let best_ns: i64 = 0
+    for day in pu_recent_days(root, PU_DAY_DIRS) {
+        let ents = try { std.sys.Fs.list(day)? } catch { _ => { continue } }
+        for e in ents {
+            if !(e.kind is .File) || !e.name.starts_with("rollout-") || !e.name.ends_with(".jsonl") { continue }
+            let p = "${day}/${e.name}"
+            let ns = try { std.sys.Fs.stat(p)?.modified.ns } catch { _ => 0 }
+            if best.is_empty() || ns > best_ns {
+                best_ns = ns
+                best = p
+            }
+        }
+    }
+    (best, best_ns / 1000000)
+}
+
+pub fn pu_codex_root() -> str needs { std.sys.Env } {
+    let ch = (std.sys.Env.var("CODEX_HOME") ?? "").trim()
+    let base = if ch.is_empty() { "${default_home_dir()}/.codex" } else { ch }
+    "${base}/sessions"
+}
+
+// A turn ends with a token_count line, so a small tail nearly always has
+// it; a long tool output after it needs a bigger one.
+priv fn pu_codex_read(path: str) -> Vec<PlanWindow> needs { std.sys.Fs } {
+    let size = PU_TAIL_BYTES
+    while true {
+        let ws = pu_codex_from_text(try { pu_read_tail(path, size)? } catch { _ => "" })
+        if !ws.is_empty() || size >= PU_TAIL_MAX { return ws }
+        size = if size < PU_TAIL_MID { PU_TAIL_MID } else { PU_TAIL_MAX }
+    }
+    []
+}
+
+/// Codex windows from the newest rollout; empty when there is none.
+pub fn pu_codex_latest(root: str) -> (Vec<PlanWindow>, i64) needs { std.sys.Fs } {
+    let (path, mtime_ms) = pu_newest_rollout(root)
+    if path.is_empty() { return ([], 0) }
+    (pu_codex_read(path), mtime_ms)
+}
+
+// Reads the newest rollout only when it changed since the stored reading.
+priv fn pu_codex_refresh(mut db: bsqlite.Database, root: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let (path, mtime_ms) = pu_newest_rollout(root)
+    if path.is_empty() { return }
+    let stored = pu_load(mut db, "codex")?
+    if !stored.is_empty() && mtime_ms <= stored[0u64].seen_ms { return }
+    pu_save(mut db, "codex", pu_codex_read(path), mtime_ms)?
+}
+
+/// `fresh` replaces windows of the same name; older ones stay.
+pub fn pu_merge(old: Vec<PlanWindow>, fresh: Vec<PlanWindow>, seen_ms: i64) -> Vec<PlanWindow> {
+    let out: Vec<PlanWindow> = []
+    for w in fresh {
+        let n = w.clone()
+        if seen_ms > 0 { n.seen_ms = seen_ms }
+        out.push(n)
+    }
+    for o in old {
+        let dup = false
+        for w in fresh {
+            if w.window == o.window { dup = true }
+        }
+        if !dup { out.push(o.clone()) }
+    }
+    out
+}
+
+pub fn pu_load(mut db: bsqlite.Database, provider: str) -> Vec<PlanWindow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let raw = get_setting(mut db, "plan_usage:${provider}")?
+    if raw.is_empty() { return [] }
+    let dec = try std.json.decode<Vec<PlanWindow>>(raw)
+    if dec is .Ok(v) { v } else { [] }
+}
+
+pub fn pu_save(mut db: bsqlite.Database, provider: str, fresh: Vec<PlanWindow>, seen_ms: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if fresh.is_empty() { return }
+    let merged = pu_merge(pu_load(mut db, provider)?, fresh, seen_ms)
+    set_setting(mut db, "plan_usage:${provider}", std.json.encode(merged), seen_ms)?
+}
+
+/// After a turn: a failed save only loses this reading, never the turn.
+pub fn pu_save_quiet(mut db: bsqlite.Database, provider: str, fresh: Vec<PlanWindow>, seen_ms: i64) needs { std.sys.Fs } {
+    if fresh.is_empty() { return }
+    let _ok: bool = try { pu_save(mut db, provider, fresh, seen_ms)?; true } catch { _ => false }
+}
+
+// A window past its reset time is full again until the provider says more.
+priv fn pu_age(mut ws: Vec<PlanWindow>, now: i64) {
+    let i: u64 = 0
+    while i < ws.len() {
+        if ws[i].resets_at_ms > 0 && ws[i].resets_at_ms <= now {
+            ws[i].percent_left = 100
+            ws[i].status = "reset"
+        }
+        i = i + 1u64
+    }
+}
+
+/// All known windows: claude as last seen in a turn, codex refreshed from
+/// its newest rollout (saved when newer than what is stored).
+pub fn pu_snapshot(mut db: bsqlite.Database, codex_root: str, now: i64) -> Vec<PlanWindow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out = pu_load(mut db, "claude")?
+    if !codex_root.is_empty() { pu_codex_refresh(mut db, codex_root)? }
+    for w in pu_load(mut db, "codex")? { out.push(w.clone()) }
+    pu_age(mut out, now)
+    out
+}
+
+priv fn pu_filter(ws: Vec<PlanWindow>, provider: str) -> Vec<PlanWindow> {
+    if provider.is_empty() { return ws.clone() }
+    let out: Vec<PlanWindow> = []
+    for w in ws {
+        if w.provider == provider { out.push(w.clone()) }
+    }
+    out
+}
+
+pub fn pu_payload(mut db: bsqlite.Database, provider: str, now: i64) -> PlanUsagePayload needs { std.sys.Fs, std.sys.Env } fails { bsqlite.Error } {
+    let want = provider.trim()
+    // Reading claude alone skips the codex folder scan.
+    let root = if want == "claude" { "" } else { pu_codex_root() }
+    let plans = pu_filter(pu_snapshot(mut db, root, now)?, want)
+    PlanUsagePayload { plans: plans, tokens: summarize_usage(mut db)?, now_ms: now }
+}
+
+pub fn pu_specs(mut w: std.json.Writer) {
+    push_tool_spec(mut w, "read_usage", "Read plan usage of each provider account: percent left and reset time of every subscription window (Claude 5-hour and weekly, Codex windows), plus token totals by provider and agent. percent_left -1 means the provider did not say; status reset means the window passed its reset time since it was last seen", r#"{"type":"object","properties":{"provider":{"type":"string","description":"claude or codex; empty reads all"}}}"#)
+}
+
+pub fn pu_call_tool(mut db: bsqlite.Database, tool_name: str, args: Option<std.json.Cursor>) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if tool_name != "read_usage" { return .None }
+    let p = try { pu_payload(mut db, arg_str(args, "provider", ""), now_ms())? } catch { _ => { return .Some((false, "database error reading usage")) } }
+    .Some((true, std.json.encode(p)))
+}
+
+pub fn handle_plan_usage_route(mut db: bsqlite.Database, req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
+    if req.method != "GET" || req.path != "/api/usage/plan" { return .None }
+    .Some(http_json(200u16, "OK", std.json.encode(pu_payload(mut db, query_param(req.query, "provider"), now_ms())?)))
+}

@@ -77,7 +77,7 @@ Rules for ticking an item:
 ## 8. Data
 - [x] Shared tables with `bb_*` system-table protection (API + MCP)
 - [x] Usage and traces
-- [ ] Plan usage per provider account: percent left and reset time for each window (MCP `read_usage`, `GET /api/usage/plan`)
+- [x] Plan usage per provider account: percent left and reset time for each window (MCP `read_usage`, `GET /api/usage/plan`)
 
 ## 9. Browser and vault
 - [x] Vault store (API)

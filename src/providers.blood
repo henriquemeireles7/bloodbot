@@ -30,6 +30,8 @@ pub struct ProviderTurnResult {
     pub duration_ms: i64 = 0
     pub tool_calls: Vec<ToolCallRecord> = []
     pub error: str = ""
+    /// Subscription windows the CLI reported this turn (plan_usage.blood).
+    pub plan_windows: Vec<PlanWindow> = []
 }
 
 // ---------------------------------------------------------------------------
@@ -327,6 +329,8 @@ priv fn claude_line(mut res: ProviderTurnResult, mut texts: Vec<str>, mut result
     } else if ev_type == "result" {
         let rtxt = claude_on_result(mut res, c)?
         if !rtxt.is_empty() { results.push(rtxt) }
+    } else if ev_type == "rate_limit_event" {
+        res.plan_windows = pu_merge(res.plan_windows.clone(), pu_claude_windows(c)?, 0)
     }
     true
 }

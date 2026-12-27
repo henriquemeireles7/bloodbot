@@ -686,6 +686,7 @@ pub fn handle_v04_route(
     match move handle_reactions_route(mut db, req)? { .Some(r) => return .Some(r), .None => {} }
     match move handle_library_route(mut db, req)? { .Some(r) => return .Some(r), .None => {} }
     match move handle_agent_tools_route(mut db, req)? { .Some(r) => return .Some(r), .None => {} }
+    match move handle_plan_usage_route(mut db, req)? { .Some(r) => return .Some(r), .None => {} }
     match move handle_settings_route(mut db, req)? { .Some(r) => return .Some(r), .None => {} }
     match move s04_handle_runs_threads(mut db, req, db_path)? { .Some(r) => return .Some(r), .None => {} }
     match move s04_handle_attachments_webhooks(mut db, req, db_path)? { .Some(r) => return .Some(r), .None => {} }

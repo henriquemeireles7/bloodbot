@@ -1,0 +1,95 @@
+namespace bloodbot
+
+priv const PUT_CLAUDE_EV: str = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1798365000,"rateLimitType":"five_hour","unifiedWindows":{"five_hour":{"utilization":0.18,"resetsAt":1798365000,"status":"allowed"},"seven_day":{"utilization":0.425,"resetsAt":1798671600,"status":"allowed_warning"},"seven_day_opus":null}},"session_id":"s1"}"#
+priv const PUT_CODEX_TC: str = r#"{"timestamp":"x","type":"event_msg","payload":{"type":"token_count","info":null,"rate_limits":{"limit_id":"codex","primary":{"used_percent":7.0,"window_minutes":10080,"resets_at":1798930751},"secondary":null,"plan_type":"pro"}}}"#
+
+priv fn put_windows(line: str) -> Vec<PlanWindow> {
+    try { pu_claude_windows(std.json.Cursor.new(line))? } catch { std.json.Bad { .. } => [] }
+}
+
+priv fn put_find(ws: [PlanWindow], window: str) -> Option<PlanWindow> {
+    for w in ws { if w.window == window { return .Some(w.clone()) } }
+    .None
+}
+
+test "claude rate_limit_event gives percent left and reset per window" {
+    let ws = put_windows(PUT_CLAUDE_EV)
+    assert ws.len() == 2u64
+    assert put_find(ws, "five_hour") is .Some(f) && f.percent_left == 82i64 && f.resets_at_ms == 1798365000000i64 && f.window_minutes == 300i64 && f.provider == "claude"
+    assert put_find(ws, "seven_day") is .Some(s) && s.percent_left == 58i64 && s.status == "allowed_warning" && s.window_minutes == 10080i64
+    let old = put_windows(r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1798365000,"rateLimitType":"seven_day_opus"}}"#)
+    assert old.len() == 1u64 && old[0u64].window == "seven_day_opus" && old[0u64].percent_left == 0i64
+    let unknown = put_windows(r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","rateLimitType":"five_hour"}}"#)
+    assert unknown.len() == 1u64 && unknown[0u64].percent_left == -1i64
+    assert put_windows(r#"{"type":"rate_limit_event"}"#).is_empty()
+    let stream = "${PUT_CLAUDE_EV}\n{\"type\":\"result\",\"result\":\"hi\",\"session_id\":\"s1\"}\n"
+    let res = parse_claude_stream_json(stream)
+    assert res.reply == "hi" && res.plan_windows.len() == 2u64
+}
+
+test "codex rollout text gives the last rate limits and skips chat text" {
+    let chat = r#"{"type":"response_item","payload":{"type":"message","content":[{"text":"\"rate_limits\":{\"primary\":{\"used_percent\":99}} token_count"}]}}"#
+    let older = PUT_CODEX_TC.replace("7.0", "3.0")
+    let text = "${older}\n${PUT_CODEX_TC}\n${chat}\n{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"rate_limits\":null}}\n"
+    let ws = pu_codex_from_text(text)
+    assert ws.len() == 1u64
+    assert ws[0u64].provider == "codex" && ws[0u64].window == "seven_day" && ws[0u64].percent_left == 93i64 && ws[0u64].resets_at_ms == 1798930751000i64 && ws[0u64].status == "allowed"
+    assert pu_codex_from_text("not json\n").is_empty()
+    assert pu_codex_from_text(r#"{"type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":"bad"}}}"#).is_empty()
+    assert pu_window_name(300) == "five_hour" && pu_window_name(45) == "45_minutes"
+}
+
+test "newest codex rollout is found and read from its tail" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/cx/sessions/2026/12/26")?
+        std.sys.Fs.make_dir_all("/cx/sessions/2026/12/27")?
+        std.sys.Fs.write("/cx/sessions/2026/12/26/rollout-a.jsonl", std.bytes.of_str("${PUT_CODEX_TC.replace("7.0", "50.0")}\n"))?
+        let pad = std.bytes.Bytes.new()
+        let i: u64 = 0
+        while i < 3000u64 {
+            pad.push_str("{\"type\":\"response_item\",\"payload\":{\"type\":\"reasoning\",\"text\":\"padding padding padding padding padding\"}}\n")
+            i = i + 1u64
+        }
+        let body = "${PUT_CODEX_TC}\n${pad.to_str()?}"
+        std.sys.Fs.write("/cx/sessions/2026/12/27/rollout-b.jsonl", std.bytes.of_str(body))?
+        std.sys.Fs.write("/cx/sessions/2026/12/27/notes.txt", std.bytes.of_str("x"))?
+        assert pu_recent_days("/cx/sessions", 14u64).len() == 2u64
+        let (path, _ms) = pu_newest_rollout("/cx/sessions")
+        assert path.ends_with("rollout-b.jsonl")
+        let (ws, _seen) = pu_codex_latest("/cx/sessions")
+        assert ws.len() == 1u64 && ws[0u64].percent_left == 93i64
+        let (none, _n) = pu_codex_latest("/missing")
+        assert none.is_empty()
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        let snap = pu_snapshot(mut db, "/cx/sessions", 0)?
+        assert snap.len() == 1u64 && snap[0u64].provider == "codex" && snap[0u64].percent_left == 93i64
+        assert pu_load(mut db, "codex")?.len() == 1u64
+        let again = pu_snapshot(mut db, "/cx/sessions", 0)?
+        assert again.len() == 1u64
+    }
+}
+
+test "plan windows are saved, merged, aged and served" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        pu_save(mut db, "claude", put_windows(PUT_CLAUDE_EV), 1000)?
+        let single = put_windows(r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1,"rateLimitType":"five_hour"}}"#)
+        pu_save(mut db, "claude", single, 2000)?
+        let kept = pu_load(mut db, "claude")?
+        assert kept.len() == 2u64
+        assert put_find(kept, "five_hour") is .Some(f) && f.percent_left == 0i64 && f.seen_ms == 2000i64
+        assert put_find(kept, "seven_day") is .Some(s) && s.seen_ms == 1000i64
+        let snap = pu_snapshot(mut db, "/nonexistent-codex", 5000)?
+        assert put_find(snap, "five_hour") is .Some(r) && r.status == "reset" && r.percent_left == 100i64
+        assert put_find(snap, "seven_day") is .Some(w) && w.percent_left == 58i64
+        let raw = std.bytes.of_str(r#"{"provider":"claude"}"#)
+        let tool = pu_call_tool(mut db, "read_usage", .Some(std.json.Cursor.new(raw.view_of())))
+        assert tool is .Some(t) && t.0 && t.1.contains("\"plans\":[") && t.1.contains("\"tokens\":") && t.1.contains("seven_day")
+        assert pu_call_tool(mut db, "other", .None) is .None
+        let http = handle_plan_usage_route(mut db, HttpRequest { method: "GET", path: "/api/usage/plan", query: "provider=codex" })?
+        assert http is .Some(h) && h.status == 200u16 && !h.body.contains("\"claude\"")
+        assert handle_plan_usage_route(mut db, HttpRequest { method: "POST", path: "/api/usage/plan", query: "" })? is .None
+    }
+}

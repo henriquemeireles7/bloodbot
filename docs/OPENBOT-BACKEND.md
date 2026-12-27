@@ -25,7 +25,7 @@ In OpenBot, an agent can use almost everything a person can use, through tools
 | Files | library: upload, list, organise | ✓ |
 | Outputs | dashboards, static sites, HTML pages | — |
 | Browser and vault | open, snapshot, click, type, saved logins (the agent never sees the password) | vault store ✓; browser tools — |
-| Usage | `read_usage`: percent left and reset time per plan window | tokens per turn ✓; plan windows — |
+| Usage | `read_usage`: percent left and reset time per plan window | tokens per turn ✓; plan windows ✓ |
 | Settings | `show_setting`, co-author, API keys | ✓ |
 
 **One safety rule runs through all of it:** an agent may narrow what it can
@@ -107,7 +107,30 @@ echoed), cost and quota (models, effort, backups), or keeping sign-ins apart
 ## Usage
 
 OpenBot's `read_usage` shows, per provider account, each plan window (five
-hours, seven days) with the percent left and the reset time. bloodbot today
-counts tokens per turn (`usage_summary`). Next step: read the windows the
-CLIs already report (Claude's `rate_limit_event` in its stream, Codex's
-`rate_limits` in its session files) and serve them as `read_usage`.
+hours, seven days) with the percent left and the reset time. bloodbot does
+the same with no extra calls (`src/plan_usage.blood`):
+
+- **Claude:** every turn's stream has a `rate_limit_event`; its
+  `unifiedWindows` (five_hour, seven_day, seven_day_opus, seven_day_sonnet)
+  are saved after the turn.
+- **Codex:** on each read, the newest rollout file under
+  `$CODEX_HOME/sessions` (else `~/.codex/sessions`, last 7 day folders, by
+  mtime) is read from its last 256 KB; only the `rate_limits` of the last
+  `token_count` line is kept. Chat text is never stored.
+- **Stored** as JSON in `bb_settings` key `plan_usage:<provider>`; a new
+  reading replaces windows of the same name.
+
+API for the web UI (MCP `read_usage` returns the same, `provider` filters):
+
+```
+GET /api/usage/plan[?provider=claude|codex]
+{"plans":[{"provider":"claude","window":"five_hour","percent_left":82,
+  "resets_at_ms":1798365000000,"status":"allowed","window_minutes":300,
+  "seen_ms":1798356000000}],
+ "tokens":{...same as /api/usage summary...},"now_ms":1798356100000}
+```
+
+`percent_left` is 0..100, or -1 when the provider did not say. `status` is
+the provider's (allowed, allowed_warning, rejected) or `reset`: the window
+passed its reset time since it was last seen, so it shows 100 until the
+next reading.

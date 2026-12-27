@@ -390,6 +390,7 @@ pub fn run_agent_turn_live(
         created_ms: end_ms,
     }
     let _u_ok: bool = try { record_usage(mut db, usage)?; true } catch { _ => false }
+    pu_save_quiet(mut db, eff_provider, prov_res.plan_windows, end_ms)
 
     // 9. Update thread session + status
     let thread_status = if prov_res.ok { "idle" } else { "error" }
