@@ -1,8 +1,13 @@
-# BloodBot Native Desktop Shell (`desktop/`)
+# BloodBot v0.5.0 Native Desktop Shell (`desktop/`)
 
-Pure-Blood GPU-accelerated desktop client for **BloodBot Mission Control**, built on Blood `0.0.23` and `pkg/ui` (`ui.app.run` + `ui.WindowHost`).
+Pure-Blood GPU-accelerated desktop shell for **BloodBot Mission Control**, built on Blood `0.0.23` and `pkg/ui` (`ui.app.run` + `ui.kit` + `ui.WindowHost`).
 
-It connects directly to the local `bloodbotd` daemon at `http://127.0.0.1:7777` over `std.sys.Net` (`GET /api/pulse`) and renders live agent fleet counts, work-board status, approval alerts, and usage totals. Native OS dock badges, menu bars, and desktop notifications wire into `pkg/ui.desktop` (`ui.desktop.Host`).
+It connects directly to the local `bloodbotd` daemon at `http://127.0.0.1:${BLOODBOT_PORT:-7777}` over `std.sys.Net` and provides:
+- **Live SSE Event Feed (`desktop/src/stream.blood`)**: parses `pulse`, `run_delta`, `run_done`, `approval`, and `wait_woken` frames.
+- **Live Fleet Status Panel**: renders `/api/agents/status` counts (`working`, `idle`, `paused`, `queued`, `open_waits`) and agent rows.
+- **Pending Approvals Action Bar**: Approve or Deny queued approvals via `POST /api/approvals/<id>/decide`.
+- **Dock Badge & Deduplicated Native Alerts**: tracks `pending_approvals + active_runs + open_waits` and emits notifications only on newly arrived approvals, newly completed runs, or woken waits.
+- **Quick Actions**: Refresh, Live Auto-Sync toggle (3 s timer), Open Full Mission Control (`http://127.0.0.1:<port>`), Dismiss Alerts, and Quit.
 
 ## Prerequisites
 
@@ -13,12 +18,17 @@ It connects directly to the local `bloodbotd` daemon at `http://127.0.0.1:7777` 
    ```sh
    bloodbot serve --host 127.0.0.1 --port 7777
    ```
-4. Build and launch the native desktop app:
+4. Build and bundle into `~/Applications/BloodBot.app`:
    ```sh
    cd desktop
    blood pkg fetch
    blood build --release -o bloodbot-desktop
-   ./bloodbot-desktop
+   cd ..
+   bloodbot app install --dock --native
+   ```
+   Or install in menu-bar-only mode (`LSUIElement = true`):
+   ```sh
+   bloodbot app install --menubar --native
    ```
 
 ### Linux (x86_64-v3 / arm64 — Vulkan + `wgpu-native`)

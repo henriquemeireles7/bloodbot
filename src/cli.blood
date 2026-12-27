@@ -111,7 +111,7 @@ priv fn positional_args(args: [str], start: u64) -> Vec<str> {
     while i < args.len() {
         let a = args[i]
         if a.starts_with("--") {
-            if a == "--apply" || a == "--all" || a == "--unread" || a == "--system" || a == "--no-browser" || a == "--expects-reply" {
+            if a == "--apply" || a == "--all" || a == "--unread" || a == "--system" || a == "--no-browser" || a == "--expects-reply" || a == "--dock" || a == "--menubar" || a == "--native" {
                 i += 1u64
             } else {
                 i += 2u64
@@ -203,7 +203,8 @@ COMMANDS:
   serve [--host H] [--port P]           Start Mission Control HTTP/SSE server
   open [--window]                       Start BloodBot if needed and open Mission Control
   service install|uninstall|status|restart  Keep the server running in the background (launchd/systemd)
-  app install|uninstall                 Add BloodBot.app (macOS) or an app-menu entry (Linux)
+  app install|uninstall|status [--dock|--menubar] [--native]
+                                        Manage BloodBot.app (macOS) or app-menu entry (Linux)
   update [--check]                      Install the latest release (checks SHA256SUMS, restarts the service)
   agent list|add|show|pause|resume|delete
   thread list|new|show|search|pin|unpin|archive|rename

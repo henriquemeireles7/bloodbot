@@ -1,0 +1,145 @@
+namespace bloodbot_desktop
+
+test "parse_sse_chunk decodes pulse, multi-line data, comments, and CRLF" {
+    let raw = ": keepalive\r\nretry: 3000\r\nevent: pulse\r\ndata: {\"agents_active\":3,\"agents_total\":5}\r\n\r\nevent: run_delta\r\ndata: {\"run_id\":\"r1\",\r\ndata: \"delta\":\"hello\"}\r\n\r\ndata: bare-message\n\n"
+    let frames = parse_sse_chunk(raw)
+    assert frames.len() == 3u64
+    assert frames[0u64].event == "pulse"
+    assert frames[0u64].data == "{\"agents_active\":3,\"agents_total\":5}"
+    assert frames[1u64].event == "run_delta"
+    assert frames[1u64].data == "{\"run_id\":\"r1\",\n\"delta\":\"hello\"}"
+    assert frames[2u64].event == "message"
+    assert frames[2u64].data == "bare-message"
+}
+
+test "apply_live_event reduces pulse, run_delta, run_done, approval, and wait_woken" {
+    let st = LiveShellState {}
+    apply_live_event(mut st, SseFrame {
+        event: "pulse",
+        data: "{\"agents_active\":4,\"agents_total\":6,\"open_tasks\":5,\"in_progress_tasks\":2,\"pending_approvals\":1,\"open_waits\":2,\"total_turns\":42,\"total_tokens\":9000}",
+    })
+    assert st.pulse.conn is .Connected
+    assert st.pulse.agents_active == 4
+    assert st.pulse.open_waits == 2
+
+    apply_live_event(mut st, SseFrame {
+        event: "run_delta",
+        data: "{\"run_id\":\"run_1\",\"agent_id\":\"builder\",\"delta\":\"patching shell\"}",
+    })
+    assert st.pulse.active_runs == 1
+
+    apply_live_event(mut st, SseFrame {
+        event: "approval",
+        data: "{\"id\":\"apr_9\",\"agent_id\":\"builder\",\"title\":\"Deploy release\",\"risk\":\"high\",\"status\":\"pending\"}",
+    })
+    assert st.approvals.len() == 1u64
+    assert st.approvals[0u64].id == "apr_9"
+
+    apply_live_event(mut st, SseFrame {
+        event: "wait_woken",
+        data: "{\"wait_id\":\"w_7\",\"agent_id\":\"builder\",\"reason\":\"CI green\"}",
+    })
+    assert st.pulse.open_waits == 1
+    assert st.pulse.last_woken_wait.contains("w_7")
+
+    apply_live_event(mut st, SseFrame {
+        event: "run_done",
+        data: "{\"run_id\":\"run_1\",\"agent_id\":\"builder\",\"status\":\"ok\"}",
+    })
+    assert st.pulse.active_runs == 0
+    assert st.pulse.completed_runs == 1
+    assert st.feed.len() == 5u64
+}
+
+test "parse_fleet_status_json aggregates working, idle, paused, queued, and waits" {
+    let payload = "[{\"id\":\"a1\",\"name\":\"CEO\",\"status\":\"working\",\"provider\":\"gemini\",\"paused\":false,\"queued_messages\":2,\"open_waits\":1},{\"id\":\"a2\",\"name\":\"Builder\",\"status\":\"idle\",\"provider\":\"claude\",\"paused\":false,\"queued_messages\":0,\"open_waits\":2},{\"id\":\"a3\",\"name\":\"Retired\",\"status\":\"idle\",\"provider\":\"codex\",\"paused\":true,\"queued_messages\":1,\"open_waits\":0}]"
+    let f = parse_fleet_status_json(payload)
+    assert f.agents.len() == 3u64
+    assert f.working == 1
+    assert f.idle == 1
+    assert f.paused == 1
+    assert f.queued_messages == 3
+    assert f.open_waits == 3
+}
+
+test "dock_badge_count sums pending_approvals + active_runs + open_waits" {
+    let st = LiveShellState {
+        pulse: PulseSnapshot {
+            conn: .Connected,
+            active_runs: 2,
+            pending_approvals: 3,
+            open_waits: 1,
+        },
+        fleet: FleetSummary { open_waits: 4 },
+    }
+    // effective_open_waits = max(1, 4) = 4 -> 3 + 2 + 4 = 9
+    assert dock_badge_count(st) == 9
+}
+
+test "detect_new_alerts fires only on new approvals or newly completed runs without duplicate spam" {
+    let prev = LiveShellState {
+        pulse: PulseSnapshot { conn: .Connected, active_runs: 2, pending_approvals: 1, completed_runs: 0 },
+        approvals: [PendingApproval { id: "apr_1", agent_id: "builder", title: "Old approval", risk: "low" }],
+    }
+    let same = LiveShellState {
+        pulse: PulseSnapshot { conn: .Connected, active_runs: 2, pending_approvals: 1, completed_runs: 0 },
+        approvals: [PendingApproval { id: "apr_1", agent_id: "builder", title: "Old approval", risk: "low" }],
+    }
+    assert detect_new_alerts(prev, same).is_empty()
+
+    let next = LiveShellState {
+        pulse: PulseSnapshot {
+            conn: .Connected,
+            active_runs: 1,
+            pending_approvals: 2,
+            completed_runs: 1,
+            last_completed_run: "builder · run_2 (ok)",
+            last_woken_wait: "w_4: reply received",
+        },
+        approvals: [
+            PendingApproval { id: "apr_1", agent_id: "builder", title: "Old approval", risk: "low" },
+            PendingApproval { id: "apr_2", agent_id: "ceo", title: "Ship v0.5.0", risk: "high" },
+        ],
+    }
+    let alerts = detect_new_alerts(prev, next)
+    assert alerts.len() == 3u64
+    assert alerts[0u64].kind is .NewApproval
+    assert alerts[0u64].body.contains("Ship v0.5.0")
+    assert alerts[1u64].kind is .RunCompleted
+    assert alerts[2u64].kind is .WaitWoken
+
+    // Repeating the same next snapshot produces zero duplicate alerts.
+    assert detect_new_alerts(next, next).is_empty()
+}
+
+test "build_approval_decide_request and format_http_request sanitize traversal and CRLF" {
+    let (path, body) = build_approval_decide_request("apr_1/../evil\r\n", true, "ok\r\nnow")
+    assert path == "/api/approvals/apr_1evil/decide"
+    assert body.contains("\"status\":\"approved\"")
+    assert !body.contains("\r")
+    assert !body.contains("\n")
+
+    let req = format_http_request("POST", 7777u16, path, "tok\r\nX-Evil: 1", body)
+    assert req.starts_with("POST /api/approvals/apr_1evil/decide HTTP/1.1\r\n")
+    assert req.contains("Authorization: Bearer tokX-Evil: 1\r\n")
+    assert !req.contains("\r\nX-Evil:")
+}
+
+test "apply_live_event tolerates hostile/wrong-typed JSON fields and caps feed length" {
+    let st = LiveShellState {}
+    apply_live_event(mut st, SseFrame {
+        event: "pulse",
+        data: "{\"agents_active\":\"bad_type\",\"agents_total\":9,\"pending_approvals\":2}",
+    })
+    assert st.pulse.agents_active == 0
+    assert st.pulse.agents_total == 9
+    assert st.pulse.pending_approvals == 2
+
+    for i in 0..20 {
+        apply_live_event(mut st, SseFrame {
+            event: "run_delta",
+            data: "{\"run_id\":\"r_${i}\",\"delta\":\"chunk\"}",
+        })
+    }
+    assert st.feed.len() == 12u64
+}

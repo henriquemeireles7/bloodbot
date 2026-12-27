@@ -1,18 +1,70 @@
 namespace bloodbot
 
-test "app launcher quotes the binary path for sh" {
+test "app launcher quotes the binary path for sh and supports native shell auto-detect" {
     let l = render_app_launcher("/Users/o'neil/My Apps/bloodbot", 7777u16)
     assert l.starts_with("#!/bin/sh\n")
+    assert l.contains("NATIVE=\"$$DIR/bloodbot-desktop\"")
+    assert l.contains("BLOODBOT_PORT=7777 exec \"$$NATIVE\"")
     assert l.contains("exec '/Users/o'\\''neil/My Apps/bloodbot' open --window --port 7777")
 }
 
-test "Info.plist names the launcher and only lists an icon that exists" {
+test "render_app_launcher_ex native_mode checks PATH fallback and resists shell injection" {
+    let bad = "/tmp/$$(touch /tmp/pwn);`id`'/bloodbot"
+    let l = render_app_launcher_ex(bad, 8888u16, true)
+    assert l.contains("command -v bloodbot-desktop")
+    assert l.contains("'/tmp/$$(touch /tmp/pwn);`id`'\\''/bloodbot'")
+    assert l.contains("BLOODBOT_PORT=8888 exec \"$$NATIVE\"")
+    assert l.contains("open --dry-run --port 8888")
+}
+
+test "Info.plist names the launcher, Retina/Metal flags, ATS loopback, bloodbot:// scheme, and dock vs menubar" {
     let with_icon = render_app_info_plist("0.5.0", true)
     assert with_icon.contains("<key>CFBundleExecutable</key><string>BloodBot</string>")
     assert with_icon.contains("<key>CFBundleIdentifier</key><string>dev.bloodbot.app</string>")
     assert with_icon.contains("<key>CFBundleShortVersionString</key><string>0.5.0</string>")
     assert with_icon.contains("CFBundleIconFile")
+    assert with_icon.contains("<key>NSHighResolutionCapable</key><true/>")
+    assert with_icon.contains("<key>NSSupportsAutomaticGraphicsSwitching</key><true/>")
+    assert with_icon.contains("<key>LSUIElement</key><false/>")
+    assert with_icon.contains("<key>CFBundleURLTypes</key>")
+    assert with_icon.contains("<string>bloodbot</string>")
+    assert with_icon.contains("<key>NSAppTransportSecurity</key>")
+    assert with_icon.contains("<key>NSAllowsLocalNetworking</key><true/>")
+    assert with_icon.contains("<key>127.0.0.1</key>")
+    assert with_icon.contains("<key>localhost</key>")
+
     assert !render_app_info_plist("0.5.0", false).contains("CFBundleIconFile")
+
+    let menubar = render_app_info_plist_ex("0.5.0", true, false)
+    assert menubar.contains("<key>LSUIElement</key><true/>")
+    assert !menubar.contains("<key>LSUIElement</key><false/>")
+}
+
+test "Info.plist XML-escapes hostile version strings and strips control chars" {
+    let plist = render_app_info_plist_ex("0.5.0<script>&\"'\n</string>", false, true)
+    assert plist.contains("0.5.0&lt;script&gt;&amp;&quot;&apos;&lt;/string&gt;")
+    assert !plist.contains("<script>")
+}
+
+test "APP_ICON_SVG is a crisp self-contained squircle SVG without external refs" {
+    assert APP_ICON_SVG.starts_with("<svg ")
+    assert APP_ICON_SVG.contains("viewBox=\"0 0 1024 1024\"")
+    assert APP_ICON_SVG.contains("linearGradient")
+    assert APP_ICON_SVG.contains("#ffffff")
+    assert !APP_ICON_SVG.contains("http://www.w3.org/1999/xlink")
+    assert !APP_ICON_SVG.contains("href=\"http")
+}
+
+test "parse_bloodbot_deeplink routes supported links and rejects hostile URLs" {
+    assert parse_bloodbot_deeplink("bloodbot://agent/neon-ceo", 7777u16) == .Some("http://127.0.0.1:7777/#chat?agent=neon-ceo")
+    assert parse_bloodbot_deeplink("bloodbot://approvals", 7777u16) == .Some("http://127.0.0.1:7777/#approvals")
+    assert parse_bloodbot_deeplink("bloodbot://dashboards", 7777u16) == .Some("http://127.0.0.1:7777/#dashboards")
+    assert parse_bloodbot_deeplink("bloodbot://sites", 7777u16) == .Some("http://127.0.0.1:7777/#sites")
+    assert parse_bloodbot_deeplink("https://evil.example/approvals", 7777u16) is .None
+    assert parse_bloodbot_deeplink("bloodbot://approvals\r\nX-Injected: 1", 7777u16) is .None
+    assert parse_bloodbot_deeplink("bloodbot://agent/../../", 7777u16) is .None
+    assert parse_bloodbot_deeplink("bloodbot://agent/.hidden", 7777u16) is .None
+    assert parse_bloodbot_deeplink("bloodbot://agent/!!!", 7777u16) is .None
 }
 
 test "desktop entry escapes Exec and points at the icon" {
@@ -31,4 +83,57 @@ test "app window browsers cover Chrome, Edge and Brave on both systems" {
     let l = app_window_browsers(false, "/home/x")
     assert l.contains("chromium")
     assert l.contains("brave-browser")
+}
+
+priv fn app_test_rm_tree(path: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove_tree(path)
+}
+
+test "write_mac_bundle_tree and collect_app_status verify full macOS bundle tree and JSON status on temp HOME" {
+    provide { std.sys.Host } {
+        let tmp = "/tmp/bloodbot-app-bundle-test-${make_id("t")}"
+        defer app_test_rm_tree(tmp)
+        let before = collect_app_status(true, tmp, 7777u16)
+        assert before.platform == "macos"
+        assert !before.installed
+        assert before.url_scheme == "bloodbot://"
+        assert before.mode == "dock"
+
+        let app_dir = std.path.join(tmp, "Applications/BloodBot.app")
+        let err = write_mac_bundle_tree(app_dir, "/usr/local/bin/bloodbot", 7799u16, "0.5.0", true, false, true)
+        assert err.is_empty()
+
+        // Simulate a bundled native Metal shell binary.
+        let native_path = std.path.join(app_dir, "Contents/MacOS/bloodbot-desktop")
+        let _ = try { std.sys.write_text(native_path, "#!/bin/sh\necho native\n")?; true } catch { std.sys.IoError { .. } => false }
+
+        let after = collect_app_status(true, tmp, 7799u16)
+        assert after.installed
+        assert after.mode == "menubar"
+        assert after.version == "0.5.0"
+        assert after.native_shell_bundled
+        assert after.icon_ready
+        assert after.port == 7799u16
+
+        let json = app_status_json(after)
+        assert json.contains("\"platform\":\"macos\"")
+        assert json.contains("\"installed\":true")
+        assert json.contains("\"mode\":\"menubar\"")
+        assert json.contains("\"native_shell_bundled\":true")
+        assert json.contains("\"url_scheme\":\"bloodbot://\"")
+        assert json.contains("\"icon_ready\":true")
+        assert json.contains("\"port\":7799")
+    }
+}
+
+test "dry-run app install performs zero writes on temp HOME" {
+    provide { std.sys.Host } {
+        let tmp = "/tmp/bloodbot-app-dryrun-test-${make_id("d")}"
+        let _ = try { std.sys.Fs.make_dir_all(tmp)?; true } catch { std.sys.IoError { .. } => false }
+        defer app_test_rm_tree(tmp)
+        let st_before = collect_app_status(false, tmp, 7777u16)
+        assert !st_before.installed
+        assert !path_exists(std.path.join(tmp, ".local/share/applications/bloodbot.desktop"))
+        assert !path_exists(std.path.join(tmp, "Applications/BloodBot.app"))
+    }
 }

@@ -1,54 +1,170 @@
 namespace bloodbot
 
-// `bloodbot app install|uninstall` puts BloodBot where people click:
-// ~/Applications/BloodBot.app on macOS (ad-hoc signed, red "B" icon) and a
-// ~/.local/share/applications/bloodbot.desktop menu entry on Linux. Both run
-// `bloodbot open --window`, which starts the server if needed and shows it in
-// an app window (Chrome, Edge, Brave or Chromium) or the default browser.
+// `bloodbot app install|uninstall|status` puts BloodBot where people click:
+// ~/Applications/BloodBot.app on macOS (Retina, dual-GPU Metal, bloodbot:// deep links,
+// Dock or Menu-Bar mode, native Metal shell + Mission Control web fallback, ad-hoc signed)
+// and ~/.local/share/applications/bloodbot.desktop on Linux.
 
 pub const APP_NAME: str = "BloodBot"
 pub const APP_BUNDLE_ID: str = "dev.bloodbot.app"
+pub const APP_URL_SCHEME: str = "bloodbot"
 
-pub const APP_ICON_SVG: str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1024 1024\"><rect x=\"64\" y=\"64\" width=\"896\" height=\"896\" rx=\"200\" fill=\"#dc1f3a\"/><text x=\"512\" y=\"712\" text-anchor=\"middle\" fill=\"#ffffff\" font-family=\"Helvetica, Arial, sans-serif\" font-weight=\"800\" font-size=\"560\">B</text></svg>\n"
+pub const APP_ICON_SVG: str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1024 1024\"><defs><linearGradient id=\"bb_bg\" x1=\"0\" y1=\"0\" x2=\"1\" y2=\"1\"><stop offset=\"0%\" stop-color=\"#e11d48\"/><stop offset=\"55%\" stop-color=\"#9f1239\"/><stop offset=\"100%\" stop-color=\"#4c0519\"/></linearGradient><linearGradient id=\"bb_sheen\" x1=\"0\" y1=\"0\" x2=\"0\" y2=\"1\"><stop offset=\"0%\" stop-color=\"#ffffff\" stop-opacity=\"0.22\"/><stop offset=\"45%\" stop-color=\"#ffffff\" stop-opacity=\"0\"/></linearGradient></defs><rect x=\"64\" y=\"64\" width=\"896\" height=\"896\" rx=\"204\" fill=\"url(#bb_bg)\" stroke=\"#fda4af\" stroke-opacity=\"0.28\" stroke-width=\"12\"/><rect x=\"70\" y=\"70\" width=\"884\" height=\"442\" rx=\"198\" fill=\"url(#bb_sheen)\"/><path d=\"M332 252h214c102 0 166 50 166 130 0 56-30 98-82 118 68 18 108 66 108 134 0 92-72 146-184 146H332V252zm118 92v118h84c44 0 70-22 70-60 0-36-26-58-70-58h-84zm0 206v138h98c50 0 78-24 78-68 0-46-28-70-78-70h-98z\" fill=\"#ffffff\"/></svg>\n"
 
-/// Single-quote a value for /bin/sh.
+@derive(std.Json, Eq, Show)
+pub struct AppBundleStatus {
+    pub platform: str
+    pub installed: bool
+    pub bundle_path: str
+    pub version: str
+    pub mode: str
+    pub native_shell_bundled: bool
+    pub url_scheme: str = "bloodbot://"
+    pub icon_ready: bool
+    pub port: u16 = 7777u16
+}
+
+priv fn has_ctl_chars(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 0u8 || b == 10u8 || b == 13u8 { return true }
+    }
+    false
+}
+
+priv fn strip_ctl_chars(s: str) -> str {
+    if !has_ctl_chars(s) { return s.clone() }
+    s.replace("\r", "").replace("\n", "").replace("\0", "")
+}
+
+/// Single-quote a value for /bin/sh (strips control chars, escapes single quotes).
 pub fn sh_quote(s: str) -> str {
-    let q = s.replace("'", "'\\''")
+    let has_sq = false
+    let has_ctl = false
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == '\'' { has_sq = true }
+        if b == 0u8 || b == 10u8 || b == 13u8 { has_ctl = true }
+    }
+    if !has_sq && !has_ctl { return "'${s}'" }
+    let clean = if has_ctl { strip_ctl_chars(s) } else { s.clone() }
+    let q = if has_sq { clean.replace("'", "'\\''") } else { clean }
     "'${q}'"
 }
 
 /// Quote a value for a .desktop Exec= line (strips control chars, escapes % field codes and " ` $ \).
 pub fn desktop_quote(s: str) -> str {
-    let clean = s.replace("\r", "").replace("\n", "").replace("\0", "")
+    let clean = strip_ctl_chars(s)
     let q = clean.replace("\\", "\\\\").replace("\"", "\\\"").replace("`", "\\`").replace("$$", "\\$$").replace("%", "%%")
     "\"${q}\""
 }
 
+const LAUNCHER_HEAD: str = "#!/bin/sh\n# BloodBot.app: ensure bloodbotd is running, then launch native Metal shell or Mission Control.\nDIR=\"$$(CDPATH= cd -- \"$$(dirname \"$$0\")\" && pwd)\"\nNATIVE=\"$$DIR/bloodbot-desktop\"\n"
+const LAUNCHER_NATIVE_FALLBACK: str = "if [ ! -x \"$$NATIVE\" ]; then\n  ALT=\"$$(command -v bloodbot-desktop 2>/dev/null || true)\"\n  if [ -n \"$$ALT\" ] && [ -x \"$$ALT\" ]; then NATIVE=\"$$ALT\"; fi\nfi\n"
+
+/// Dual-mode launcher for `BloodBot.app/Contents/MacOS/BloodBot`.
+/// When `Contents/MacOS/bloodbot-desktop` exists (or `native_mode` is true and a native shell is available),
+/// ensures `bloodbotd` is running and launches the native Metal shell; otherwise opens Mission Control.
+pub fn render_app_launcher_ex(bin: str, port: u16, native_mode: bool) -> str {
+    let qbin = sh_quote(bin)
+    let port_s = "${port}"
+    let b = std.text.Builder.with_capacity(512u64)
+    b.push_str(LAUNCHER_HEAD)
+    if native_mode { b.push_str(LAUNCHER_NATIVE_FALLBACK) }
+    b.push_str("if [ -x \"$$NATIVE\" ]; then\n  ")
+    b.push_str(qbin)
+    b.push_str(" open --dry-run --port ")
+    b.push_str(port_s)
+    b.push_str(" >/dev/null 2>&1 || true\n  BLOODBOT_PORT=")
+    b.push_str(port_s)
+    b.push_str(" exec \"$$NATIVE\"\nfi\nexec ")
+    b.push_str(qbin)
+    b.push_str(" open --window --port ")
+    b.push_str(port_s)
+    b.push_str("\n")
+    b.finish()
+}
+
 pub fn render_app_launcher(bin: str, port: u16) -> str {
-    "#!/bin/sh\n# BloodBot.app: start the background server if needed, then show Mission Control.\nexec ${sh_quote(bin)} open --window --port ${port}\n"
+    render_app_launcher_ex(bin, port, false)
+}
+
+priv fn plist_xml_clean(s: str) -> str {
+    let dirty = false
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == '&' || b == '<' || b == '>' || b == '"' || b == '\'' || b == 0u8 || b == 10u8 || b == 13u8 {
+            dirty = true
+            break
+        }
+    }
+    if !dirty { return s.clone() }
+    xml_esc(strip_ctl_chars(s)).replace("'", "&apos;")
+}
+
+const PLIST_HEAD_PRE: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n    <key>CFBundleName</key><string>BloodBot</string>\n    <key>CFBundleDisplayName</key><string>BloodBot</string>\n    <key>CFBundleIdentifier</key><string>"
+const PLIST_HEAD_POST: str = "</string>\n    <key>CFBundleExecutable</key><string>BloodBot</string>\n    <key>CFBundlePackageType</key><string>APPL</string>\n"
+const PLIST_MID: str = "    <key>LSMinimumSystemVersion</key><string>12.0</string>\n    <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>\n"
+const PLIST_ICON_LINE: str = "    <key>CFBundleIconFile</key><string>bloodbot</string>\n"
+const PLIST_GPU_FLAGS: str = "    <key>NSHighResolutionCapable</key><true/>\n    <key>NSSupportsAutomaticGraphicsSwitching</key><true/>\n"
+const PLIST_TAIL: str = "    <key>CFBundleURLTypes</key>\n    <array>\n      <dict>\n        <key>CFBundleTypeRole</key><string>Viewer</string>\n        <key>CFBundleURLName</key><string>dev.bloodbot.app.url</string>\n        <key>CFBundleURLSchemes</key>\n        <array>\n          <string>bloodbot</string>\n        </array>\n      </dict>\n    </array>\n    <key>NSAppTransportSecurity</key>\n    <dict>\n      <key>NSAllowsLocalNetworking</key><true/>\n      <key>NSExceptionDomains</key>\n      <dict>\n        <key>localhost</key>\n        <dict>\n          <key>NSExceptionAllowsInsecureHTTPLoads</key><true/>\n        </dict>\n        <key>127.0.0.1</key>\n        <dict>\n          <key>NSExceptionAllowsInsecureHTTPLoads</key><true/>\n        </dict>\n      </dict>\n    </dict>\n</dict>\n</plist>\n"
+
+/// Renders a production-ready macOS `Contents/Info.plist` for `BloodBot.app`.
+/// `dock_mode = true` sets `LSUIElement = false` (sits in Dock with Cmd+Tab and Dock badges);
+/// `dock_mode = false` (`--menubar`) sets `LSUIElement = true` (menu-bar-only accessory mode).
+pub fn render_app_info_plist_ex(version: str, has_icon: bool, dock_mode: bool) -> str {
+    let ver = plist_xml_clean(version)
+    let b = std.text.Builder.with_capacity(1472u64)
+    b.push_str(PLIST_HEAD_PRE)
+    b.push_str(APP_BUNDLE_ID)
+    b.push_str(PLIST_HEAD_POST)
+    b.push_str("    <key>CFBundleShortVersionString</key><string>")
+    b.push_str(ver)
+    b.push_str("</string>\n    <key>CFBundleVersion</key><string>")
+    b.push_str(ver)
+    b.push_str("</string>\n")
+    b.push_str(PLIST_MID)
+    if has_icon { b.push_str(PLIST_ICON_LINE) }
+    b.push_str(PLIST_GPU_FLAGS)
+    b.push_str(if dock_mode { "    <key>LSUIElement</key><false/>\n" } else { "    <key>LSUIElement</key><true/>\n" })
+    b.push_str(PLIST_TAIL)
+    b.finish()
 }
 
 pub fn render_app_info_plist(version: str, has_icon: bool) -> str {
-    let out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-    out.push("<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n")
-    out.push("<plist version=\"1.0\">\n<dict>\n")
-    out.push(plist_kv("    ", "CFBundleName", APP_NAME))
-    out.push(plist_kv("    ", "CFBundleDisplayName", APP_NAME))
-    out.push(plist_kv("    ", "CFBundleIdentifier", APP_BUNDLE_ID))
-    out.push(plist_kv("    ", "CFBundleExecutable", APP_NAME))
-    out.push(plist_kv("    ", "CFBundlePackageType", "APPL"))
-    out.push(plist_kv("    ", "CFBundleShortVersionString", version))
-    out.push(plist_kv("    ", "CFBundleVersion", version))
-    out.push(plist_kv("    ", "LSMinimumSystemVersion", "12.0"))
-    out.push(plist_kv("    ", "LSApplicationCategoryType", "public.app-category.productivity"))
-    if has_icon { out.push(plist_kv("    ", "CFBundleIconFile", "bloodbot")) }
-    out.push("    <key>LSUIElement</key><true/>\n")
-    out.push("</dict>\n</plist>\n")
-    out
+    render_app_info_plist_ex(version, has_icon, true)
+}
+
+priv fn safe_route_segment(raw: str) -> str {
+    let b = std.text.Builder.with_capacity(raw.len())
+    for ch in raw.chars() {
+        let ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-' || ch == '.'
+        if ok { b.push_char(ch) }
+    }
+    b.finish()
+}
+
+/// Resolves a `bloodbot://` deep-link URL to a local Mission Control URL.
+/// Supports `bloodbot://agent/<id>`, `bloodbot://approvals`, `bloodbot://dashboards`, and `bloodbot://sites`.
+pub fn parse_bloodbot_deeplink(url: str, port: u16) -> Option<str> {
+    let trimmed = url.trim()
+    if trimmed.contains("\r") || trimmed.contains("\n") || trimmed.contains(" ") { return .None }
+    let .Some(rest) = strip_prefix_opt(trimmed, "${APP_URL_SCHEME}://") else { return .None }
+    let base = "http://127.0.0.1:${port}"
+    if rest == "approvals" || rest == "approvals/" { return .Some("${base}/#approvals") }
+    if rest == "dashboards" || rest == "dashboards/" { return .Some("${base}/#dashboards") }
+    if rest == "sites" || rest == "sites/" { return .Some("${base}/#sites") }
+    if strip_prefix_opt(rest, "agent/") is .Some(raw_id) {
+        if raw_id.contains("..") || raw_id.contains("/") || raw_id.starts_with(".") { return .None }
+        let id = safe_route_segment(raw_id)
+        if id.is_empty() { return .None }
+        return .Some("${base}/#chat?agent=${id}")
+    }
+    .None
 }
 
 pub fn render_desktop_entry(bin: str, port: u16, icon_path: str) -> str {
-    let clean_icon = icon_path.replace("\r", "").replace("\n", "").replace("\0", "")
+    let clean_icon = strip_ctl_chars(icon_path)
     let out = "[Desktop Entry]\nType=Application\nName=${APP_NAME}\nComment=Your AI agents, chats and Mission Control\n"
     out.push("Exec=${desktop_quote(bin)} open --window --port ${port}\n")
     if !clean_icon.is_empty() { out.push("Icon=${clean_icon}\n") }
@@ -56,12 +172,20 @@ pub fn render_desktop_entry(bin: str, port: u16, icon_path: str) -> str {
     out
 }
 
+priv fn app_bundle_path_at(home: str) -> str {
+    std.path.join(home, "Applications/${APP_NAME}.app")
+}
+
+priv fn desktop_entry_path_at(home: str) -> str {
+    std.path.join(home, ".local/share/applications/bloodbot.desktop")
+}
+
 priv fn app_bundle_path() -> str needs { std.sys.Env } {
-    std.path.join(default_home_dir(), "Applications/${APP_NAME}.app")
+    app_bundle_path_at(default_home_dir())
 }
 
 priv fn desktop_entry_path() -> str needs { std.sys.Env } {
-    std.path.join(default_home_dir(), ".local/share/applications/bloodbot.desktop")
+    desktop_entry_path_at(default_home_dir())
 }
 
 priv fn write_files(files: Vec<(str, str)>) -> str needs { std.sys.Fs } {
@@ -71,6 +195,10 @@ priv fn write_files(files: Vec<(str, str)>) -> str needs { std.sys.Fs } {
         if !err.is_empty() { return err }
     }
     ""
+}
+
+priv fn copy_ok(from: str, to: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.copy_file(from, to)?; true } catch { std.sys.IoError { .. } => false }
 }
 
 // SVG -> 1024 px PNG (Quick Look) -> iconset (sips) -> .icns (iconutil).
@@ -92,7 +220,6 @@ priv fn build_mac_icon(work: str, out_icns: str) -> bool needs { std.sys.Fs, std
     if !svc_run(["qlmanage", "-t", "-s", "1024", "-o", work.clone(), svg.clone()]).ok { return false }
     let png = std.path.join(work, "bloodbot.svg.png")
     if !path_exists(png) { return false }
-    // Six resizes; each @2x slot is the next size up, so it is a copy.
     for sz in [16u64, 32u64, 128u64, 256u64, 512u64] {
         let n = "${sz}"
         svc_run(["sips", "-z", n.clone(), n.clone(), png.clone(), "--out", std.path.join(set, "icon_${sz}x${sz}.png")])
@@ -111,37 +238,74 @@ priv fn build_mac_icon(work: str, out_icns: str) -> bool needs { std.sys.Fs, std
     copy_ok(cached, out_icns)
 }
 
-priv fn copy_ok(from: str, to: str) -> bool needs { std.sys.Fs } {
-    try { std.sys.Fs.copy_file(from, to)?; true } catch { std.sys.IoError { .. } => false }
+/// Writes the core `BloodBot.app` directory tree (`Contents/MacOS/BloodBot`, `Contents/Info.plist`,
+/// and `Contents/Resources/bloodbot.svg`). Returns an empty string on success or an error string.
+pub fn write_mac_bundle_tree(
+    app_dir: str,
+    bin: str,
+    port: u16,
+    version: str,
+    has_icon: bool,
+    dock_mode: bool,
+    native_mode: bool,
+) -> str needs { std.sys.Fs } {
+    let contents = std.path.join(app_dir, "Contents")
+    let macos_dir = std.path.join(contents, "MacOS")
+    let res_dir = std.path.join(contents, "Resources")
+    let made = try {
+        std.sys.Fs.make_dir_all(macos_dir)?
+        std.sys.Fs.make_dir_all(res_dir)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !made { return "could not create ${app_dir}" }
+    let exe = std.path.join(macos_dir, APP_NAME)
+    let launcher = if native_mode { render_app_launcher_ex(bin, port, true) } else { render_app_launcher(bin, port) }
+    let plist = if dock_mode { render_app_info_plist(version, has_icon) } else { render_app_info_plist_ex(version, has_icon, false) }
+    write_files([
+        (exe, launcher),
+        (std.path.join(contents, "Info.plist"), plist),
+        (std.path.join(res_dir, "bloodbot.svg"), APP_ICON_SVG),
+    ])
 }
 
-priv fn install_mac_app(bin: str, port: u16, dry: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
+priv fn find_native_desktop_bin(bin: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let parent = std.path.parent(bin) ?? ""
+    if !parent.is_empty() {
+        let sibling = std.path.join(parent, "bloodbot-desktop")
+        if path_exists(sibling) { return sibling }
+    }
+    if path_exists("desktop/bloodbot-desktop") { return "desktop/bloodbot-desktop" }
+    find_cli("bloodbot-desktop")
+}
+
+priv fn install_mac_app(bin: str, port: u16, dock_mode: bool, native_mode: bool, dry: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
     let app = app_bundle_path()
     let contents = std.path.join(app, "Contents")
     let exe = std.path.join(contents, "MacOS/${APP_NAME}")
+    let mode_lbl = if dock_mode { "dock" } else { "menubar" }
     if dry {
-        write_stdout("# would write ${app}\n# ${exe}:\n${render_app_launcher(bin, port)}")
+        write_stdout("# would write ${app} (mode=${mode_lbl}, native=${native_mode}, scheme=${APP_URL_SCHEME}://)\n# ${exe}:\n${render_app_launcher_ex(bin, port, native_mode)}")
         return 0u8
     }
-    let made = try {
-        std.sys.Fs.make_dir_all(std.path.join(contents, "MacOS"))?
-        std.sys.Fs.make_dir_all(std.path.join(contents, "Resources"))?
-        true
-    } catch { std.sys.IoError { .. } => false }
-    if !made { write_stderr("app: could not create ${app}"); return 1u8 }
     let work = std.path.join(default_data_dir(), "cache/icon")
-    let icon = build_mac_icon(work, std.path.join(contents, "Resources/bloodbot.icns"))
-    let err = write_files([
-        (exe.clone(), render_app_launcher(bin, port)),
-        (std.path.join(contents, "Info.plist"), render_app_info_plist(VERSION, icon)),
-    ])
+    let icns_path = std.path.join(contents, "Resources/bloodbot.icns")
+    let _ = try { std.sys.Fs.make_dir_all(std.path.join(contents, "Resources"))?; true } catch { std.sys.IoError { .. } => false }
+    let icon = build_mac_icon(work, icns_path)
+    let err = write_mac_bundle_tree(app, bin, port, VERSION, icon, dock_mode, native_mode)
     if !err.is_empty() { write_stderr("app: could not write the bundle: ${err}"); return 1u8 }
     svc_run(["chmod", "755", exe.clone()])
-    // Ad-hoc signature: no Apple account needed; the app was made on this Mac,
-    // so Gatekeeper has no quarantine flag to complain about.
+    let native_bundled = false
+    if native_mode {
+        let src_native = find_native_desktop_bin(bin)
+        let dst_native = std.path.join(contents, "MacOS/bloodbot-desktop")
+        if !src_native.is_empty() && copy_ok(src_native, dst_native) {
+            svc_run(["chmod", "755", dst_native])
+            native_bundled = true
+        }
+    }
     let signed = svc_run(["codesign", "--force", "--sign", "-", app.clone()]).ok
     svc_run(["/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister", "-f", app.clone()])
-    write_stdout("${APP_NAME}.app is ready: ${app}\n  icon: ${if icon { "BloodBot" } else { "generic" }}, signature: ${if signed { "ad-hoc" } else { "none" }}\n  Open it from Launchpad, Spotlight or Finder > Applications.\n")
+    write_stdout("${APP_NAME}.app is ready: ${app}\n  mode: ${mode_lbl}, native_shell: ${native_bundled}, scheme: ${APP_URL_SCHEME}://\n  icon: ${if icon { "BloodBot" } else { "generic" }}, signature: ${if signed { "ad-hoc" } else { "none" }}\n  Open it from Launchpad, Spotlight or Finder > Applications.\n")
     0u8
 }
 
@@ -163,6 +327,75 @@ priv fn install_linux_entry(bin: str, port: u16, dry: bool) -> u8 needs { std.sy
     0u8
 }
 
+priv fn extract_plist_string(plist: str, key: str) -> str {
+    let needle = "<key>${key}</key><string>"
+    let pos = try { plist.find(needle)? } catch { NotFound { .. } => return "" }
+    let after = plist[(pos + needle.len())..plist.len()]
+    let end = try { after.find("</string>")? } catch { NotFound { .. } => return "" }
+    after[0u64..end].clone()
+}
+
+/// Inspects the installed app bundle (macOS) or desktop entry (Linux) under `home`.
+pub fn collect_app_status(mac: bool, home: str, port: u16) -> AppBundleStatus needs { std.sys.Fs } {
+    let bundle = if mac { app_bundle_path_at(home) } else { desktop_entry_path_at(home) }
+    let installed = path_exists(bundle)
+    if mac {
+        let plist_path = std.path.join(bundle, "Contents/Info.plist")
+        let plist = try { std.sys.Fs.read_text(plist_path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+        let ver = extract_plist_string(plist, "CFBundleShortVersionString")
+        let mode = if plist.contains("<key>LSUIElement</key><true/>") { "menubar" } else { "dock" }
+        let icns_ok = path_exists(std.path.join(bundle, "Contents/Resources/bloodbot.icns"))
+        let svg_ok = path_exists(std.path.join(bundle, "Contents/Resources/bloodbot.svg"))
+        let native_ok = path_exists(std.path.join(bundle, "Contents/MacOS/bloodbot-desktop"))
+        return AppBundleStatus {
+            platform: "macos",
+            installed: installed,
+            bundle_path: bundle,
+            version: if ver.is_empty() { VERSION } else { ver },
+            mode: mode,
+            native_shell_bundled: native_ok,
+            url_scheme: "${APP_URL_SCHEME}://",
+            icon_ready: icns_ok || svg_ok,
+            port: port,
+        }
+    }
+    let icon_svg = std.path.join(home, ".local/share/icons/hicolor/scalable/apps/bloodbot.svg")
+    let native_bin = std.path.join(home, ".local/bin/bloodbot-desktop")
+    AppBundleStatus {
+        platform: "linux",
+        installed: installed,
+        bundle_path: bundle,
+        version: VERSION,
+        mode: "desktop",
+        native_shell_bundled: path_exists(native_bin),
+        url_scheme: "${APP_URL_SCHEME}://",
+        icon_ready: path_exists(icon_svg),
+        port: port,
+    }
+}
+
+pub fn app_status_json(s: AppBundleStatus) -> str {
+    std.json.encode(s)
+}
+
+priv fn cmd_app_status(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let st = collect_app_status(is_macos(), default_home_dir(), opts.port)
+    if opts.json {
+        write_stdout("${app_status_json(st)}\n")
+    } else {
+        write_stdout("BloodBot App Status (${st.platform})\n")
+        write_stdout("  installed:     ${st.installed}\n")
+        write_stdout("  bundle_path:   ${st.bundle_path}\n")
+        write_stdout("  version:       ${st.version}\n")
+        write_stdout("  mode:          ${st.mode}\n")
+        write_stdout("  native_shell:  ${st.native_shell_bundled}\n")
+        write_stdout("  url_scheme:    ${st.url_scheme}\n")
+        write_stdout("  icon_ready:    ${st.icon_ready}\n")
+        write_stdout("  port:          ${st.port}\n")
+    }
+    0u8
+}
+
 priv fn uninstall_app(dry: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
     let target = if is_macos() { app_bundle_path() } else { desktop_entry_path() }
     if dry { write_stdout("# would remove ${target}\n"); return 0u8 }
@@ -174,15 +407,38 @@ priv fn uninstall_app(dry: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.
     0u8
 }
 
+priv fn cmd_app_open_url(opts: CliOpts, pos: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
+    if pos.len() < 2u64 {
+        write_stderr("usage: bloodbot app open-url <bloodbot://...>")
+        return 2u8
+    }
+    let .Some(target) = parse_bloodbot_deeplink(pos[1u64], opts.port) else {
+        write_stderr("app: unsupported deep link '${pos[1u64]}' (expected bloodbot://agent/<id>|approvals|dashboards|sites)")
+        return 2u8
+    }
+    if opts.dry_run {
+        write_stdout("${target}\n")
+        return 0u8
+    }
+    if open_app_window(target) { return 0u8 }
+    let r = svc_run([if is_macos() { "open" } else { "xdg-open" }, target.clone()])
+    if !r.ok { write_stdout("${target}\n") }
+    0u8
+}
+
 pub fn cmd_app(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
     let pos = positional_args(opts.rest, 1u64)
     let sub = if pos.is_empty() { "install" } else { pos[0u64].clone() }
     let bin = wrk_self_bin("")
+    let dock_mode = !flag_bool(opts.rest, "--menubar") || flag_bool(opts.rest, "--dock")
+    let native_mode = flag_bool(opts.rest, "--native")
     match sub {
-        "install" => if is_macos() { install_mac_app(bin, opts.port, opts.dry_run) } else { install_linux_entry(bin, opts.port, opts.dry_run) }
+        "install" => if is_macos() { install_mac_app(bin, opts.port, dock_mode, native_mode, opts.dry_run) } else { install_linux_entry(bin, opts.port, opts.dry_run) }
         "uninstall" | "remove" => uninstall_app(opts.dry_run)
+        "status" => cmd_app_status(opts)
+        "open-url" => cmd_app_open_url(opts, pos)
         _ => {
-            write_stderr("usage: bloodbot app install|uninstall [--port 7777] [--dry-run]")
+            write_stderr("usage: bloodbot app install|uninstall|status|open-url [--dock|--menubar] [--native] [--port 7777] [--dry-run] [--json]")
             2u8
         }
     }
