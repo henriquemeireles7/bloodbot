@@ -1,0 +1,360 @@
+namespace bloodbot
+
+// ---------------------------------------------------------------------------
+// SQLite Concurrency Hardening: Jittered Busy-Retry Helpers & Stress Worker
+// ---------------------------------------------------------------------------
+
+// bsqlite returns Error.Busy immediately under multi-process WAL contention,
+// so opens, writes, and contended queries retry with jittered sub-ms-to-ms
+// backoff (~5 s ceiling across retries) so 8+ concurrent writers never
+// stampede in lockstep.
+pub const STORE_BUSY_TRIES: i64 = 160
+
+pub fn store_busy_delay_us(attempt: i64, clock_ns: i64) -> i64 {
+    let att = if attempt < 0i64 { 0i64 } else { attempt }
+    let base_us = if att < 4i64 {
+        200i64 << att
+    } else if att < 10i64 {
+        1000i64 << (att - 4i64)
+    } else {
+        25_000i64
+    }
+    let span_us = if att < 4i64 { base_us } else { 25_000i64 }
+    let mixed = (clock_ns / 1009i64) ^ (att * 37i64 + 13i64)
+    let pos = if mixed < 0i64 { -(mixed + 1i64) } else { mixed }
+    let us = base_us + (pos % span_us)
+    if us > 60_000i64 { 60_000i64 } else if us < 200i64 { 200i64 } else { us }
+}
+
+pub fn store_busy_backoff(attempt: i64) needs { std.sys.Clock } {
+    let us = store_busy_delay_us(attempt, std.sys.Clock.wall().ns)
+    std.time.sleep(std.time.Duration { ns: us * 1000i64 })
+}
+
+pub fn db_begin_immediate_retry(mut db: bsqlite.Database) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        let _ = db_exec_retry(mut db, "BEGIN IMMEDIATE")?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+pub fn db_end_tx_retry(mut db: bsqlite.Database, commit: bool) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if !db.is_in_transaction() { return true }
+    let sql = if commit { "COMMIT" } else { "ROLLBACK" }
+    let ok: bool = try {
+        let _ = db_exec_retry(mut db, sql)?
+        true
+    } catch {
+        _ => false
+    }
+    if !ok && db.is_in_transaction() {
+        let _r: bool = try { let _ = db_exec_retry(mut db, "ROLLBACK")?; true } catch { _ => false }
+    }
+    ok
+}
+
+// open_store, retrying while another process holds the write lock (the
+// schema check and WAL switch on open can need it).
+pub fn open_store_retry(db_path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let attempt: i64 = 0
+    while attempt < STORE_BUSY_TRIES {
+        match move try open_store(db_path) {
+            .Ok(db) => { return move db }
+            .Err(.Busy) => store_busy_backoff(attempt)
+            .Err(e) => { fail e }
+        }
+        attempt = attempt + 1
+    }
+    open_store(db_path)?
+}
+
+pub fn open_store_ro_retry(db_path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let attempt: i64 = 0
+    while attempt < STORE_BUSY_TRIES {
+        match move try open_store_ro(db_path) {
+            .Ok(db) => { return move db }
+            .Err(.Busy) => store_busy_backoff(attempt)
+            .Err(e) => { fail e }
+        }
+        attempt = attempt + 1
+    }
+    open_store_ro(db_path)?
+}
+
+pub fn db_exec_retry(mut db: bsqlite.Database, sql: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let attempt: i64 = 0
+    while attempt < STORE_BUSY_TRIES {
+        match try db.exec(sql) {
+            .Ok(out) => { return out.changes }
+            .Err(.Busy) => store_busy_backoff(attempt)
+            .Err(e) => { fail e }
+        }
+        attempt = attempt + 1
+    }
+    db.exec(sql)?.changes
+}
+
+pub fn db_exec_params_retry(
+    mut db: bsqlite.Database,
+    sql: str,
+    params: [bsqlite.OwnedVal],
+) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let attempt: i64 = 0
+    while attempt < STORE_BUSY_TRIES {
+        match try db.exec_params(sql, params) {
+            .Ok(n) => { return n }
+            .Err(.Busy) => store_busy_backoff(attempt)
+            .Err(e) => { fail e }
+        }
+        attempt = attempt + 1
+    }
+    db.exec_params(sql, params)?
+}
+
+pub fn db_query_retry(mut db: bsqlite.Database, sql: str) -> bsqlite.RowSet needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let attempt: i64 = 0
+    while attempt < STORE_BUSY_TRIES {
+        match try db.query(sql) {
+            .Ok(rs) => { return rs.clone() }
+            .Err(.Busy) => store_busy_backoff(attempt)
+            .Err(e) => { fail e }
+        }
+        attempt = attempt + 1
+    }
+    db.query(sql)?
+}
+
+pub fn db_query_params_retry(
+    mut db: bsqlite.Database,
+    sql: str,
+    params: [bsqlite.OwnedVal],
+) -> bsqlite.RowSet needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let attempt: i64 = 0
+    while attempt < STORE_BUSY_TRIES {
+        match try db.query_params(sql, params) {
+            .Ok(rs) => { return rs.clone() }
+            .Err(.Busy) => store_busy_backoff(attempt)
+            .Err(e) => { fail e }
+        }
+        attempt = attempt + 1
+    }
+    db.query_params(sql, params)?
+}
+
+// ---------------------------------------------------------------------------
+// Multi-Process Concurrency Stress Worker (threads, messages, runs, usage,
+// mailbox, traces on one shared WAL SQLite database)
+// ---------------------------------------------------------------------------
+
+@derive(std.Json, Eq, Show)
+pub struct StressWorkerStats {
+    pub agent_id: str
+    pub iters: i64 = 0
+    pub ops_ok: i64 = 0
+    pub busy_errors: i64 = 0
+    pub other_errors: i64 = 0
+    pub wall_ms: i64 = 0
+}
+
+priv fn stress_record_err(mut st: StressWorkerStats, e: bsqlite.Error) {
+    if e is .Busy {
+        st.busy_errors += 1i64
+    } else {
+        st.other_errors += 1i64
+    }
+}
+
+priv fn stress_step_thread_msg(
+    mut db: bsqlite.Database,
+    agent_id: str,
+    idx: i64,
+    ts: i64,
+    mut st: StressWorkerStats,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let tid = "th_${agent_id}_${idx}"
+    let th = Thread {
+        id: tid.clone(),
+        agent_id: agent_id.clone(),
+        title: "Stress thread ${idx}",
+        status: "running",
+        created_ms: ts,
+        updated_ms: ts,
+    }
+    match try create_thread(mut db, th) {
+        .Ok(_) => st.ops_ok += 1i64
+        .Err(e) => stress_record_err(mut st, e)
+    }
+    match try update_thread_session(mut db, tid, "sess_${agent_id}_${idx}", "idle", ts + 1i64) {
+        .Ok(_) => st.ops_ok += 1i64
+        .Err(e) => stress_record_err(mut st, e)
+    }
+    let msg = Message {
+        id: "msg_${agent_id}_${idx}",
+        thread_id: tid,
+        agent_id: agent_id.clone(),
+        role: "assistant",
+        content: "stress payload ${agent_id} #${idx}",
+        trace_id: "tr_${agent_id}_${idx}",
+        created_ms: ts + 2i64,
+    }
+    match try add_message(mut db, msg) {
+        .Ok(_) => st.ops_ok += 1i64
+        .Err(e) => stress_record_err(mut st, e)
+    }
+}
+
+priv fn stress_step_run_usage(
+    mut db: bsqlite.Database,
+    agent_id: str,
+    idx: i64,
+    ts: i64,
+    mut st: StressWorkerStats,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let rid = "run_${agent_id}_${idx}"
+    let tid = "th_${agent_id}_${idx}"
+    let trid = "tr_${agent_id}_${idx}"
+    let run = ActiveRun {
+        id: rid.clone(),
+        thread_id: tid.clone(),
+        agent_id: agent_id.clone(),
+        trace_id: trid.clone(),
+        role: "stress",
+        prompt: "stress ${idx}",
+        status: "running",
+        started_ms: ts,
+        updated_ms: ts,
+    }
+    match try create_active_run(mut db, run) {
+        .Ok(_) => st.ops_ok += 1i64
+        .Err(e) => stress_record_err(mut st, e)
+    }
+    match try update_active_run_pid(mut db, rid, 1000i64 + idx, ts + 1i64) {
+        .Ok(_) => st.ops_ok += 1i64
+        .Err(e) => stress_record_err(mut st, e)
+    }
+    match try update_active_run_state(mut db, rid, "completed", trid, "ok", "", ts + 2i64, ts + 2i64) {
+        .Ok(_) => st.ops_ok += 1i64
+        .Err(e) => stress_record_err(mut st, e)
+    }
+    let u = UsageEvent {
+        id: "usg_${agent_id}_${idx}",
+        agent_id: agent_id.clone(),
+        thread_id: tid,
+        trace_id: trid,
+        provider: "mock",
+        model: "stress",
+        input_tokens: 100i64,
+        output_tokens: 50i64,
+        duration_ms: 5i64,
+        turns: 1i64,
+        status: "ok",
+        created_ms: ts + 3i64,
+    }
+    match try record_usage(mut db, u) {
+        .Ok(_) => st.ops_ok += 1i64
+        .Err(e) => stress_record_err(mut st, e)
+    }
+}
+
+priv fn stress_step_mailbox_trace(
+    mut db: bsqlite.Database,
+    agent_id: str,
+    idx: i64,
+    ts: i64,
+    mut st: StressWorkerStats,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let mbid = "mb_${agent_id}_${idx}"
+    let mb = MailboxMessage {
+        id: mbid.clone(),
+        from_agent: agent_id.clone(),
+        to_agent: "coordinator",
+        subject: "ping ${idx}",
+        body: "stress mailbox ${agent_id} #${idx}",
+        status: "unread",
+        created_ms: ts,
+    }
+    match try send_mailbox(mut db, mb) {
+        .Ok(_) => st.ops_ok += 1i64
+        .Err(e) => stress_record_err(mut st, e)
+    }
+    match try mark_mailbox_read(mut db, mbid) {
+        .Ok(_) => st.ops_ok += 1i64
+        .Err(e) => stress_record_err(mut st, e)
+    }
+    let sp = TraceSpan {
+        id: "sp_${agent_id}_${idx}",
+        trace_id: "tr_${agent_id}_${idx}",
+        agent_id: agent_id.clone(),
+        thread_id: "th_${agent_id}_${idx}",
+        kind: "turn",
+        name: "stress.iter",
+        status: "ok",
+        started_ms: ts,
+        ended_ms: ts + 2i64,
+        duration_ms: 2i64,
+    }
+    match try record_trace_span(mut db, sp) {
+        .Ok(_) => st.ops_ok += 1i64
+        .Err(e) => stress_record_err(mut st, e)
+    }
+}
+
+priv fn stress_run_loop(
+    mut db: bsqlite.Database,
+    agent_id: str,
+    n: i64,
+    t0: i64,
+    mut st: StressWorkerStats,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let ag = Agent {
+        id: agent_id.clone(),
+        name: agent_id.clone(),
+        provider: "mock",
+        section: "stress",
+        created_ms: t0,
+        updated_ms: t0,
+    }
+    match try upsert_agent(mut db, ag) {
+        .Ok(_) => st.ops_ok += 1i64
+        .Err(e) => stress_record_err(mut st, e)
+    }
+
+    let i: i64 = 0i64
+    while i < n {
+        let ts = now_ms()
+        let began = db_begin_immediate_retry(mut db)
+        let prev_errs = st.busy_errors + st.other_errors
+        stress_step_thread_msg(mut db, agent_id, i, ts, mut st)
+        stress_step_run_usage(mut db, agent_id, i, ts, mut st)
+        stress_step_mailbox_trace(mut db, agent_id, i, ts, mut st)
+        if began {
+            let clean = (st.busy_errors + st.other_errors) == prev_errs
+            if !db_end_tx_retry(mut db, clean) {
+                st.other_errors += 1i64
+            }
+        }
+        i += 1i64
+    }
+    let _cnt = try db_query_retry(mut db, "SELECT COUNT(*) FROM bb_threads")
+}
+
+pub fn run_stress_worker(
+    db_path: str,
+    agent_id: str,
+    iters: i64,
+) -> StressWorkerStats needs { std.sys.Fs, std.sys.Clock } {
+    let n = if iters <= 0i64 { 1i64 } else { iters }
+    let t0 = now_ms()
+    let st = StressWorkerStats { agent_id: agent_id.clone(), iters: n }
+    match move try open_store_retry(db_path) {
+        .Ok(db) => {
+            defer bsqlite.Database.close(move db)
+            stress_run_loop(mut db, agent_id, n, t0, mut st)
+        }
+        .Err(e) => stress_record_err(mut st, e)
+    }
+    st.wall_ms = now_ms() - t0
+    st
+}

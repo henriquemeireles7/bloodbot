@@ -201,7 +201,7 @@ priv fn v04_decode_channel_msg(row: bsqlite.OutRow) -> ChannelMessage {
 // Companions
 // ---------------------------------------------------------------------------
 
-pub fn upsert_companion(mut db: bsqlite.Database, c: CompanionNode, token: str) needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { bsqlite.Error } {
+pub fn upsert_companion(mut db: bsqlite.Database, c: CompanionNode, token: str) needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock } fails { bsqlite.Error } {
     let token_enc: str = ""
     let token_hint: str = c.token_hint.clone()
     let aad = "bb_companions:${c.id}"
@@ -213,7 +213,7 @@ pub fn upsert_companion(mut db: bsqlite.Database, c: CompanionNode, token: str) 
         token_hint = v04_mask_hint(token)
     } else {
         let p_old: Vec<bsqlite.OwnedVal> = [sql_text(c.id)]
-        let old_rs = db.query_params("SELECT host, port, token_enc, token_hint FROM bb_companions WHERE id = ? LIMIT 1", p_old)?
+        let old_rs = db_query_params_retry(mut db, "SELECT host, port, token_enc, token_hint FROM bb_companions WHERE id = ? LIMIT 1", p_old.view_of())?
         if !old_rs.rows.is_empty() {
             let old_host = row_str(old_rs.rows[0u64], 0u64)
             let old_port = row_i64(old_rs.rows[0u64], 1u64)
@@ -241,7 +241,7 @@ pub fn upsert_companion(mut db: bsqlite.Database, c: CompanionNode, token: str) 
         sql_int(c.last_seen_ms),
         sql_int(c.created_ms),
     ]
-    let _ = db.exec_params(sql, params)?
+    let _ = db_exec_params_retry(mut db, sql, params.view_of())?
 }
 
 pub fn list_companions(mut db: bsqlite.Database) -> Vec<CompanionNode> needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -276,11 +276,11 @@ pub fn delete_companion(mut db: bsqlite.Database, id: str) -> bool needs { std.s
 // Encrypted Local Vault
 // ---------------------------------------------------------------------------
 
-pub fn save_vault_secret(mut db: bsqlite.Database, id: str, name: str, kind: str, scope: str, secret_value: str, ts: i64) -> VaultItemMeta needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { bsqlite.Error } {
+pub fn save_vault_secret(mut db: bsqlite.Database, id: str, name: str, kind: str, scope: str, secret_value: str, ts: i64) -> VaultItemMeta needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock } fails { bsqlite.Error } {
     v04_save_vault_secret_masked(mut db, id, name, kind, scope, v04_mask_hint(secret_value), secret_value, ts)?
 }
 
-pub fn v04_save_vault_secret_masked(mut db: bsqlite.Database, id: str, name: str, kind: str, scope: str, hint: str, secret_value: str, ts: i64) -> VaultItemMeta needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { bsqlite.Error } {
+pub fn v04_save_vault_secret_masked(mut db: bsqlite.Database, id: str, name: str, kind: str, scope: str, hint: str, secret_value: str, ts: i64) -> VaultItemMeta needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock } fails { bsqlite.Error } {
     let k = if kind.trim().is_empty() { "api_key" } else { kind }
     let sc = if scope.trim().is_empty() { "global" } else { scope }
     let ciphertext = match v04_seal_with_vault_key("bb_vault_items:${id}", secret_value) {
@@ -299,7 +299,7 @@ pub fn v04_save_vault_secret_masked(mut db: bsqlite.Database, id: str, name: str
         sql_int(ts),
         sql_int(ts),
     ]
-    let _ = db.exec_params(sql, params)?
+    let _ = db_exec_params_retry(mut db, sql, params.view_of())?
     VaultItemMeta {
         id: id.clone(),
         name: name.clone(),
@@ -344,7 +344,7 @@ pub fn delete_vault_secret(mut db: bsqlite.Database, id: str) -> bool needs { st
 // External MCP Servers
 // ---------------------------------------------------------------------------
 
-pub fn upsert_mcp_server(mut db: bsqlite.Database, s: McpServerConfig) needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn upsert_mcp_server(mut db: bsqlite.Database, s: McpServerConfig) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let sql = "INSERT OR REPLACE INTO bb_mcp_servers (${V04_MCP_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
     let params: Vec<bsqlite.OwnedVal> = [
         sql_text(s.id),
@@ -356,7 +356,7 @@ pub fn upsert_mcp_server(mut db: bsqlite.Database, s: McpServerConfig) needs { s
         sql_text(s.scope),
         sql_int(s.created_ms),
     ]
-    let _ = db.exec_params(sql, params)?
+    let _ = db_exec_params_retry(mut db, sql, params.view_of())?
 }
 
 pub fn list_mcp_servers(mut db: bsqlite.Database, only_enabled: bool) -> Vec<McpServerConfig> needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -386,7 +386,7 @@ pub fn delete_mcp_server(mut db: bsqlite.Database, id: str) -> bool needs { std.
 // Group Channels
 // ---------------------------------------------------------------------------
 
-pub fn upsert_channel(mut db: bsqlite.Database, ch: Channel) needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn upsert_channel(mut db: bsqlite.Database, ch: Channel) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let sql = "INSERT OR REPLACE INTO bb_channels (${V04_CHANNEL_COLS}) VALUES (?, ?, ?, ?, ?, ?)"
     let params: Vec<bsqlite.OwnedVal> = [
         sql_text(ch.id),
@@ -396,7 +396,7 @@ pub fn upsert_channel(mut db: bsqlite.Database, ch: Channel) needs { std.sys.Fs 
         sql_text(ch.section),
         sql_int(ch.created_ms),
     ]
-    let _ = db.exec_params(sql, params)?
+    let _ = db_exec_params_retry(mut db, sql, params.view_of())?
 }
 
 pub fn list_channels(mut db: bsqlite.Database) -> Vec<Channel> needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -406,7 +406,7 @@ pub fn list_channels(mut db: bsqlite.Database) -> Vec<Channel> needs { std.sys.F
     out
 }
 
-pub fn post_channel_message(mut db: bsqlite.Database, m: ChannelMessage) needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn post_channel_message(mut db: bsqlite.Database, m: ChannelMessage) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let sql = "INSERT OR REPLACE INTO bb_channel_messages (${V04_CHAN_MSG_COLS}) VALUES (?, ?, ?, ?, ?)"
     let params: Vec<bsqlite.OwnedVal> = [
         sql_text(m.id),
@@ -415,7 +415,7 @@ pub fn post_channel_message(mut db: bsqlite.Database, m: ChannelMessage) needs {
         sql_text(m.body),
         sql_int(m.created_ms),
     ]
-    let _ = db.exec_params(sql, params)?
+    let _ = db_exec_params_retry(mut db, sql, params.view_of())?
     rw_on_channel_posted(mut db, m)
 }
 
@@ -433,7 +433,7 @@ pub fn list_channel_messages(mut db: bsqlite.Database, channel_id: str, limit: i
 // Team Templates
 // ---------------------------------------------------------------------------
 
-priv fn v04_seed_agent(mut db: bsqlite.Database, id: str, name: str, title: str, desc: str, instr: str, section: str, workspace: str, ts: i64, mut ids: Vec<str>) needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn v04_seed_agent(mut db: bsqlite.Database, id: str, name: str, title: str, desc: str, instr: str, section: str, workspace: str, ts: i64, mut ids: Vec<str>) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     upsert_agent(mut db, Agent {
         id: id.clone(),
         name: name.clone(),

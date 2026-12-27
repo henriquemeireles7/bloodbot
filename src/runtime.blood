@@ -11,34 +11,13 @@ const MAX_RECENT_MEMORIES: u64 = 12u64
 // A turn's bookkeeping rows commit together: one durable flush per phase
 // instead of one per row. Writes stay best-effort, as before, so a failed
 // BEGIN simply falls back to per-row autocommit.
-priv fn begin_write_batch(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } {
-    try {
-        let _ = db.exec("BEGIN IMMEDIATE")?
-        true
-    } catch {
-        _ => false
-    }
+priv fn begin_write_batch(mut db: bsqlite.Database) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    db_begin_immediate_retry(mut db)
 }
 
-priv fn end_write_batch(mut db: bsqlite.Database, began: bool, keep: bool) needs { std.sys.Fs } {
-    if !began || !db.is_in_transaction() {
-        return
-    }
-    let sql = if keep { "COMMIT" } else { "ROLLBACK" }
-    let done: bool = try {
-        let _ = db.exec(sql)?
-        true
-    } catch {
-        _ => false
-    }
-    if !done && db.is_in_transaction() {
-        let _rolled: bool = try {
-            let _ = db.exec("ROLLBACK")?
-            true
-        } catch {
-            _ => false
-        }
-    }
+priv fn end_write_batch(mut db: bsqlite.Database, began: bool, keep: bool) needs { std.sys.Fs, std.sys.Clock } {
+    if !began { return }
+    let _ = db_end_tx_retry(mut db, keep)
 }
 
 priv fn build_effective_system_prompt(
@@ -173,7 +152,7 @@ priv fn rt_open_thread(
     agent_id: str,
     user_prompt: str,
     start_ms: i64,
-) -> Result<str, str> needs { std.sys.Fs } {
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
     if existing is .Some(t) {
         if !t.agent_id.is_empty() && t.agent_id != agent_id {
             return .Err("thread ${eff_tid} belongs to another agent")
@@ -197,11 +176,11 @@ priv fn rt_open_thread(
     if created { .Ok("") } else { .Err("database error creating thread") }
 }
 
-priv fn rt_save_message(mut db: bsqlite.Database, msg: Message) needs { std.sys.Fs } {
+priv fn rt_save_message(mut db: bsqlite.Database, msg: Message) needs { std.sys.Fs, std.sys.Clock } {
     let _ok: bool = try { add_message(mut db, msg)?; true } catch { _ => false }
 }
 
-priv fn rt_save_span(mut db: bsqlite.Database, span: TraceSpan) needs { std.sys.Fs } {
+priv fn rt_save_span(mut db: bsqlite.Database, span: TraceSpan) needs { std.sys.Fs, std.sys.Clock } {
     let _ok: bool = try { record_trace_span(mut db, span)?; true } catch { _ => false }
 }
 

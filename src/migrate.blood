@@ -1,40 +1,14 @@
 namespace bloodbot
 
 // ---------------------------------------------------------------------------
-// OpenBot Migration (Agents, Local Skills, Shared SQLite User Tables)
-// NEVER reads .credentials, tokens, vault, cookies, or secrets.
+// OpenBot Migration (Agents, Sections, Local Skills, Shared SQLite User Tables)
+// NEVER opens, reads, or copies vault, cookies, oauth, credentials, or secrets.
+// Security guards & roster/metadata loaders live in src/migrate_guard.blood.
 // ---------------------------------------------------------------------------
 
 priv struct MigMdHeader {
     title: str
     desc: str
-}
-
-priv fn mig_is_sensitive_table(name: str) -> bool {
-    let lo = tbl_ascii_lower(name)
-    lo.contains("secret") || lo.contains("token") || lo.contains("key") || lo.contains("vault")
-        || lo.contains("credential") || lo.contains("password") || lo.contains("cookie")
-        || lo.contains("oauth") || lo.contains("auth") || lo.contains("jwt")
-        || lo.contains("bearer") || lo.contains("private") || lo.contains("session")
-}
-
-priv fn mig_looks_secret_text(label: str, content: str) -> bool {
-    let lo_l = tbl_ascii_lower(label)
-    if lo_l.contains("secret") || lo_l.contains("token") || lo_l.contains("password") || lo_l.contains("cookie")
-        || lo_l.contains("credential") || lo_l.contains("api_key") || lo_l.contains("apikey") || lo_l.contains("bearer") {
-        return true
-    }
-    content.contains("PRIVATE KEY-----") || content.contains("sk-ant-") || content.contains("sk-proj-")
-        || content.contains("sk_live_") || content.contains("rk_live_") || content.contains("AKIA")
-        || content.contains("ghp_") || content.contains("gho_") || content.contains("ghu_")
-        || content.contains("github_pat_") || content.contains("xoxb-") || content.contains("xoxp-")
-        || content.contains("AIza")
-}
-
-priv fn mig_path_within(root_dir: str, file_path: str) -> bool needs { std.sys.Fs } {
-    let real_root = try { std.sys.Fs.resolve(root_dir)? } catch { std.sys.IoError { .. } => return false }
-    let real_file = try { std.sys.Fs.resolve(file_path)? } catch { std.sys.IoError { .. } => return false }
-    is_path_within_workspace(real_root, real_file)
 }
 
 priv fn mig_extract_header(md: str, fallback: str) -> MigMdHeader {
@@ -62,132 +36,262 @@ priv fn mig_extract_header(md: str, fallback: str) -> MigMdHeader {
     MigMdHeader { title: heading, desc: desc }
 }
 
-priv fn mig_agents(mut db: bsqlite.Database, openbot_dir: str, dry_run: bool, ts: i64, provider: str, mut report: MigrationReport) needs { std.sys.Fs } {
+priv fn mig_match_roster_key(cand: str, key: str) -> bool {
+    let lo = tbl_ascii_lower(cand.trim())
+    if lo.is_empty() || key.is_empty() { return false }
+    if lo == key { return true }
+    if lo.starts_with("${key} ") || lo.starts_with("${key}(") || lo.starts_with("${key}-") {
+        return true
+    }
+    false
+}
+
+priv fn mig_find_roster(roster: [MigRosterEntry], display_name: str, md_title: str) -> Option<MigRosterEntry> {
+    for r in roster {
+        if mig_match_roster_key(display_name, r.agent_key) { return .Some(r.clone()) }
+    }
+    for r in roster {
+        if mig_match_roster_key(md_title, r.agent_key) { return .Some(r.clone()) }
+    }
+    .None
+}
+
+priv fn mig_resolve_section(
+    db_sec: str,
+    roster_opt: Option<MigRosterEntry>,
+    section_map: std.Map<str, str>,
+) -> str {
+    if !db_sec.is_empty() {
+        let mapped: Option<str> = try { .Some(section_map.get(db_sec)?.clone()) } catch { std.NotFound { .. } => .None }
+        if mapped is .Some(m) { return m }
+        return db_sec.clone()
+    }
+    if roster_opt is .Some(r) {
+        if !r.section.is_empty() { return r.section.clone() }
+    }
+    "migrated"
+}
+
+priv fn mig_resolve_provider(
+    db_prov: str,
+    db_model: str,
+    roster_opt: Option<MigRosterEntry>,
+    default_provider: str,
+) -> str {
+    if !db_prov.is_empty() {
+        return mig_map_provider(db_prov, default_provider)
+    }
+    if !db_model.is_empty() {
+        return mig_map_provider(db_model, default_provider)
+    }
+    if roster_opt is .Some(r) {
+        if !r.provider_hint.is_empty() {
+            return mig_map_provider(r.provider_hint, default_provider)
+        }
+    }
+    default_provider.clone()
+}
+
+priv fn mig_ensure_sections(
+    mut db: bsqlite.Database,
+    sections: [str],
+    dry_run: bool,
+    ts: i64,
+    mut report: MigrationReport,
+) needs { std.sys.Fs, std.sys.Clock } {
+    for sec in sections {
+        let s = sec.trim()
+        if s.is_empty() || mig_looks_secret_text("section", s) { continue }
+        if dry_run {
+            report.notes.push("found section: ${s}")
+            continue
+        }
+        let res = try create_section(mut db, s, ts)
+        if res is .Ok(.Ok(name)) {
+            report.notes.push("ensured section: ${name}")
+        }
+    }
+}
+
+priv fn mig_import_one_agent(
+    mut db: bsqlite.Database,
+    real_ob_dir: str,
+    agents_dir: str,
+    entry_name: str,
+    meta: MigOpenbotMeta,
+    roster: [MigRosterEntry],
+    dry_run: bool,
+    ts: i64,
+    default_provider: str,
+    mut seen_sections: Vec<str>,
+    mut report: MigrationReport,
+) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let db_opt: Option<MigDbAgentMeta> = try { .Some(meta.agents.get(entry_name)?.clone()) } catch { std.NotFound { .. } => .None }
+    let db_name = if db_opt is .Some(m) { m.name.clone() } else { "" }
+    let db_title = if db_opt is .Some(m) { m.title.clone() } else { "" }
+    if mig_is_retired_agent(db_name, db_title) {
+        report.notes.push("skipped retired agent: ${db_name} (${entry_name})")
+        return false
+    }
+    let ws_path = std.path.join(agents_dir, entry_name)
+    let agents_md = std.path.join(ws_path, "AGENTS.md")
+    if !mig_path_within_resolved(real_ob_dir, agents_md) { return false }
+    let content: str = try {
+        std.sys.Fs.read_text(agents_md)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return false
+    }
+    if mig_looks_secret_text("agents_md", content) {
+        report.notes.push("skipped agent AGENTS.md containing secret material: ${entry_name}")
+        return false
+    }
+    let hdr = mig_extract_header(content, entry_name)
+    let db_desc = if db_opt is .Some(m) { m.description.clone() } else { "" }
+    let db_sec = if db_opt is .Some(m) { m.section.clone() } else { "" }
+    let db_prov = if db_opt is .Some(m) { m.provider.clone() } else { "" }
+    let db_model = if db_opt is .Some(m) { m.model.clone() } else { "" }
+
+    let display_name = if !db_name.is_empty() { db_name } else { hdr.title.clone() }
+    let display_title = if !db_title.is_empty() { db_title } else { hdr.title.clone() }
+    if mig_is_retired_agent(hdr.title, entry_name) {
+        report.notes.push("skipped retired agent: ${display_name} (${entry_name})")
+        return false
+    }
+
+    let roster_opt = mig_find_roster(roster, display_name, hdr.title)
+    let section = mig_resolve_section(db_sec, roster_opt.clone(), meta.section_map)
+    let eff_provider = mig_resolve_provider(db_prov, db_model, roster_opt, default_provider)
+    let eff_desc = if !db_desc.is_empty() { db_desc } else { hdr.desc.clone() }
+    mig_push_unique_str(mut seen_sections, section)
+
+    report.agents_found += 1i64
+    if dry_run {
+        report.notes.push("found agent: ${display_name} (${entry_name}) [section=${section}, provider=${eff_provider}]")
+        return true
+    }
+    let agent = Agent {
+        id: entry_name.clone(),
+        name: display_name.clone(),
+        title: display_title,
+        description: eff_desc,
+        provider: eff_provider.clone(),
+        model: db_model,
+        workspace: ws_path,
+        instructions: truncate_preview(content, 65536u64),
+        section: section.clone(),
+        paused: false,
+        skills_csv: "",
+        browser_enabled: true,
+        created_ms: ts,
+        updated_ms: ts,
+    }
+    let up_res = try upsert_agent(mut db, agent)
+    match up_res {
+        .Ok(_) => {
+            report.agents_imported += 1i64
+            report.notes.push("imported agent: ${display_name} (${entry_name}) [section=${section}, provider=${eff_provider}]")
+        }
+        .Err(e) => {
+            let msg = bsqlite.error_text(e)
+            report.notes.push("failed agent ${entry_name}: ${msg}")
+        }
+    }
+    true
+}
+
+priv fn mig_agents(
+    mut db: bsqlite.Database,
+    openbot_dir: str,
+    real_ob_dir: str,
+    meta: MigOpenbotMeta,
+    dry_run: bool,
+    ts: i64,
+    provider: str,
+    mut report: MigrationReport,
+) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } {
+    let active_dirs: Vec<str> = []
     let agents_dir = std.path.join(openbot_dir, "Agents")
+    if mig_is_forbidden_path(agents_dir) {
+        report.notes.push("blocked forbidden agents dir: ${agents_dir}")
+        return active_dirs
+    }
+    let (roster_sections, roster) = mig_parse_roster_md(openbot_dir, real_ob_dir)
+    let all_sections: Vec<str> = []
+    for s in meta.sections { mig_push_unique_str(mut all_sections, s) }
+    for s in roster_sections { mig_push_unique_str(mut all_sections, s) }
+
     let entries: Vec<std.sys.DirEntry> = try {
         std.sys.Fs.list(agents_dir)?
     } catch {
         std.sys.IoError { .. } => {
             report.notes.push("agents dir not found or unreadable: ${agents_dir}")
-            return
+            return active_dirs
         }
     }
+    let used_sections: Vec<str> = []
     for entry in entries {
-        if !(entry.kind is .Dir) { continue }
-        if !entry.name.starts_with("agent-") { continue }
-        let ws_path = std.path.join(agents_dir, entry.name)
-        let agents_md = std.path.join(ws_path, "AGENTS.md")
-        if !mig_path_within(ws_path, agents_md) { continue }
-        let content: str = try {
-            std.sys.Fs.read_text(agents_md)?
-        } catch {
-            std.sys.IoError { .. } | std.Malformed { .. } => continue
-        }
-        if mig_looks_secret_text("agents_md", content) {
-            report.notes.push("skipped agent AGENTS.md containing secret material: ${entry.name}")
-            continue
-        }
-
-        report.agents_found += 1i64
-        let hdr = mig_extract_header(content, entry.name)
-        let instr = truncate_preview(content, 65536u64)
-        if !dry_run {
-            let agent = Agent {
-                id: entry.name.clone(),
-                name: hdr.title.clone(),
-                title: hdr.title.clone(),
-                description: hdr.desc.clone(),
-                provider: provider.clone(),
-                model: "",
-                workspace: ws_path,
-                instructions: instr,
-                section: "migrated",
-                paused: false,
-                skills_csv: "",
-                browser_enabled: true,
-                created_ms: ts,
-                updated_ms: ts,
-            }
-            let up_res = try upsert_agent(mut db, agent)
-            match up_res {
-                .Ok(_) => {
-                    report.agents_imported += 1i64
-                    report.notes.push("imported agent: ${hdr.title} (${entry.name})")
-                }
-                .Err(e) => {
-                    let msg = bsqlite.error_text(e)
-                    report.notes.push("failed agent ${entry.name}: ${msg}")
-                }
-            }
-        } else {
-            report.notes.push("found agent: ${hdr.title} (${entry.name})")
-        }
+        if !(entry.kind is .Dir) || !entry.name.starts_with("agent-") { continue }
+        if mig_is_forbidden_path(entry.name) { continue }
+        let kept = mig_import_one_agent(
+            mut db, real_ob_dir, agents_dir, entry.name, meta, roster.view_of(),
+            dry_run, ts, provider, mut used_sections, mut report,
+        )
+        if kept { active_dirs.push(std.path.join(agents_dir, entry.name)) }
     }
+    for s in used_sections {
+        if s != "migrated" { mig_push_unique_str(mut all_sections, s) }
+    }
+    mig_ensure_sections(mut db, all_sections.view_of(), dry_run, ts, mut report)
+    active_dirs
 }
 
-priv fn mig_copy_skill_dir(skills_dir: str, dst_root: str, dry_run: bool, mut seen: Set<str>, mut report: MigrationReport) needs { std.sys.Fs } {
-    let entries: Vec<std.sys.DirEntry> = try {
-        std.sys.Fs.list(skills_dir)?
+priv fn mig_copy_one_skill(real_root: str, skills_dir: str, name: str, dst_root: str, dry_run: bool, mut seen: Set<str>, mut report: MigrationReport) needs { std.sys.Fs } {
+    if seen.contains(name) || mig_is_forbidden_path(name) { return }
+    let skill_dir = std.path.join(skills_dir, name)
+    let skill_md = std.path.join(skill_dir, "SKILL.md")
+    if !mig_path_within_resolved(real_root, skill_md) { return }
+    let has_md: bool = try { std.sys.Fs.exists(skill_md)? } catch { std.sys.IoError { .. } => false }
+    if !has_md { return }
+    let _ = seen.insert(name.clone())
+    report.skills_found += 1i64
+    if dry_run {
+        report.notes.push("found skill: ${name}")
+        return
+    }
+    let content = try { std.sys.Fs.read_text(skill_md)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return }
+    if mig_looks_secret_text(name, content) {
+        report.notes.push("skipped skill containing secret material: ${name}")
+        return
+    }
+    let target_dir = std.path.join(dst_root, name)
+    try {
+        std.sys.Fs.make_dir_all(target_dir)?
+        std.sys.write_text(std.path.join(target_dir, "SKILL.md"), content)?
+        report.skills_imported += 1i64
+        report.notes.push("imported skill: ${name}")
     } catch {
-        std.sys.IoError { .. } => return
-    }
-    for entry in entries {
-        if !(entry.kind is .Dir) { continue }
-        if seen.contains(entry.name) { continue }
-        let skill_dir = std.path.join(skills_dir, entry.name)
-        let skill_md = std.path.join(skill_dir, "SKILL.md")
-        let has_md: bool = try {
-            std.sys.Fs.exists(skill_md)?
-        } catch {
-            std.sys.IoError { .. } => false
-        }
-        if !has_md { continue }
-        if !mig_path_within(skill_dir, skill_md) { continue }
-        let _ = seen.insert(entry.name.clone())
-        report.skills_found += 1i64
-        if !dry_run {
-            let content = try {
-                std.sys.Fs.read_text(skill_md)?
-            } catch {
-                std.sys.IoError { .. } | std.Malformed { .. } => continue
-            }
-            if mig_looks_secret_text(entry.name, content) {
-                report.notes.push("skipped skill containing secret material: ${entry.name}")
-                continue
-            }
-            let target_dir = std.path.join(dst_root, entry.name)
-            try {
-                std.sys.Fs.make_dir_all(target_dir)?
-                std.sys.write_text(std.path.join(target_dir, "SKILL.md"), content)?
-                report.skills_imported += 1i64
-                report.notes.push("imported skill: ${entry.name}")
-            } catch {
-                std.sys.IoError { .. } => {
-                    report.notes.push("failed to copy skill: ${entry.name}")
-                }
-            }
-        } else {
-            report.notes.push("found skill: ${entry.name}")
-        }
+        std.sys.IoError { .. } => report.notes.push("failed to copy skill: ${name}")
     }
 }
 
-priv fn mig_skills(openbot_dir: str, openbot_config: str, dry_run: bool, mut report: MigrationReport) needs { std.sys.Fs, std.sys.Env } {
+priv fn mig_copy_skill_dir(real_root: str, skills_dir: str, dst_root: str, dry_run: bool, mut seen: Set<str>, mut report: MigrationReport) needs { std.sys.Fs } {
+    if mig_is_forbidden_path(skills_dir) { return }
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(skills_dir)? } catch { std.sys.IoError { .. } => return }
+    for entry in entries {
+        if !(entry.kind is .Dir) { continue }
+        mig_copy_one_skill(real_root, skills_dir, entry.name, dst_root, dry_run, mut seen, mut report)
+    }
+}
+
+priv fn mig_skills(real_ob_dir: str, openbot_config: str, real_ob_cfg: str, active_agent_dirs: [str], dry_run: bool, mut report: MigrationReport) needs { std.sys.Fs, std.sys.Env } {
     let seen = Set.new<str>()
     let dst_root = std.path.join(default_data_dir(), "skills")
     let local_dir = std.path.join(openbot_config, "local-skills")
-    mig_copy_skill_dir(local_dir, dst_root, dry_run, mut seen, mut report)
+    mig_copy_skill_dir(real_ob_cfg, local_dir, dst_root, dry_run, mut seen, mut report)
 
-    let agents_dir = std.path.join(openbot_dir, "Agents")
-    let entries: Vec<std.sys.DirEntry> = try {
-        std.sys.Fs.list(agents_dir)?
-    } catch {
-        std.sys.IoError { .. } => return
-    }
-    for entry in entries {
-        if !(entry.kind is .Dir) || !entry.name.starts_with("agent-") { continue }
-        let ag_skills = std.path.join(std.path.join(std.path.join(agents_dir, entry.name), ".agents"), "skills")
-        mig_copy_skill_dir(ag_skills, dst_root, dry_run, mut seen, mut report)
+    for ws in active_agent_dirs {
+        let ag_skills = std.path.join(std.path.join(ws, ".agents"), "skills")
+        mig_copy_skill_dir(real_ob_dir, ag_skills, dst_root, dry_run, mut seen, mut report)
     }
 }
 
@@ -234,13 +338,13 @@ priv fn mig_row_has_secret(vals: [bsqlite.OwnedVal]) -> bool {
     false
 }
 
-priv fn mig_copy_single_table(mut dst: bsqlite.Database, mut src: bsqlite.Database, tname: str, _create_sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn mig_copy_single_table(mut dst: bsqlite.Database, mut src: bsqlite.Database, tname: str, _create_sql: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let (safe_ddl, cols) = match mig_safe_create_sql(mut src, tname)? {
         .Ok(pair) => pair
         .Err(_) => return 0i64
     }
     if !mig_table_exists(mut dst, tname)? {
-        let _ = dst.exec(safe_ddl)?
+        let _ = db_exec_retry(mut dst, safe_ddl)?
     }
     let qname = tbl_quote_ident(tname)
     let col_parts: Vec<str> = []
@@ -258,13 +362,13 @@ priv fn mig_copy_single_table(mut dst: bsqlite.Database, mut src: bsqlite.Databa
     let copied: i64 = 0i64
     for row in rs.rows {
         if mig_row_has_secret(row.vals.view_of()) { continue }
-        let n = dst.exec_params(insert_sql, row.vals.view_of())?
+        let n = db_exec_params_retry(mut dst, insert_sql, row.vals.view_of())?
         if n > 0i64 { copied += n }
     }
     copied
 }
 
-priv fn mig_copy_legacy_tables(mut dst: bsqlite.Database, mut src: bsqlite.Database, dry_run: bool, mut report: MigrationReport) needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn mig_copy_legacy_tables(mut dst: bsqlite.Database, mut src: bsqlite.Database, dry_run: bool, mut report: MigrationReport) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let rs = src.query("SELECT name, COALESCE(sql, '') FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name ASC")?
     for row in rs.rows {
         let tname = row_str(row, 0u64)
@@ -304,7 +408,7 @@ priv fn mig_copy_legacy_tables(mut dst: bsqlite.Database, mut src: bsqlite.Datab
     }
 }
 
-priv fn mig_run_legacy_db(mut db: bsqlite.Database, legacy_path: str, dry_run: bool, mut report: MigrationReport) needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn mig_run_legacy_db(mut db: bsqlite.Database, legacy_path: str, dry_run: bool, mut report: MigrationReport) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let src_db = bsqlite.Database.open(legacy_path)?
     let copy_res = try mig_copy_legacy_tables(mut db, mut src_db, dry_run, mut report)
     bsqlite.Database.close(move src_db)
@@ -313,10 +417,14 @@ priv fn mig_run_legacy_db(mut db: bsqlite.Database, legacy_path: str, dry_run: b
     }
 }
 
-priv fn mig_legacy_db(mut db: bsqlite.Database, openbot_dir: str, dry_run: bool, mut report: MigrationReport) needs { std.sys.Fs } {
+priv fn mig_legacy_db(mut db: bsqlite.Database, openbot_dir: str, real_ob_dir: str, dry_run: bool, mut report: MigrationReport) needs { std.sys.Fs, std.sys.Clock } {
     let shared_dir = std.path.join(openbot_dir, "Shared")
     let data_dir = std.path.join(shared_dir, "Data")
     let legacy_path = std.path.join(data_dir, "agent-data.db")
+    if !mig_path_within_resolved(real_ob_dir, legacy_path) {
+        report.notes.push("legacy db not present: ${legacy_path}")
+        return
+    }
     let has_db: bool = try {
         std.sys.Fs.exists(legacy_path)?
     } catch {
@@ -464,7 +572,7 @@ priv fn mig_openbot_routines(mut dst: bsqlite.Database, mut src: bsqlite.Databas
     }
 }
 
-priv fn mig_openbot_threads(mut dst: bsqlite.Database, mut src: bsqlite.Database, tname: str, dry_run: bool, ts: i64, mut report: MigrationReport) needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn mig_openbot_threads(mut dst: bsqlite.Database, mut src: bsqlite.Database, tname: str, dry_run: bool, ts: i64, mut report: MigrationReport) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let qname = tbl_quote_ident(tname)
     let rs = src.query("SELECT * FROM ${qname}")?
     let cols: Vec<str> = []
@@ -510,51 +618,6 @@ priv fn mig_openbot_threads(mut dst: bsqlite.Database, mut src: bsqlite.Database
     }
 }
 
-priv fn mig_run_openbot_db(mut db: bsqlite.Database, ob_path: str, dry_run: bool, ts: i64, mut report: MigrationReport) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let src_db = bsqlite.Database.open(ob_path)?
-    let res = try {
-        let rs = src_db.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name ASC")?
-        for row in rs.rows {
-            let tname = row_str(row, 0u64)
-            if !tbl_is_safe_ident(tname) { continue }
-            if mig_is_sensitive_table(tname) {
-                report.notes.push("skipped sensitive openbot.db table: ${tname}")
-                continue
-            }
-            let lo = tbl_ascii_lower(tname)
-            if lo == "memories" || lo == "agent_memories" {
-                mig_openbot_memories(mut db, mut src_db, tname, dry_run, ts, mut report)?
-            } else if lo == "routines" || lo == "cron_jobs" {
-                mig_openbot_routines(mut db, mut src_db, tname, dry_run, ts, mut report)?
-            } else if lo == "threads" || lo == "conversations" {
-                mig_openbot_threads(mut db, mut src_db, tname, dry_run, ts, mut report)?
-            }
-        }
-    }
-    bsqlite.Database.close(move src_db)
-    if res is .Err(e) {
-        fail e
-    }
-}
-
-priv fn mig_openbot_db(mut db: bsqlite.Database, openbot_config: str, dry_run: bool, ts: i64, mut report: MigrationReport) needs { std.sys.Fs } {
-    let ob_path = std.path.join(openbot_config, "openbot.db")
-    let has_db: bool = try {
-        std.sys.Fs.exists(ob_path)?
-    } catch {
-        std.sys.IoError { .. } => false
-    }
-    if !has_db {
-        report.notes.push("openbot.db not present: ${ob_path}")
-        return
-    }
-    let run_res = try mig_run_openbot_db(mut db, ob_path, dry_run, ts, mut report)
-    if run_res is .Err(e) {
-        let msg = bsqlite.error_text(e)
-        report.notes.push("openbot.db error: ${msg}")
-    }
-}
-
 pub fn migrate_from_openbot(mut db: bsqlite.Database, openbot_dir: str, openbot_config: str, dry_run: bool) -> MigrationReport needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } {
     migrate_from_openbot_as(mut db, openbot_dir, openbot_config, dry_run, "claude")
 }
@@ -580,9 +643,13 @@ pub fn migrate_from_openbot_as(mut db: bsqlite.Database, openbot_dir: str, openb
         tables_imported: 0i64,
         notes: [],
     }
-    mig_agents(mut db, openbot_dir, dry_run, ts, import_provider(provider), mut report)
-    mig_skills(openbot_dir, openbot_config, dry_run, mut report)
-    mig_legacy_db(mut db, openbot_dir, dry_run, mut report)
-    mig_openbot_db(mut db, openbot_config, dry_run, ts, mut report)
+    let real_ob_dir = mig_resolve_root(openbot_dir)
+    let real_ob_cfg = mig_resolve_root(openbot_config)
+    // Open openbot.db at most ONCE: collects safe sections/agents metadata
+    // and migrates safe memories/routines/threads in a single pass.
+    let meta = mig_scan_openbot_db_once(mut db, openbot_config, real_ob_cfg, dry_run, ts, mut report)
+    let active_dirs = mig_agents(mut db, openbot_dir, real_ob_dir, meta, dry_run, ts, import_provider(provider), mut report)
+    mig_skills(real_ob_dir, openbot_config, real_ob_cfg, active_dirs.view_of(), dry_run, mut report)
+    mig_legacy_db(mut db, openbot_dir, real_ob_dir, dry_run, mut report)
     report
 }

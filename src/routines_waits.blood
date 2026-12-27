@@ -472,7 +472,7 @@ priv fn rw_query_candidates(mut db: bsqlite.Database, kind: str, mkey: str) -> V
 
 pub fn trigger_matching_waits(
     mut db: bsqlite.Database, event_kind: str, match_key: str, payload_json: str, ts: i64,
-) -> Vec<EventWait> needs { std.sys.Fs } {
+) -> Vec<EventWait> needs { std.sys.Fs, std.sys.Clock } {
     let kind = ascii_lower_str(event_kind.trim())
     if kind.is_empty() { return [] }
     let mkey = match_key.trim()
@@ -511,7 +511,7 @@ priv fn rw_has_open_kind(mut db: bsqlite.Database, kind: str) -> bool needs { st
 }
 
 // Store hooks: called from send_mailbox, decide_approval, post_channel_message.
-priv fn rw_on_mailbox_sent(mut db: bsqlite.Database, m: MailboxMessage) needs { std.sys.Fs } {
+priv fn rw_on_mailbox_sent(mut db: bsqlite.Database, m: MailboxMessage) needs { std.sys.Fs, std.sys.Clock } {
     if !rw_has_open_kind(mut db, "mailbox") { return }
     let to_a = m.to_agent.trim()
     let from_a = m.from_agent.trim()
@@ -529,7 +529,7 @@ priv fn rw_on_mailbox_sent(mut db: bsqlite.Database, m: MailboxMessage) needs { 
     if to_a.is_empty() && from_a.is_empty() { let _w0 = trigger_matching_waits(mut db, "mailbox", "", payload, m.created_ms) }
 }
 
-priv fn rw_on_approval_decided(mut db: bsqlite.Database, id: str, status: str, note: str, decided_ms: i64) needs { std.sys.Fs } {
+priv fn rw_on_approval_decided(mut db: bsqlite.Database, id: str, status: str, note: str, decided_ms: i64) needs { std.sys.Fs, std.sys.Clock } {
     if !rw_has_open_kind(mut db, "approval") { return }
     let w = std.json.Writer.new()
     w.begin_object()
@@ -540,7 +540,7 @@ priv fn rw_on_approval_decided(mut db: bsqlite.Database, id: str, status: str, n
     let _w = trigger_matching_waits(mut db, "approval", id, w.finish(), decided_ms)
 }
 
-priv fn rw_on_channel_posted(mut db: bsqlite.Database, m: ChannelMessage) needs { std.sys.Fs } {
+priv fn rw_on_channel_posted(mut db: bsqlite.Database, m: ChannelMessage) needs { std.sys.Fs, std.sys.Clock } {
     if !rw_has_open_kind(mut db, "channel") { return }
     let w = std.json.Writer.new()
     w.begin_object()

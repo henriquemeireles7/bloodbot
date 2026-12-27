@@ -1,0 +1,428 @@
+namespace bloodbot
+
+// ---------------------------------------------------------------------------
+// OpenBot Migration Security Guards, Roster Parser & Safe Metadata Loader
+// ZERO-TOUCH BOUNDARY: never opens, stats, reads, or copies vault, cookies,
+// oauth, credentials, tokens, .env, keychain, Local/Session Storage, auth.json,
+// secrets, PEM/key files, or escaping symlinks.
+// ---------------------------------------------------------------------------
+
+priv struct MigRosterEntry {
+    agent_key: str
+    section: str
+    provider_hint: str
+}
+
+priv struct MigDbAgentMeta {
+    id: str
+    name: str
+    title: str
+    description: str
+    section: str
+    provider: str
+    model: str
+}
+
+priv struct MigOpenbotMeta {
+    sections: Vec<str>
+    section_map: std.Map<str, str>
+    agents: std.Map<str, MigDbAgentMeta>
+}
+
+priv fn mig_contains_any(hay: str, pats: [str]) -> bool {
+    for p in pats {
+        if hay.contains(p) { return true }
+    }
+    false
+}
+
+priv fn mig_ends_with_any(hay: str, suffixes: [str]) -> bool {
+    for s in suffixes {
+        if hay.ends_with(s) { return true }
+    }
+    false
+}
+
+priv fn mig_is_forbidden_segment(raw_seg: str) -> bool {
+    let seg = tbl_ascii_lower(raw_seg.trim())
+    if seg.is_empty() { return false }
+    if seg == ".env" || seg.starts_with(".env.") || seg == "auth.json" {
+        return true
+    }
+    if mig_ends_with_any(seg, [".pem", ".key", ".p12", ".pfx", ".kdbx", ".jks"]) {
+        return true
+    }
+    mig_contains_any(seg, [
+        "vault", "cookie", "oauth", "credential", "token", "secret",
+        "keychain", "local storage", "session storage", "passwd", "password",
+        "private_key", "id_rsa", "id_ed25519",
+    ])
+}
+
+/// Strict zero-touch path guard: MUST be checked before any Fs.exists,
+/// Fs.list, Fs.read_text, Fs.resolve, or Database.open during migration.
+pub fn mig_is_forbidden_path(path: str) -> bool {
+    if path.trim().is_empty() { return true }
+    for part in path.split("/") {
+        for sub in part.split("\\") {
+            if mig_is_forbidden_segment(sub) { return true }
+        }
+    }
+    false
+}
+
+pub fn mig_is_sensitive_table(name: str) -> bool {
+    let lo = tbl_ascii_lower(name)
+    mig_contains_any(lo, [
+        "secret", "token", "key", "vault", "credential", "password", "passwd",
+        "cookie", "oauth", "auth", "jwt", "bearer", "private", "session",
+        "proxy", "proxies", "account",
+    ])
+}
+
+priv fn mig_is_b64url_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.'
+}
+
+priv fn mig_has_jwt(content: str) -> bool {
+    let pos: u64 = 0u64
+    let n = content.len()
+    while pos + 3u64 < n {
+        let found: Option<u64> = try { .Some(content[pos..n].find("eyJ")?) } catch { std.NotFound { .. } => .None }
+        let .Some(rel) = found else { return false }
+        let start = pos + rel
+        let i = start
+        let dots: i64 = 0i64
+        while i < n && mig_is_b64url_byte(content.byte(i)) {
+            if content.byte(i) == '.' { dots += 1i64 }
+            i += 1u64
+        }
+        if dots >= 2i64 && (i - start) >= 30u64 { return true }
+        pos = if i > start { i } else { start + 3u64 }
+    }
+    false
+}
+
+priv fn mig_is_token_char(b: u8) -> bool {
+    b > 0x20u8 && b < 0x7fu8 && b != '"' && b != '\'' && b != '<' && b != '>' && b != ';'
+}
+
+priv fn mig_token_has_entropy(tok: str) -> bool {
+    if tok.len() < 20u64 { return false }
+    let has_alpha = false
+    let has_digit = false
+    for i in 0u64..tok.len() {
+        let b = tok.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') { has_alpha = true }
+        if b >= '0' && b <= '9' { has_digit = true }
+    }
+    has_alpha && has_digit
+}
+
+priv fn mig_has_bearer_secret(lo: str, content: str) -> bool {
+    let pos: u64 = 0u64
+    let n = lo.len()
+    while pos + 7u64 < n {
+        let found: Option<u64> = try { .Some(lo[pos..n].find("bearer ")?) } catch { std.NotFound { .. } => .None }
+        let .Some(rel) = found else { return false }
+        let start = pos + rel + 7u64
+        let i = start
+        while i < n && mig_is_token_char(content.byte(i)) { i += 1u64 }
+        if mig_token_has_entropy(content[start..i].clone()) { return true }
+        pos = if i > start { i } else { start + 1u64 }
+    }
+    false
+}
+
+priv fn mig_has_cookie_header(lo: str) -> bool {
+    if lo.contains("set-cookie:") { return true }
+    let found: Option<u64> = try { .Some(lo.find("cookie:")?) } catch { std.NotFound { .. } => .None }
+    let .Some(idx) = found else { return false }
+    let tail = lo[(idx + 7u64)..lo.len()].clone()
+    tail.contains("=")
+}
+
+pub fn mig_looks_secret_text(label: str, content: str) -> bool {
+    let lo_l = tbl_ascii_lower(label)
+    if mig_contains_any(lo_l, [
+        "secret", "token", "password", "passwd", "cookie", "credential",
+        "api_key", "apikey", "bearer", "oauth", "jwt", "private_key", "session_id",
+    ]) {
+        return true
+    }
+    if content.is_empty() { return false }
+    if mig_contains_any(content, [
+        "PRIVATE KEY-----", "-----BEGIN RSA", "-----BEGIN EC", "-----BEGIN OPENSSH",
+        "sk-ant-", "sk-proj-", "sk_live_", "rk_live_", "pk_live_",
+        "AKIA", "ASIA", "ghp_", "gho_", "ghu_", "ghs_", "ghr_",
+        "github_pat_", "xoxb-", "xoxp-", "xoxa-", "xoxr_", "AIza", "ya29.",
+        "\"refresh_token\"", "\"access_token\"", "refresh_token=", "access_token=",
+    ]) {
+        return true
+    }
+    if content.contains("eyJ") && mig_has_jwt(content) { return true }
+    let lo_c = tbl_ascii_lower(content)
+    mig_has_bearer_secret(lo_c, content) || mig_has_cookie_header(lo_c)
+}
+
+pub fn mig_resolve_root(root_dir: str) -> str needs { std.sys.Fs } {
+    if mig_is_forbidden_path(root_dir) { return "" }
+    let real_root = try { std.sys.Fs.resolve(root_dir)? } catch { std.sys.IoError { .. } => return "" }
+    if mig_is_forbidden_path(real_root) { return "" }
+    real_root
+}
+
+pub fn mig_path_within_resolved(real_root: str, file_path: str) -> bool needs { std.sys.Fs } {
+    if real_root.is_empty() || mig_is_forbidden_path(file_path) { return false }
+    let real_file = try { std.sys.Fs.resolve(file_path)? } catch { std.sys.IoError { .. } => return false }
+    if mig_is_forbidden_path(real_file) { return false }
+    is_path_within_workspace(real_root, real_file)
+}
+
+pub fn mig_is_retired_agent(name: str, title: str) -> bool {
+    let n = tbl_ascii_lower(name.trim())
+    let t = tbl_ascii_lower(title.trim())
+    n.starts_with("98 retired") || n.contains("98 retired ·") || n.contains("98 retired -")
+        || t.starts_with("98 retired") || t.contains("98 retired ·") || t.contains("98 retired -")
+}
+
+/// Normalize a provider or model hint into a BloodBot provider id.
+pub fn mig_map_provider(raw: str, fallback: str) -> str {
+    let lo = tbl_ascii_lower(raw.trim())
+    if lo.is_empty() { return fallback.clone() }
+    if mig_contains_any(lo, ["gemini", "antigravity", "neon"]) { return "gemini" }
+    if mig_contains_any(lo, ["codex", "gpt", "openai", "astra"]) { return "codex" }
+    if mig_contains_any(lo, ["claude", "opus", "sonnet", "haiku", "anthropic"]) { return "claude" }
+    if lo.contains("opencode") { return "opencode" }
+    fallback.clone()
+}
+
+// ---------------------------------------------------------------------------
+// Shared/AGENTS.md Fleet Roster Parser (Section + Provider Mapping)
+// ---------------------------------------------------------------------------
+
+priv fn mig_strip_md_bold(raw: str) -> str {
+    let s = raw.trim()
+    let a = try { s.strip_prefix("**")? } catch { std.NotFound { .. } => s.clone() }
+    let b = try { a.strip_suffix("**")? } catch { std.NotFound { .. } => a.clone() }
+    b.trim()
+}
+
+priv fn mig_extract_paren_hint(rest: str) -> str {
+    let t = rest.trim()
+    if !t.starts_with("(") { return "" }
+    let end_opt: Option<u64> = try { .Some(t.find(")")?) } catch { std.NotFound { .. } => .None }
+    match end_opt {
+        .Some(idx) => t[1u64..idx].trim()
+        .None => ""
+    }
+}
+
+priv fn mig_parse_agents_cell(cell: str, section: str, mut out: Vec<MigRosterEntry>) {
+    let pos: u64 = 0u64
+    let n = cell.len()
+    while pos < n {
+        let open_opt: Option<u64> = try { .Some(cell[pos..n].find("`")?) } catch { std.NotFound { .. } => .None }
+        let .Some(open_rel) = open_opt else { break }
+        let start = pos + open_rel + 1u64
+        let close_opt: Option<u64> = try { .Some(cell[start..n].find("`")?) } catch { std.NotFound { .. } => .None }
+        let .Some(close_rel) = close_opt else { break }
+        let end = start + close_rel
+        let key = tbl_ascii_lower(cell[start..end].trim())
+        let after = if end + 1u64 < n { cell[(end + 1u64)..n].clone() } else { "" }
+        let hint = mig_extract_paren_hint(after)
+        if !key.is_empty() {
+            out.push(MigRosterEntry { agent_key: key, section: section.clone(), provider_hint: hint })
+        }
+        pos = end + 1u64
+    }
+}
+
+priv fn mig_push_unique_str(mut xs: Vec<str>, val: str) {
+    if val.is_empty() { return }
+    for x in xs {
+        if x == val { return }
+    }
+    xs.push(val.clone())
+}
+
+priv fn mig_parse_roster_line(line: str, mut sections: Vec<str>, mut entries: Vec<MigRosterEntry>) {
+    let t = line.trim()
+    if !t.starts_with("|") || !t.contains("`") { return }
+    let cols = t.split("|")
+    if cols.len() < 4u64 { return }
+    let sec = mig_strip_md_bold(cols[1u64])
+    if sec.is_empty() || sec.starts_with("---") || tbl_ascii_lower(sec) == "section" { return }
+    mig_push_unique_str(mut sections, sec)
+    mig_parse_agents_cell(cols[2u64], sec, mut entries)
+}
+
+priv fn mig_parse_roster_md(openbot_dir: str, real_ob_dir: str) -> (Vec<str>, Vec<MigRosterEntry>) needs { std.sys.Fs } {
+    let sections: Vec<str> = []
+    let entries: Vec<MigRosterEntry> = []
+    let path = std.path.join(std.path.join(openbot_dir, "Shared"), "AGENTS.md")
+    if !mig_path_within_resolved(real_ob_dir, path) { return (sections, entries) }
+    let content: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return (sections, entries)
+    }
+    for line in content.lines() {
+        mig_parse_roster_line(line, mut sections, mut entries)
+    }
+    (sections, entries)
+}
+
+// ---------------------------------------------------------------------------
+// Safe Non-Sensitive openbot.db Sections & Agents Metadata Loader
+// ---------------------------------------------------------------------------
+
+priv fn mig_load_db_sections(mut src: bsqlite.Database, tname: str, mut meta: MigOpenbotMeta) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = src.query("SELECT * FROM ${tbl_quote_ident(tname)}")?
+    let cols: Vec<str> = []
+    for c in rs.columns { cols.push(tbl_ascii_lower(c.name)) }
+    let i_id = mig_col_idx(cols, ["id", "section_id"])
+    let i_nm = mig_col_idx(cols, ["name", "title", "label"])
+    for row in rs.rows {
+        let name = mig_row_opt_str(row, i_nm, "").trim()
+        if name.is_empty() || mig_looks_secret_text("section", name) { continue }
+        mig_push_unique_str(mut meta.sections, name)
+        let sid = mig_row_opt_str(row, i_id, "").trim()
+        if !sid.is_empty() { meta.section_map.insert(sid, name.clone()) }
+        meta.section_map.insert(name.clone(), name)
+    }
+}
+
+priv fn mig_load_db_agents_table(mut src: bsqlite.Database, tname: str, mut meta: MigOpenbotMeta) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = src.query("SELECT * FROM ${tbl_quote_ident(tname)}")?
+    let cols: Vec<str> = []
+    for c in rs.columns { cols.push(tbl_ascii_lower(c.name)) }
+    let i_id = mig_col_idx(cols, ["id", "agent_id"])
+    let i_nm = mig_col_idx(cols, ["name"])
+    let i_ti = mig_col_idx(cols, ["title"])
+    let i_ds = mig_col_idx(cols, ["description"])
+    let i_sc = mig_col_idx(cols, ["section", "section_name", "section_id"])
+    let i_pr = mig_col_idx(cols, ["provider"])
+    let i_md = mig_col_idx(cols, ["model"])
+    for row in rs.rows {
+        let id = mig_row_opt_str(row, i_id, "").trim()
+        if id.is_empty() { continue }
+        let name = mig_row_opt_str(row, i_nm, "").trim()
+        let title = mig_row_opt_str(row, i_ti, "").trim()
+        let desc = mig_row_opt_str(row, i_ds, "").trim()
+        if mig_looks_secret_text(name, desc) { continue }
+        let sec = mig_row_opt_str(row, i_sc, "").trim()
+        meta.agents.insert(id.clone(), MigDbAgentMeta {
+            id: id, name: name, title: title, description: desc,
+            section: sec,
+            provider: mig_row_opt_str(row, i_pr, "").trim(),
+            model: mig_row_opt_str(row, i_md, "").trim(),
+        })
+    }
+}
+
+priv fn mig_parse_projection_agent(id: str, col_model: str, raw_json: str) -> Option<MigDbAgentMeta> {
+    if id.is_empty() || raw_json.trim().is_empty() { return .None }
+    let raw = std.bytes.of_str(raw_json)
+    let c = std.json.Cursor.new(raw.view_of())
+    let name = try { c.str_or("name", "")? } catch { std.json.Bad { .. } => "" }
+    let title = try { c.str_or("title", "")? } catch { std.json.Bad { .. } => "" }
+    let desc = try { c.str_or("description", "")? } catch { std.json.Bad { .. } => "" }
+    if mig_looks_secret_text(name, desc) || mig_looks_secret_text("title", title) { return .None }
+    let sec = try { c.str_or("section", "")? } catch { std.json.Bad { .. } => "" }
+    let prov = try { c.str_or("provider", "")? } catch { std.json.Bad { .. } => "" }
+    let jmodel = try { c.str_or("model", "")? } catch { std.json.Bad { .. } => "" }
+    let model = if !jmodel.trim().is_empty() { jmodel.trim() } else { col_model.trim() }
+    .Some(MigDbAgentMeta {
+        id: id.clone(), name: name.trim(), title: title.trim(), description: desc.trim(),
+        section: sec.trim(), provider: prov.trim(), model: model,
+    })
+}
+
+priv fn mig_load_db_projection_agents(mut src: bsqlite.Database, tname: str, mut meta: MigOpenbotMeta) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = src.query("SELECT agent_id, COALESCE(model, ''), COALESCE(agent_json, '') FROM ${tbl_quote_ident(tname)}")?
+    for row in rs.rows {
+        let id = row_str(row, 0u64).trim()
+        let col_model = row_str(row, 1u64)
+        let raw_json = row_str(row, 2u64)
+        if mig_parse_projection_agent(id, col_model, raw_json) is .Some(ag) {
+            if !ag.section.is_empty() { mig_push_unique_str(mut meta.sections, ag.section) }
+            meta.agents.insert(ag.id.clone(), ag)
+        }
+    }
+}
+
+priv fn mig_process_openbot_table(
+    mut dst: bsqlite.Database,
+    mut src: bsqlite.Database,
+    tname: str,
+    dry_run: bool,
+    ts: i64,
+    mut meta: MigOpenbotMeta,
+    mut report: MigrationReport,
+) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let lo = tbl_ascii_lower(tname)
+    if lo == "sections" || lo == "agent_sections" {
+        let _s = try mig_load_db_sections(mut src, tname, mut meta)
+    } else if lo == "agents" {
+        let _a = try mig_load_db_agents_table(mut src, tname, mut meta)
+    } else if lo == "projection_agents" {
+        let _p = try mig_load_db_projection_agents(mut src, tname, mut meta)
+    } else if lo == "memories" || lo == "agent_memories" {
+        mig_openbot_memories(mut dst, mut src, tname, dry_run, ts, mut report)?
+    } else if lo == "routines" || lo == "cron_jobs" {
+        mig_openbot_routines(mut dst, mut src, tname, dry_run, ts, mut report)?
+    } else if lo == "threads" || lo == "conversations" {
+        mig_openbot_threads(mut dst, mut src, tname, dry_run, ts, mut report)?
+    }
+}
+
+priv fn mig_scan_openbot_db_once(
+    mut dst: bsqlite.Database,
+    openbot_config: str,
+    real_ob_cfg: str,
+    dry_run: bool,
+    ts: i64,
+    mut report: MigrationReport,
+) -> MigOpenbotMeta needs { std.sys.Fs, std.sys.Clock } {
+    let meta = MigOpenbotMeta {
+        sections: [],
+        section_map: std.Map.new<str, str>(),
+        agents: std.Map.new<str, MigDbAgentMeta>(),
+    }
+    let ob_path = std.path.join(openbot_config, "openbot.db")
+    if !mig_path_within_resolved(real_ob_cfg, ob_path) {
+        report.notes.push("openbot.db not present: ${ob_path}")
+        return meta
+    }
+    let exists: bool = try { std.sys.Fs.exists(ob_path)? } catch { std.sys.IoError { .. } => false }
+    if !exists {
+        report.notes.push("openbot.db not present: ${ob_path}")
+        return meta
+    }
+    match move try bsqlite.Database.open(ob_path) {
+        .Err(e) => {
+            report.notes.push("openbot.db error: ${bsqlite.error_text(e)}")
+        }
+        .Ok(src) => {
+            let res = try {
+                let rs = src.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name ASC")?
+                for row in rs.rows {
+                    let tname = row_str(row, 0u64)
+                    if !tbl_is_safe_ident(tname) { continue }
+                    if mig_is_sensitive_table(tname) {
+                        report.notes.push("skipped sensitive openbot.db table: ${tname}")
+                        continue
+                    }
+                    mig_process_openbot_table(mut dst, mut src, tname, dry_run, ts, mut meta, mut report)?
+                }
+            }
+            bsqlite.Database.close(move src)
+            if res is .Err(e) {
+                report.notes.push("openbot.db error: ${bsqlite.error_text(e)}")
+            }
+        }
+    }
+    meta
+}

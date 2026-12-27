@@ -756,7 +756,7 @@ pub fn start_http_server(
         write_stderr("bloodbot: refusing to bind non-loopback host '${h_trim}' without BLOODBOT_API_TOKEN set")
         return 2u8
     }
-    let db = try { open_store(db_path)? } catch { e => { write_stderr("bloodbot: failed to open database ${db_path}: ${e}"); return 1u8 } }
+    let db = try { open_store_retry(db_path)? } catch { e => { write_stderr("bloodbot: failed to open database ${db_path}: ${e}"); return 1u8 } }
     defer bsqlite.Database.close(move db)
     let listener = try {
         std.sys.Net.listen(std.sys.SocketAddr.V4 { ip: parse_ipv4(host), port: port }, std.sys.ListenOptions {})?

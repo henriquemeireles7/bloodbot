@@ -55,7 +55,7 @@ priv fn runs_decode_attachment(row: bsqlite.OutRow) -> Attachment {
 // Active Runs
 // ---------------------------------------------------------------------------
 
-pub fn create_active_run(mut db: bsqlite.Database, r: ActiveRun) needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn create_active_run(mut db: bsqlite.Database, r: ActiveRun) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let sql = "INSERT OR REPLACE INTO bb_active_runs (${RUNS_ACTIVE_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
     let params: Vec<bsqlite.OwnedVal> = [
         sql_text(r.id),
@@ -74,15 +74,15 @@ pub fn create_active_run(mut db: bsqlite.Database, r: ActiveRun) needs { std.sys
         sql_int(r.updated_ms),
         sql_int(r.ended_ms),
     ]
-    let _ = db.exec_params(sql, params)?
+    let _ = db_exec_params_retry(mut db, sql, params.view_of())?
 }
 
-pub fn update_active_run_pid(mut db: bsqlite.Database, run_id: str, pid: i64, updated_ms: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn update_active_run_pid(mut db: bsqlite.Database, run_id: str, pid: i64, updated_ms: i64) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let params: Vec<bsqlite.OwnedVal> = [sql_int(pid), sql_int(updated_ms), sql_text(run_id)]
-    let _ = db.exec_params("UPDATE bb_active_runs SET pid = ?, updated_ms = ? WHERE id = ?", params)?
+    let _ = db_exec_params_retry(mut db, "UPDATE bb_active_runs SET pid = ?, updated_ms = ? WHERE id = ?", params.view_of())?
 }
 
-pub fn update_active_run_state(mut db: bsqlite.Database, run_id: str, status: str, trace_id: str, reply_preview: str, error_msg: str, updated_ms: i64, ended_ms: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn update_active_run_state(mut db: bsqlite.Database, run_id: str, status: str, trace_id: str, reply_preview: str, error_msg: str, updated_ms: i64, ended_ms: i64) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let sql = "UPDATE bb_active_runs SET status = ?, trace_id = CASE WHEN ? != '' THEN ? ELSE trace_id END, reply_preview = CASE WHEN ? != '' THEN ? ELSE reply_preview END, error_msg = ?, updated_ms = ?, ended_ms = CASE WHEN ? > 0 THEN ? ELSE ended_ms END WHERE id = ?"
     let params: Vec<bsqlite.OwnedVal> = [
         sql_text(status),
@@ -96,7 +96,7 @@ pub fn update_active_run_state(mut db: bsqlite.Database, run_id: str, status: st
         sql_int(ended_ms),
         sql_text(run_id),
     ]
-    let _ = db.exec_params(sql, params)?
+    let _ = db_exec_params_retry(mut db, sql, params.view_of())?
 }
 
 pub fn get_active_run(mut db: bsqlite.Database, run_id: str) -> Option<ActiveRun> needs { std.sys.Fs } fails { bsqlite.Error } {

@@ -137,7 +137,7 @@ priv fn open_ready_db(db_path: str) -> bsqlite.Database needs { std.sys.Fs, std.
 }
 
 priv fn open_cli_db(db_path: str, read_only: bool) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
-    if read_only { open_store_ro(db_path)? } else { open_store_retry(db_path)? }
+    if read_only { open_store_ro_retry(db_path)? } else { open_store_retry(db_path)? }
 }
 
 priv fn find_agent_any(
@@ -340,7 +340,7 @@ priv fn cmd_init(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.S
 
 priv fn cmd_doctor(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
     let db = try {
-        open_store_ro(opts.db_path)?
+        open_store_ro_retry(opts.db_path)?
     } catch {
         e => {
             write_stderr("doctor: failed to open db ${opts.db_path}: ${e}")

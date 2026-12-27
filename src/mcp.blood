@@ -553,12 +553,7 @@ priv fn mcp_stdio_next(mut reader: std.io.StdinLineReader, mut br: McpBridge) ->
 }
 
 priv fn mcp_bridge_open_db(target_db: str) -> Result<bsqlite.Database, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    let db = try { open_store(target_db)? } catch { e => return .Err("failed to open db ${target_db}: ${e}") }
-    let err = try { init_schema(mut db)?; "" } catch { e => "failed to init schema: ${e}" }
-    if !err.is_empty() {
-        bsqlite.Database.close(move db)
-        return .Err(err)
-    }
+    let db = try { open_store_retry(target_db)? } catch { e => return .Err("failed to open db ${target_db}: ${e}") }
     .Ok(db)
 }
 

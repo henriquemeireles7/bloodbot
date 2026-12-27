@@ -394,7 +394,11 @@ priv fn cmd_migrate_openbot(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env
     let apply = flag_bool(opts.rest, "--apply") && !opts.dry_run
     let dry_run = !apply
 
-    let db = try { open_ready_db(opts.db_path)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+    let db = if dry_run {
+        try { bsqlite.Database.open_memory_rw()? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+    } else {
+        try { open_ready_db(opts.db_path)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+    }
     defer bsqlite.Database.close(move db)
 
     let rep = migrate_from_openbot(mut db, openbot_dir, openbot_cfg, dry_run)

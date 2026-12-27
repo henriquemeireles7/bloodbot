@@ -356,7 +356,7 @@ priv fn wrk_stage_once(
     prompt: str,
     now: i64,
     run: ActiveRun,
-) needs { std.sys.Fs } fails { bsqlite.Error } {
+) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     db.transaction_immediate(|mut tx: bsqlite.Database| {
         match existing_th {
             .Some(t) => update_thread_session(mut tx, t.id, t.provider_session_id, "running", now)?
@@ -670,9 +670,11 @@ pub fn stop_active_run(
     let now = now_ms()
     // Atomically transition only a currently-running row so stale/completed
     // run IDs can never signal a recycled OS PID.
-    let claimed = try db.exec_params(
+    let claim_params: Vec<bsqlite.OwnedVal> = [sql_int(now), sql_int(now), sql_text(run.id)]
+    let claimed = try db_exec_params_retry(
+        mut db,
         "UPDATE bb_active_runs SET status = 'cancelled', pid = 0, error_msg = 'Stopped by user', updated_ms = ?, ended_ms = ? WHERE id = ? AND status = 'running'",
-        [sql_int(now), sql_int(now), sql_text(run.id)],
+        claim_params.view_of(),
     )
     let ok_claim = match claimed { .Ok(n) => n > 0i64, .Err(_) => false }
     if !ok_claim {

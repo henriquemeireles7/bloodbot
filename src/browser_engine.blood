@@ -577,7 +577,7 @@ pub fn br_dispatch(profile: str, profile_dir: str, req: BrDriverReq, ts: i64) ->
 // Profile Persistence, Resolution & Listing
 // ---------------------------------------------------------------------------
 
-pub fn set_agent_browser_profile(mut db: bsqlite.Database, agent_key: str, raw_profile: str, data_dir: str, ts: i64) -> Result<SetBrowserProfilePayload, str> needs { std.sys.Fs, std.sys.Env } fails { bsqlite.Error } {
+pub fn set_agent_browser_profile(mut db: bsqlite.Database, agent_key: str, raw_profile: str, data_dir: str, ts: i64) -> Result<SetBrowserProfilePayload, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
     let clean = match validate_browser_profile(raw_profile) { .Ok(p) => p, .Err(e) => return .Err(e) }
     let resolved_agent = ""
     if !agent_key.trim().is_empty() {

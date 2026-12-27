@@ -79,13 +79,13 @@ pub fn list_sections(mut db: bsqlite.Database) -> Vec<SectionInfo> needs { std.s
 }
 
 /// Add a named section (no-op when it exists). Returns the clean name.
-pub fn create_section(mut db: bsqlite.Database, raw: str, ts: i64) -> Result<str, str> needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn create_section(mut db: bsqlite.Database, raw: str, ts: i64) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let name = match agt_clean_name(raw, AGT_SECTION_MAX, "Section name") {
         .Err(m) => return .Err(m)
         .Ok(n) => n
     }
     let params: Vec<bsqlite.OwnedVal> = [sql_text(name), sql_int(ts)]
-    let _ = db.exec_params("INSERT OR IGNORE INTO bb_sections (name, created_ms) VALUES (?, ?)", params)?
+    let _ = db_exec_params_retry(mut db, "INSERT OR IGNORE INTO bb_sections (name, created_ms) VALUES (?, ?)", params.view_of())?
     .Ok(name)
 }
 
@@ -143,7 +143,7 @@ pub fn agt_patch(move a: Agent, c: std.json.Cursor, by_agent: bool) -> Result<Ag
 
 /// Save a patched agent: the name stays unique and its section exists. A
 /// patch that keeps the name and section skips those two lookups.
-pub fn agt_save(mut db: bsqlite.Database, move a: Agent, old_name: str, old_section: str, ts: i64) -> Result<Agent, str> needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn agt_save(mut db: bsqlite.Database, move a: Agent, old_name: str, old_section: str, ts: i64) -> Result<Agent, str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     if a.name != old_name {
         if find_agent_by_name(mut db, a.name)? is .Some(other) {
             if other.id != a.id { return .Err("An agent named ${other.name} already exists (${other.id})") }

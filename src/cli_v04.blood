@@ -656,12 +656,21 @@ priv fn cliv4_template(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, s
     2u8
 }
 
+priv fn cliv4_stress_worker(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let agent_id = flag_str(opts.rest, "--agent", "stress_0")
+    let iters = parse_i64_or(flag_str(opts.rest, "--iters", "20"), 20i64)
+    let st = run_stress_worker(opts.db_path, agent_id, iters)
+    write_stdout("${std.json.encode(st)}\n")
+    if st.busy_errors == 0i64 && st.other_errors == 0i64 { 0u8 } else { 1u8 }
+}
+
 pub fn cmd_v04_dispatch(
     cmd: str,
     opts: CliOpts,
 ) -> Option<u8> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
     if cmd == "_exec-run" { return .Some(cliv4_exec_run(opts)) }
     if cmd == "_provider-test" { return .Some(cli_provider_test(opts)) }
+    if cmd == "stress-worker" { return .Some(cliv4_stress_worker(opts)) }
     if cmd == "spawn" { return .Some(cliv4_spawn(opts)) }
     if cmd == "runs" { return .Some(cliv4_runs(opts)) }
     if cmd == "companion" { return .Some(cliv4_companion(opts)) }

@@ -5,14 +5,17 @@ namespace bloodbot
 // ---------------------------------------------------------------------------
 
 pub fn open_store(db_path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
-    let _dir_ready: bool = try {
-        let dir = std.path.parent(db_path)?
-        if !dir.is_empty() && dir != "." {
-            std.sys.Fs.make_dir_all(dir)?
+    let exists: bool = try { std.sys.Fs.exists(db_path)? } catch { std.sys.IoError { .. } => false }
+    if !exists {
+        let _dir_ready: bool = try {
+            let dir = std.path.parent(db_path)?
+            if !dir.is_empty() && dir != "." {
+                std.sys.Fs.make_dir_all(dir)?
+            }
+            true
+        } catch {
+            std.NotFound { .. } | std.sys.IoError { .. } => false
         }
-        true
-    } catch {
-        std.NotFound { .. } | std.sys.IoError { .. } => false
     }
     let db = bsqlite.Database.open_rw(db_path)?
     // Wait for a busy writer instead of failing the turn (server + CLI + MCP).
@@ -31,31 +34,9 @@ pub fn open_store(db_path: str) -> bsqlite.Database needs { std.sys.Fs } fails {
     db
 }
 
-// bsqlite refuses a contended write lock at once instead of waiting, so
-// opens and short bookkeeping writes back off and retry (about 1.8 s at most).
-pub const STORE_BUSY_TRIES: i64 = 40
-
-pub fn store_busy_backoff(attempt: i64) needs { std.sys.Clock } {
-    // 1, 2, 4 ... 32 ms, then 50 ms: a lock holder usually lets go within a
-    // millisecond or two, so the first retries are short.
-    let ms = if attempt < 6 { 1i64 << attempt } else { 50 }
-    std.time.sleep(std.time.millis(ms))
-}
-
-// open_store, retrying while another process holds the write lock (the
-// schema check and WAL switch on open can need it).
-pub fn open_store_retry(db_path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
-    let attempt: i64 = 0
-    while attempt < STORE_BUSY_TRIES {
-        match move try open_store(db_path) {
-            .Ok(db) => { return move db }
-            .Err(.Busy) => store_busy_backoff(attempt)
-            .Err(e) => { fail e }
-        }
-        attempt = attempt + 1
-    }
-    open_store(db_path)?
-}
+// Busy-retry helpers (STORE_BUSY_TRIES, store_busy_backoff, open_store_retry,
+// db_exec_retry, db_exec_params_retry, db_query_retry, db_query_params_retry)
+// live in src/store_concurrency.blood.
 
 priv fn enable_wal(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
     // Setting the mode takes the write lock; reading it does not. Once a file
@@ -359,7 +340,7 @@ priv fn store_decode_mailbox(row: bsqlite.OutRow) -> MailboxMessage {
 
 priv const STORE_AGENT_COLS: str = "id, name, title, description, provider, model, workspace, instructions, section, paused, skills_csv, browser_enabled, created_ms, updated_ms, extra_json"
 
-pub fn upsert_agent(mut db: bsqlite.Database, a: Agent) needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn upsert_agent(mut db: bsqlite.Database, a: Agent) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let sql = "INSERT OR REPLACE INTO bb_agents (${STORE_AGENT_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
     let params: Vec<bsqlite.OwnedVal> = [
         sql_text(a.id), sql_text(a.name), sql_text(a.title), sql_text(a.description),
@@ -368,7 +349,7 @@ pub fn upsert_agent(mut db: bsqlite.Database, a: Agent) needs { std.sys.Fs } fai
         sql_bool(a.browser_enabled), sql_int(a.created_ms), sql_int(a.updated_ms),
         sql_text(agent_extra_json(a)),
     ]
-    let _ = db.exec_params(sql, params)?
+    let _ = db_exec_params_retry(mut db, sql, params.view_of())?
 }
 
 pub fn get_agent(mut db: bsqlite.Database, id: str) -> Option<Agent> needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -405,21 +386,21 @@ pub fn delete_agent(mut db: bsqlite.Database, id: str) -> bool needs { std.sys.F
 priv const STORE_THREAD_COLS: str = "id, agent_id, title, provider_session_id, status, pinned, archived, created_ms, updated_ms"
 priv const STORE_MESSAGE_COLS: str = "id, thread_id, agent_id, role, content, tool_calls_json, trace_id, created_ms"
 
-pub fn create_thread(mut db: bsqlite.Database, t: Thread) needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn create_thread(mut db: bsqlite.Database, t: Thread) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let sql = "INSERT OR REPLACE INTO bb_threads (${STORE_THREAD_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
     let params: Vec<bsqlite.OwnedVal> = [
         sql_text(t.id), sql_text(t.agent_id), sql_text(t.title),
         sql_text(t.provider_session_id), sql_text(t.status), sql_bool(t.pinned),
         sql_bool(t.archived), sql_int(t.created_ms), sql_int(t.updated_ms),
     ]
-    let _ = db.exec_params(sql, params)?
+    let _ = db_exec_params_retry(mut db, sql, params.view_of())?
 }
 
-pub fn update_thread_session(mut db: bsqlite.Database, thread_id: str, session_id: str, status: str, updated_ms: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn update_thread_session(mut db: bsqlite.Database, thread_id: str, session_id: str, status: str, updated_ms: i64) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let params: Vec<bsqlite.OwnedVal> = [
         sql_text(session_id), sql_text(status), sql_int(updated_ms), sql_text(thread_id),
     ]
-    let _ = db.exec_params("UPDATE bb_threads SET provider_session_id = ?, status = ?, updated_ms = ? WHERE id = ?", params)?
+    let _ = db_exec_params_retry(mut db, "UPDATE bb_threads SET provider_session_id = ?, status = ?, updated_ms = ? WHERE id = ?", params.view_of())?
 }
 
 pub fn get_thread(mut db: bsqlite.Database, id: str) -> Option<Thread> needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -441,14 +422,14 @@ pub fn list_threads(mut db: bsqlite.Database, agent_id: str) -> Vec<Thread> need
     out
 }
 
-pub fn add_message(mut db: bsqlite.Database, m: Message) needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn add_message(mut db: bsqlite.Database, m: Message) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let sql = "INSERT OR REPLACE INTO bb_messages (${STORE_MESSAGE_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
     let params: Vec<bsqlite.OwnedVal> = [
         sql_text(m.id), sql_text(m.thread_id), sql_text(m.agent_id), sql_text(m.role),
         sql_text(m.content), sql_text(m.tool_calls_json), sql_text(m.trace_id),
         sql_int(m.created_ms),
     ]
-    let _ = db.exec_params(sql, params)?
+    let _ = db_exec_params_retry(mut db, sql, params.view_of())?
 }
 
 pub fn list_messages(mut db: bsqlite.Database, thread_id: str) -> Vec<Message> needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -524,7 +505,7 @@ pub fn delete_memory(mut db: bsqlite.Database, id: str) -> bool needs { std.sys.
 priv const STORE_USAGE_COLS: str = "id, agent_id, thread_id, trace_id, provider, model, input_tokens, cached_tokens, output_tokens, duration_ms, turns, status, created_ms"
 priv const STORE_TRACE_COLS: str = "id, trace_id, parent_span_id, agent_id, thread_id, kind, name, status, input_preview, output_preview, error_msg, started_ms, ended_ms, duration_ms"
 
-pub fn record_usage(mut db: bsqlite.Database, u: UsageEvent) needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn record_usage(mut db: bsqlite.Database, u: UsageEvent) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let sql = "INSERT OR REPLACE INTO bb_usage_events (${STORE_USAGE_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
     let params: Vec<bsqlite.OwnedVal> = [
         sql_text(u.id), sql_text(u.agent_id), sql_text(u.thread_id), sql_text(u.trace_id),
@@ -532,7 +513,7 @@ pub fn record_usage(mut db: bsqlite.Database, u: UsageEvent) needs { std.sys.Fs 
         sql_int(u.cached_tokens), sql_int(u.output_tokens), sql_int(u.duration_ms),
         sql_int(u.turns), sql_text(u.status), sql_int(u.created_ms),
     ]
-    let _ = db.exec_params(sql, params)?
+    let _ = db_exec_params_retry(mut db, sql, params.view_of())?
 }
 
 pub fn list_usage(mut db: bsqlite.Database, limit: i64) -> Vec<UsageEvent> needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -587,7 +568,7 @@ pub fn summarize_usage(mut db: bsqlite.Database) -> UsageSummary needs { std.sys
     }
 }
 
-pub fn record_trace_span(mut db: bsqlite.Database, s: TraceSpan) needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn record_trace_span(mut db: bsqlite.Database, s: TraceSpan) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let sql = "INSERT OR REPLACE INTO bb_trace_spans (${STORE_TRACE_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
     let params: Vec<bsqlite.OwnedVal> = [
         sql_text(s.id), sql_text(s.trace_id), sql_text(s.parent_span_id), sql_text(s.agent_id),
@@ -595,7 +576,7 @@ pub fn record_trace_span(mut db: bsqlite.Database, s: TraceSpan) needs { std.sys
         sql_text(s.input_preview), sql_text(s.output_preview), sql_text(s.error_msg),
         sql_int(s.started_ms), sql_int(s.ended_ms), sql_int(s.duration_ms),
     ]
-    let _ = db.exec_params(sql, params)?
+    let _ = db_exec_params_retry(mut db, sql, params.view_of())?
 }
 
 pub fn list_traces(mut db: bsqlite.Database, trace_id: str, agent_id: str, limit: i64) -> Vec<TraceSpan> needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -626,7 +607,7 @@ priv const STORE_APPROVAL_COLS: str = "id, agent_id, thread_id, task_id, kind, t
 priv const STORE_ROUTINE_COLS: str = "id, agent_id, name, schedule, prompt, gate_cmd, enabled, last_run_ms, last_status, run_count, created_ms"
 priv const STORE_MAILBOX_COLS: str = "id, from_agent, to_agent, subject, body, expects_reply, status, reply_to_id, created_ms"
 
-pub fn create_approval(mut db: bsqlite.Database, a: ApprovalItem) needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn create_approval(mut db: bsqlite.Database, a: ApprovalItem) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let sql = "INSERT OR REPLACE INTO bb_approvals (${STORE_APPROVAL_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
     let params: Vec<bsqlite.OwnedVal> = [
         sql_text(a.id), sql_text(a.agent_id), sql_text(a.thread_id), sql_text(a.task_id),
@@ -634,7 +615,7 @@ pub fn create_approval(mut db: bsqlite.Database, a: ApprovalItem) needs { std.sy
         sql_text(a.options_json), sql_text(a.status), sql_text(a.decision_note),
         sql_int(a.blocked_count), sql_int(a.created_ms), sql_int(a.decided_ms),
     ]
-    let _ = db.exec_params(sql, params)?
+    let _ = db_exec_params_retry(mut db, sql, params.view_of())?
 }
 
 pub fn list_approvals(mut db: bsqlite.Database, status: str) -> Vec<ApprovalItem> needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -649,11 +630,11 @@ pub fn list_approvals(mut db: bsqlite.Database, status: str) -> Vec<ApprovalItem
     out
 }
 
-pub fn decide_approval(mut db: bsqlite.Database, id: str, status: str, note: str, decided_ms: i64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn decide_approval(mut db: bsqlite.Database, id: str, status: str, note: str, decided_ms: i64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let params: Vec<bsqlite.OwnedVal> = [
         sql_text(status), sql_text(note), sql_int(decided_ms), sql_text(id),
     ]
-    let n = db.exec_params("UPDATE bb_approvals SET status = ?, decision_note = ?, decided_ms = ? WHERE id = ?", params)?
+    let n = db_exec_params_retry(mut db, "UPDATE bb_approvals SET status = ?, decision_note = ?, decided_ms = ? WHERE id = ?", params.view_of())?
     if n > 0i64 {
         rw_on_approval_decided(mut db, id, status, note, decided_ms)
     }
@@ -696,14 +677,14 @@ pub fn update_routine_run(mut db: bsqlite.Database, id: str, status: str, run_ms
     let _ = db.exec_params("UPDATE bb_routines SET last_status = ?, last_run_ms = ?, run_count = run_count + 1 WHERE id = ?", params)?
 }
 
-pub fn send_mailbox(mut db: bsqlite.Database, m: MailboxMessage) needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn send_mailbox(mut db: bsqlite.Database, m: MailboxMessage) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let sql = "INSERT OR REPLACE INTO bb_mailbox (${STORE_MAILBOX_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
     let params: Vec<bsqlite.OwnedVal> = [
         sql_text(m.id), sql_text(m.from_agent), sql_text(m.to_agent), sql_text(m.subject),
         sql_text(m.body), sql_bool(m.expects_reply), sql_text(m.status),
         sql_text(m.reply_to_id), sql_int(m.created_ms),
     ]
-    let _ = db.exec_params(sql, params)?
+    let _ = db_exec_params_retry(mut db, sql, params.view_of())?
     rw_on_mailbox_sent(mut db, m)
 }
 
@@ -724,8 +705,8 @@ pub fn list_mailbox(mut db: bsqlite.Database, to_agent: str, only_unread: bool) 
     out
 }
 
-pub fn mark_mailbox_read(mut db: bsqlite.Database, id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn mark_mailbox_read(mut db: bsqlite.Database, id: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let params: Vec<bsqlite.OwnedVal> = [sql_text(id)]
-    let n = db.exec_params("UPDATE bb_mailbox SET status = 'read' WHERE id = ?", params)?
+    let n = db_exec_params_retry(mut db, "UPDATE bb_mailbox SET status = 'read' WHERE id = ?", params.view_of())?
     n > 0i64
 }

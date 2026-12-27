@@ -1,0 +1,236 @@
+namespace bloodbot
+
+// ---------------------------------------------------------------------------
+// SQLite Concurrency Hardening & 8-Agent WAL Stress Proof Tests
+// ---------------------------------------------------------------------------
+
+priv fn ctest_rm_tree(path: str) needs { std.sys.Fs } {
+    let _rm = try std.sys.Fs.remove_tree(path)
+}
+
+priv fn ctest_count_table(mut db: bsqlite.Database, table: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let rs = db_query_retry(mut db, "SELECT COUNT(*) FROM ${table}")?
+    if rs.rows.is_empty() { 0i64 } else { row_i64(rs.rows[0u64], 0u64) }
+}
+
+priv fn ctest_read_all_stdout(mut child: std.sys.IoChild) -> str {
+    let buf = std.bytes.Bytes.with_capacity(512u64)
+    let reads: i64 = 0
+    while reads < 64 {
+        let n: u64 = try { child.read_stdout_within(mut buf, 10_000_000_000u64)? } catch { std.sys.IoError { .. } => 0u64 }
+        if n == 0u64 { break }
+        reads += 1i64
+    }
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+test "concurrency: store_busy_delay_us jitters across clocks and stays bounded 200..60000us" {
+    let seen_diff = false
+    for att in 0i64..20i64 {
+        let ua = store_busy_delay_us(att, 10_000_000i64 + att * 97_003i64)
+        let ub = store_busy_delay_us(att, 99_999_999i64 + att * 53_117i64)
+        assert ua >= 200i64 && ua <= 60_000i64
+        assert ub >= 200i64 && ub <= 60_000i64
+        if ua != ub { seen_diff = true }
+    }
+    assert seen_diff
+}
+
+test "concurrency: db_exec_retry and db_query_retry roundtrip on WAL database" {
+    provide { std.sys.Host } {
+        let base = "/tmp/bloodbot_cretry_${make_id("d")}"
+        std.sys.Fs.make_dir_all(base)?
+        defer ctest_rm_tree(base)
+
+        let db_path = "${base}/retry.db"
+        let db = open_store_retry(db_path)?
+        defer bsqlite.Database.close(move db)
+
+        let _ = db_exec_retry(mut db, "CREATE TABLE IF NOT EXISTS retry_items (id INTEGER PRIMARY KEY, val TEXT)")?
+        let params: Vec<bsqlite.OwnedVal> = [sql_int(1i64), sql_text("hello")]
+        let ch = db_exec_params_retry(mut db, "INSERT OR REPLACE INTO retry_items (id, val) VALUES (?, ?)", params.view_of())?
+        assert ch == 1i64
+
+        let rs1 = db_query_retry(mut db, "SELECT COUNT(*) FROM retry_items")?
+        assert row_i64(rs1.rows[0u64], 0u64) == 1i64
+
+        let qp: Vec<bsqlite.OwnedVal> = [sql_int(1i64)]
+        let rs2 = db_query_params_retry(mut db, "SELECT val FROM retry_items WHERE id = ?", qp.view_of())?
+        assert row_str(rs2.rows[0u64], 0u64) == "hello"
+
+        let ro = open_store_ro_retry(db_path)?
+        bsqlite.Database.close(move ro)
+    }
+}
+
+priv fn ctest_spawn_cli(
+    bin: str,
+    db_path: str,
+    agent_id: str,
+    iters: i64,
+) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    let c = std.sys.command(bin)
+    std.sys.arg(mut c, "stress-worker")
+    std.sys.arg(mut c, "--db")
+    std.sys.arg(mut c, db_path)
+    std.sys.arg(mut c, "--agent")
+    std.sys.arg(mut c, agent_id)
+    std.sys.arg(mut c, "--iters")
+    std.sys.arg(mut c, "${iters}")
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Null,
+        own_group: false,
+        reset_sigpipe: true,
+    }
+    try { .Some(std.sys.spawn_io(c, opts)?) } catch { std.sys.IoError { .. } => .None }
+}
+
+priv fn ctest_collect_cli(
+    move ch_opt: Option<std.sys.IoChild>,
+    exp_ops: i64,
+    mut total_ops: i64,
+    mut total_busy: i64,
+    mut total_other: i64,
+) needs { std.sys.Process } {
+    let .Some(ch) = move ch_opt else { total_other += 1i64; return }
+    let out_txt = ctest_read_all_stdout(mut ch)
+    let ok_code: bool = try {
+        match std.sys.IoChild.wait(move ch)? {
+            .Code { code } => code == 0u8
+            _ => false
+        }
+    } catch { std.sys.IoError { .. } => false }
+    if !ok_code { total_other += 1i64; return }
+    let dec = try std.json.decode<StressWorkerStats>(out_txt.trim())
+    let .Ok(st) = dec else { total_other += 1i64; return }
+    assert st.busy_errors == 0i64 && st.other_errors == 0i64 && st.ops_ok == exp_ops
+    total_ops += st.ops_ok
+    total_busy += st.busy_errors
+    total_other += st.other_errors
+}
+
+priv fn ctest_record_stats(
+    st: StressWorkerStats,
+    exp_ops: i64,
+    mut total_ops: i64,
+    mut total_busy: i64,
+    mut total_other: i64,
+) {
+    assert st.busy_errors == 0i64 && st.other_errors == 0i64 && st.ops_ok == exp_ops
+    total_ops += st.ops_ok
+    total_busy += st.busy_errors
+    total_other += st.other_errors
+}
+
+priv fn ctest_assert_integrity(db_path: str, workers: i64, iters: i64) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let db = open_store_retry(db_path)?
+    defer bsqlite.Database.close(move db)
+    let exp_rows = workers * iters
+    assert ctest_count_table(mut db, "bb_agents")? == workers
+    assert ctest_count_table(mut db, "bb_threads")? == exp_rows
+    assert ctest_count_table(mut db, "bb_messages")? == exp_rows
+    assert ctest_count_table(mut db, "bb_active_runs")? == exp_rows
+    assert ctest_count_table(mut db, "bb_usage_events")? == exp_rows
+    assert ctest_count_table(mut db, "bb_mailbox")? == exp_rows
+    assert ctest_count_table(mut db, "bb_trace_spans")? == exp_rows
+}
+
+priv fn ctest_run_8_pool(db_path: str, iters: i64, exp: i64) -> (i64, i64, i64) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let tot_ops: i64 = 0i64
+    let tot_busy: i64 = 0i64
+    let tot_other: i64 = 0i64
+    scope {
+        let t0 = fork { run_stress_worker(db_path, "pool_ag_0", iters) }
+        let t1 = fork { run_stress_worker(db_path, "pool_ag_1", iters) }
+        let t2 = fork { run_stress_worker(db_path, "pool_ag_2", iters) }
+        let t3 = fork { run_stress_worker(db_path, "pool_ag_3", iters) }
+        let t4 = fork { run_stress_worker(db_path, "pool_ag_4", iters) }
+        let t5 = fork { run_stress_worker(db_path, "pool_ag_5", iters) }
+        let t6 = fork { run_stress_worker(db_path, "pool_ag_6", iters) }
+        let t7 = fork { run_stress_worker(db_path, "pool_ag_7", iters) }
+        let results: Vec<StressWorkerStats> = []
+        if std.tasks.Task.join(move t0) is .Ok(s) { results.push(s) } else { tot_other += 1i64 }
+        if std.tasks.Task.join(move t1) is .Ok(s) { results.push(s) } else { tot_other += 1i64 }
+        if std.tasks.Task.join(move t2) is .Ok(s) { results.push(s) } else { tot_other += 1i64 }
+        if std.tasks.Task.join(move t3) is .Ok(s) { results.push(s) } else { tot_other += 1i64 }
+        if std.tasks.Task.join(move t4) is .Ok(s) { results.push(s) } else { tot_other += 1i64 }
+        if std.tasks.Task.join(move t5) is .Ok(s) { results.push(s) } else { tot_other += 1i64 }
+        if std.tasks.Task.join(move t6) is .Ok(s) { results.push(s) } else { tot_other += 1i64 }
+        if std.tasks.Task.join(move t7) is .Ok(s) { results.push(s) } else { tot_other += 1i64 }
+        for st in results {
+            ctest_record_stats(st, exp, mut tot_ops, mut tot_busy, mut tot_other)
+        }
+    }
+    (tot_ops, tot_busy, tot_other)
+}
+
+priv fn ctest_run_8_procs(bin: str, db_path: str, iters: i64, exp: i64) -> (i64, i64, i64) needs { std.sys.Process } {
+    let p0 = ctest_spawn_cli(bin, db_path, "proc_ag_0", iters)
+    let p1 = ctest_spawn_cli(bin, db_path, "proc_ag_1", iters)
+    let p2 = ctest_spawn_cli(bin, db_path, "proc_ag_2", iters)
+    let p3 = ctest_spawn_cli(bin, db_path, "proc_ag_3", iters)
+    let p4 = ctest_spawn_cli(bin, db_path, "proc_ag_4", iters)
+    let p5 = ctest_spawn_cli(bin, db_path, "proc_ag_5", iters)
+    let p6 = ctest_spawn_cli(bin, db_path, "proc_ag_6", iters)
+    let p7 = ctest_spawn_cli(bin, db_path, "proc_ag_7", iters)
+    let tot_ops: i64 = 0i64
+    let tot_busy: i64 = 0i64
+    let tot_other: i64 = 0i64
+    ctest_collect_cli(move p0, exp, mut tot_ops, mut tot_busy, mut tot_other)
+    ctest_collect_cli(move p1, exp, mut tot_ops, mut tot_busy, mut tot_other)
+    ctest_collect_cli(move p2, exp, mut tot_ops, mut tot_busy, mut tot_other)
+    ctest_collect_cli(move p3, exp, mut tot_ops, mut tot_busy, mut tot_other)
+    ctest_collect_cli(move p4, exp, mut tot_ops, mut tot_busy, mut tot_other)
+    ctest_collect_cli(move p5, exp, mut tot_ops, mut tot_busy, mut tot_other)
+    ctest_collect_cli(move p6, exp, mut tot_ops, mut tot_busy, mut tot_other)
+    ctest_collect_cli(move p7, exp, mut tot_ops, mut tot_busy, mut tot_other)
+    (tot_ops, tot_busy, tot_other)
+}
+
+priv fn ctest_cli_supports_stress(bin: str, probe_db: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if !file_exists_quiet(bin) { return false }
+    let c = std.sys.command(bin)
+    std.sys.arg(mut c, "stress-worker")
+    std.sys.arg(mut c, "--db")
+    std.sys.arg(mut c, probe_db)
+    std.sys.arg(mut c, "--agent")
+    std.sys.arg(mut c, "probe")
+    std.sys.arg(mut c, "--iters")
+    std.sys.arg(mut c, "1")
+    let out = try { std.sys.Process.run_status(c)? } catch { std.sys.IoError { .. } => return false }
+    let ok = match out.status { .Code { code } => code == 0u8, _ => false }
+    if !ok { return false }
+    let dec = try std.json.decode<StressWorkerStats>(out.stdout.trim())
+    dec.is_ok()
+}
+
+test "concurrency: 8 concurrent workers hammer shared WAL DB with 0 Error.Busy and 100% row integrity" {
+    provide { std.sys.Host } {
+        let base = "/tmp/bloodbot_stress8_${make_id("d")}"
+        std.sys.Fs.make_dir_all(base)?
+        defer ctest_rm_tree(base)
+
+        let db_path = "${base}/shared_wal.db"
+        {
+            let init_db = open_store_retry(db_path)?
+            bsqlite.Database.close(move init_db)
+        }
+
+        let workers: i64 = 8i64
+        let iters: i64 = 10i64
+        let exp = iters * 10i64 + 1i64
+        let (tot_ops, tot_busy, tot_other) = if ctest_cli_supports_stress("build/bloodbot", "${base}/probe.db") {
+            ctest_run_8_procs("build/bloodbot", db_path, iters, exp)
+        } else {
+            provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+                ctest_run_8_pool(db_path, iters, exp)
+            }
+        }
+        assert tot_busy == 0i64
+        assert tot_other == 0i64
+        assert tot_ops == workers * exp
+        ctest_assert_integrity(db_path, workers, iters)?
+    }
+}
