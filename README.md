@@ -4,6 +4,15 @@
 
 One compiled native binary. Embedded pure-Blood SQLite (`bsqlite`). Zero Electron. Zero LLM API keys required — runs directly on your existing **Claude**, **OpenAI Codex**, and **Google Gemini** subscriptions.
 
+## What's new in v0.5.0
+
+- **Install in one line** on macOS (Apple silicon) and Linux (x86-64): `install.sh` downloads the release, checks it against `SHA256SUMS`, and puts `bloodbot` in `~/.local/bin`.
+- **Runs in the background** (`bloodbot service install`): a launchd agent on macOS, a systemd user service on Linux. It starts at login and restarts if it dies.
+- **A real app** (`bloodbot app install`): `BloodBot.app` in `~/Applications` on macOS and an app-menu entry on Linux. Both open Mission Control in its own window.
+- **Self-update** (`bloodbot update`): fetches the latest release, verifies its checksum, tests the new binary, swaps it in and restarts the service. Open windows reload by themselves after an update and keep any half-typed message.
+- **Live chat**: replies and tool cards stream in while the provider works. Charts, mermaid diagrams and HTML blocks render in chat. You can send files to agents, and agents can attach files back.
+- **Smaller and lighter**: release builds use `--opt z`. The binary is 4.9 MB on macOS and 5.4 MB on Linux, it starts in about 3 ms, and it idles at about 6 MB of memory. See [Speed](#speed).
+
 ## What's new in v0.4.2
 
 - **CLI waits out a busy database:** every CLI command now retries for up to about 1.8 s when another process briefly holds the database write lock, and `spawn` retries creating its thread. Stress test with 8 parallel clients: v0.4.1 failed 3 of 600 spawns with `Error.Busy`, v0.4.2 failed 0.
@@ -41,6 +50,33 @@ One compiled native binary. Embedded pure-Blood SQLite (`bsqlite`). Zero Electro
 - **Native Blood Desktop Shell (`desktop/`)**: Starter `pkg/ui` GPU client (macOS Metal / Linux Vulkan) talking to local `bloodbotd`.
 - **OpenBot Migration (`bloodbot migrate-openbot`)**: Safe dry-run-first importer for agents (`AGENTS.md`), skills, and non-sensitive shared SQLite tables (never reads tokens, cookies, vaults, or secrets).
 
+## Install
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/henriquemeireles7/bloodbot/main/install.sh | sh
+```
+
+The script works on macOS (Apple silicon) and Linux (x86-64). It:
+
+1. Downloads the latest release.
+2. Checks it against `SHA256SUMS`.
+3. Installs `bloodbot` to `~/.local/bin`.
+4. Sets up the background service and the app.
+
+Options:
+
+- `--version vX.Y.Z` installs a specific release.
+- `--no-service` and `--no-app` skip those steps.
+- `--dry-run` shows what it would do without doing it.
+
+Then:
+
+```sh
+bloodbot open            # Mission Control in its own window (starts the server if needed)
+bloodbot service status  # is the background server running?
+bloodbot update          # move to the newest release (--check only looks)
+```
+
 ## Quickstart
 
 ### Build from source (Blood 0.0.23 + Clang 16+)
@@ -77,6 +113,10 @@ blood build -o build/bloodbot
 bloodbot doctor [--json]
 bloodbot init
 bloodbot serve [--host 127.0.0.1] [--port 7777]
+bloodbot open [--port 7777] [--window] [--dry-run]
+bloodbot service <install|uninstall|status|restart> [--json]
+bloodbot app <install|uninstall>
+bloodbot update [--check] [--dry-run]
 bloodbot agent <list|add|show|pause|resume|delete>
 bloodbot thread <list|new|show|search|pin|unpin|archive|rename>
 bloodbot chat <agent> "<prompt>" [--thread <id>]
@@ -103,6 +143,24 @@ bloodbot hooks install
 bloodbot mcp-bridge
 bloodbot migrate-openbot [--apply]
 ```
+
+## Speed
+
+Measured with `bun tools/bench.ts --bin ./bloodbot` on the v0.5 code with `--opt z`. The script uses a throwaway home folder and the built-in `mock` provider, so these numbers are bloodbot's own overhead and leave out model time.
+
+| Measure | macOS (Apple silicon) | Linux (x86-64, busy 8-core server) |
+|---|---|---|
+| Binary | 4.89 MB | 5.46 MB |
+| Cold start, launch to first reply | 3.0 ms | 7.3 ms |
+| Memory, idle | 6.4 MB | 9.0 MB |
+| Memory per extra agent | 8 to 39 KB | 7 to 8 KB |
+| Turn dispatch, p50 / p95 | 2.6 / 4.2 ms | 9.4 / 29 ms |
+| Server CPU per turn | 1 ms | 1.3 to 3.7 ms |
+| `GET /`, p50 | 0.09 ms | 0.3 ms |
+
+The Linux machine was shared with other builds during the run (load average about 10), so its timings are noisy upper bounds. Each agent is a database row until it takes a turn, which is why one more agent costs only kilobytes. During a turn, the provider's own CLI (for example `claude`) runs as a separate process.
+
+[docs/BENCHMARKS.md](docs/BENCHMARKS.md) covers build flags, compile times and each speed round.
 
 ## License
 

@@ -96,3 +96,23 @@ done
 et=$(curl -s -D - -o /dev/null http://127.0.0.1:7777/app.js | grep -i '^etag' | cut -d' ' -f2- | tr -d '\r')
 curl -s -o /dev/null -w '%{http_code} %{size_download}\n' -H "If-None-Match: $et" http://127.0.0.1:7777/app.js
 ```
+
+## Cold start, memory per agent and dispatch (round 4)
+
+`bun tools/bench.ts --bin ./bloodbot` measures these numbers. It uses a throwaway home folder and the built-in `mock` provider, so the results are bloodbot's own overhead and leave out model time.
+
+| Measure | Mac | Linux (busy) |
+|---|---|---|
+| Cold start, launch to first `/api/health` reply (p50 of 5) | 3.0 ms | 7.3 ms |
+| Memory, idle | 6.4 MB | 9.0 MB |
+| Memory after 101 agents and 150 turns | 11.7 MB | 11.4 MB |
+| Memory per extra agent | 8 to 39 KB | 7 to 8 KB |
+| Turn dispatch, synchronous, p50 / p95 | 2.6 / 4.2 ms | 9.4 / 29 ms |
+| Server CPU per turn | 1 ms | 1.3 to 3.7 ms |
+| Background run start, p50 / p95 | 9 / 42 ms | 19 to 67 / 114 to 420 ms |
+
+The Linux runs shared the machine with other builds (load average about 10 on 8 cores), so its wall-clock numbers jump between runs. Server CPU per turn is the steadier figure.
+
+A separate run of 400 turns in a row on Linux kept a flat p50 of about 1.5 to 2 ms per 50 turns. The SQLite write-ahead log stayed near 3.5 MB, so the database does not slow down as chats grow.
+
+**North star estimate:** at about 6.4 MB idle plus tens of KB per agent, one GB holds thousands of idle agents on bloodbot's side. The real limit is the provider CLIs that run during turns, one process per active turn.
