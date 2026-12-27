@@ -89,7 +89,7 @@ const TITLES = {
   mission: 'Mission Control', chat: 'Chat & Threads', channels: 'Group Channels',
   agents: 'Agents Fleet', board: 'Unified Work Board', usage: 'Subscription Usage',
   traces: 'Execution Traces', library: 'File Library', tables: 'Shared SQLite Tables', skills: 'Discovered Skills',
-  routines: 'Routines & Browser', vault: 'Vault, MCP & Companions',
+  routines: 'Routines & Browser', vault: 'Settings',
 };
 function go(tab) {
   S.tab = tab; el('title').textContent = TITLES[tab] || tab; toggleSide(false);
@@ -697,40 +697,7 @@ async function runDueRoutines() { const r = await api('/api/routines/run-due', {
 async function loadMailbox() { const msgs = await api('/api/mailbox'); el('mb-list').innerHTML = msgs.length ? msgs.map((m) => `<div class="item"><div class="row sp"><strong>${esc(m.subject || '(no subject)')}</strong><span class="badge">${esc(m.status)}</span></div><div class="muted">${esc(m.from_agent)} → ${esc(m.to_agent)}</div><div>${esc(m.body)}</div></div>`).join('') : '<div class="muted">Mailbox empty.</div>'; }
 async function sendMail() { await api('/api/mailbox', { method: 'POST', body: JSON.stringify({ from_agent: el('mb-from').value || 'founder', to_agent: el('mb-to').value, subject: el('mb-sub').value, body: el('mb-body').value }) }); el('mb-sub').value = ''; el('mb-body').value = ''; toast('Mail sent'); loadMailbox(); }
 
-// 11. VAULT, EXTERNAL MCP SERVERS & COMPANION NODES
-async function loadVaultTab() {
-  const [vault, mcps, comps] = await Promise.all([api('/api/vault'), api('/api/mcp'), api('/api/companions')]);
-  const vArr = Array.isArray(vault) ? vault : [], mArr = Array.isArray(mcps) ? mcps : [], cArr = Array.isArray(comps) ? comps : [];
-  el('b-vlt').textContent = vArr.length + mArr.length + cArr.length;
-  el('vl-list').innerHTML = vArr.length ? vArr.map((v) => `<div class="item"><div class="row sp"><strong>${esc(v.name)}</strong><div class="row"><span class="badge in">${esc(v.kind)}</span><span class="badge">${esc(v.scope)}</span><button class="xs bad" onclick="delVault(${ja(v.id)})">×</button></div></div><div class="mono muted">hint: ${esc(v.hint || '****')} · updated ${fmtT(v.updated_ms)}</div></div>`).join('') : '<div class="muted">No secrets stored yet. Values are encrypted at rest and never returned by GET.</div>';
-  el('mc-list').innerHTML = mArr.length ? mArr.map((m) => `<div class="item"><div class="row sp"><strong>${esc(m.name)}</strong><div class="row"><span class="badge ${m.enabled ? 'ok' : 'wr'}">${m.enabled ? 'enabled' : 'disabled'}</span><button class="xs" onclick="toggleMcp(${ja(m.id)},${!m.enabled})">${m.enabled ? 'Disable' : 'Enable'}</button><button class="xs bad" onclick="delMcp(${ja(m.id)})">×</button></div></div><div class="mono muted">${esc(m.command)} ${esc(m.args_json)} · env: ${esc(m.env_keys_json)}</div></div>`).join('') : '<div class="muted">No external MCP servers configured yet.</div>';
-  el('cm-list').innerHTML = cArr.length ? cArr.map((c) => `<div class="item"><div class="row sp"><strong>${esc(c.name)}</strong><div class="row"><span class="badge in">${esc(c.os_name)}</span><span class="badge ok">${esc(c.status)}</span><button class="xs bad" onclick="delCompanion(${ja(c.id)})">×</button></div></div><div class="mono muted">${esc(c.host)}:${c.port} · token ${esc(c.token_hint || '****')}</div><div class="row nw"><input id="cm-cmd-${esc(c.id)}" placeholder="Remote command (e.g. uname -a)"><button class="sm pri" onclick="runCompanion(${ja(c.id)})">Run</button></div><pre class="code" id="cm-out-${esc(c.id)}" style="display:none;max-height:140px"></pre></div>`).join('') : '<div class="muted">No companion nodes paired yet. Pair a Mac or cloud box above.</div>';
-}
-async function saveVault() {
-  const name = el('vl-name').value.trim(), value = el('vl-val').value; if (!name || !value) { toast('Name and secret value required'); return; }
-  await api('/api/vault', { method: 'POST', body: JSON.stringify({ name, kind: el('vl-kind').value, scope: el('vl-scope').value || 'global', value }) });
-  el('vl-name').value = ''; el('vl-val').value = ''; toast('Secret encrypted & saved'); loadVaultTab();
-}
-async function delVault(id) { await api(`/api/vault/${encodeURIComponent(id)}`, { method: 'DELETE' }); toast('Secret deleted'); loadVaultTab(); }
-async function saveMcp() {
-  const name = el('mc-name').value.trim(), command = el('mc-cmd').value.trim(); if (!name || !command) { toast('Server name and command required'); return; }
-  await api('/api/mcp', { method: 'POST', body: JSON.stringify({ name, command, args_json: el('mc-args').value || '[]', env_keys_json: el('mc-env').value || '[]', enabled: true }) });
-  el('mc-name').value = ''; el('mc-cmd').value = ''; toast('MCP server saved'); loadVaultTab();
-}
-async function toggleMcp(id, enabled) { await api(`/api/mcp/${encodeURIComponent(id)}/toggle`, { method: 'POST', body: JSON.stringify({ enabled }) }); loadVaultTab(); }
-async function delMcp(id) { await api(`/api/mcp/${encodeURIComponent(id)}`, { method: 'DELETE' }); toast('MCP server deleted'); loadVaultTab(); }
-async function saveCompanion() {
-  const name = el('cm-name').value.trim(), host = el('cm-host').value.trim(); if (!name || !host) { toast('Node name and host required'); return; }
-  await api('/api/companions', { method: 'POST', body: JSON.stringify({ name, host, port: Number(el('cm-port').value || 7778), token: el('cm-tok').value, os_name: el('cm-os').value }) });
-  el('cm-name').value = ''; el('cm-host').value = ''; el('cm-tok').value = ''; toast('Companion node paired'); loadVaultTab();
-}
-async function delCompanion(id) { await api(`/api/companions/${encodeURIComponent(id)}`, { method: 'DELETE' }); toast('Companion removed'); loadVaultTab(); }
-async function runCompanion(id) {
-  const cmd = el('cm-cmd-' + id)?.value.trim(); if (!cmd) { toast('Enter a command to run'); return; }
-  const out = el('cm-out-' + id); out.style.display = 'block'; out.textContent = 'Running on companion…';
-  const r = await api(`/api/companions/${encodeURIComponent(id)}/run`, { method: 'POST', body: JSON.stringify({ action: 'exec', cmd }) });
-  out.textContent = (r.ok ? '' : '[error] ') + (r.output || JSON.stringify(r));
-}
+// 11. SETTINGS: keys, MCP servers, co-author and companions live in settings.js
 
 // SSE Live Pulse & Boot
 function refreshAll() { go(S.tab); }

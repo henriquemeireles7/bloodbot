@@ -289,7 +289,9 @@ pub fn run_agent_turn_live(
     } catch {
         _ => []
     }
-    let sys_prompt = build_effective_system_prompt(agent.instructions, memories, extra_system_prompt)
+    let base_prompt = build_effective_system_prompt(agent.instructions, memories, extra_system_prompt)
+    let co = try { commit_co_author(mut db)? } catch { _ => "" }
+    let sys_prompt = if co.is_empty() { base_prompt } else if base_prompt.is_empty() { co_author_prompt(co) } else { "${base_prompt}\n\n${co_author_prompt(co)}" }
 
     // 5. Start root & provider trace spans and invoke subscription driver
     let root_span_id = make_id("sp")

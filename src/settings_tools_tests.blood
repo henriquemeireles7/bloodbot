@@ -1,0 +1,122 @@
+namespace bloodbot
+
+priv fn sttest_call(mut db: bsqlite.Database, tool: str, json: str) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let raw = std.bytes.of_str(json)
+    st_call_tool(mut db, tool, .Some(std.json.Cursor.new(raw.view_of()))) ?? (false, "not a settings tool")
+}
+
+priv fn sttest_req(method: str, path: str, body: str) -> HttpRequest {
+    HttpRequest { method: method.clone(), path: path.clone(), query: "", content_length: body.len(), body: body.clone() }
+}
+
+priv fn sttest_fake(script: str) -> McpServerConfig {
+    let argv: Vec<str> = ["-c", script.clone()]
+    McpServerConfig { id: "mcp_fake", name: "fake", command: "sh", args_json: std.json.encode(argv) }
+}
+
+test "co-author and key names are validated" {
+    assert clean_co_author("  ") is .Ok(v) && v == ""
+    assert clean_co_author("Co-authored-by: Ops Bot <ops@example.com>") is .Ok(a) && a == "Ops Bot <ops@example.com>"
+    assert clean_co_author("just a name") is .Err(_)
+    assert clean_co_author("A <a@b>\nB") is .Err(_)
+    assert co_author_prompt("") == "" && co_author_prompt("A <a@b.c>").ends_with("Co-authored-by: A <a@b.c>")
+    assert clean_key_name(" OPENAI_API_KEY ") is .Ok(k) && k == "OPENAI_API_KEY"
+    assert clean_key_name("bad name") is .Err(_)
+    assert clean_key_name("") is .Err(_)
+}
+
+test "api keys go in by MCP and only names and hints come out" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            let db = open_memory_store()?
+            defer bsqlite.Database.close(move db)
+            let secret = "sk-test-very-secret-value-4242"
+            let saved = sttest_call(mut db, "save_api_key", "{\"name\":\"OPENAI_API_KEY\",\"value\":\"${secret}\"}")
+            assert saved.0 && !saved.1.contains(secret) && saved.1.contains("****4242")
+            let again = sttest_call(mut db, "save_api_key", "{\"name\":\"OPENAI_API_KEY\",\"value\":\"sk-other-secret-value-9999\"}")
+            assert again.0
+            let listed = sttest_call(mut db, "list_api_keys", "{}")
+            assert listed.0 && listed.1.contains("****9999") && !listed.1.contains("sk-other") && list_vault_meta(mut db, "")?.len() == 1u64
+            assert reveal_vault_secret(mut db, "OPENAI_API_KEY")? is .Some(v) && v == "sk-other-secret-value-9999"
+            assert !sttest_call(mut db, "save_api_key", "{\"name\":\"bad name\",\"value\":\"x\"}").0
+            assert !sttest_call(mut db, "save_api_key", "{\"name\":\"EMPTY\",\"value\":\"  \"}").0
+            assert !sttest_call(mut db, "remove_api_key", "{\"name\":\"OPENAI_API_KEY\"}").0
+            assert sttest_call(mut db, "remove_api_key", "{\"name\":\"OPENAI_API_KEY\",\"confirm\":true}").0
+            assert list_vault_meta(mut db, "")?.is_empty()
+            let view = sttest_call(mut db, "read_settings", "{}")
+            assert view.0 && view.1.contains("\"api_keys\":[]") && view.1.contains("\"companions\":[]")
+        }
+    }
+}
+
+test "mcp servers are saved, changed, switched and removed by MCP" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        let s = sttest_call(mut db, "save_mcp_server", r#"{"name":"github","command":"npx","args":["-y","@mcp/github"],"env_keys":["GITHUB_TOKEN"]}"#)
+        assert s.0 && s.1.contains("@mcp/github")
+        let srv = find_mcp_server(mut db, "github")? ?? McpServerConfig { id: "", name: "", command: "" }
+        assert srv.args_json == r#"["-y","@mcp/github"]"# && srv.env_keys_json == r#"["GITHUB_TOKEN"]"# && srv.enabled
+        assert sttest_call(mut db, "save_mcp_server", r#"{"name":"github","command":"bunx"}"#).0
+        let changed = find_mcp_server(mut db, srv.id)? ?? McpServerConfig { id: "", name: "", command: "" }
+        assert changed.command == "bunx" && changed.args_json == srv.args_json && list_mcp_servers(mut db, false)?.len() == 1u64
+        assert !sttest_call(mut db, "save_mcp_server", r#"{"name":"nocmd"}"#).0
+        assert sttest_call(mut db, "set_mcp_server_enabled", r#"{"id":"github","enabled":false}"#).0
+        assert list_mcp_servers(mut db, true)?.is_empty()
+        assert !sttest_call(mut db, "set_mcp_server_enabled", r#"{"id":"nope","enabled":true}"#).0
+        assert !sttest_call(mut db, "remove_mcp_server", r#"{"id":"github"}"#).0
+        assert sttest_call(mut db, "remove_mcp_server", r#"{"id":"github","confirm":true}"#).0
+        assert list_mcp_servers(mut db, false)?.is_empty()
+    }
+}
+
+test "test_mcp_server lists a stdio server's tools and reports a broken one" {
+    provide { std.sys.Host } {
+        let good = sttest_fake("read a; echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"serverInfo\":{\"name\":\"fakesrv\"}}}'; read b; read c; echo '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"ping\"},{\"name\":\"pong\"}]}}'; sleep 5")
+        let r = test_mcp_server(good)
+        assert r.ok && r.server == "fakesrv" && r.tools.len() == 2u64 && r.tools[1u64] == "pong" && r.ms < 4000i64
+        let bad = test_mcp_server(sttest_fake("echo boom >&2; exit 3"))
+        assert !bad.ok && bad.error.contains("boom")
+        let missing = test_mcp_server(McpServerConfig { id: "m", name: "m", command: "/nonexistent/bloodbot-mcp" })
+        assert !missing.ok && !missing.error.is_empty()
+        let rpc_err = McpTestResult {}
+        assert mcp_take_replies(mut rpc_err, "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-1,\"message\":\"denied\"}}\n") && rpc_err.error == "denied" && !rpc_err.ok
+    }
+}
+
+test "server replies split across reads or past 256 KiB are parsed once" {
+    let res = McpTestResult {}
+    let line = std.bytes.Bytes.with_capacity(64u64)
+    let a = std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"serverInfo\":{\"name\":\"s\"}}}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"res")
+    assert !mcp_feed_bytes(mut res, mut line, a.view_of()) && res.server == "s" && res.tools.is_empty()
+    let b = std.bytes.of_str("ult\":{\"tools\":[{\"name\":\"a\"}]}}\n")
+    assert mcp_feed_bytes(mut res, mut line, b.view_of()) && res.ok && res.tools.len() == 1u64
+    provide { std.sys.Host } {
+        let big = test_mcp_server(sttest_fake(r#"read a; echo '{"jsonrpc":"2.0","id":1,"result":{}}'; read b; read c; D=$(printf '%1500s' | tr ' ' x); printf '{"jsonrpc":"2.0","id":2,"result":{"tools":['; i=0; while [ $i -lt 299 ]; do printf '{"name":"t%d","description":"%s"},' $i "$D"; i=$((i+1)); done; printf '{"name":"last"}]}}\n'; sleep 5"#))
+        assert big.ok && big.tools.len() == 300u64 && big.tools[299u64] == "last"
+        let broken = test_mcp_server(sttest_fake("exec 0<&-; echo boom >&2; sleep 1"))
+        assert !broken.ok && broken.error.contains("boom")
+    }
+}
+
+test "settings routes save the co-author, keys and test servers" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            let db = open_memory_store()?
+            defer bsqlite.Database.close(move db)
+            let co = handle_settings_route(mut db, sttest_req("POST", "/api/settings", "{\"commit_co_author\":\"Ops <ops@example.com>\"}"))?
+            assert co is .Some(a) && a.status == 200u16 && commit_co_author(mut db)? == "Ops <ops@example.com>"
+            let bad = handle_settings_route(mut db, sttest_req("POST", "/api/settings", "{\"commit_co_author\":\"nobody\"}"))?
+            assert bad is .Some(b) && b.status == 400u16 && commit_co_author(mut db)? == "Ops <ops@example.com>"
+            let key = handle_settings_route(mut db, sttest_req("POST", "/api/keys", "{\"name\":\"K1\",\"value\":\"value-123456789\"}"))?
+            assert key is .Some(k) && k.status == 200u16 && !k.body.contains("value-123456789")
+            let got = handle_settings_route(mut db, sttest_req("GET", "/api/settings", ""))?
+            assert got is .Some(g) && g.body.contains("\"K1\"") && g.body.contains("Ops <ops@example.com>") && !g.body.contains("value-123")
+            let t = handle_settings_route(mut db, sttest_req("POST", "/api/mcp/nope/test", "{}"))?
+            assert t is .Some(x) && x.status == 400u16
+            let del = handle_settings_route(mut db, sttest_req("POST", "/api/keys/delete", "{\"name\":\"K1\"}"))?
+            assert del is .Some(d) && d.status == 200u16 && list_vault_meta(mut db, "")?.is_empty()
+            assert handle_settings_route(mut db, sttest_req("GET", "/api/other", ""))? is .None
+        }
+    }
+}

@@ -3,7 +3,7 @@ namespace bloodbot
 // Fails when web/ changed but `bun tools/gen-web-assets.ts` was not re-run.
 test "baked web assets match web/ on disk" {
     provide { std.sys.Host } {
-        let names: Vec<str> = ["index.html", "app.js", "blocks.js", "library.js", "agents.js", "onboard.js", "notify.js", "sw.js", "manifest.webmanifest"]
+        let names: Vec<str> = ["index.html", "app.js", "blocks.js", "library.js", "agents.js", "settings.js", "onboard.js", "notify.js", "sw.js", "manifest.webmanifest"]
         for n in names {
             let rel = "web/${n}"
             let disk = try { std.sys.Fs.read_text(rel)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
@@ -111,4 +111,13 @@ test "the agents page edits agents, picks models and moves agents between sectio
     assert index.contains("<script src=\"/agents.js\"></script>")
     assert index.contains("list=\"af-models\"") && index.contains("id=\"af-cancel\"")
     assert embedded_web_asset("web/sw.js").contains("'/agents.js'")
+}
+
+test "the settings page saves the co-author, keys and tests MCP servers" {
+    let st = embedded_web_asset("web/settings.js")
+    assert st.contains("/api/settings") && st.contains("/api/mcp/save") && st.contains("/test`") && st.contains("'/api/keys'")
+    assert st.contains("function loadVaultTab") && !embedded_web_asset("web/app.js").contains("function loadVaultTab")
+    let index = embedded_web_asset("web/index.html")
+    assert index.contains("<script src=\"/settings.js\"></script>") && index.contains("id=\"st-co\"") && index.contains("<span>Settings</span>")
+    assert embedded_web_asset("web/sw.js").contains("'/settings.js'")
 }

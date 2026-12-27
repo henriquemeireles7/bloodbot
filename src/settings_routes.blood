@@ -1,0 +1,125 @@
+namespace bloodbot
+
+// MCP tools and HTTP routes over settings_tools.blood. No tool or route ever
+// returns a key value: save_api_key answers with the name and a masked hint.
+
+priv fn st_specs(mut w: std.json.Writer) {
+    push_tool_spec(mut w, "read_settings", "Read the Settings page: commit co-author, external MCP servers, API key names with masked hints (never values) and paired companion nodes", r#"{"type":"object","properties":{}}"#)
+    push_tool_spec(mut w, "list_mcp_servers", "List the external MCP servers agents get", r#"{"type":"object","properties":{}}"#)
+    push_tool_spec(mut w, "save_mcp_server", "Add an external MCP server, or change one by name or id; only the fields you pass change. Agents get it from their next turn", r#"{"type":"object","properties":{"id":{"type":"string"},"name":{"type":"string"},"command":{"type":"string"},"args":{"type":"array","items":{"type":"string"}},"env_keys":{"type":"array","items":{"type":"string"},"description":"Names of environment variables passed to the server"},"enabled":{"type":"boolean"}},"required":["name"]}"#)
+    push_tool_spec(mut w, "test_mcp_server", "Start a saved MCP server, list its tools, then stop it (10 s limit)", r#"{"type":"object","properties":{"id":{"type":"string","description":"Id or name"}},"required":["id"]}"#)
+    push_tool_spec(mut w, "set_mcp_server_enabled", "Turn an external MCP server on or off for every agent", r#"{"type":"object","properties":{"id":{"type":"string","description":"Id or name"},"enabled":{"type":"boolean"}},"required":["id","enabled"]}"#)
+    push_tool_spec(mut w, "remove_mcp_server", "Remove an external MCP server. Needs confirm:true", r#"{"type":"object","properties":{"id":{"type":"string","description":"Id or name"},"confirm":{"type":"boolean"}},"required":["id","confirm"]}"#)
+    push_tool_spec(mut w, "list_api_keys", "List saved API key names with masked hints; values are never shown", r#"{"type":"object","properties":{}}"#)
+    push_tool_spec(mut w, "save_api_key", "Save an API key encrypted at rest (replaces one with the same name). The answer holds only the name and a masked hint", r#"{"type":"object","properties":{"name":{"type":"string","description":"Letters, digits, _ . -"},"value":{"type":"string"},"scope":{"type":"string"}},"required":["name","value"]}"#)
+    push_tool_spec(mut w, "remove_api_key", "Remove a saved API key by name or id. Needs confirm:true", r#"{"type":"object","properties":{"name":{"type":"string"},"confirm":{"type":"boolean"}},"required":["name","confirm"]}"#)
+    push_tool_spec(mut w, "set_commit_co_author", "Set the co-author trailer agents add to git commits, as Name <email>; empty turns it off", r#"{"type":"object","properties":{"co_author":{"type":"string"}},"required":["co_author"]}"#)
+}
+
+pub fn read_settings(mut db: bsqlite.Database) -> SettingsView needs { std.sys.Fs } fails { bsqlite.Error } {
+    SettingsView { commit_co_author: commit_co_author(mut db)?, mcp_servers: list_mcp_servers(mut db, false)?, api_keys: list_vault_meta(mut db, "")?, companions: list_companions(mut db)? }
+}
+
+priv fn st_res<T: std.Json>(move r: Result<T, str>) -> (bool, str) {
+    match move r {
+        .Ok(v) => (true, std.json.encode(v))
+        .Err(m) => (false, m)
+    }
+}
+
+priv fn st_set_co_author(mut db: bsqlite.Database, raw: str) -> Result<SettingsView, str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let co = match clean_co_author(raw) {
+        .Err(m) => return .Err(m)
+        .Ok(v) => v
+    }
+    set_setting(mut db, "commit_co_author", co, now_ms())?
+    .Ok(read_settings(mut db)?)
+}
+
+priv fn st_server_or(mut db: bsqlite.Database, key: str) -> Result<McpServerConfig, str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if key.trim().is_empty() { return .Err("missing required argument: id") }
+    match move find_mcp_server(mut db, key.trim())? {
+        .Some(s) => .Ok(s)
+        .None => .Err("No MCP server ${key}")
+    }
+}
+
+priv fn st_test(mut db: bsqlite.Database, key: str) -> Result<McpTestResult, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { bsqlite.Error } {
+    match move st_server_or(mut db, key)? {
+        .Ok(s) => .Ok(test_mcp_server(s))
+        .Err(m) => .Err(m)
+    }
+}
+
+priv fn st_enable(mut db: bsqlite.Database, key: str, on: bool) -> Result<McpServerConfig, str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    match move st_server_or(mut db, key)? {
+        .Ok(s) => {
+            let _ = toggle_mcp_server(mut db, s.id, on)?
+            let out = s
+            out.enabled = on
+            .Ok(out)
+        }
+        .Err(m) => .Err(m)
+    }
+}
+
+priv fn st_remove_server(mut db: bsqlite.Database, key: str, confirm: bool) -> Result<McpServerConfig, str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !confirm { return .Err("remove_mcp_server needs confirm:true") }
+    match move st_server_or(mut db, key)? {
+        .Ok(s) => { let _ = delete_mcp_server(mut db, s.id)?; .Ok(s) }
+        .Err(m) => .Err(m)
+    }
+}
+
+priv fn st_remove_key(mut db: bsqlite.Database, key: str, confirm: bool) -> Result<VaultItemMeta, str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !confirm { return .Err("remove_api_key needs confirm:true") }
+    if key.trim().is_empty() { return .Err("missing required argument: name") }
+    match move st_find_key(mut db, key.trim())? {
+        .Some(m) => { let _ = delete_vault_secret(mut db, m.id)?; .Ok(m) }
+        .None => .Err("No API key ${key}")
+    }
+}
+
+priv fn st_call_keys(mut db: bsqlite.Database, tool_name: str, args: Option<std.json.Cursor>) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let r: (bool, str) = try {
+        if tool_name == "list_api_keys" { (true, std.json.encode(list_vault_meta(mut db, "")?)) }
+        else if tool_name == "save_api_key" { st_res(save_api_key(mut db, arg_str(args, "name", ""), arg_str(args, "value", ""), arg_str(args, "scope", "global"), now_ms())?) }
+        else if tool_name == "remove_api_key" { st_res(st_remove_key(mut db, arg_str(args, "name", arg_str(args, "id", "")), arg_bool(args, "confirm", false))?) }
+        else if tool_name == "set_commit_co_author" { st_res(st_set_co_author(mut db, arg_str(args, "co_author", ""))?) }
+        else if tool_name == "read_settings" { (true, std.json.encode(read_settings(mut db)?)) }
+        else { return .None }
+    } catch { e => mcp04_db_res(e) }
+    .Some(r)
+}
+
+priv fn st_call_tool(mut db: bsqlite.Database, tool_name: str, args: Option<std.json.Cursor>) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let key = arg_str(args, "id", arg_str(args, "name", ""))
+    let r: (bool, str) = try {
+        if tool_name == "list_mcp_servers" { (true, std.json.encode(list_mcp_servers(mut db, false)?)) }
+        else if tool_name == "save_mcp_server" { st_res(save_mcp_server(mut db, args, now_ms())?) }
+        else if tool_name == "test_mcp_server" { st_res(st_test(mut db, key)?) }
+        else if tool_name == "set_mcp_server_enabled" { st_res(st_enable(mut db, key, arg_bool(args, "enabled", true))?) }
+        else if tool_name == "remove_mcp_server" { st_res(st_remove_server(mut db, key, arg_bool(args, "confirm", false))?) }
+        else { return st_call_keys(mut db, tool_name, args) }
+    } catch { e => mcp04_db_res(e) }
+    .Some(r)
+}
+
+priv fn st_http(r: (bool, str)) -> HttpResponse {
+    if r.0 { http_json(200u16, "OK", r.1) } else { http_error(400u16, r.1) }
+}
+
+// GET /api/settings, POST /api/settings {commit_co_author},
+// POST /api/mcp/save, POST /api/mcp/<id>/test, POST /api/keys, POST /api/keys/delete.
+pub fn handle_settings_route(mut db: bsqlite.Database, req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    if req.method == "GET" && req.path == "/api/settings" { return .Some(http_json(200u16, "OK", std.json.encode(read_settings(mut db)?))) }
+    if req.method != "POST" { return .None }
+    let raw = std.bytes.of_str(if req.body.trim().is_empty() { "{}" } else { req.body })
+    let args: Option<std.json.Cursor> = .Some(std.json.Cursor.new(raw.view_of()))
+    if req.path == "/api/settings" { return .Some(st_http(st_res(st_set_co_author(mut db, arg_str(args, "commit_co_author", ""))?))) }
+    if req.path == "/api/mcp/save" { return .Some(st_http(st_call_tool(mut db, "save_mcp_server", args) ?? (false, "save failed"))) }
+    if seg_between(req.path, "/api/mcp/", "/test") is .Some(id) { return .Some(st_http(st_res(st_test(mut db, id)?))) }
+    if req.path == "/api/keys" { return .Some(st_http(st_call_keys(mut db, "save_api_key", args) ?? (false, "save failed"))) }
+    if req.path == "/api/keys/delete" { return .Some(st_http(st_res(st_remove_key(mut db, arg_str(args, "name", ""), true)?))) }
+    .None
+}

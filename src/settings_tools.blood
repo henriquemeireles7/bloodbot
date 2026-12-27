@@ -1,0 +1,263 @@
+namespace bloodbot
+
+// Settings an agent can change the way a person does on the Settings page:
+// external MCP servers (list, save, test, enable, remove), API keys (names
+// and masked hints only: a value goes in and never comes back out) and the
+// commit co-author. Each tool has an HTTP twin, so the UI and an agent over
+// MCP run the same code.
+
+priv const ST_KEY_NAME_MAX: u64 = 64u64
+priv const ST_KEY_VALUE_MAX: u64 = 16_384u64
+priv const ST_CO_AUTHOR_MAX: u64 = 200u64
+priv const ST_CO_AUTHOR_KEY: str = "commit_co_author"
+priv const ST_TRAILER: str = "Co-authored-by:"
+// test_mcp_server waits at most 10 s for tools/list, in 250 ms reads.
+priv const ST_TEST_STEP_NS: u64 = 250_000_000u64
+priv const ST_TEST_LIMIT_MS: i64 = 10_000i64
+priv const ST_TEST_MAX_BYTES: u64 = 1_048_576u64
+
+@derive(std.Json, Eq, Show)
+pub struct McpTestResult {
+    pub ok: bool = false
+    pub name: str = ""
+    pub server: str = ""
+    pub tools: Vec<str> = []
+    pub error: str = ""
+    pub ms: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SettingsView {
+    pub commit_co_author: str = ""
+    pub mcp_servers: Vec<McpServerConfig> = []
+    pub api_keys: Vec<VaultItemMeta> = []
+    pub companions: Vec<CompanionNode> = []
+}
+
+pub fn ensure_settings_table(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS bb_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL DEFAULT '', updated_ms INTEGER NOT NULL DEFAULT 0)")?
+}
+
+pub fn get_setting(mut db: bsqlite.Database, key: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(key)]
+    let rs = db.query_params("SELECT value FROM bb_settings WHERE key = ?", params)?
+    if rs.rows.is_empty() { "" } else { row_str(rs.rows[0u64], 0u64) }
+}
+
+pub fn set_setting(mut db: bsqlite.Database, key: str, value: str, ts: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(key), sql_text(value), sql_int(ts)]
+    let _ = db.exec_params("INSERT OR REPLACE INTO bb_settings (key, value, updated_ms) VALUES (?, ?, ?)", params)?
+}
+
+/// `Name <email>` (a leading `Co-authored-by:` is dropped); empty turns it off.
+pub fn clean_co_author(raw: str) -> Result<str, str> {
+    let t = raw.trim()
+    let v = if t.starts_with(ST_TRAILER) { t[ST_TRAILER.len()..t.len()].trim() } else { t }
+    if v.is_empty() { return .Ok("") }
+    let n = match agt_clean_name(v, ST_CO_AUTHOR_MAX, "Co-author") {
+        .Err(m) => return .Err(m)
+        .Ok(x) => x
+    }
+    if !n.contains(" <") || !n.ends_with(">") || !n.contains("@") { return .Err("Co-author must look like: Name <email>") }
+    .Ok(n)
+}
+
+pub fn commit_co_author(mut db: bsqlite.Database) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    get_setting(mut db, ST_CO_AUTHOR_KEY)?
+}
+
+/// The line the runtime adds to an agent's system prompt, or "" when off.
+pub fn co_author_prompt(co: str) -> str {
+    if co.is_empty() { "" } else { "End every git commit message with this trailer line: ${ST_TRAILER} ${co}" }
+}
+
+// ---------------------------------------------------------------------------
+// API keys
+// ---------------------------------------------------------------------------
+
+/// An env-style key name: 1..64 of A-Z a-z 0-9 _ . -
+pub fn clean_key_name(raw: str) -> Result<str, str> {
+    let n = raw.trim()
+    if n.is_empty() { return .Err("Key name is empty") }
+    if n.len() > ST_KEY_NAME_MAX { return .Err("Key name is longer than ${ST_KEY_NAME_MAX} bytes") }
+    for i in 0u64..n.len() {
+        let b = n.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '.' || b == '-'
+        if !ok { return .Err("Key name may hold only letters, digits, _ . and -") }
+    }
+    .Ok(n)
+}
+
+priv fn st_find_key(mut db: bsqlite.Database, key: str) -> Option<VaultItemMeta> needs { std.sys.Fs } fails { bsqlite.Error } {
+    for m in list_vault_meta(mut db, "")? {
+        if m.id == key || m.name == key { return .Some(m.clone()) }
+    }
+    .None
+}
+
+/// Store (or replace) a key. Returns its metadata: name and masked hint only.
+pub fn save_api_key(mut db: bsqlite.Database, raw_name: str, value: str, scope: str, ts: i64) -> Result<VaultItemMeta, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let name = match clean_key_name(raw_name) {
+        .Err(m) => return .Err(m)
+        .Ok(n) => n
+    }
+    let v = value.trim()
+    if v.is_empty() { return .Err("Key value is empty") }
+    if v.len() > ST_KEY_VALUE_MAX { return .Err("Key value is longer than ${ST_KEY_VALUE_MAX} bytes") }
+    let id = match move st_find_key(mut db, name)? {
+        .Some(m) => m.id
+        .None => make_id("vlt")
+    }
+    .Ok(save_vault_secret(mut db, id, name, "api_key", scope, v, ts)?)
+}
+
+// ---------------------------------------------------------------------------
+// MCP servers
+// ---------------------------------------------------------------------------
+
+pub fn find_mcp_server(mut db: bsqlite.Database, key: str) -> Option<McpServerConfig> needs { std.sys.Fs } fails { bsqlite.Error } {
+    for s in list_mcp_servers(mut db, false)? {
+        if s.id == key || s.name == key { return .Some(s.clone()) }
+    }
+    .None
+}
+
+// A string array argument, given as a JSON array (or as a JSON string that
+// holds one, the way the older args_json field did).
+priv fn st_arg_list(args: Option<std.json.Cursor>, key: str, alt: str) -> Vec<str> {
+    let .Some(c) = args else { return [] }
+    let raw: str = try {
+        match c.get_field(key)? {
+            .Some(f) => if f.kind()? is .Array { std.text.from_utf8_lossy(f.raw()?) } else { "" }
+            .None => c.str_or(alt, "")?
+        }
+    } catch { std.json.Bad { .. } => "" }
+    mcp04_parse_str_array(raw)
+}
+
+/// Add or change a server by name (or id). Only the fields passed change.
+pub fn save_mcp_server(mut db: bsqlite.Database, args: Option<std.json.Cursor>, ts: i64) -> Result<McpServerConfig, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let key = arg_str(args, "id", arg_str(args, "name", "")).trim()
+    let name = match agt_clean_name(arg_str(args, "name", key), AGT_NAME_MAX, "Server name") {
+        .Err(m) => return .Err(m)
+        .Ok(n) => n
+    }
+    let found = find_mcp_server(mut db, key)?
+    let base = match move found {
+        .Some(s) => s
+        .None => McpServerConfig { id: make_id("mcp"), name: name.clone(), command: "", created_ms: ts }
+    }
+    let out = base
+    out.name = name
+    out.command = arg_str(args, "command", out.command).trim()
+    if out.command.is_empty() { return .Err("missing required argument: command") }
+    if st_has(args, "args") || st_has(args, "args_json") { out.args_json = std.json.encode(st_arg_list(args, "args", "args_json")) }
+    if st_has(args, "env_keys") || st_has(args, "env_keys_json") { out.env_keys_json = std.json.encode(st_arg_list(args, "env_keys", "env_keys_json")) }
+    out.enabled = arg_bool(args, "enabled", out.enabled)
+    upsert_mcp_server(mut db, out.clone())?
+    .Ok(out)
+}
+
+priv fn st_has(args: Option<std.json.Cursor>, key: str) -> bool {
+    let .Some(c) = args else { return false }
+    try { c.get_field(key)? is .Some(_) } catch { std.json.Bad { .. } => false }
+}
+
+priv const ST_PROBE: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"bloodbot\",\"version\":\"1\"}}}\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}\n"
+
+// One JSON-RPC reply line. True once tools/list (id 2) answered.
+priv fn st_take_line(mut res: McpTestResult, line: str) -> bool fails { std.json.Bad } {
+    let raw = std.bytes.of_str(line)
+    let c = std.json.Cursor.new(raw.view_of())
+    let id = c.i64_or("id", 0i64)?
+    if c.get_field("error")? is .Some(e) {
+        res.error = e.str_or("message", "the server answered with an error")?
+        return id == 2i64
+    }
+    let .Some(r) = c.get_field("result")? else { return false }
+    if id == 1i64 {
+        if r.get_field("serverInfo")? is .Some(si) { res.server = si.str_or("name", "")? }
+        return false
+    }
+    if id != 2i64 { return false }
+    if r.get_field("tools")? is .Some(arr) {
+        let a = arr
+        while a.next_elem()? is .Some(t) { res.tools.push(t.str_or("name", "")?) }
+    }
+    res.ok = true
+    true
+}
+
+pub fn mcp_take_replies(mut res: McpTestResult, text: str) -> bool {
+    for line in text.split("\n") {
+        let l = line.trim()
+        if !l.starts_with("{") { continue }
+        let done = try { st_take_line(mut res, l)? } catch { std.json.Bad { .. } => false }
+        if done { return true }
+    }
+    false
+}
+
+priv fn st_spawn(srv: McpServerConfig) -> Result<std.sys.IoChild, str> needs { std.sys.Process } {
+    let cmd = std.sys.command(srv.command.trim())
+    for a in mcp04_parse_str_array(srv.args_json) { std.sys.arg(mut cmd, a) }
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe, stdout: std.sys.Stream.Capture, stderr: std.sys.Stream.Capture,
+        own_group: true, reset_sigpipe: true,
+    }
+    try { .Ok(std.sys.spawn_io(cmd, opts)?) } catch { e => .Err("Could not start ${srv.command}: ${e}") }
+}
+
+// Feeds new bytes in and parses each finished line once.
+// True once tools/list has answered.
+pub fn mcp_feed_bytes(mut res: McpTestResult, mut line: std.bytes.Bytes, xs: [u8]) -> bool {
+    let i = 0u64
+    while i < xs.len() {
+        let b = xs[i]
+        i += 1u64
+        if b != '\n' { line.push_byte(b); continue }
+        let done = mcp_take_replies(mut res, std.text.from_utf8_lossy(line.view_of()))
+        line.clear()
+        if done { return true }
+    }
+    false
+}
+
+// The first stderr line, else the fallback.
+priv fn st_stderr_reason(mut child: std.sys.IoChild, fallback: str) -> str needs { std.sys.Process } {
+    let err = std.bytes.Bytes.with_capacity(512u64)
+    let _ = try child.read_stderr_within(mut err, 100_000_000u64)
+    let tail = first_non_empty_line(std.text.from_utf8_lossy(err.view_of()))
+    if tail.is_empty() { fallback } else { truncate_preview(tail, 200u64) }
+}
+
+// Read until tools/list answers, the server exits or 10 s pass.
+priv fn st_read_replies(mut child: std.sys.IoChild, mut res: McpTestResult) needs { std.sys.Process, std.sys.Clock } {
+    let chunk = std.bytes.Bytes.with_capacity(65536u64)
+    let line = std.bytes.Bytes.with_capacity(8192u64)
+    let total = 0u64
+    let deadline = now_ms() + ST_TEST_LIMIT_MS
+    while now_ms() < deadline && total < ST_TEST_MAX_BYTES {
+        chunk.clear()
+        let n: u64 = try { child.read_stdout_within(mut chunk, ST_TEST_STEP_NS)? } catch { std.sys.IoError { .. } => 0u64 }
+        total += n
+        if n > 0u64 && mcp_feed_bytes(mut res, mut line, chunk.view_of()) { return }
+        if n == 0u64 && (try { child.try_wait()? is .Some(_) } catch { std.sys.IoError { .. } => true }) { break }
+    }
+    if res.error.is_empty() { res.error = st_stderr_reason(mut child, "No tools/list reply within 10 s") }
+}
+
+/// Start the server, ask for its tools, then stop it.
+pub fn test_mcp_server(srv: McpServerConfig) -> McpTestResult needs { std.sys.Process, std.sys.Clock } {
+    let t0 = now_ms()
+    let res = McpTestResult { name: srv.name.clone() }
+    let child = match move st_spawn(srv) {
+        .Err(m) => { res.error = m; return res }
+        .Ok(c) => c
+    }
+    let wrote = try { child.write_all(std.bytes.of_str(ST_PROBE).view_of())?; true } catch { std.sys.IoError { .. } => false }
+    if wrote { st_read_replies(mut child, mut res) } else { res.error = st_stderr_reason(mut child, "The server closed its input at once") }
+    std.sys.IoChild.abort(move child)
+    res.ms = now_ms() - t0
+    res
+}

@@ -35,10 +35,10 @@ Rules for ticking an item:
 - [x] Agent tools for agents: `create_agent`, `read_agent`, `update_profile`, `delete_agent`
 - [x] Sections in the sidebar (UI + MCP `list_sections`, `create_section`, `assign_agent_section`)
 - [x] Model and provider picker per agent in Settings, also by MCP (`list_models`)
-- [ ] MCP servers: add, test, enable, remove from UI and by MCP (`save_mcp_server`, `test_mcp_server`)
-- [ ] API keys: save, list (names only), remove from UI and by MCP; never echoed
-- [ ] Commit co-author setting (MCP `set_commit_co_author`)
-- [ ] Settings page that covers every setting above in one place
+- [x] MCP servers: add, test, enable, remove from UI and by MCP (`save_mcp_server`, `test_mcp_server`, `set_mcp_server_enabled`, `remove_mcp_server`)
+- [x] API keys: save, list (names only), remove from UI and by MCP; never echoed (`save_api_key`, `list_api_keys`, `remove_api_key`)
+- [x] Commit co-author setting (MCP `set_commit_co_author`; agents get the trailer line in their system prompt)
+- [x] Settings page that covers every setting above in one place (`read_settings` gives agents the same view)
 
 ## 4. Skills
 - [x] SKILL.md loader across providers
