@@ -160,11 +160,25 @@ priv fn svc_load(mac: bool, file: str) -> SvcOut needs { std.sys.Process } {
     if mac {
         let dom = "gui/${svc_uid()}"
         svc_run(["launchctl", "bootout", "${dom}/${SERVICE_LABEL}"])
-        return svc_run(["launchctl", "bootstrap", dom, file.clone()])
+        let r = svc_run(["launchctl", "bootstrap", dom, file.clone()])
+        if r.ok { return r }
+        // Shells outside the login session (ssh, remote agents) get error 125
+        // from `bootstrap gui/`; the legacy `load` still reaches that domain.
+        return svc_run(["launchctl", "load", "-w", file.clone()])
     }
     let r = svc_run(["systemctl", "--user", "daemon-reload"])
     if !r.ok { return r }
     svc_run(["systemctl", "--user", "enable", "--now", SERVICE_UNIT])
+}
+
+// (Re)start the LaunchAgent. `kickstart` answers 125 outside the login
+// session, so fall back to the legacy unload + load of the plist.
+priv fn launchd_kick(file: str, restart: bool) -> SvcOut needs { std.sys.Process } {
+    let target = "gui/${svc_uid()}/${SERVICE_LABEL}"
+    let r = if restart { svc_run(["launchctl", "kickstart", "-k", target]) } else { svc_run(["launchctl", "kickstart", target]) }
+    if r.ok { return r }
+    svc_run(["launchctl", "unload", file.clone()])
+    svc_run(["launchctl", "load", "-w", file.clone()])
 }
 
 priv fn svc_install(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
@@ -197,7 +211,10 @@ priv fn svc_uninstall(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.
     let mac = is_macos()
     let file = svc_file(mac)
     if opts.dry_run { write_stdout("# would stop the service and remove ${file}\n"); return 0u8 }
-    if mac { svc_run(["launchctl", "bootout", "gui/${svc_uid()}/${SERVICE_LABEL}"]) } else { svc_run(["systemctl", "--user", "disable", "--now", SERVICE_UNIT]) }
+    if mac {
+        let r = svc_run(["launchctl", "bootout", "gui/${svc_uid()}/${SERVICE_LABEL}"])
+        if !r.ok { svc_run(["launchctl", "unload", "-w", file.clone()]) }
+    } else { svc_run(["systemctl", "--user", "disable", "--now", SERVICE_UNIT]) }
     try { std.sys.Fs.remove(file)? } catch { std.sys.IoError { .. } => {} }
     write_stdout("BloodBot background service removed (${file}).\n")
     0u8
@@ -218,7 +235,7 @@ priv fn svc_status(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys
 
 priv fn svc_restart(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
     let mac = is_macos()
-    let r = if mac { svc_run(["launchctl", "kickstart", "-k", "gui/${svc_uid()}/${SERVICE_LABEL}"]) } else { svc_run(["systemctl", "--user", "restart", SERVICE_UNIT]) }
+    let r = if mac { launchd_kick(svc_file(true), true) } else { svc_run(["systemctl", "--user", "restart", SERVICE_UNIT]) }
     if !r.ok { write_stderr("service: restart failed: ${r.out} (is it installed? run `bloodbot service install`)"); return 1u8 }
     if wait_healthy(opts.port) { write_stdout("restarted\n"); 0u8 } else { write_stderr("service: restarted but not answering yet"); 1u8 }
 }
@@ -264,7 +281,7 @@ pub fn cmd_open(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.St
     if !server_healthy(opts.port) {
         let mac = is_macos()
         let started = if path_exists(svc_file(mac)) {
-            if mac { svc_run(["launchctl", "kickstart", "gui/${svc_uid()}/${SERVICE_LABEL}"]).ok } else { svc_run(["systemctl", "--user", "start", SERVICE_UNIT]).ok }
+            if mac { launchd_kick(svc_file(true), false).ok } else { svc_run(["systemctl", "--user", "start", SERVICE_UNIT]).ok }
         } else {
             try { std.sys.Fs.make_dir_all(default_data_dir())? } catch { std.sys.IoError { .. } => {} }
             spawn_detached_serve(opts.port)
