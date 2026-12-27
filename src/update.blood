@@ -73,10 +73,30 @@ priv fn read_small(path: str) -> str needs { std.sys.Fs } {
     try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
 }
 
-pub fn cmd_update(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Clock } {
+// Latest release tag: public API first, then the signed-in GitHub CLI
+// (needed while the repo is private). out holds the tag, or the error.
+priv fn latest_release_tag() -> SvcOut needs { std.sys.Process } {
     let api = svc_run(["curl", "-fsSL", "-m", "20", "-H", "Accept: application/vnd.github+json", "https://api.github.com/repos/${RELEASE_REPO}/releases/latest"])
     let tag = if api.ok { parse_release_tag(api.out) } else { "" }
-    if tag.is_empty() { write_stderr("update: could not read the latest release: ${api.out}"); return 1u8 }
+    if !tag.is_empty() { return SvcOut { ok: true, out: tag } }
+    let gh = svc_run(["gh", "api", "repos/${RELEASE_REPO}/releases/latest", "--jq", ".tag_name"])
+    if gh.ok && gh.out.starts_with("v") { gh } else { SvcOut { ok: false, out: "${api.out} ${gh.out}".trim() } }
+}
+
+// Fetch the asset and SHA256SUMS into dir, falling back to `gh release download`.
+priv fn download_release(tag: str, asset: str, dir: str) -> SvcOut needs { std.sys.Process } {
+    let base = "https://github.com/${RELEASE_REPO}/releases/download/${tag}"
+    let d1 = svc_run_for(["curl", "-fsSL", "-m", "300", "-o", std.path.join(dir, asset), "${base}/${asset}"], 310u64)
+    let d2 = svc_run_for(["curl", "-fsSL", "-m", "60", "-o", std.path.join(dir, "SHA256SUMS"), "${base}/SHA256SUMS"], 70u64)
+    if d1.ok && d2.ok { return d1 }
+    let gh = svc_run_for(["gh", "release", "download", tag.clone(), "--repo", RELEASE_REPO, "--pattern", asset.clone(), "--pattern", "SHA256SUMS", "--dir", dir.clone(), "--clobber"], 310u64)
+    if gh.ok { gh } else { SvcOut { ok: false, out: "${d1.out} ${d2.out} ${gh.out}" } }
+}
+
+pub fn cmd_update(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Clock } {
+    let latest = latest_release_tag()
+    if !latest.ok { write_stderr("update: could not read the latest release (private repo? sign in with: gh auth login): ${latest.out}"); return 1u8 }
+    let tag = latest.out
     if !version_newer(tag, VERSION) {
         write_stdout("bloodbot ${VERSION} is up to date (latest ${tag}).\n")
         return 0u8
@@ -87,16 +107,14 @@ pub fn cmd_update(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.
         write_stdout("bloodbot ${tag} is available (you have ${VERSION}): ${asset}\nRun `bloodbot update` to install it.\n")
         return 0u8
     }
-    let base = "https://github.com/${RELEASE_REPO}/releases/download/${tag}"
     let dir = std.path.join(default_data_dir(), "cache/update")
     svc_run(["rm", "-rf", dir.clone()])
     try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => {} }
     let tgz = std.path.join(dir, asset)
     let sums_path = std.path.join(dir, "SHA256SUMS")
     write_stdout("Downloading ${asset} (${tag}) ...\n")
-    let d1 = svc_run(["curl", "-fsSL", "-m", "300", "-o", tgz.clone(), "${base}/${asset}"])
-    let d2 = svc_run(["curl", "-fsSL", "-m", "60", "-o", sums_path.clone(), "${base}/SHA256SUMS"])
-    if !d1.ok || !d2.ok { write_stderr("update: download failed: ${d1.out} ${d2.out}"); return 1u8 }
+    let dl = download_release(tag, asset, dir)
+    if !dl.ok { write_stderr("update: download failed: ${dl.out}"); return 1u8 }
     let want = sums_lookup(read_small(sums_path), asset)
     let got = file_sha256(tgz)
     if want.is_empty() || want != got {
@@ -115,7 +133,8 @@ pub fn cmd_update(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.
     }
     if is_macos() { svc_run(["codesign", "--force", "--sign", "-", staged.clone()]) }
     if !svc_run(["mv", "-f", staged.clone(), self_bin.clone()]).ok { write_stderr("update: could not replace ${self_bin}"); return 1u8 }
-    write_stdout("Updated ${self_bin}: ${VERSION} -> ${check.out}\n")
+    let fresh_ver = if check.out.starts_with("bloodbot ") { check.out[9u64..check.out.len()].clone() } else { check.out.clone() }
+    write_stdout("Updated ${self_bin}: ${VERSION} -> ${fresh_ver}\n")
     if path_exists(svc_file(is_macos())) {
         let r = if is_macos() { launchd_kick(svc_file(true), true) } else { svc_run(["systemctl", "--user", "restart", "bloodbot.service"]) }
         if r.ok && wait_healthy(opts.port) { write_stdout("Background service restarted.\n") } else { write_stdout("Restart the service with `bloodbot service restart`.\n") }

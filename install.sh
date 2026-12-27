@@ -3,6 +3,9 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/henriquemeireles7/bloodbot/main/install.sh | sh
 #
+# While the repo is private, use the signed-in GitHub CLI instead:
+#   gh api repos/henriquemeireles7/bloodbot/contents/install.sh -H 'Accept: application/vnd.github.raw' | sh
+#
 # Downloads the latest release, checks it against SHA256SUMS, installs the
 # binary to ~/.local/bin (override with BLOODBOT_BIN_DIR), then starts the
 # background service and adds BloodBot.app / an app-menu entry.
@@ -22,7 +25,7 @@ while [ $# -gt 0 ]; do
     --no-service) SERVICE=0; shift ;;
     --no-app) APP=0; shift ;;
     --dry-run) DRY=1; shift ;;
-    -h|--help) sed -n '2,10p' "$0" 2>/dev/null || true; exit 0 ;;
+    -h|--help) sed -n '2,13p' "$0" 2>/dev/null || true; exit 0 ;;
     *) echo "install.sh: unknown option $1" >&2; exit 2 ;;
   esac
 done
@@ -67,9 +70,22 @@ command -v curl >/dev/null 2>&1 || die "curl is required"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT INT TERM
 
+# Plain HTTPS first; if that fails (for example a private repo) and the
+# GitHub CLI is signed in, fetch the same release files through it.
+fetch_release() {
+  curl -fsSL --retry 3 -o "$TMP/$ASSET" "$BASE/$ASSET" 2>/dev/null &&
+    curl -fsSL --retry 3 -o "$TMP/SHA256SUMS" "$BASE/SHA256SUMS" 2>/dev/null && return 0
+  [ -z "${BLOODBOT_RELEASE_BASE:-}" ] || return 1
+  command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1 || return 1
+  say "Plain download failed; trying the signed-in GitHub CLI ..."
+  TAG=""
+  [ "$VERSION" = "latest" ] || TAG="$VERSION"
+  # shellcheck disable=SC2086
+  gh release download $TAG --repo "$REPO" --pattern "$ASSET" --pattern SHA256SUMS --dir "$TMP" --clobber
+}
+
 say "Downloading $ASSET ..."
-curl -fsSL --retry 3 -o "$TMP/$ASSET" "$BASE/$ASSET" || die "download failed: $BASE/$ASSET"
-curl -fsSL --retry 3 -o "$TMP/SHA256SUMS" "$BASE/SHA256SUMS" || die "download failed: $BASE/SHA256SUMS"
+fetch_release || die "download failed: $BASE/$ASSET (private repo? sign in with: gh auth login)"
 
 WANT="$(awk -v f="$ASSET" '$2 == f || $2 == "*" f { print $1 }' "$TMP/SHA256SUMS")"
 [ -n "$WANT" ] || die "$ASSET is not listed in SHA256SUMS"

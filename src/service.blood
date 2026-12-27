@@ -132,8 +132,15 @@ priv fn svc_file(mac: bool) -> str needs { std.sys.Env } {
 }
 
 priv fn svc_run(argv: Vec<str>) -> SvcOut needs { std.sys.Process } {
+    svc_run_for(argv, 20u64)
+}
+
+// Same as svc_run with a longer limit, for downloads.
+priv fn svc_run_for(argv: Vec<str>, secs: u64) -> SvcOut needs { std.sys.Process } {
     let cmd = std.sys.argv_command(argv)
-    std.sys.timeout(mut cmd, 20_000_000_000u64)
+    // argv_command drops stdout by default; callers read it (versions, checksums, status).
+    cmd.stdout = std.sys.Stream.Capture
+    std.sys.timeout(mut cmd, secs * 1_000_000_000u64)
     try {
         let o = std.sys.Process.run_status(cmd)?
         SvcOut { ok: !o.timed_out && exit_ok(o.status), out: "${o.stdout}${o.stderr}".trim() }

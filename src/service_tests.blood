@@ -43,3 +43,12 @@ test "systemd unit quotes paths with spaces and passes BLOODBOT_HOME when set" {
     assert u.contains("Environment=\"BLOODBOT_HOME=/data/bb\"")
     assert u.contains("WantedBy=default.target")
 }
+
+test "svc_run keeps the child's stdout (versions, checksums and status read it)" {
+    provide { std.sys.SystemProcess } {
+        let r = svc_run(["sh", "-c", "echo out-line; echo err-line >&2"])
+        assert(r.ok)
+        assert(r.out.contains("out-line"))
+        assert(r.out.contains("err-line"))
+    }
+}

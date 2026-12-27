@@ -56,6 +56,12 @@ One compiled native binary. Embedded pure-Blood SQLite (`bsqlite`). Zero Electro
 curl -fsSL https://raw.githubusercontent.com/henriquemeireles7/bloodbot/main/install.sh | sh
 ```
 
+While the repo is private, plain downloads return 404. Use the signed-in GitHub CLI instead. The script and `bloodbot update` both fall back to `gh` on their own:
+
+```sh
+gh api repos/henriquemeireles7/bloodbot/contents/install.sh -H 'Accept: application/vnd.github.raw' | sh
+```
+
 The script works on macOS (Apple silicon) and Linux (x86-64). It:
 
 1. Downloads the latest release.
