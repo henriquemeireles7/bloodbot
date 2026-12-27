@@ -11,7 +11,8 @@ namespace bloodbot
 
 pub const SERVICE_LABEL: str = "dev.bloodbot.serve"
 const SERVICE_UNIT: str = "bloodbot.service"
-const HEALTH_WAIT_STEPS: u64 = 30u64
+// 240 x 25 ms = the same 6 s budget, but a restart is seen within 25 ms.
+const HEALTH_WAIT_STEPS: u64 = 240u64
 
 pub struct SvcSpec {
     pub bin: str
@@ -140,18 +141,31 @@ priv fn svc_run(argv: Vec<str>) -> SvcOut needs { std.sys.Process } {
 }
 
 priv fn svc_uid() -> str needs { std.sys.Process } {
+    if std.os.current_euid() is .Some(u) { return "${u}" }
     let r = svc_run(["id", "-u"])
     if r.ok { r.out.clone() } else { "501" }
 }
 
-pub fn server_healthy(port: u16) -> bool needs { std.sys.Process } {
-    svc_run(["curl", "-fsS", "-m", "2", "http://127.0.0.1:${port}/api/health"]).ok
+// A raw GET over a socket: no curl process per probe.
+pub fn server_healthy(port: u16) -> bool needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.V4 { ip: parse_ipv4("127.0.0.1"), port: port }
+    let timeout: Option<std.os.Timespec> = .Some(std.os.Timespec { sec: 2, nsec: 0 })
+    let fd = try { std.sys.Net.connect(addr, timeout)? } catch { std.sys.IoError { .. } => return false }
+    defer std.sys.Net.close_quiet(move fd)
+    let req = "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n"
+    let buf = std.bytes.Bytes.with_capacity(64)
+    try {
+        std.sys.Net.send(fd, std.bytes.of_str(req).view_of())?
+        std.sys.Net.recv_upto(fd, mut buf, 64u64)?
+    } catch { std.sys.IoError { .. } => return false }
+    let head = std.text.from_utf8_lossy(buf.view_of())
+    head.starts_with("HTTP/1.1 200") || head.starts_with("HTTP/1.0 200")
 }
 
-priv fn wait_healthy(port: u16) -> bool needs { std.sys.Process, std.sys.Clock } {
+priv fn wait_healthy(port: u16) -> bool needs { std.sys.Process, std.sys.Net, std.sys.Clock } {
     for _ in 0u64..HEALTH_WAIT_STEPS {
         if server_healthy(port) { return true }
-        std.sys.Clock.sleep(std.time.millis(200))
+        std.sys.Clock.sleep(std.time.millis(25))
     }
     false
 }
@@ -181,7 +195,7 @@ priv fn launchd_kick(file: str, restart: bool) -> SvcOut needs { std.sys.Process
     svc_run(["launchctl", "load", "-w", file.clone()])
 }
 
-priv fn svc_install(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+priv fn svc_install(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Clock } {
     let mac = is_macos()
     let spec = svc_spec(opts.port)
     let body = if mac { render_launchd_plist(spec) } else { render_systemd_unit(spec) }
@@ -220,7 +234,7 @@ priv fn svc_uninstall(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.
     0u8
 }
 
-priv fn svc_status(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
+priv fn svc_status(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Net } {
     let mac = is_macos()
     let file = svc_file(mac)
     let installed = path_exists(file)
@@ -233,14 +247,14 @@ priv fn svc_status(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys
     if up { 0u8 } else { 1u8 }
 }
 
-priv fn svc_restart(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+priv fn svc_restart(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Clock } {
     let mac = is_macos()
     let r = if mac { launchd_kick(svc_file(true), true) } else { svc_run(["systemctl", "--user", "restart", SERVICE_UNIT]) }
     if !r.ok { write_stderr("service: restart failed: ${r.out} (is it installed? run `bloodbot service install`)"); return 1u8 }
     if wait_healthy(opts.port) { write_stdout("restarted\n"); 0u8 } else { write_stderr("service: restarted but not answering yet"); 1u8 }
 }
 
-pub fn cmd_service(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+pub fn cmd_service(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Clock } {
     let pos = positional_args(opts.rest, 1u64)
     let sub = if pos.is_empty() { "status" } else { pos[0u64].clone() }
     match sub {
@@ -276,7 +290,7 @@ priv fn spawn_detached_serve(port: u16) -> bool needs { std.sys.Env, std.sys.Pro
 }
 
 /// `bloodbot open`: make sure the server answers, then open it in the browser.
-pub fn cmd_open(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+pub fn cmd_open(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Clock } {
     let url = "http://127.0.0.1:${opts.port}"
     if !server_healthy(opts.port) {
         let mac = is_macos()
