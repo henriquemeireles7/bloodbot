@@ -48,7 +48,7 @@ Rules for ticking an item:
 
 ## 5. Memory
 - [x] Remember and search memories (API + MCP)
-- [ ] Forget and list memories by MCP; essential vs searchable inclusion injected into the prompt
+- [x] Forget and list memories by MCP; essential vs searchable inclusion injected into the prompt
 
 ## 6. Routines, waits and tasks
 - [x] Cron routines with a $0 gate command
@@ -64,7 +64,7 @@ Rules for ticking an item:
 - [x] Subagents (spawn, list, stop)
 - [x] Unified Work Board (open, claim, done, pulse, search)
 - [x] Approvals queue
-- [ ] Interrupt another agent (MCP `interrupt_agent`)
+- [x] Interrupt another agent (MCP `interrupt_agent`)
 
 ## 8. Data
 - [x] Shared tables with `bb_*` system-table protection (API + MCP)
@@ -81,8 +81,8 @@ Rules for ticking an item:
 
 ## 11. Platforms
 - [x] Linux x86-64 and macOS arm64 binaries with SHA256SUMS
-- [ ] One-line installer with checksum check
-- [ ] Daemon service at login (launchd, systemd --user)
+- [x] One-line installer with checksum check
+- [x] Daemon service at login (launchd, systemd --user)
 
 ## After parity: our own spin (do not start before the list above is done)
 - Deploy apps from bloodbot onto our own servers (`clot`: CI/CD and infra in Blood)

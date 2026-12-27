@@ -1,0 +1,118 @@
+namespace bloodbot
+
+// MCP tools for working with teammates and your own memory:
+// interrupt_agent stops another agent's live runs, list_memories pages the
+// saved memories, forget_memory removes one. An agent only forgets its own
+// memories (or shared ones); the caller comes from the run this bridge serves.
+
+@derive(std.Json, Eq, Show)
+pub struct InterruptResult {
+    pub agent_id: str = ""
+    pub stopped: Vec<str> = []
+    pub message: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct MemoryPage {
+    pub total: i64 = 0
+    pub offset: i64 = 0
+    pub memories: Vec<Memory> = []
+}
+
+priv fn fleet_specs(mut w: std.json.Writer) {
+    push_tool_spec(mut w, "interrupt_agent", "Stop every running or queued turn of another agent (not your own current run). Use when the user says stop, or a teammate works on something no longer needed", r#"{"type":"object","properties":{"agent_id":{"type":"string"},"reason":{"type":"string"}},"required":["agent_id"]}"#)
+    push_tool_spec(mut w, "list_memories", "Page through saved memories, newest first (yours plus shared ones)", r#"{"type":"object","properties":{"agent_id":{"type":"string"},"limit":{"type":"integer"},"offset":{"type":"integer"}}}"#)
+    push_tool_spec(mut w, "forget_memory", "Delete one of your saved memories by memory_id (from list_memories or search_memories)", r#"{"type":"object","properties":{"memory_id":{"type":"string"},"agent_id":{"type":"string"}},"required":["memory_id"]}"#)
+}
+
+// The agent this bridge acts for: the owner of BLOODBOT_RUN_ID, else the
+// agent_id argument, else "" (a bare bridge with no run).
+priv fn fleet_caller(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> (str, str) needs { std.sys.Fs, std.sys.Env } {
+    let run_id = (std.sys.Env.var("BLOODBOT_RUN_ID") ?? "").trim()
+    if !run_id.is_empty() {
+        let run: Option<ActiveRun> = try { get_active_run(mut db, run_id)? } catch { _ => .None }
+        if run is .Some(r) { return (r.agent_id.clone(), run_id) }
+    }
+    (arg_str(args, "agent_id", "").trim(), run_id)
+}
+
+/// Run ids `interrupt_agent` stops: live runs of `agent_id`, minus `skip_run`.
+pub fn runs_to_interrupt(runs: [ActiveRun], agent_id: str, skip_run: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in runs {
+        if r.agent_id != agent_id || r.id == skip_run { continue }
+        if r.status == "running" || r.status == "queued" { out.push(r.id.clone()) }
+    }
+    out
+}
+
+priv fn fleet_t_interrupt(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let target = arg_str(args, "agent_id", "").trim()
+    if target.is_empty() { return (false, "missing required argument: agent_id") }
+    let skip = (std.sys.Env.var("BLOODBOT_RUN_ID") ?? "").trim()
+    let runs = try { list_active_runs(mut db, "", "", 500i64)? } catch { e => return (false, "db error: ${e}") }
+    let ids = runs_to_interrupt(runs.view_of(), target, skip)
+    let stopped: Vec<str> = []
+    for id in ids {
+        if stop_active_run(mut db, id) { stopped.push(id.clone()) }
+    }
+    let msg = if stopped.is_empty() { "${target} had no running work" } else { "Stopped ${stopped.len()} run(s) of ${target}" }
+    (true, std.json.encode(InterruptResult { agent_id: target.clone(), stopped: stopped, message: msg }))
+}
+
+priv fn fleet_t_list_memories(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> (bool, str) needs { std.sys.Fs, std.sys.Env } {
+    let who = fleet_caller(mut db, args).0
+    let limit = std.num.max(1i64, std.num.min(arg_i64(args, "limit", 50i64), 200i64))
+    let offset = std.num.max(0i64, arg_i64(args, "offset", 0i64))
+    let res = try { fleet_memory_page(mut db, who, limit, offset)? } catch { e => return (false, "db error: ${e}") }
+    (true, std.json.encode(res))
+}
+
+// One page in SQL (LIMIT/OFFSET plus a COUNT) instead of loading every row.
+priv fn fleet_memory_page(mut db: bsqlite.Database, agent_id: str, limit: i64, offset: i64) -> MemoryPage needs { std.sys.Fs } fails { bsqlite.Error } {
+    let cols = "id, agent_id, scope, inclusion, label, content, created_ms, updated_ms"
+    let where_sql = if agent_id.is_empty() { "1 = 1 OR ? = ''" } else { "agent_id = ? OR scope = 'shared'" }
+    let cp: Vec<bsqlite.OwnedVal> = [sql_text(agent_id)]
+    let cnt = db.query_params("SELECT COUNT(*) FROM bb_memories WHERE ${where_sql}", cp)?
+    let total = if cnt.rows.is_empty() { 0i64 } else { row_i64(cnt.rows[0u64], 0u64) }
+    let pp: Vec<bsqlite.OwnedVal> = [sql_text(agent_id), sql_int(limit), sql_int(offset)]
+    let rs = db.query_params("SELECT ${cols} FROM bb_memories WHERE ${where_sql} ORDER BY updated_ms DESC LIMIT ? OFFSET ?", pp)?
+    let out: Vec<Memory> = []
+    for row in rs.rows { out.push(store_decode_memory(row)) }
+    MemoryPage { total: total, offset: offset, memories: out }
+}
+
+// By primary key: 0 or 1 rows.
+priv fn fleet_get_memory(mut db: bsqlite.Database, id: str) -> Vec<Memory> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(id)]
+    let rs = db.query_params("SELECT id, agent_id, scope, inclusion, label, content, created_ms, updated_ms FROM bb_memories WHERE id = ?", params)?
+    let out: Vec<Memory> = []
+    for row in rs.rows { out.push(store_decode_memory(row)) }
+    out
+}
+
+/// May `caller` delete memory `m`? Its own, a shared one, or anything when the
+/// bridge has no caller (the founder's own CLI).
+pub fn may_forget(m: Memory, caller: str) -> bool {
+    caller.is_empty() || m.agent_id == caller || m.scope == "shared"
+}
+
+priv fn fleet_t_forget(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> (bool, str) needs { std.sys.Fs, std.sys.Env } {
+    let id = arg_str(args, "memory_id", "").trim()
+    if id.is_empty() { return (false, "missing required argument: memory_id") }
+    let caller = fleet_caller(mut db, args).0
+    let found = try { fleet_get_memory(mut db, id)? } catch { e => return (false, "db error: ${e}") }
+    for m in found {
+        if !may_forget(m, caller) { return (false, "memory ${id} belongs to ${m.agent_id}; agents only forget their own memories") }
+        let ok = try { delete_memory(mut db, id)? } catch { e => return (false, "db error: ${e}") }
+        return (ok, if ok { "{\"forgotten\":true,\"memory_id\":${std.json.encode(id)}}" } else { "memory ${id} was not deleted" })
+    }
+    (false, "no memory with id ${id}")
+}
+
+priv fn fleet_call_tool(mut db: bsqlite.Database, tool_name: str, args: Option<std.json.Cursor>) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if tool_name == "interrupt_agent" { return .Some(fleet_t_interrupt(mut db, args)) }
+    if tool_name == "list_memories" { return .Some(fleet_t_list_memories(mut db, args)) }
+    if tool_name == "forget_memory" { return .Some(fleet_t_forget(mut db, args)) }
+    .None
+}

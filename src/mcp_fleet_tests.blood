@@ -1,0 +1,59 @@
+namespace bloodbot
+
+priv fn ftest_call(mut db: bsqlite.Database, tool: str, json: str) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let raw = std.bytes.of_str(json)
+    fleet_call_tool(mut db, tool, .Some(std.json.Cursor.new(raw.view_of()))) ?? (false, "not a fleet tool")
+}
+
+priv fn ftest_rm(path: str) needs { std.sys.Fs } {
+    let _rm = try std.sys.Fs.remove_tree(path)
+}
+
+test "interrupt_agent picks only the target's live runs and never the caller's own" {
+    let runs: Vec<ActiveRun> = [
+        ActiveRun { id: "r1", thread_id: "t", agent_id: "ops", status: "running" },
+        ActiveRun { id: "r2", thread_id: "t", agent_id: "ops", status: "queued" },
+        ActiveRun { id: "r3", thread_id: "t", agent_id: "ops", status: "done" },
+        ActiveRun { id: "r4", thread_id: "t", agent_id: "dev", status: "running" },
+        ActiveRun { id: "me", thread_id: "t", agent_id: "ops", status: "running" },
+    ]
+    let ids = runs_to_interrupt(runs.view_of(), "ops", "me")
+    assert ids.len() == 2u64 && ids[0] == "r1" && ids[1] == "r2"
+}
+
+test "agents only forget their own or shared memories" {
+    let mine = Memory { id: "m1", agent_id: "ops", content: "x" }
+    let shared = Memory { id: "m2", agent_id: "dev", scope: "shared", content: "x" }
+    let other = Memory { id: "m3", agent_id: "dev", content: "x" }
+    assert may_forget(mine, "ops") && may_forget(shared, "ops") && !may_forget(other, "ops")
+    assert may_forget(other, "")
+}
+
+test "interrupt, list and forget work end to end on a store" {
+    provide { std.sys.Host } {
+        let base = "/tmp/bloodbot_ftest_${make_id("d")}"
+        std.sys.Fs.make_dir_all(base)?
+        defer ftest_rm(base)
+        let db = open_store("${base}/a.db")?
+        defer bsqlite.Database.close(move db)
+        create_active_run(mut db, ActiveRun { id: "run_a", thread_id: "th", agent_id: "ops", status: "running", stream_path: "${base}/a.jsonl" })?
+        create_active_run(mut db, ActiveRun { id: "run_b", thread_id: "th", agent_id: "dev", status: "running", stream_path: "${base}/b.jsonl" })?
+        let r = ftest_call(mut db, "interrupt_agent", r#"{"agent_id":"ops"}"#)
+        assert r.0 && r.1.contains("\"run_a\"") && !r.1.contains("run_b")
+        assert get_active_run(mut db, "run_a")? is .Some(x) && x.status == "cancelled"
+        assert get_active_run(mut db, "run_b")? is .Some(y) && y.status == "running"
+        assert !ftest_call(mut db, "interrupt_agent", "{}").0
+
+        add_memory(mut db, Memory { id: "m1", agent_id: "ops", content: "likes tea", updated_ms: 2 })?
+        add_memory(mut db, Memory { id: "m2", agent_id: "ops", content: "uses vim", updated_ms: 1 })?
+        add_memory(mut db, Memory { id: "m3", agent_id: "dev", content: "secret plan", updated_ms: 3 })?
+        let page = ftest_call(mut db, "list_memories", r#"{"agent_id":"ops","limit":1}"#)
+        assert page.0 && page.1.contains("\"total\":2") && page.1.contains("likes tea") && !page.1.contains("uses vim")
+        assert !page.1.contains("secret plan")
+        let no = ftest_call(mut db, "forget_memory", r#"{"agent_id":"ops","memory_id":"m3"}"#)
+        assert !no.0 && no.1.contains("belongs to dev")
+        assert ftest_call(mut db, "forget_memory", r#"{"agent_id":"ops","memory_id":"m1"}"#).0
+        assert list_memories(mut db, "ops")?.len() == 1u64
+        assert !ftest_call(mut db, "forget_memory", r#"{"memory_id":"m404"}"#).0
+    }
+}
