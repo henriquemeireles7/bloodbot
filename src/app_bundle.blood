@@ -1,0 +1,209 @@
+namespace bloodbot
+
+// `bloodbot app install|uninstall` puts BloodBot where people click:
+// ~/Applications/BloodBot.app on macOS (ad-hoc signed, red "B" icon) and a
+// ~/.local/share/applications/bloodbot.desktop menu entry on Linux. Both run
+// `bloodbot open --window`, which starts the server if needed and shows it in
+// an app window (Chrome, Edge, Brave or Chromium) or the default browser.
+
+pub const APP_NAME: str = "BloodBot"
+pub const APP_BUNDLE_ID: str = "dev.bloodbot.app"
+
+pub const APP_ICON_SVG: str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1024 1024\"><rect x=\"64\" y=\"64\" width=\"896\" height=\"896\" rx=\"200\" fill=\"#dc1f3a\"/><text x=\"512\" y=\"712\" text-anchor=\"middle\" fill=\"#ffffff\" font-family=\"Helvetica, Arial, sans-serif\" font-weight=\"800\" font-size=\"560\">B</text></svg>\n"
+
+/// Single-quote a value for /bin/sh.
+pub fn sh_quote(s: str) -> str {
+    let q = s.replace("'", "'\\''")
+    "'${q}'"
+}
+
+/// Quote a value for a .desktop Exec= line (spec: double quotes, escape " ` $ \).
+pub fn desktop_quote(s: str) -> str {
+    let q = s.replace("\\", "\\\\").replace("\"", "\\\"").replace("`", "\\`").replace("$$", "\\$$")
+    "\"${q}\""
+}
+
+pub fn render_app_launcher(bin: str, port: u16) -> str {
+    "#!/bin/sh\n# BloodBot.app: start the background server if needed, then show Mission Control.\nexec ${sh_quote(bin)} open --window --port ${port}\n"
+}
+
+pub fn render_app_info_plist(version: str, has_icon: bool) -> str {
+    let out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+    out.push("<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n")
+    out.push("<plist version=\"1.0\">\n<dict>\n")
+    out.push(plist_kv("    ", "CFBundleName", APP_NAME))
+    out.push(plist_kv("    ", "CFBundleDisplayName", APP_NAME))
+    out.push(plist_kv("    ", "CFBundleIdentifier", APP_BUNDLE_ID))
+    out.push(plist_kv("    ", "CFBundleExecutable", APP_NAME))
+    out.push(plist_kv("    ", "CFBundlePackageType", "APPL"))
+    out.push(plist_kv("    ", "CFBundleShortVersionString", version))
+    out.push(plist_kv("    ", "CFBundleVersion", version))
+    out.push(plist_kv("    ", "LSMinimumSystemVersion", "12.0"))
+    out.push(plist_kv("    ", "LSApplicationCategoryType", "public.app-category.productivity"))
+    if has_icon { out.push(plist_kv("    ", "CFBundleIconFile", "bloodbot")) }
+    out.push("    <key>LSUIElement</key><true/>\n")
+    out.push("</dict>\n</plist>\n")
+    out
+}
+
+pub fn render_desktop_entry(bin: str, port: u16, icon_path: str) -> str {
+    let out = "[Desktop Entry]\nType=Application\nName=${APP_NAME}\nComment=Your AI agents, chats and Mission Control\n"
+    out.push("Exec=${desktop_quote(bin)} open --window --port ${port}\n")
+    if !icon_path.is_empty() { out.push("Icon=${icon_path}\n") }
+    out.push("Terminal=false\nCategories=Utility;Development;\nStartupNotify=false\n")
+    out
+}
+
+priv fn app_bundle_path() -> str needs { std.sys.Env } {
+    std.path.join(default_home_dir(), "Applications/${APP_NAME}.app")
+}
+
+priv fn desktop_entry_path() -> str needs { std.sys.Env } {
+    std.path.join(default_home_dir(), ".local/share/applications/bloodbot.desktop")
+}
+
+priv fn write_files(files: Vec<(str, str)>) -> str needs { std.sys.Fs } {
+    for f in files {
+        let (path, body) = f
+        let err = try { std.sys.write_text(path, body)?; "" } catch { std.sys.IoError { kind, path: p } => "${kind} ${p}" }
+        if !err.is_empty() { return err }
+    }
+    ""
+}
+
+// SVG -> 1024 px PNG (Quick Look) -> iconset (sips) -> .icns (iconutil).
+// Best effort: the app still works with the generic icon if a step fails.
+priv fn build_mac_icon(work: str, out_icns: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let svg = std.path.join(work, "bloodbot.svg")
+    let set = std.path.join(work, "bloodbot.iconset")
+    let ok = try {
+        std.sys.Fs.make_dir_all(set)?
+        std.sys.write_text(svg, APP_ICON_SVG)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !ok { return false }
+    if !svc_run(["qlmanage", "-t", "-s", "1024", "-o", work.clone(), svg.clone()]).ok { return false }
+    let png = std.path.join(work, "bloodbot.svg.png")
+    if !path_exists(png) { return false }
+    for sz in [16u64, 32u64, 128u64, 256u64, 512u64] {
+        let s = "${sz}"
+        svc_run(["sips", "-z", s.clone(), s.clone(), png.clone(), "--out", std.path.join(set, "icon_${sz}x${sz}.png")])
+        let d = "${sz * 2u64}"
+        svc_run(["sips", "-z", d.clone(), d.clone(), png.clone(), "--out", std.path.join(set, "icon_${sz}x${sz}@2x.png")])
+    }
+    svc_run(["iconutil", "-c", "icns", set.clone(), "-o", out_icns.clone()]).ok
+}
+
+priv fn install_mac_app(bin: str, port: u16, dry: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
+    let app = app_bundle_path()
+    let contents = std.path.join(app, "Contents")
+    let exe = std.path.join(contents, "MacOS/${APP_NAME}")
+    if dry {
+        write_stdout("# would write ${app}\n# ${exe}:\n${render_app_launcher(bin, port)}")
+        return 0u8
+    }
+    let made = try {
+        std.sys.Fs.make_dir_all(std.path.join(contents, "MacOS"))?
+        std.sys.Fs.make_dir_all(std.path.join(contents, "Resources"))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !made { write_stderr("app: could not create ${app}"); return 1u8 }
+    let work = std.path.join(default_data_dir(), "cache/icon")
+    let icon = build_mac_icon(work, std.path.join(contents, "Resources/bloodbot.icns"))
+    let err = write_files([
+        (exe.clone(), render_app_launcher(bin, port)),
+        (std.path.join(contents, "Info.plist"), render_app_info_plist(VERSION, icon)),
+    ])
+    if !err.is_empty() { write_stderr("app: could not write the bundle: ${err}"); return 1u8 }
+    svc_run(["chmod", "755", exe.clone()])
+    // Ad-hoc signature: no Apple account needed; the app was made on this Mac,
+    // so Gatekeeper has no quarantine flag to complain about.
+    let signed = svc_run(["codesign", "--force", "--sign", "-", app.clone()]).ok
+    svc_run(["/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister", "-f", app.clone()])
+    write_stdout("${APP_NAME}.app is ready: ${app}\n  icon: ${if icon { "BloodBot" } else { "generic" }}, signature: ${if signed { "ad-hoc" } else { "none" }}\n  Open it from Launchpad, Spotlight or Finder > Applications.\n")
+    0u8
+}
+
+priv fn install_linux_entry(bin: str, port: u16, dry: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
+    let file = desktop_entry_path()
+    let icon = std.path.join(default_home_dir(), ".local/share/icons/hicolor/scalable/apps/bloodbot.svg")
+    let body = render_desktop_entry(bin, port, icon)
+    if dry { write_stdout("# would write ${file}\n${body}"); return 0u8 }
+    let made = try {
+        std.sys.Fs.make_dir_all(std.path.join(default_home_dir(), ".local/share/applications"))?
+        std.sys.Fs.make_dir_all(std.path.join(default_home_dir(), ".local/share/icons/hicolor/scalable/apps"))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !made { write_stderr("app: could not create ~/.local/share folders"); return 1u8 }
+    let err = write_files([(icon.clone(), APP_ICON_SVG), (file.clone(), body)])
+    if !err.is_empty() { write_stderr("app: could not write ${file}: ${err}"); return 1u8 }
+    svc_run(["update-desktop-database", std.path.join(default_home_dir(), ".local/share/applications")])
+    write_stdout("BloodBot is in your app menu: ${file}\n")
+    0u8
+}
+
+priv fn uninstall_app(dry: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
+    let target = if is_macos() { app_bundle_path() } else { desktop_entry_path() }
+    if dry { write_stdout("# would remove ${target}\n"); return 0u8 }
+    if !path_exists(target) { write_stdout("nothing to remove (${target})\n"); return 0u8 }
+    // Only ever our own bundle or entry, by fixed name under $HOME.
+    let r = if is_macos() { svc_run(["rm", "-rf", target.clone()]) } else { svc_run(["rm", "-f", target.clone()]) }
+    if !r.ok { write_stderr("app: could not remove ${target}: ${r.out}"); return 1u8 }
+    write_stdout("removed ${target}\n")
+    0u8
+}
+
+pub fn cmd_app(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
+    let pos = positional_args(opts.rest, 1u64)
+    let sub = if pos.is_empty() { "install" } else { pos[0u64].clone() }
+    let bin = wrk_self_bin("")
+    match sub {
+        "install" => if is_macos() { install_mac_app(bin, opts.port, opts.dry_run) } else { install_linux_entry(bin, opts.port, opts.dry_run) }
+        "uninstall" | "remove" => uninstall_app(opts.dry_run)
+        _ => {
+            write_stderr("usage: bloodbot app install|uninstall [--port 7777] [--dry-run]")
+            2u8
+        }
+    }
+}
+
+/// Chrome-family browsers that can show a page as an app window (`--app=URL`).
+pub fn app_window_browsers(mac: bool, home: str) -> Vec<str> {
+    if mac {
+        return [
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "${home}/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+            "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+            "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        ]
+    }
+    ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "microsoft-edge", "brave-browser"]
+}
+
+priv fn spawn_detached_argv(argv: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.argv_command(argv)
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null, stdout: std.sys.Stream.Null, stderr: std.sys.Stream.Null,
+        own_group: true, reset_sigpipe: true, detached: true,
+    }
+    try {
+        let child = std.sys.spawn_io(cmd, opts)?
+        match move std.sys.IoChild.detach(move child) {
+            .Ok(_) => true
+            .Err(std.sys.IoDetachError { child: c, .. }) => { std.sys.IoChild.abort(move c); false }
+        }
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Show `url` in an app window when a Chrome-family browser exists.
+pub fn open_app_window(url: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let mac = is_macos()
+    for b in app_window_browsers(mac, default_home_dir()) {
+        let path = if mac { b.clone() } else { find_cli(b) }
+        if !path.is_empty() && path_exists(path) {
+            return spawn_detached_argv([path, "--app=${url}"])
+        }
+    }
+    false
+}

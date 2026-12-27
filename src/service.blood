@@ -306,6 +306,7 @@ pub fn cmd_open(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.St
         }
     }
     if opts.dry_run { write_stdout("${url}\n"); return 0u8 }
+    if flag_bool(opts.rest, "--window") && open_app_window(url) { return 0u8 }
     let r = svc_run([if is_macos() { "open" } else { "xdg-open" }, url.clone()])
     if !r.ok { write_stdout("BloodBot is running: ${url}\n") }
     0u8

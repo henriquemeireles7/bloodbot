@@ -197,6 +197,9 @@ COMMANDS:
   init [--template <name>]              Initialize DB, optional team template, and mcp-config.json
   doctor                                Inspect Claude/Codex/Gemini, blood-browser, bloodgate, skills, DB
   serve [--host H] [--port P]           Start Mission Control HTTP/SSE server
+  open [--window]                       Start BloodBot if needed and open Mission Control
+  service install|uninstall|status|restart  Keep the server running in the background (launchd/systemd)
+  app install|uninstall                 Add BloodBot.app (macOS) or an app-menu entry (Linux)
   agent list|add|show|pause|resume|delete
   thread list|new|show|search|pin|unpin|archive|rename
   chat <agent> <prompt> [--thread ID]   Run a live agent turn with skills + MCP tools
@@ -642,6 +645,7 @@ priv fn run_cli_command(cmd: str, opts: CliOpts) -> Option<u8> needs { std.sys.F
     if cmd == "serve" { return .Some(start_http_server(opts.host, opts.port, opts.db_path, opts.repo_dir)) }
     if cmd == "service" { return .Some(cmd_service(opts)) }
     if cmd == "open" { return .Some(cmd_open(opts)) }
+    if cmd == "app" { return .Some(cmd_app(opts)) }
     if cmd == "agent" { return .Some(cmd_agent(opts)) }
     if cmd == "thread" { return .Some(cmd_thread(opts)) }
     if cmd == "chat" { return .Some(cmd_chat(opts)) }
