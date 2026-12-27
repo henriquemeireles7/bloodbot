@@ -216,6 +216,7 @@ priv fn mcp04_write_if_changed(out_path: str, body: str) needs { std.sys.Fs } {
 }
 
 priv fn mcp04_push_tools(mut w: std.json.Writer) {
+    lib_push_tools(mut w)
     push_tool_spec(mut w, "spawn_subagent", "Spawn an asynchronous subagent run in the background", r#"{"type":"object","properties":{"agent_id":{"type":"string"},"prompt":{"type":"string"},"role":{"type":"string"},"parent_run_id":{"type":"string"},"thread_id":{"type":"string"}},"required":["agent_id","prompt"]}"#)
     push_tool_spec(mut w, "list_subagents", "List active or recent subagent runs filtered by parent run or status", r#"{"type":"object","properties":{"parent_run_id":{"type":"string"},"status":{"type":"string"},"limit":{"type":"integer"}}}"#)
     push_tool_spec(mut w, "stop_subagent", "Stop a running background subagent by run_id", r#"{"type":"object","properties":{"run_id":{"type":"string"}},"required":["run_id"]}"#)
@@ -340,6 +341,7 @@ priv fn mcp04_call_tool(
     args: Option<std.json.Cursor>,
     ts: i64,
 ) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if lib_call_tool(mut db, tool_name, args) is .Some(lib_res) { return .Some(lib_res) }
     if tool_name == "attach_files_to_response" { return .Some(att_t_attach(mut db, args)) }
     if tool_name == "react_to_user_message" { return .Some(react_t_react(mut db, args)) }
     if tool_name == "spawn_subagent" { return .Some(mcp04_t_spawn(mut db, db_path, args)) }

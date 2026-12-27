@@ -88,14 +88,14 @@ function renderMarkdown(src) {
 const TITLES = {
   mission: 'Mission Control', chat: 'Chat & Threads', channels: 'Group Channels',
   agents: 'Agents Fleet', board: 'Unified Work Board', usage: 'Subscription Usage',
-  traces: 'Execution Traces', tables: 'Shared SQLite Tables', skills: 'Discovered Skills',
+  traces: 'Execution Traces', library: 'File Library', tables: 'Shared SQLite Tables', skills: 'Discovered Skills',
   routines: 'Routines & Browser', vault: 'Vault, MCP & Companions',
 };
 function go(tab) {
   S.tab = tab; el('title').textContent = TITLES[tab] || tab; toggleSide(false);
   document.querySelectorAll('.nav button').forEach((b) => b.classList.toggle('on', b.dataset.tab === tab));
   document.querySelectorAll('.view').forEach((v) => v.classList.toggle('on', v.id === 'v-' + tab));
-  const loaders = { mission: loadMission, chat: loadChatTab, channels: loadChannelsTab, agents: loadAgents, board: loadBoard, usage: loadUsage, traces: loadTraces, tables: loadTables, skills: loadSkills, routines: loadRoutinesTab, vault: loadVaultTab };
+  const loaders = { mission: loadMission, chat: loadChatTab, channels: loadChannelsTab, agents: loadAgents, board: loadBoard, usage: loadUsage, traces: loadTraces, library: loadLibrary, tables: loadTables, skills: loadSkills, routines: loadRoutinesTab, vault: loadVaultTab };
   if (loaders[tab]) loaders[tab]();
 }
 document.querySelectorAll('.nav button').forEach((b) => { b.onclick = () => go(b.dataset.tab); });

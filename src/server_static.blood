@@ -45,6 +45,7 @@ priv fn load_static_assets(repo_dir: str) -> Vec<StaticAsset> needs { std.sys.Fs
     out.push(static_asset("/", serve_index_html(repo_dir)))
     out.push(static_asset("/app.js", serve_static_asset(repo_dir, "web/app.js", js, "")))
     out.push(static_asset("/blocks.js", serve_static_asset(repo_dir, "web/blocks.js", js, "")))
+    out.push(static_asset("/library.js", serve_static_asset(repo_dir, "web/library.js", js, "")))
     out.push(static_asset("/onboard.js", serve_static_asset(repo_dir, "web/onboard.js", js, "")))
     out.push(static_asset("/notify.js", serve_static_asset(repo_dir, "web/notify.js", js, "")))
     out.push(static_asset("/sw.js", serve_static_asset(repo_dir, "web/sw.js", js, "")))

@@ -3,7 +3,7 @@ namespace bloodbot
 // Fails when web/ changed but `bun tools/gen-web-assets.ts` was not re-run.
 test "baked web assets match web/ on disk" {
     provide { std.sys.Host } {
-        let names: Vec<str> = ["index.html", "app.js", "blocks.js", "onboard.js", "notify.js", "sw.js", "manifest.webmanifest"]
+        let names: Vec<str> = ["index.html", "app.js", "blocks.js", "library.js", "onboard.js", "notify.js", "sw.js", "manifest.webmanifest"]
         for n in names {
             let rel = "web/${n}"
             let disk = try { std.sys.Fs.read_text(rel)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
@@ -76,4 +76,22 @@ test "ask cards take typed answers, show live mid-run and send late answers as a
     assert app.contains("!S.activeRunId) openThread(S.curThread);")
     let index = embedded_web_asset("web/index.html")
     assert index.contains(".ask-row .ask-in{")
+}
+
+test "the library tab lists folders, moves files by drag or menu and previews safely" {
+    let lib = embedded_web_asset("web/library.js")
+    assert lib.contains("/api/library?")
+    assert lib.contains("/api/library/move")
+    assert lib.contains("/api/library/folders/rename")
+    assert lib.contains("ondrop=\"libDrop(")
+    assert lib.contains("LIB_PREVIEW_BYTES")
+    assert lib.contains(".textContent = txt")
+    assert !lib.contains("<iframe")
+    assert lib.contains("g.addEventListener('click'")
+    assert !lib.contains("onclick=\"libPreview(")
+    let index = embedded_web_asset("web/index.html")
+    assert index.contains("data-tab=\"library\"")
+    assert index.contains("id=\"v-library\"")
+    assert index.contains("<script src=\"/library.js\"></script>")
+    assert embedded_web_asset("web/sw.js").contains("'/library.js'")
 }

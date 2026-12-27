@@ -83,10 +83,10 @@ pub fn open_store_ro(db_path: str) -> bsqlite.Database needs { std.sys.Fs } fail
 }
 
 pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
-    // Probe both the newest table and the newest index: an older database missing
-    // either gets the full (IF NOT EXISTS) schema pass cleanly.
-    let probe = db.query("SELECT COUNT(*) FROM sqlite_master WHERE (type = 'table' AND name = 'bb_reactions') OR (type = 'index' AND name = 'idx_bb_active_runs_started')")?
-    if !probe.rows.is_empty() && row_i64(probe.rows[0u64], 0u64) >= 2i64 {
+    // Probe the newest tables and the newest index: an older database missing
+    // any of them gets the whole (IF NOT EXISTS) schema pass again.
+    let probe = db.query("SELECT COUNT(*) FROM sqlite_master WHERE (type = 'table' AND name IN ('bb_reactions', 'bb_library', 'bb_library_folders')) OR (type = 'index' AND name = 'idx_bb_active_runs_started')")?
+    if !probe.rows.is_empty() && row_i64(probe.rows[0u64], 0u64) >= 4i64 {
         return
     }
     let ddl = """
@@ -248,6 +248,7 @@ pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlit
     let _ = db.exec(ddl)?
     let _alter_opts = try db.exec("ALTER TABLE bb_approvals ADD COLUMN options_json TEXT NOT NULL DEFAULT '[]'")
     ensure_reactions_table(mut db)?
+    ensure_library_tables(mut db)?
 }
 
 // ---------------------------------------------------------------------------

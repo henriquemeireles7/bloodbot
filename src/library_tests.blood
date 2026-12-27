@@ -1,0 +1,175 @@
+namespace bloodbot
+
+// File library: folders, moves, search and the read tools.
+
+priv fn ltest_rm_tree(path: str) needs { std.sys.Fs } {
+    let _rm = try std.sys.Fs.remove_tree(path)
+}
+
+priv fn ltest_att(id: str, tid: str, name: str, mime: str, path: str, created: i64) -> Attachment {
+    Attachment { id: id.clone(), thread_id: tid.clone(), filename: name.clone(), mime_type: mime.clone(), size_bytes: 4, storage_path: path.clone(), created_ms: created }
+}
+
+priv fn ltest_call(mut db: bsqlite.Database, tool: str, json: str) -> (bool, str) needs { std.sys.Fs, std.sys.Clock } {
+    let raw = std.bytes.of_str(json)
+    match lib_call_tool(mut db, tool, .Some(std.json.Cursor.new(raw.view_of()))) {
+        .Some(r) => r
+        .None => (false, "no such tool")
+    }
+}
+
+priv fn ltest_write(path: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(body))?
+}
+
+test "folder names are trimmed and checked" {
+    assert lib_folder_name("  Invoices ") is .Ok(n) && n == "Invoices"
+    assert lib_folder_name("") is .Err(_)
+    assert lib_folder_name("a/b") is .Err(_)
+    assert lib_folder_name("a\\b") is .Err(_)
+    assert lib_folder_name("*") is .Err(_)
+    assert lib_folder_name("x".repeat(61u64)) is .Err(_)
+    assert lib_is_text("text/plain", "a.bin")
+    assert lib_is_text("application/octet-stream", "notes.MD")
+    assert !lib_is_text("application/pdf", "a.pdf")
+}
+
+test "files move between folders, folders rename and delete back to Unsorted" {
+    provide { std.sys.Host } {
+        let base = "/tmp/bloodbot_ltest_${make_id("d")}"
+        std.sys.Fs.make_dir_all(base)?
+        defer ltest_rm_tree(base)
+        let db = open_store("${base}/l.db")?
+        defer bsqlite.Database.close(move db)
+        create_attachment(mut db, ltest_att("att_1", "th_1", "invoice-may.pdf", "application/pdf", "", 10))?
+        create_attachment(mut db, ltest_att("agf_2", "th_1", "chart.png", "image/png", "", 20))?
+        create_attachment(mut db, ltest_att("att_3", "th_2", "notes.md", "text/markdown", "", 30))?
+        let all = list_library(mut db, LIB_ALL, "", 0)?
+        assert all.total == 3 && all.unsorted == 3 && all.items.len() == 3u64
+        assert all.items[0].id == "att_3" && all.items[1].from_agent && !all.items[0].from_agent
+        let ids: Vec<str> = ["att_1", "agf_2"]
+        assert move_to_library_folder(mut db, ids.view_of(), " Money ", 40)? is .Ok(2)
+        let after = list_library(mut db, "Money", "", 0)?
+        assert after.items.len() == 2u64 && after.unsorted == 1
+        assert after.folders.len() == 1u64 && after.folders[0].name == "Money" && after.folders[0].count == 2
+        assert list_library(mut db, "", "", 0)?.items.len() == 1u64
+        assert list_library(mut db, LIB_ALL, "INVOICE", 0)?.items.len() == 1u64
+        assert list_library(mut db, LIB_ALL, "money", 0)?.items.len() == 2u64
+        assert rename_library_folder(mut db, "Money", "Finance", 50)? is .Ok(_)
+        assert list_library(mut db, "Finance", "", 0)?.items.len() == 2u64
+        assert create_library_folder(mut db, "Empty", 55)? is .Ok(_)
+        assert rename_library_folder(mut db, "Finance", "Empty", 56)? is .Err(_)
+        assert delete_library_folder(mut db, "Finance")? is .Ok(_)
+        let gone = list_library(mut db, LIB_ALL, "", 0)?
+        assert gone.unsorted == 3 && gone.folders.len() == 1u64 && gone.folders[0].count == 0
+        let bad: Vec<str> = ["att_404"]
+        assert move_to_library_folder(mut db, bad.view_of(), "X", 60)? is .Err(_)
+        assert list_library(mut db, LIB_ALL, "", 0)?.folders.len() == 1u64
+        let none: Vec<str> = []
+        assert move_to_library_folder(mut db, none.view_of(), "X", 60)? is .Err(_)
+        let back: Vec<str> = ["att_3"]
+        assert move_to_library_folder(mut db, back.view_of(), "Empty", 61)? is .Ok(1)
+        assert move_to_library_folder(mut db, back.view_of(), "", 62)? is .Ok(1)
+        assert list_library(mut db, LIB_ALL, "", 0)?.unsorted == 3
+        assert list_library(mut db, LIB_ALL, "", 2)?.items.len() == 2u64
+    }
+}
+
+test "agents list, organize and read library files" {
+    provide { std.sys.Host } {
+        let base = "/tmp/bloodbot_ltest_${make_id("d")}"
+        std.sys.Fs.make_dir_all(base)?
+        defer ltest_rm_tree(base)
+        let db = open_store("${base}/l.db")?
+        defer bsqlite.Database.close(move db)
+        ltest_write("${base}/n.md", "# Plan\nship it")?
+        ltest_write("${base}/p.png", "PNG!")?
+        create_attachment(mut db, ltest_att("att_n", "th_1", "n.md", "text/markdown", "${base}/n.md", 10))?
+        create_attachment(mut db, ltest_att("att_p", "th_1", "p.png", "image/png", "${base}/p.png", 20))?
+        create_attachment(mut db, ltest_att("att_f", "th_1", "f.pdf", "application/pdf", "${base}/f.pdf", 30))?
+        let org = ltest_call(mut db, "organize_library", r#"{"action":"move","ids":["att_n"],"folder":"Plans"}"#)
+        assert org.0 && org.1.contains("\"moved\":1")
+        let ls = ltest_call(mut db, "list_library", r#"{"folder":"Plans"}"#)
+        assert ls.0 && ls.1.contains("att_n") && !ls.1.contains("att_p")
+        let fs = ltest_call(mut db, "list_library_folders", "{}")
+        assert fs.0 && fs.1.contains("\"Plans\"")
+        assert !ltest_call(mut db, "organize_library", r#"{"action":"explode"}"#).0
+        let doc = ltest_call(mut db, "read_document", r#"{"attachment_id":"att_n"}"#)
+        assert doc.0 && doc.1.contains("ship it") && doc.1.starts_with("File: n.md")
+        let pdf = ltest_call(mut db, "read_document", r#"{"attachment_id":"att_f"}"#)
+        assert pdf.0 && pdf.1.contains("${base}/f.pdf")
+        let img = ltest_call(mut db, "read_image", r#"{"attachment_id":"att_p"}"#)
+        assert img.0 && img.1.starts_with(MCP_IMAGE_MARK)
+        let js = lib_image_result_json(img.1)
+        assert js.contains("\"type\":\"image\"") && js.contains("\"mimeType\":\"image/png\"") && js.contains("UE5HIQ==")
+        assert !ltest_call(mut db, "read_image", r#"{"attachment_id":"att_n"}"#).0
+        assert !ltest_call(mut db, "read_image", r#"{"attachment_id":"att_404"}"#).0
+    }
+}
+
+test "deleting a chat drops its files from library folders and counts" {
+    provide { std.sys.Host } {
+        let base = "/tmp/bloodbot_ltest_${make_id("d")}"
+        std.sys.Fs.make_dir_all(base)?
+        defer ltest_rm_tree(base)
+        let db = open_store("${base}/l.db")?
+        defer bsqlite.Database.close(move db)
+        create_attachment(mut db, ltest_att("att_a", "th_gone", "a.txt", "text/plain", "", 10))?
+        create_attachment(mut db, ltest_att("att_b", "th_kept", "b.txt", "text/plain", "", 20))?
+        let ids: Vec<str> = ["att_a", "att_b"]
+        assert move_to_library_folder(mut db, ids.view_of(), "Docs", 30)? is .Ok(2)
+        let _gone = delete_thread(mut db, "th_gone")?
+        let l = list_library(mut db, LIB_ALL, "", 0)?
+        assert l.total == 1 && l.unsorted == 0 && l.folders[0].count == 1
+        assert l.items.len() == 1u64 && l.items[0].folder == "Docs"
+        let un = list_library(mut db, "", "", 0)?
+        assert un.items.is_empty()
+    }
+}
+
+test "titles and folder labels come from key lookups when a page is small next to its tables" {
+    provide { std.sys.Host } {
+        let base = "/tmp/bloodbot_ltest_${make_id("d")}"
+        std.sys.Fs.make_dir_all(base)?
+        defer ltest_rm_tree(base)
+        let db = open_store("${base}/l.db")?
+        defer bsqlite.Database.close(move db)
+        for i in 0..100 { create_thread(mut db, Thread { id: "th_${i}", agent_id: "ag_1", title: "Chat ${i}" })? }
+        create_thread(mut db, Thread { id: "th_budget", agent_id: "ag_1", title: "Q3 Budget review" })?
+        let bulk: Vec<str> = []
+        for i in 0..70 { create_attachment(mut db, ltest_att("old_${i}", "th_1", "old-${i}.txt", "text/plain", "", 1))?; bulk.push("old_${i}") }
+        assert move_to_library_folder(mut db, bulk.view_of(), "Bulk", 2)? is .Ok(70)
+        create_attachment(mut db, ltest_att("att_1", "th_budget", "sheet.csv", "text/csv", "", 10))?
+        create_attachment(mut db, ltest_att("att_2", "th_7", "notes.md", "text/markdown", "", 20))?
+        create_attachment(mut db, ltest_att("att_3", "th_gone", "old.txt", "text/plain", "", 30))?
+        let notes: Vec<str> = ["att_2"]
+        assert move_to_library_folder(mut db, notes.view_of(), "Notes", 40)? is .Ok(1)
+        let l = list_library(mut db, LIB_ALL, "", 3)?
+        assert l.items.len() == 3u64 && l.total == 73 && l.unsorted == 2
+        assert l.items[0].folder == "" && l.items[1].folder == "Notes" && l.items[2].folder == ""
+        assert l.items[0].thread_title == "" && l.items[1].thread_title == "Chat 7" && l.items[2].thread_title == "Q3 Budget review"
+        let full = list_library(mut db, LIB_ALL, "", 0)?
+        assert full.items.len() == 73u64 && full.items[1].folder == "Notes" && full.items[72].folder == "Bulk" && full.items[72].thread_title == "Chat 1"
+        let s = list_library(mut db, LIB_ALL, "budget", 0)?
+        assert s.items.len() == 1u64 && s.items[0].id == "att_1" && s.items[0].thread_title == "Q3 Budget review"
+    }
+}
+
+test "saved files are cached for good and revalidate with 304 without a read" {
+    provide { std.sys.Host } {
+        let base = "/tmp/bloodbot_ltest_${make_id("d")}"
+        std.sys.Fs.make_dir_all(base)?
+        defer ltest_rm_tree(base)
+        let db = open_store("${base}/l.db")?
+        defer bsqlite.Database.close(move db)
+        ltest_write("${base}/p.png", "PNG!")?
+        create_attachment(mut db, ltest_att("att_c", "th_1", "p.png", "image/png", "${base}/p.png", 10))?
+        let first = s04_attachments_get(mut db, HttpRequest { method: "GET", path: "/api/attachments/att_c", query: "" })?
+        assert first is .Some(r) && r.status == 200u16 && r.etag == "\"a-att_c\"" && r.cache.contains("immutable") && r.body_bytes.len() == 4u64
+        let _rm = try std.sys.Fs.remove("${base}/p.png")
+        let again = s04_attachments_get(mut db, HttpRequest { method: "GET", path: "/api/attachments/att_c", query: "", if_none_match: "\"a-att_c\"" })?
+        assert again is .Some(r2) && r2.status == 304u16 && r2.body_bytes.is_empty()
+        let other = s04_attachments_get(mut db, HttpRequest { method: "GET", path: "/api/attachments/att_c", query: "", if_none_match: "\"a-x\"" })?
+        assert other is .Some(r3) && r3.status == 404u16
+    }
+}

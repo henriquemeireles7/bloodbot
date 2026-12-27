@@ -92,6 +92,21 @@ textarea{resize:vertical;min-height:74px;font-family:var(--mono);font-size:12.5p
 @keyframes pulse{0%,100%{opacity:1}50%{opacity:.25}}
 .inline-card{background:var(--bg2);border:1px solid rgba(245,158,11,.45);border-left:3px solid var(--wr);border-radius:10px;padding:11px;display:flex;flex-direction:column;gap:7px}
 .inline-card.takeover{border-color:rgba(220,31,58,.5);border-left-color:var(--ac)}
+a.btn{border:1px solid var(--bd);background:var(--bg3);padding:5px 10px;border-radius:8px;color:inherit;text-decoration:none;font-size:12.5px;display:inline-flex;align-items:center}a.btn:hover{background:var(--bg4)}
+.lib-wrap{display:grid;grid-template-columns:minmax(200px,240px) minmax(0,1fr) minmax(240px,340px);gap:14px;min-height:70vh}
+.lib-f{display:flex;align-items:center;gap:6px;padding:7px 9px;border-radius:8px;cursor:pointer;border:1px solid transparent}
+.lib-f:hover,.lib-f.on{background:var(--bg3)}.lib-f.on{border-color:var(--bd2)}.lib-f.drop{border-color:var(--ac);background:var(--bg4)}
+.lib-fn{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.lib-tools{display:none;gap:3px}.lib-f:hover .lib-tools{display:inline-flex}.lib-tools button{padding:1px 6px}
+.lib-bar input{flex:1;min-width:0;margin:0}.lib-bar select{width:auto;margin:0}
+.lib-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px;align-content:start}
+.lib-card{content-visibility:auto;contain-intrinsic-size:auto 170px;position:relative;background:var(--bg3);border:1px solid var(--bd);border-radius:10px;padding:8px;cursor:pointer;display:flex;flex-direction:column;gap:3px;min-width:0}
+.lib-card:hover{border-color:var(--bd2)}.lib-card.sel{border-color:var(--ac)}.lib-card.cur{box-shadow:0 0 0 2px var(--ac) inset}
+.lib-card input{position:absolute;top:6px;left:6px;width:auto;margin:0;z-index:1}
+.lib-pic{height:96px;display:flex;align-items:center;justify-content:center;border-radius:7px;background:var(--bg2);overflow:hidden}.lib-pic img{width:100%;height:100%;object-fit:cover}.lib-ic{font-size:34px}
+.lib-nm{font-weight:600;font-size:12.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}.lib-meta{font-size:11px}
+.lib-big{max-width:100%;border-radius:8px;border:1px solid var(--bd)}.lib-txt{max-height:55vh;overflow:auto;white-space:pre-wrap;word-break:break-word}
+@media(max-width:1100px){.lib-wrap{grid-template-columns:minmax(180px,220px) minmax(0,1fr)}.lib-prev{grid-column:1/-1}}
+@media(max-width:860px){.lib-wrap{grid-template-columns:1fr}}
 .ask-row{gap:6px}.ask-row .ask-in{flex:1;min-width:0;margin:0}
 .att-row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
 .att-chip{background:var(--bg3);border:1px solid var(--bd);border-radius:8px;padding:5px 8px;font-size:12px;display:inline-flex;align-items:center;gap:6px;max-width:100%}
@@ -178,6 +193,7 @@ pre.code{background:var(--bg);border:1px solid var(--bd);border-radius:8px;paddi
     <button data-tab="board"><span>Work Board</span><span class="badge" id="b-brd">0</span></button>
     <button data-tab="usage"><span>Usage</span><span class="badge" id="b-usg">0</span></button>
     <button data-tab="traces"><span>Traces</span><span class="badge" id="b-trc">0</span></button>
+    <button data-tab="library"><span>Library</span><span class="badge" id="b-lib">0</span></button>
     <button data-tab="tables"><span>Tables</span><span class="badge" id="b-tbl">0</span></button>
     <button data-tab="skills"><span>Skills</span><span class="badge" id="b-skl">0</span></button>
     <button data-tab="routines"><span>Routines &amp; Browser</span><span class="badge" id="b-rtn">0</span></button>
@@ -360,6 +376,21 @@ pre.code{background:var(--bg);border:1px solid var(--bd);border-radius:8px;paddi
   </section>
 
   <!-- 8. TABLES -->
+  <section class="view" id="v-library">
+    <div class="lib-wrap">
+      <div class="card lib-side">
+        <h3><span>Folders</span><button class="sm" onclick="libNewFolder()">+ New</button></h3>
+        <div class="col" id="lib-folders"></div>
+        <div class="muted" style="font-size:11.5px">Drag files onto a folder to move them.</div>
+      </div>
+      <div class="card">
+        <div class="row lib-bar"><input id="lib-q" placeholder="Search files, chats and folders" oninput="libSearch(this.value)"><select id="lib-move" style="display:none" onchange="libMoveSel(this.value)"></select><span class="muted" id="lib-count"></span></div>
+        <div class="lib-grid" id="lib-grid"></div>
+      </div>
+      <div class="card lib-prev" id="lib-prev"><div class="muted">Pick a file to preview it.</div></div>
+    </div>
+  </section>
+
   <section class="view" id="v-tables">
     <div class="split">
       <div class="card">
@@ -465,6 +496,7 @@ pre.code{background:var(--bg);border:1px solid var(--bd);border-radius:8px;paddi
 <div class="toast" id="toast"></div>
 <div class="onb" id="onb"><div class="onb-box" id="onb-box"></div></div>
 <script src="/blocks.js"></script>
+<script src="/library.js"></script>
 <script src="/app.js"></script>
 <script src="/onboard.js"></script>
 <script src="/notify.js"></script>

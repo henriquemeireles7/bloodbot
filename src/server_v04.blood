@@ -443,8 +443,16 @@ priv fn s04_attachment_json(mut db: bsqlite.Database, aid: str) -> HttpResponse 
     }
 }
 
-priv fn s04_attachment_raw(mut db: bsqlite.Database, aid: str) -> HttpResponse needs { std.sys.Fs } fails { bsqlite.Error } {
+// A saved file never changes under its id, so the browser may keep it for
+// good; a revalidation (If-None-Match) answers 304 without reading the file.
+const S04_FILE_CACHE: str = "private, max-age=31536000, immutable"
+
+priv fn s04_attachment_raw(mut db: bsqlite.Database, aid: str, inm: str) -> HttpResponse needs { std.sys.Fs } fails { bsqlite.Error } {
     let .Some(att) = get_attachment(mut db, aid)? else { return http_error(404u16, "Attachment not found") }
+    let tag = "\"a-${att.id}\""
+    if etag_matches(inm, tag) {
+        return HttpResponse { status: 304u16, status_text: "Not Modified", content_type: s04_safe_content_type(att.mime_type), etag: tag, cache: S04_FILE_CACHE.clone() }
+    }
     match move s04_attachment_bytes(att) {
         .Ok(bs) => HttpResponse {
             status: 200u16,
@@ -452,7 +460,8 @@ priv fn s04_attachment_raw(mut db: bsqlite.Database, aid: str) -> HttpResponse n
             content_type: s04_safe_content_type(att.mime_type),
             body: "",
             body_bytes: bs,
-            is_sse: false,
+            etag: tag,
+            cache: S04_FILE_CACHE.clone(),
         }
         .Err(msg) => http_error(404u16, msg)
     }
@@ -464,7 +473,7 @@ priv fn s04_attachments_get(mut db: bsqlite.Database, req: HttpRequest) -> Optio
     let data_id_opt = if json_id_opt.is_some() { json_id_opt } else { s04_seg_between(req.path, "/api/attachments/", "/data") }
     if data_id_opt is .Some(aid) { return .Some(s04_attachment_json(mut db, aid)?) }
     let .Some(aid) = s04_seg_after(req.path, "/api/attachments/") else { return .None }
-    .Some(s04_attachment_raw(mut db, aid)?)
+    .Some(s04_attachment_raw(mut db, aid, req.if_none_match)?)
 }
 
 priv fn s04_attachment_post(mut db: bsqlite.Database, req: HttpRequest) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
@@ -642,6 +651,9 @@ pub fn handle_v04_route(
     if req.method == "GET" && req.path == "/blocks.js" {
         return .Some(serve_static_asset(repo_dir, "web/blocks.js", "application/javascript; charset=utf-8", "// bloodbot blocks.js missing\n"))
     }
+    if req.method == "GET" && req.path == "/library.js" {
+        return .Some(serve_static_asset(repo_dir, "web/library.js", "application/javascript; charset=utf-8", "// bloodbot library.js missing\n"))
+    }
     if req.method == "GET" && req.path == "/onboard.js" {
         return .Some(serve_static_asset(repo_dir, "web/onboard.js", "application/javascript; charset=utf-8", "// bloodbot onboard.js missing\n"))
     }
@@ -652,6 +664,7 @@ pub fn handle_v04_route(
         return .Some(serve_static_asset(repo_dir, "web/sw.js", "application/javascript; charset=utf-8", "self.addEventListener('install',()=>self.skipWaiting());\n"))
     }
     match move handle_reactions_route(mut db, req)? { .Some(r) => return .Some(r), .None => {} }
+    match move handle_library_route(mut db, req)? { .Some(r) => return .Some(r), .None => {} }
     match move s04_handle_runs_threads(mut db, req, db_path)? { .Some(r) => return .Some(r), .None => {} }
     match move s04_handle_attachments_webhooks(mut db, req, db_path)? { .Some(r) => return .Some(r), .None => {} }
     s04_handle_ops(mut db, req)?

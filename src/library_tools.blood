@@ -1,0 +1,208 @@
+namespace bloodbot
+
+// ---------------------------------------------------------------------------
+// File library over HTTP (/api/library...) and MCP (list_library,
+// list_library_folders, organize_library, read_image, read_document).
+// ---------------------------------------------------------------------------
+
+/// A tool result that starts with this line is an image: the MCP bridge sends
+/// it as image content ("<mark><mime>\n<base64>\n<caption>").
+pub const MCP_IMAGE_MARK: str = "@@bloodbot-image@@"
+pub const LIB_IMAGE_MAX: i64 = 5_242_880
+pub const LIB_DOC_MAX: u64 = 100_000u64
+
+@derive(std.Json, Eq, Show)
+pub struct LibraryOpResult {
+    pub ok: bool = true
+    pub action: str
+    pub folder: str = ""
+    pub moved: i64 = 0
+}
+
+priv fn lib_args_strs(args: Option<std.json.Cursor>, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(c) = args else { return out }
+    let _ok: bool = try {
+        if c.get_field(key)? is .Some(arr) { att_push_strs(mut out, arr)? }
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    out
+}
+
+/// One organize step, shared by HTTP and MCP.
+pub fn library_organize(mut db: bsqlite.Database, action: str, ids: [str], folder: str, name: str, to: str, now: i64) -> Result<LibraryOpResult, str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if action == "move" {
+        return match move move_to_library_folder(mut db, ids, folder, now)? {
+            .Ok(n) => .Ok(LibraryOpResult { action: "move", folder: folder.trim(), moved: n })
+            .Err(e) => .Err(e)
+        }
+    }
+    let res: Result<str, str> = if action == "create" { create_library_folder(mut db, name, now)? }
+        else if action == "rename" { rename_library_folder(mut db, name, to, now)? }
+        else if action == "delete" { delete_library_folder(mut db, name)? }
+        else { .Err("Unknown action ${action}: use move, create, rename or delete") }
+    match move res {
+        .Ok(f) => .Ok(LibraryOpResult { action: action.clone(), folder: f })
+        .Err(e) => .Err(e)
+    }
+}
+
+pub fn lib_t_list(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> (bool, str) needs { std.sys.Fs } {
+    let folder = arg_str(args, "folder", LIB_ALL)
+    let res = try { list_library(mut db, folder, arg_str(args, "q", ""), arg_i64(args, "limit", 100))? } catch { e => { return (false, "db error: ${e}") } }
+    (true, std.json.encode(res))
+}
+
+pub fn lib_t_folders(mut db: bsqlite.Database) -> (bool, str) needs { std.sys.Fs } {
+    let res = try { list_library(mut db, LIB_ALL, "", 1)? } catch { e => { return (false, "db error: ${e}") } }
+    (true, std.json.encode(res.folders))
+}
+
+pub fn lib_t_organize(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> (bool, str) needs { std.sys.Fs, std.sys.Clock } {
+    let ids = lib_args_strs(args, "ids")
+    let action = arg_str(args, "action", "move")
+    let res = try {
+        library_organize(mut db, action, ids.view_of(), arg_str(args, "folder", ""), arg_str(args, "name", ""), arg_str(args, "to", ""), now_ms())?
+    } catch { e => { return (false, "db error: ${e}") } }
+    match move res {
+        .Ok(r) => (true, std.json.encode(r))
+        .Err(e) => (false, e)
+    }
+}
+
+priv fn lib_is_image(mime: str) -> bool {
+    mime == "image/png" || mime == "image/jpeg" || mime == "image/gif" || mime == "image/webp"
+}
+
+priv fn lib_text_ext(name: str) -> bool {
+    let n = ascii_lower_str(name)
+    for ext in [".txt", ".md", ".csv", ".tsv", ".json", ".jsonl", ".yaml", ".yml", ".toml", ".xml", ".html", ".css", ".js", ".ts", ".tsx", ".py", ".sh", ".sql", ".log", ".ini", ".blood", ".go", ".rs", ".c", ".h"] {
+        if n.ends_with(ext) { return true }
+    }
+    false
+}
+
+pub fn lib_is_text(mime: str, filename: str) -> bool {
+    if mime.starts_with("text/") { return true }
+    for part in ["json", "xml", "yaml", "csv", "javascript", "x-sh", "sql", "toml"] {
+        if mime.contains(part) { return true }
+    }
+    lib_text_ext(filename)
+}
+
+priv fn lib_has_nul(bs: [u8]) -> bool {
+    for b in bs { if b == 0u8 { return true } }
+    false
+}
+
+pub fn lib_t_read_image(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> (bool, str) needs { std.sys.Fs } {
+    let aid = arg_str(args, "attachment_id", "")
+    if aid.is_empty() { return (false, "Pass attachment_id") }
+    let found = try { get_attachment(mut db, aid)? } catch { e => { return (false, "db error: ${e}") } }
+    let .Some(att) = found else { return (false, "No file with id ${aid}") }
+    if !lib_is_image(att.mime_type) { return (false, "${att.filename} is ${att.mime_type}, not a PNG, JPEG, GIF or WebP image: use read_document") }
+    if att.size_bytes > LIB_IMAGE_MAX { return (false, "${att.filename} is over 5 MB") }
+    let bs = try { std.sys.Fs.read(att.storage_path)? } catch { std.sys.IoError { .. } => { return (false, "File missing on disk") } }
+    let b64 = std.enc.base64_str(bs.view_of(), std.enc.Base64.Standard)
+    (true, "${MCP_IMAGE_MARK}${att.mime_type}\n${b64}\n${att.filename} (${att.size_bytes} bytes)")
+}
+
+/// Reads at most `max` bytes from the start of a file plus its full size, so a huge file costs one small read.
+priv fn lib_read_head(path: str, max: u64) -> (std.bytes.Bytes, u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let total = std.sys.Fs.size(fd)?
+    let want = if total > max { max } else { total }
+    let buf = std.bytes.Bytes.with_capacity(want)
+    let at: u64 = 0
+    while at < want {
+        let got = std.sys.Fs.read_at(fd, at, want - at, mut buf)?
+        if got == 0u64 { break }
+        at = at + got
+    }
+    (buf, total)
+}
+
+pub fn lib_t_read_document(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> (bool, str) needs { std.sys.Fs } {
+    let aid = arg_str(args, "attachment_id", "")
+    if aid.is_empty() { return (false, "Pass attachment_id") }
+    let found = try { get_attachment(mut db, aid)? } catch { e => { return (false, "db error: ${e}") } }
+    let .Some(att) = found else { return (false, "No file with id ${aid}") }
+    let head = "File: ${att.filename} (${att.mime_type}, ${att.size_bytes} bytes)"
+    if !lib_is_text(att.mime_type, att.filename) {
+        return (true, "${head}\nThis is not a text file, so it is not read here. Open it with your own file tools at: ${att.storage_path}")
+    }
+    let (bs, total) = try { lib_read_head(att.storage_path, LIB_DOC_MAX)? } catch { std.sys.IoError { .. } => { return (false, "File missing on disk") } }
+    let cut = bs.len()
+    let part = bs.view_of()
+    if lib_has_nul(part) { return (true, "${head}\nThis file holds binary data. Open it with your own file tools at: ${att.storage_path}") }
+    let note = if total > cut { "\n[cut at ${cut} of ${total} bytes; the full file is at ${att.storage_path}]" } else { "" }
+    (true, "${head}\n---\n${std.text.from_utf8_lossy(part)}${note}")
+}
+
+/// MCP image content for a read_image result (see MCP_IMAGE_MARK).
+pub fn lib_image_result_json(text: str) -> str {
+    let body = text[MCP_IMAGE_MARK.len()..text.len()].clone()
+    let parts: Vec<str> = []
+    for p in body.splitn("\n", 3u64) { parts.push(p.clone()) }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("content")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("type", "image")
+    w.field_str("data", if parts.len() > 1u64 { parts[1u64].clone() } else { "" })
+    w.field_str("mimeType", parts[0u64].clone())
+    w.end_object()
+    w.begin_object()
+    w.field_str("type", "text")
+    w.field_str("text", if parts.len() > 2u64 { parts[2u64].clone() } else { "" })
+    w.end_object()
+    w.end_array()
+    w.field_bool("isError", false)
+    w.end_object()
+    w.finish()
+}
+
+pub fn lib_push_tools(mut w: std.json.Writer) {
+    push_tool_spec(mut w, "list_library", "List files in the shared file library (uploads and agent files from every chat), newest first, with folders and counts", r#"{"type":"object","properties":{"folder":{"type":"string","description":"Folder name, empty for Unsorted, * for all (default)"},"q":{"type":"string","description":"Match file name, chat title or folder"},"limit":{"type":"integer"}}}"#)
+    push_tool_spec(mut w, "list_library_folders", "List file library folders with their file counts", r#"{"type":"object","properties":{}}"#)
+    push_tool_spec(mut w, "organize_library", "Sort library files: move ids into a folder (made if missing, empty folder = Unsorted), or create, rename or delete a folder (its files go to Unsorted)", r#"{"type":"object","properties":{"action":{"type":"string","enum":["move","create","rename","delete"]},"ids":{"type":"array","items":{"type":"string"}},"folder":{"type":"string"},"name":{"type":"string"},"to":{"type":"string"}},"required":["action"]}"#)
+    push_tool_spec(mut w, "read_image", "See a PNG, JPEG, GIF or WebP file from the library or a chat (max 5 MB)", r#"{"type":"object","properties":{"attachment_id":{"type":"string"}},"required":["attachment_id"]}"#)
+    push_tool_spec(mut w, "read_document", "Read a text file (txt, md, csv, json, code...) from the library or a chat, first 100 KB; other files return their path", r#"{"type":"object","properties":{"attachment_id":{"type":"string"}},"required":["attachment_id"]}"#)
+}
+
+pub fn lib_call_tool(mut db: bsqlite.Database, tool_name: str, args: Option<std.json.Cursor>) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Clock } {
+    if tool_name == "list_library" { return .Some(lib_t_list(mut db, args)) }
+    if tool_name == "list_library_folders" { return .Some(lib_t_folders(mut db)) }
+    if tool_name == "organize_library" { return .Some(lib_t_organize(mut db, args)) }
+    if tool_name == "read_image" { return .Some(lib_t_read_image(mut db, args)) }
+    if tool_name == "read_document" { return .Some(lib_t_read_document(mut db, args)) }
+    .None
+}
+
+priv fn lib_http_op(mut db: bsqlite.Database, action: str, body: str) -> HttpResponse needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let ids = json_str_list(body, "ids")
+    match move library_organize(mut db, action, ids.view_of(), json_str(body, "folder", ""), json_str(body, "name", ""), json_str(body, "to", ""), now_ms())? {
+        .Ok(r) => http_json(200u16, "OK", std.json.encode(r))
+        .Err(e) => http_error(400u16, e)
+    }
+}
+
+pub fn handle_library_route(mut db: bsqlite.Database, req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if !req.path.starts_with("/api/library") { return .None }
+    if req.method == "GET" && req.path == "/api/library" {
+        let fq = query_param(req.query, "folder")
+        let folder = if req.query.contains("folder=") { fq } else { LIB_ALL.clone() }
+        let lim = try { std.num.parse_i64(query_param(req.query, "limit"))? } catch { _ => 200 }
+        return .Some(http_json(200u16, "OK", std.json.encode(list_library(mut db, folder, query_param(req.query, "q"), lim)?)))
+    }
+    if req.method != "POST" { return .None }
+    if req.path == "/api/library/move" { return .Some(lib_http_op(mut db, "move", req.body)?) }
+    if req.path == "/api/library/folders" { return .Some(lib_http_op(mut db, "create", req.body)?) }
+    if req.path == "/api/library/folders/rename" { return .Some(lib_http_op(mut db, "rename", req.body)?) }
+    if req.path == "/api/library/folders/delete" { return .Some(lib_http_op(mut db, "delete", req.body)?) }
+    .None
+}

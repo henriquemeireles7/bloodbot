@@ -238,6 +238,8 @@ pub fn delete_thread(mut db: bsqlite.Database, thread_id: str) -> bool needs { s
         let _ = tx.exec_params("DELETE FROM bb_messages WHERE thread_id = ?", p_msg)?
         let p_steer: Vec<bsqlite.OwnedVal> = [sql_text(thread_id)]
         let _ = tx.exec_params("DELETE FROM bb_steer_queue WHERE thread_id = ?", p_steer)?
+        let p_lib: Vec<bsqlite.OwnedVal> = [sql_text(thread_id)]
+        let _ = tx.exec_params("DELETE FROM bb_library WHERE attachment_id IN (SELECT id FROM bb_attachments WHERE thread_id = ?)", p_lib)?
         let p_att: Vec<bsqlite.OwnedVal> = [sql_text(thread_id)]
         let _ = tx.exec_params("DELETE FROM bb_attachments WHERE thread_id = ?", p_att)?
         let p_react: Vec<bsqlite.OwnedVal> = [sql_text(thread_id)]

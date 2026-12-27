@@ -24,6 +24,8 @@ pub struct HttpResponse {
     pub body_bytes: Vec<u8> = []
     pub etag: str = ""
     pub is_sse: bool = false
+    /// Cache-Control value; empty means no-cache.
+    pub cache: str = ""
 }
 
 @derive(std.Json, Eq, Show)
@@ -74,7 +76,7 @@ priv fn send_http_response(conn: std.os.Fd, res: HttpResponse) needs { std.sys.N
     }
     let use_bin = !res.body_bytes.is_empty()
     let clen = if use_bin { res.body_bytes.len() } else { res.body.len() }
-    let hdr = std.bytes.of_str("HTTP/1.1 ${res.status} ${res.status_text}\r\nContent-Type: ${res.content_type}\r\nContent-Length: ${clen}\r\n${etag_header(res.etag)}${SEC_HEADERS}Cache-Control: no-cache\r\nConnection: close\r\n\r\n")
+    let hdr = std.bytes.of_str("HTTP/1.1 ${res.status} ${res.status_text}\r\nContent-Type: ${res.content_type}\r\nContent-Length: ${clen}\r\n${etag_header(res.etag)}${SEC_HEADERS}Cache-Control: ${if res.cache.is_empty() { "no-cache" } else { res.cache.clone() }}\r\nConnection: close\r\n\r\n")
     if use_bin {
         let _ = std.sys.Net.send_vectored2(conn, hdr.view_of(), res.body_bytes.view_of())?
     } else {

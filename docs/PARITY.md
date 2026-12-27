@@ -26,9 +26,9 @@ Rules for ticking an item:
 - [x] Ask-user cards: questions and confirm cards that wait for the answer (MCP `ask_user`, `ask_ui`)
 
 ## 2. Files
-- [ ] File library: every attachment and agent file in one place, with folders, search and preview
-- [ ] Agent can organize the library (MCP `list_library_folders`, `organize_library`)
-- [ ] Read images and documents attached to a chat (MCP `read_image`, `read_document`)
+- [x] File library: every attachment and agent file in one place, with folders, search and preview
+- [x] Agent can organize the library (MCP `list_library_folders`, `organize_library`, `list_library`)
+- [x] Read images and documents attached to a chat (MCP `read_image`, `read_document`)
 
 ## 3. Agents and settings (everything a person can do, an agent can do)
 - [x] Create, update and delete agents (API)

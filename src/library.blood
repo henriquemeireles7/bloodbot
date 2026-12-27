@@ -1,0 +1,238 @@
+namespace bloodbot
+
+// ---------------------------------------------------------------------------
+// File library: every attachment (user uploads and agent files) in one place,
+// sorted into folders. bb_library maps a file to its folder (no row = Unsorted);
+// bb_library_folders keeps named folders, also empty ones.
+// ---------------------------------------------------------------------------
+
+pub const LIB_FOLDER_MAX: u64 = 60
+pub const LIB_LIST_MAX: i64 = 500
+pub const LIB_ALL: str = "*"
+
+@derive(std.Json, Eq, Show)
+pub struct LibraryItem {
+    pub id: str
+    pub thread_id: str = ""
+    pub thread_title: str = ""
+    pub filename: str
+    pub mime_type: str = ""
+    pub size_bytes: i64 = 0
+    pub created_ms: i64 = 0
+    pub folder: str = ""
+    pub from_agent: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct LibraryFolder {
+    pub name: str
+    pub count: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct LibraryListing {
+    pub items: Vec<LibraryItem> = []
+    pub folders: Vec<LibraryFolder> = []
+    pub unsorted: i64 = 0
+    pub total: i64 = 0
+}
+
+pub fn ensure_library_tables(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS bb_library (attachment_id TEXT PRIMARY KEY, folder TEXT NOT NULL DEFAULT '', updated_ms INTEGER NOT NULL DEFAULT 0); CREATE INDEX IF NOT EXISTS idx_bb_library_folder ON bb_library(folder); CREATE TABLE IF NOT EXISTS bb_library_folders (name TEXT PRIMARY KEY, created_ms INTEGER NOT NULL DEFAULT 0)")?
+}
+
+/// A folder name: trimmed, 1..60 bytes, no slashes or control characters.
+pub fn lib_folder_name(raw: str) -> Result<str, str> {
+    let n = raw.trim()
+    if n.is_empty() { return .Err("Folder name is empty") }
+    if n.len() > LIB_FOLDER_MAX { return .Err("Folder name is longer than ${LIB_FOLDER_MAX} bytes") }
+    if n == LIB_ALL { return .Err("Folder name * is reserved") }
+    for i in 0u64..n.len() {
+        let b = n.byte(i)
+        if b < 0x20u8 || b == 0x2Fu8 || b == 0x5Cu8 { return .Err("Folder name may not hold / or \\ or control characters") }
+    }
+    .Ok(n)
+}
+
+priv fn lib_folder_exists(mut db: bsqlite.Database, name: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(name)]
+    !db.query_params("SELECT 1 FROM bb_library_folders WHERE name = ? LIMIT 1", params)?.rows.is_empty()
+}
+
+pub fn create_library_folder(mut db: bsqlite.Database, raw: str, now: i64) -> Result<str, str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let name = match move lib_folder_name(raw) { .Ok(n) => n, .Err(e) => { return .Err(e) } }
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(name), sql_int(now)]
+    let _ = db.exec_params("INSERT OR IGNORE INTO bb_library_folders (name, created_ms) VALUES (?, ?)", params)?
+    .Ok(name)
+}
+
+pub fn rename_library_folder(mut db: bsqlite.Database, from: str, raw_to: str, now: i64) -> Result<str, str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !lib_folder_exists(mut db, from)? { return .Err("No folder named ${from}") }
+    let to = match move lib_folder_name(raw_to) { .Ok(n) => n, .Err(e) => { return .Err(e) } }
+    if to != from && lib_folder_exists(mut db, to)? { return .Err("A folder named ${to} already exists") }
+    let p1: Vec<bsqlite.OwnedVal> = [sql_text(to), sql_text(from)]
+    let _ = db.exec_params("UPDATE bb_library_folders SET name = ? WHERE name = ?", p1)?
+    let p2: Vec<bsqlite.OwnedVal> = [sql_text(to), sql_int(now), sql_text(from)]
+    let _ = db.exec_params("UPDATE bb_library SET folder = ?, updated_ms = ? WHERE folder = ?", p2)?
+    .Ok(to)
+}
+
+/// Deleting a folder keeps its files: they go back to Unsorted.
+pub fn delete_library_folder(mut db: bsqlite.Database, name: str) -> Result<str, str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !lib_folder_exists(mut db, name)? { return .Err("No folder named ${name}") }
+    let p1: Vec<bsqlite.OwnedVal> = [sql_text(name)]
+    let _ = db.exec_params("DELETE FROM bb_library WHERE folder = ?", p1)?
+    let p2: Vec<bsqlite.OwnedVal> = [sql_text(name)]
+    let _ = db.exec_params("DELETE FROM bb_library_folders WHERE name = ?", p2)?
+    .Ok(name.clone())
+}
+
+/// Move files into a folder (made if missing); folder "" means Unsorted.
+pub fn move_to_library_folder(mut db: bsqlite.Database, ids: [str], raw_folder: str, now: i64) -> Result<i64, str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if ids.is_empty() { return .Err("Pass the file ids to move") }
+    for id in ids {
+        if get_attachment(mut db, id)?.is_none() { return .Err("No file with id ${id}") }
+    }
+    let folder = if raw_folder.trim().is_empty() { "" } else {
+        match move create_library_folder(mut db, raw_folder, now)? { .Ok(n) => n, .Err(e) => { return .Err(e) } }
+    }
+    let moved: i64 = 0
+    for id in ids {
+        if folder.is_empty() {
+            let p: Vec<bsqlite.OwnedVal> = [sql_text(id)]
+            let _ = db.exec_params("DELETE FROM bb_library WHERE attachment_id = ?", p)?
+        } else {
+            let p: Vec<bsqlite.OwnedVal> = [sql_text(id), sql_text(folder), sql_int(now)]
+            let _ = db.exec_params("INSERT OR REPLACE INTO bb_library (attachment_id, folder, updated_ms) VALUES (?, ?, ?)", p)?
+        }
+        moved = moved + 1
+    }
+    .Ok(moved)
+}
+
+priv fn lib_decode(row: bsqlite.OutRow) -> LibraryItem {
+    let id = row_str(row, 0u64)
+    LibraryItem {
+        id: id.clone(), thread_id: row_str(row, 1u64), filename: row_str(row, 2u64),
+        mime_type: row_str(row, 3u64), size_bytes: row_i64(row, 4u64), created_ms: row_i64(row, 5u64),
+        folder: row_str(row, 6u64), thread_title: row_str(row, 7u64),
+        from_agent: id.starts_with("${AGENT_FILE_PREFIX}_"),
+    }
+}
+
+// The pure-Blood engine is slow at JOINs, sorting and long IN lists, so a page
+// is one scan of bb_attachments in insert order (newest first). Folder labels
+// come from one pass over bb_library and chat titles from lib_titles; a search
+// matches chat titles in a subquery and folder names from the folder list.
+const LIB_COLS: str = "SELECT a.id, a.thread_id, a.filename, a.mime_type, a.size_bytes, a.created_ms FROM bb_attachments a"
+const LIB_WHERE_FOLDER: str = "a.id IN (SELECT attachment_id FROM bb_library WHERE folder = ?)"
+const LIB_WHERE_UNSORTED: str = "a.id NOT IN (SELECT attachment_id FROM bb_library)"
+
+priv struct LibCtx {
+    folders: Vec<str>
+}
+
+priv fn lib_in_list(n: u64) -> str {
+    let qs: Vec<str> = []
+    for _i in 0u64..n { qs.push("?") }
+    std.text.join(qs, ",")
+}
+
+priv fn lib_ctx(mut db: bsqlite.Database) -> LibCtx needs { std.sys.Fs } fails { bsqlite.Error } {
+    let ctx = LibCtx { folders: [] }
+    for row in db.query("SELECT name FROM bb_library_folders ORDER BY name")?.rows { ctx.folders.push(row_str(row, 0u64)) }
+    ctx
+}
+
+// A search matches the file name, its chat's title or its folder's name.
+priv fn lib_q_cond(ctx: LibCtx, q: str, mut params: Vec<bsqlite.OwnedVal>) -> str {
+    let parts: Vec<str> = ["instr(lower(a.filename), ?) > 0"]
+    params.push(sql_text(q))
+    parts.push("a.thread_id IN (SELECT id FROM bb_threads WHERE instr(lower(title), ?) > 0)")
+    params.push(sql_text(q))
+    let fs: Vec<str> = []
+    for name in ctx.folders { if ascii_lower_str(name).contains(q) { fs.push(name.clone()) } }
+    if !fs.is_empty() {
+        parts.push("a.id IN (SELECT attachment_id FROM bb_library WHERE folder IN (${lib_in_list(fs.len())}))")
+        for n in fs { params.push(sql_text(n)) }
+    }
+    "(${std.text.join(parts, " OR ")})"
+}
+
+priv fn lib_page_sql(ctx: LibCtx, folder: str, q: str) -> (str, Vec<bsqlite.OwnedVal>) {
+    let conds: Vec<str> = []
+    let params: Vec<bsqlite.OwnedVal> = []
+    if folder.is_empty() { conds.push(LIB_WHERE_UNSORTED.clone()) }
+    else if folder != LIB_ALL { conds.push(LIB_WHERE_FOLDER.clone()); params.push(sql_text(folder)) }
+    if !q.is_empty() { conds.push(lib_q_cond(ctx, q, mut params)) }
+    let where_sql = if conds.is_empty() { "" } else { " WHERE ${std.text.join(conds, " AND ")}" }
+    ("${LIB_COLS}${where_sql} ORDER BY a.rowid DESC LIMIT ?", params)
+}
+
+// Values for a page's keys from a (key, value) table. A page usually touches
+// few keys of a big table, so one key lookup each beats reading every row;
+// when the page holds many keys next to the table size, one scan is cheaper
+// (a lookup costs about as much as scanning 20 rows).
+const LIB_LOOKUP_RATIO: i64 = 20
+priv fn lib_lookup(mut db: bsqlite.Database, keys: [str], table_rows: i64, scan_sql: str, one_sql: str) -> std.Map<str, str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: std.Map<str, str> = std.Map.new()
+    if keys.is_empty() || table_rows <= 0 { return out }
+    if keys.len().to_i64() * LIB_LOOKUP_RATIO >= table_rows {
+        for row in db.query(scan_sql)?.rows { out.insert(row_str(row, 0u64), row_str(row, 1u64)) }
+        return out
+    }
+    for k in keys {
+        let rs = db.query_params(one_sql, [sql_text(k)])?
+        if !rs.rows.is_empty() { out.insert(k.clone(), row_str(rs.rows[0u64], 0u64)) }
+    }
+    out
+}
+
+priv fn lib_count(mut db: bsqlite.Database, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query(sql)?
+    if rs.rows.is_empty() { 0 } else { row_i64(rs.rows[0u64], 0u64) }
+}
+
+// Chat titles and (for "*") folder labels for one page; `sorted` is the row
+// count of bb_library.
+priv fn lib_label_page(mut db: bsqlite.Database, mut items: Vec<LibraryItem>, folder: str, sorted: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let seen: std.Map<str, bool> = std.Map.new()
+    let tids: Vec<str> = []
+    let ids: Vec<str> = []
+    for it in items {
+        if !seen.contains_str(it.thread_id) { seen.insert(it.thread_id.clone(), true); tids.push(it.thread_id.clone()) }
+        ids.push(it.id.clone())
+    }
+    let titles = lib_lookup(mut db, tids.view_of(), lib_count(mut db, "SELECT COUNT(*) FROM bb_threads")?, "SELECT id, title FROM bb_threads", "SELECT title FROM bb_threads WHERE id = ?")?
+    let labels: std.Map<str, str> = if folder == LIB_ALL {
+        lib_lookup(mut db, ids.view_of(), sorted, "SELECT attachment_id, folder FROM bb_library", "SELECT folder FROM bb_library WHERE attachment_id = ?")?
+    } else { std.Map.new() }
+    for it in mut items {
+        it.folder = if folder == LIB_ALL { labels.get_cloned_str(it.id).unwrap_or("") } else { folder.clone() }
+        it.thread_title = titles.get_cloned_str(it.thread_id).unwrap_or("")
+    }
+}
+
+/// Files in a folder ("*" = all, "" = Unsorted) whose name, chat or folder
+/// holds q (ASCII case-insensitive), newest first, plus every folder with its
+/// file count.
+pub fn list_library(mut db: bsqlite.Database, folder: str, q: str, limit: i64) -> LibraryListing needs { std.sys.Fs } fails { bsqlite.Error } {
+    let cap = if limit <= 0 || limit > LIB_LIST_MAX { LIB_LIST_MAX } else { limit }
+    let ctx = lib_ctx(mut db)?
+    let out = LibraryListing {}
+    out.total = lib_count(mut db, "SELECT COUNT(*) FROM bb_attachments")?
+    let counts: std.Map<str, i64> = std.Map.new()
+    let sorted: i64 = 0
+    for row in db.query("SELECT folder, COUNT(*) FROM bb_library GROUP BY folder")?.rows {
+        let n = row_i64(row, 1u64)
+        counts.insert(row_str(row, 0u64), n)
+        sorted = sorted + n
+    }
+    out.unsorted = if out.total > sorted { out.total - sorted } else { 0 }
+    for name in ctx.folders { out.folders.push(LibraryFolder { name: name.clone(), count: counts.get_cloned_str(name).unwrap_or(0) }) }
+    let (sql, params) = lib_page_sql(ctx, folder, ascii_lower_str(q.trim()))
+    params.push(sql_int(cap))
+    for row in db.query_params(sql, params)?.rows { out.items.push(lib_decode(row)) }
+    lib_label_page(mut db, mut out.items, folder, sorted)?
+    out
+}
