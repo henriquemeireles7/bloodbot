@@ -1,0 +1,131 @@
+namespace bloodbot
+
+// Gemini CLI (checked on 0.74.1) takes MCP servers only from settings files:
+//   - the system file (GEMINI_CLI_SYSTEM_SETTINGS_PATH) is skipped unless it
+//     and its folders are owned by root, so BloodBot can't point it elsewhere
+//   - ~/.gemini/settings.json is the user's own, so BloodBot never edits it
+//   - <workspace>/.gemini/settings.json is read in a trusted folder, which a
+//     BloodBot turn always is (GEMINI_CLI_TRUST_WORKSPACE=true)
+// So the agent's workspace gets a small settings file. Every value in it is a
+// ${BLOODBOT_MCP_...} placeholder that Gemini fills from the environment of
+// this one turn: commands, args and env values (which may be secrets) stay out
+// of the file, and a gemini started by hand in that folder sees no values.
+
+/// The workspace settings JSON and the child env entries that fill it in.
+pub struct GeminiMcp {
+    settings: str = ""
+    env: Vec<str> = []
+}
+
+// `${NAME}` in Gemini's settings syntax.
+priv fn gemini_ref(name: str) -> str { "$${${name}}" }
+
+priv fn gemini_mcp_server(mut w: std.json.Writer, mut out: GeminiMcp, i: u64, cmd: str, server: std.json.Cursor) fails { std.json.Bad } {
+    let p = "BLOODBOT_MCP_${i}"
+    w.begin_object()
+    w.field_str("command", gemini_ref("${p}_CMD"))
+    out.env.push("${p}_CMD=${cmd}")
+    w.key("args")
+    w.begin_array()
+    if server.opt_field("args")? is .Some(found) {
+        let args = found
+        let j: u64 = 0u64
+        while args.next_elem()? is .Some(a) {
+            w.str(gemini_ref("${p}_ARG${j}"))
+            out.env.push("${p}_ARG${j}=${a.as_str()?}")
+            j += 1u64
+        }
+    }
+    w.end_array()
+    w.key("env")
+    w.begin_object()
+    if server.opt_field("env")? is .Some(found) {
+        let env = found
+        while env.next_field()? is .Some(f) {
+            let k = std.text.from_utf8_lossy(f.key_raw)
+            let v = f.value.as_str()?
+            if !mcp_key_ok(k, true) || v.contains("\u{0}") { continue }
+            w.field_str(k, gemini_ref("${p}_ENV_${k}"))
+            out.env.push("${p}_ENV_${k}=${v}")
+        }
+    }
+    w.end_object()
+    // BloodBot passes only servers the user turned on: no "allow?" prompt,
+    // which a headless turn could never answer.
+    w.field_bool("trust", true)
+    w.end_object()
+}
+
+/// BloodBot's Claude-shaped MCP file turned into Gemini settings plus env.
+/// Servers with no command, a NUL in a value or a name Gemini can't use in a
+/// tool name are skipped. Empty settings when nothing is left.
+pub fn gemini_mcp_settings(claude_json: str) -> GeminiMcp fails { std.json.Bad } {
+    let out = GeminiMcp {}
+    let c = std.json.Cursor.new(claude_json)
+    let .Some(servers) = c.opt_field("mcpServers")? else { return out }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("mcpServers")
+    w.begin_object()
+    let i: u64 = 0u64
+    while servers.next_field()? is .Some(f) {
+        let name = std.text.from_utf8_lossy(f.key_raw)
+        let cmd = f.value.str_or("command", "")?
+        if cmd.is_empty() || cmd.contains("\u{0}") || !mcp_key_ok(name, false) { continue }
+        w.key(name)
+        gemini_mcp_server(mut w, mut out, i, cmd, f.value)?
+        i += 1u64
+    }
+    w.end_object()
+    w.end_object()
+    if i == 0u64 { return GeminiMcp {} }
+    out.settings = w.finish()
+    out
+}
+
+pub fn gemini_mcp_from_file(path: str) -> GeminiMcp needs { std.sys.Fs } {
+    if path.is_empty() || !path_exists(path) { return GeminiMcp {} }
+    let body = try { std.sys.Fs.read_text(path)? } catch { _ => return GeminiMcp {} }
+    try { gemini_mcp_settings(body)? } catch { std.json.Bad { .. } => GeminiMcp {} }
+}
+
+/// A settings file BloodBot wrote earlier, so it may be replaced.
+pub fn gemini_settings_is_ours(text: str) -> bool {
+    text.starts_with("{\"mcpServers\":") && text.contains("\"$${BLOODBOT_MCP_0_CMD}\"")
+}
+
+priv fn trim_slash(p: str) -> str {
+    let s = p.clone()
+    while s.len() > 1u64 && s.ends_with("/") { s = s[0u64..s.len() - 1u64].clone() }
+    s
+}
+
+/// Where BloodBot may write the workspace file: an absolute folder that is not
+/// the home folder (whose .gemini/settings.json is the user's own) or "/".
+pub fn gemini_settings_dir_ok(cwd: str, home: str) -> bool {
+    let c = trim_slash(cwd)
+    c.starts_with("/") && c != "/" && c != trim_slash(home) && !c.contains("/../") && !c.ends_with("/..")
+}
+
+/// Puts the settings in <cwd>/.gemini/settings.json. False (turn runs without
+/// BloodBot's tools) when the folder can't be used or the file is the user's.
+pub fn gemini_mcp_install(cwd: str, settings: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if settings.is_empty() || !gemini_settings_dir_ok(cwd, default_home_dir()) || !path_exists(cwd) { return false }
+    let dir = std.path.join(trim_slash(cwd), ".gemini")
+    let file = std.path.join(dir, "settings.json")
+    if path_exists(file) {
+        let have = try { std.sys.Fs.read_text(file)? } catch { _ => return false }
+        if have == settings { return true }
+        if !gemini_settings_is_ours(have) { return false }
+    } else if !path_exists(dir) {
+        let made = try {
+            std.sys.Fs.create_dir(dir)?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        if !made { return false }
+    }
+    try {
+        std.sys.Fs.write_atomic(file, std.bytes.of_str(settings).view_of())?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}

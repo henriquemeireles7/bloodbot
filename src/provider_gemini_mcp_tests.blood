@@ -1,0 +1,39 @@
+namespace bloodbot
+
+test "gemini mcp settings hold only placeholders; values go to the env" {
+    let src = r#"{"mcpServers":{"bloodbot":{"command":"/bin/b $HOME","args":["mcp-bridge","--db","/x/bb.db"],"env":{"BLOODBOT_RUN_ID":"run_1","SECRET_TOKEN":"s3cr3t","bad key":"x"}},"blank":{"command":""},"bad.name":{"command":"/bin/x"},"web-2":{"command":"/bin/bro"}}}"#
+    let m = gemini_mcp_settings(src)?
+    assert !m.settings.contains("s3cr3t")
+    assert !m.settings.contains("/bin/b")
+    assert !m.settings.contains("mcp-bridge")
+    assert !m.settings.contains("bad key")
+    assert !m.settings.contains("bad.name")
+    assert !m.settings.contains("blank")
+    assert m.settings.contains(r#""bloodbot":{"command":"${BLOODBOT_MCP_0_CMD}","args":["${BLOODBOT_MCP_0_ARG0}","${BLOODBOT_MCP_0_ARG1}","${BLOODBOT_MCP_0_ARG2}"]"#)
+    assert m.settings.contains(r#""SECRET_TOKEN":"${BLOODBOT_MCP_0_ENV_SECRET_TOKEN}""#)
+    assert m.settings.contains(r#""web-2":{"command":"${BLOODBOT_MCP_1_CMD}","args":[],"env":{},"trust":true}"#)
+    assert m.env.contains("BLOODBOT_MCP_0_CMD=/bin/b $$HOME")
+    assert m.env.contains("BLOODBOT_MCP_0_ARG2=/x/bb.db")
+    assert m.env.contains("BLOODBOT_MCP_0_ENV_SECRET_TOKEN=s3cr3t")
+    assert m.env.contains("BLOODBOT_MCP_1_CMD=/bin/bro")
+    assert m.env.len() == 7u64
+    assert gemini_settings_is_ours(m.settings)
+}
+
+test "gemini mcp settings are empty without usable servers" {
+    assert gemini_mcp_settings(r#"{"mcpServers":{}}"#)?.settings == ""
+    assert gemini_mcp_settings(r#"{"mcpServers":{"x":{"command":""}}}"#)?.env.is_empty()
+    assert gemini_mcp_settings(r#"{}"#)?.settings == ""
+}
+
+test "gemini workspace file goes only where it can't be the user's own" {
+    assert gemini_settings_dir_ok("/home/u/agents/a1", "/home/u")
+    assert !gemini_settings_dir_ok("/home/u", "/home/u")
+    assert !gemini_settings_dir_ok("/home/u/", "/home/u")
+    assert !gemini_settings_dir_ok("/", "/home/u")
+    assert !gemini_settings_dir_ok(".", "/home/u")
+    assert !gemini_settings_dir_ok("", "/home/u")
+    assert !gemini_settings_dir_ok("/home/u/a/..", "/home/u")
+    assert !gemini_settings_is_ours(r#"{"mcpServers":{"mine":{"command":"/bin/x"}}}"#)
+    assert !gemini_settings_is_ours(r#"{"theme":"dark"}"#)
+}

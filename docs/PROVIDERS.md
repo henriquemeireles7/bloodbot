@@ -40,7 +40,7 @@ does not start every tool. Only when that fails does BloodBot run
 | Live reply text | ✓ | ✓ | ✓ | ✓ |
 | Live tool cards | ✓ | ✓ | ✓ | ✓ |
 | Chat keeps its memory (session resume) | ✓ | ✓ | ✓ | ✓ |
-| BloodBot tools (MCP: board, memory, tables, browser) | ✓ | ✓ | — | ✓ |
+| BloodBot tools (MCP: board, memory, tables, browser) | ✓ | ✓ | ✓ | ✓ |
 | Model picker | built-in list | built-in list | built-in list | live list from `opencode models` |
 
 What runs under the hood, for each turn:
@@ -56,8 +56,15 @@ What runs under the hood, for each turn:
 - **Gemini:** `gemini -o stream-json`, then `--resume <session>`. If Gemini
   lost the old session, BloodBot starts a new one by itself instead of
   failing the message. The agent's instructions go with the first message
-  only, because the session keeps them. If only Antigravity is installed,
-  BloodBot talks to it over ACP (`antigravity acp`) instead.
+  only, because the session keeps them. BloodBot's tools go in through
+  `<agent folder>/.gemini/settings.json` (Gemini reads MCP servers only from
+  settings files). That file holds only `${BLOODBOT_MCP_...}` placeholders;
+  the real commands and secret values are filled in from the environment of
+  that one turn. BloodBot never edits `~/.gemini/settings.json` or a settings
+  file you wrote yourself: if the agent's folder is your home folder or already
+  has your own `.gemini/settings.json`, that agent runs without BloodBot's
+  tools. If only Antigravity is installed, BloodBot talks to it over ACP
+  (`antigravity acp`) instead, without BloodBot's tools for now.
 - **OpenCode:** `opencode run --format json`, then `-s <session>`.
   Works with OpenCode 1.x and 2.x. OpenCode sends each tool and each block of text once it is
   finished, so a tool card can appear already done. Like Gemini, the

@@ -159,17 +159,13 @@ pub fn gemini_clean_stderr(err: str) -> str {
     std.text.join(kept, "\n")
 }
 
-// The inherited environment plus GEMINI_CLI_TRUST_WORKSPACE=true: headless
-// Gemini refuses untrusted folders, and older CLIs reject --skip-trust.
-priv fn gemini_child_env() -> Vec<str> needs { std.sys.Env } {
-    let out: Vec<str> = []
-    for kv in std.sys.Env.vars() {
-        let (k, v) = kv
-        if k == "GEMINI_CLI_TRUST_WORKSPACE" || is_scrubbed_child_env(k) { continue }
-        out.push("${k}=${v}")
-    }
-    out.push("GEMINI_CLI_TRUST_WORKSPACE=true")
-    out
+// The scrubbed environment plus GEMINI_CLI_TRUST_WORKSPACE=true (headless
+// Gemini refuses untrusted folders, and older CLIs reject --skip-trust) and
+// the values of BloodBot's MCP settings, when the workspace file is in place.
+priv fn gemini_child_env(cwd: str, mcp: GeminiMcp) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let extra: Vec<str> = ["GEMINI_CLI_TRUST_WORKSPACE=true"]
+    if gemini_mcp_install(cwd, mcp.settings) { for kv in mcp.env { extra.push(kv.clone()) } }
+    codex_child_env(extra.view_of())
 }
 
 // A resume that found no saved session: Gemini prints "Error resuming
@@ -179,7 +175,7 @@ pub fn gemini_resume_failed(parsed: ProviderTurnResult, err_txt: str, code: i64,
     err_txt.contains("Error resuming session") || (code == 42 && stdout.trim().is_empty())
 }
 
-priv fn gemini_cli_once(bin: str, prompt: str, cwd: str, model: str, session_id: str, mut sink: LiveSink, start_ms: i64) -> ProviderTurnResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+priv fn gemini_cli_once(bin: str, prompt: str, cwd: str, model: str, session_id: str, env: [str], mut sink: LiveSink, start_ms: i64) -> ProviderTurnResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     if !model.is_empty() && !is_safe_cli_token(model) { return err_turn("gemini", model, 0, "invalid model name") }
     if !session_id.is_empty() && !is_safe_cli_token(session_id) { return err_turn("gemini", model, 0, "invalid session_id") }
     let cmd = std.sys.command(bin)
@@ -188,7 +184,7 @@ priv fn gemini_cli_once(bin: str, prompt: str, cwd: str, model: str, session_id:
     if !model.is_empty() { arg2(mut cmd, "-m", model) }
     if !session_id.is_empty() { arg2(mut cmd, "--resume", session_id) }
     if !cwd.is_empty() && path_exists(cwd) { std.sys.in_dir(mut cmd, cwd) }
-    cmd.env = .Some(gemini_child_env())
+    cmd.env = .Some(env.to_vec())
     std.sys.timeout(mut cmd, DEFAULT_TURN_TIMEOUT_NS)
     match run_cli_live(cmd, "gemini", mut sink) {
         .Err(msg) => err_turn("gemini", model, now_ms() - start_ms, msg)
@@ -205,12 +201,13 @@ priv fn gemini_cli_once(bin: str, prompt: str, cwd: str, model: str, session_id:
     }
 }
 
-pub fn run_gemini_cli_turn(bin: str, prompt: str, system_prompt: str, cwd: str, model: str, session_id: str, mut sink: LiveSink, start_ms: i64) -> ProviderTurnResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+pub fn run_gemini_cli_turn(bin: str, prompt: str, system_prompt: str, cwd: str, model: str, session_id: str, mcp_config_path: str, mut sink: LiveSink, start_ms: i64) -> ProviderTurnResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     // A resumed session already holds the system prompt from its first turn;
     // sending it again would add ~20 KB to the history on every turn.
     let full = combine_system_and_prompt(gemini_escape_at(system_prompt), prompt)
-    if session_id.is_empty() { return gemini_cli_once(bin, full, cwd, model, "", mut sink, start_ms) }
-    let first = gemini_cli_once(bin, prompt, cwd, model, session_id, mut sink, start_ms)
+    let env = gemini_child_env(cwd, gemini_mcp_from_file(mcp_config_path))
+    if session_id.is_empty() { return gemini_cli_once(bin, full, cwd, model, "", env.view_of(), mut sink, start_ms) }
+    let first = gemini_cli_once(bin, prompt, cwd, model, session_id, env.view_of(), mut sink, start_ms)
     if first.error != GEMINI_LOST_SESSION { return first }
-    gemini_cli_once(bin, full, cwd, model, "", mut sink, start_ms)
+    gemini_cli_once(bin, full, cwd, model, "", env.view_of(), mut sink, start_ms)
 }
