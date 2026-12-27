@@ -121,7 +121,9 @@ test "header-only skill discovery matches full discovery without bodies" {
             }
             if s.name == "delta-lower" {
                 delta_found = true
-                assert s.source_path.ends_with("delta/skill.md")
+                // macOS APFS is case-insensitive by default: opening SKILL.md
+                // finds skill.md, so compare the path without case.
+                assert std.text.ascii_lower_str(s.source_path).ends_with("delta/skill.md")
             }
             assert !s.source_path.contains("/empty/")
         }
