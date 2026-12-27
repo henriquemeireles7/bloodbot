@@ -22,7 +22,7 @@ Rules for ticking an item:
 - [x] Charts, mermaid diagrams and static html blocks rendered in chat (bar/line/area/pie/gauge/scatter/funnel SVG charts, flowchart + sequence diagrams, html in a no-script sandbox; no CDN)
 - [x] Attachments: upload, paste and drag files into a message; the agent receives them
 - [x] Agent can attach files to its reply (MCP `attach_files_to_response`)
-- [ ] Reactions on messages (UI + MCP `react_to_user_message`)
+- [x] Reactions on messages (UI + MCP `react_to_user_message`)
 - [ ] Ask-user cards: questions and confirm cards that wait for the answer (MCP `ask_user`, `ask_ui`)
 
 ## 2. Files

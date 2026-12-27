@@ -83,7 +83,9 @@ pub fn open_store_ro(db_path: str) -> bsqlite.Database needs { std.sys.Fs } fail
 }
 
 pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let probe = db.query("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'bb_channels'")?
+    // Probe the newest table: an older database misses it and gets the whole
+    // (IF NOT EXISTS) schema again, so upgrades pick up new tables.
+    let probe = db.query("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'bb_reactions'")?
     if !probe.rows.is_empty() && row_i64(probe.rows[0u64], 0u64) > 0i64 {
         return
     }
@@ -240,6 +242,7 @@ pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlit
     """
     let _ = db.exec(ddl)?
     let _alter_opts = try db.exec("ALTER TABLE bb_approvals ADD COLUMN options_json TEXT NOT NULL DEFAULT '[]'")
+    ensure_reactions_table(mut db)?
 }
 
 // ---------------------------------------------------------------------------

@@ -221,7 +221,8 @@ function renderAgentList() {
     `<div class="agentrow${a.id === S.curAgent ? ' on' : ''}${a.paused ? ' paused' : ''}" onclick="pickAgent(${ja(a.id)})"><span class="av">${esc((a.name || '?').slice(0, 1).toUpperCase())}</span><span class="nm"><strong>${esc(a.name)}</strong><small>${esc(a.title || a.provider)}${a.paused ? ' · paused' : ''}</small></span></div>`).join('')).join('');
 }
 function pickAgent(id) { S.curAgent = id; S.curThread = ''; el('c-agent').value = id; renderAgentList(); loadThreads(); }
-async function loadThreads() {
+// keepCur: stay on the current chat even when the list filter hides it.
+async function loadThreads(keepCur) {
   S.curAgent = el('c-agent').value;
   const all = await api('/api/threads' + (S.curAgent ? `?agent_id=${encodeURIComponent(S.curAgent)}` : ''));
   const showArch = el('c-arch').checked;
@@ -229,8 +230,8 @@ async function loadThreads() {
   vis.sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0) || (b.updated_ms || 0) - (a.updated_ms || 0));
   S.threads = vis; el('b-thr').textContent = vis.length;
   el('c-list').innerHTML = vis.length ? vis.map((t) => `<div class="item" style="cursor:pointer;border-color:${t.id === S.curThread ? 'var(--ac)' : 'var(--bd)'}" onclick="openThread(${ja(t.id)})"><div class="row sp"><strong>${t.pinned ? '📌 ' : ''}${esc(t.title)}</strong>${t.archived ? '<span class="badge wr">archived</span>' : ''}</div><div class="row sp"><span class="muted">${fmtT(t.updated_ms)}</span><div class="row" onclick="event.stopPropagation()"><button class="xs" onclick="pinThread(${ja(t.id)},${!t.pinned})">${t.pinned ? 'Unpin' : 'Pin'}</button><button class="xs" onclick="renameThreadUI(${ja(t.id)},${ja(t.title)})">✎</button><button class="xs" onclick="archiveThread(${ja(t.id)},${!t.archived})">${t.archived ? 'Restore' : 'Arch'}</button><button class="xs bad" onclick="deleteThreadUI(${ja(t.id)})">×</button></div></div></div>`).join('') : '<div class="muted">No chats yet. Type below to start one.</div>';
-  if (S.curThread && vis.some((t) => t.id === S.curThread)) openThread(S.curThread);
-  else if (vis[0]) openThread(vis[0].id);
+  if (S.curThread && (keepCur || vis.some((t) => t.id === S.curThread))) await openThread(S.curThread);
+  else if (vis[0]) await openThread(vis[0].id);
   else { S.curThread = ''; el('c-head').textContent = 'New chat'; el('c-msgs').innerHTML = '<div class="muted">Say hello to start a chat.</div>'; el('c-tracebtn').style.display = 'none'; }
 }
 async function pinThread(id, pinned) { await api(`/api/threads/${encodeURIComponent(id)}/pin`, { method: 'POST', body: JSON.stringify({ pinned }) }); loadThreads(); }
@@ -242,7 +243,7 @@ async function newThread() {
   if (!ag) { toast('Create an agent first'); go('agents'); return; }
   el('c-agent').value = ag;
   const t = await api('/api/threads', { method: 'POST', body: JSON.stringify({ agent_id: ag, title: 'New chat' }) });
-  S.curThread = t.id; await loadThreads(); openThread(t.id);
+  S.curThread = t.id; await loadThreads(true);
 }
 // Files in chat. Picked, pasted or dropped files upload at once and wait as
 // chips above the composer; Send passes their ids, and the server adds them to
@@ -306,18 +307,64 @@ function wireComposerFiles() {
   box.addEventListener('dragleave', () => { if (--depth <= 0) { depth = 0; box.classList.remove('dropping'); } });
   box.addEventListener('drop', (e) => { if (!has(e)) return; e.preventDefault(); depth = 0; box.classList.remove('dropping'); uploadFiles(e.dataTransfer.files); });
 }
+// Emoji reactions: one per side per message. The user reacts to agent replies;
+// the agent reacts to the user's messages (MCP react_to_user_message).
+const REACT_PICK = ['👍', '❤️', '😂', '🎉', '🙏', '👀', '✅', '😮'];
+function reactRow(msg, list) {
+  const mine = list.find((r) => r.by_role === 'user'), theirs = list.find((r) => r.by_role === 'agent');
+  const badge = (r, who) => `<span class="react-b" title="${who}">${esc(r.emoji)}</span>`;
+  let h = (theirs ? badge(theirs, 'Agent reacted') : '') + (mine ? `<button class="react-b mine" title="Your reaction (click to remove)" onclick="setReact(${ja(msg.dataset.mid)}, '')">${esc(mine.emoji)}</button>` : '');
+  if (msg.dataset.mid && msg.dataset.role !== 'user') h += '<span class="react-add"><button class="react-plus" title="React" onclick="openPick(this)">🙂+</button></span>';
+  return h;
+}
+// The picker is built on first open, so a long chat draws one button per reply.
+function openPick(btn) {
+  const add = btn.parentNode, msg = add.closest('.msg'), mid = msg.dataset.mid;
+  const mine = msg.querySelector('.react-b.mine')?.textContent || '';
+  if (!add.querySelector('.react-pick')) add.insertAdjacentHTML('beforeend', `<span class="react-pick">${REACT_PICK.map((e) => `<button onclick="setReact(${ja(mid)}, ${ja(mine === e ? '' : e)})">${e}</button>`).join('')}</span>`);
+  add.classList.toggle('open');
+}
+function paintReacts(reacts) {
+  const list = Array.isArray(reacts) ? reacts : [], by = {};
+  list.forEach((r) => { (by[r.message_id] = by[r.message_id] || []).push(r); });
+  const box = el('c-msgs'), msgs = [...box.querySelectorAll('.msg[data-mid]')], live = [...box.querySelectorAll('.msg.user:not([data-mid])')].pop();
+  // The user bubble drawn while streaming has no id yet: the agent's reaction names it.
+  if (live) { const have = new Set(msgs.map((m) => m.dataset.mid)), r = list.find((x) => x.by_role === 'agent' && !have.has(x.message_id)); if (r) { live.dataset.mid = r.message_id; live.dataset.role = 'user'; msgs.push(live); } }
+  msgs.forEach((msg) => {
+    const html = reactRow(msg, by[msg.dataset.mid] || []);
+    let row = msg.querySelector(':scope > .reacts');
+    if (!html) { if (row) row.remove(); return; }
+    if (!row) { row = document.createElement('div'); row.className = 'reacts'; msg.appendChild(row); }
+    if (row._h !== html) { row.innerHTML = html; row._h = html; }
+  });
+}
+document.addEventListener('click', (e) => { if (!e.target.closest('.react-add')) document.querySelectorAll('.react-add.open').forEach((x) => x.classList.remove('open')); });
+function reactToolDone(segs, id) {
+  const card = segs.find((x) => x.t === 'tool' && id && x.id === id) || [...segs].reverse().find((x) => x.t === 'tool');
+  return !!card && /react_to_user_message/.test(card.name || '');
+}
+async function refreshReacts() {
+  if (!S.curThread) return;
+  paintReacts(await api(`/api/threads/${encodeURIComponent(S.curThread)}/reactions`));
+}
+async function setReact(mid, emoji) {
+  const r = await api(`/api/messages/${encodeURIComponent(mid)}/reaction`, { method: 'POST', body: JSON.stringify({ emoji }) });
+  document.querySelectorAll('.react-add.open').forEach((x) => x.classList.remove('open'));
+  if (r && r.ok === false) { toast(r.error || 'Reaction failed'); return; }
+  await refreshReacts();
+}
 async function openThread(id) {
   S.curThread = id;
   const th = S.threads.find((x) => x.id === id), agId = th?.agent_id || S.curAgent, ag = S.agents.find((x) => x.id === agId);
   el('c-head').textContent = th ? th.title : id;
   el('c-prov').textContent = ag ? `${ag.name} · ${ag.provider}${ag.model ? '/' + ag.model : ''}` : '—';
-  const [msgs, aprs] = await Promise.all([api(`/api/threads/${encodeURIComponent(id)}/messages`), api('/api/approvals?status=pending')]);
+  const [msgs, aprs, reacts] = await Promise.all([api(`/api/threads/${encodeURIComponent(id)}/messages`), api('/api/approvals?status=pending'), api(`/api/threads/${encodeURIComponent(id)}/reactions`)]);
   const last = [...(msgs || [])].reverse().find((m) => m.trace_id);
   S.lastTrace = last ? last.trace_id : ''; el('c-tracebtn').style.display = S.lastTrace ? 'inline-flex' : 'none';
   const inlineAprs = (Array.isArray(aprs) ? aprs : []).filter((a) => a.thread_id === id || (agId && a.agent_id === agId && !a.thread_id));
-  let html = (msgs || []).length ? msgs.map((m) => `<div class="msg ${m.role === 'user' ? 'user' : ''}"><div class="meta"><strong>${m.role === 'user' ? 'You' : esc(ag ? ag.name : m.role)}</strong><span>${fmtT(m.created_ms)}</span>${m.trace_id ? `<a href="#" class="muted" title="Inspect trace" onclick="event.preventDefault();jumpTrace(${ja(m.trace_id)})">⋯</a>` : ''}</div>${msgBody(m)}</div>`).join('') : '<div class="muted">Empty thread — send the first message below.</div>';
+  let html = (msgs || []).length ? msgs.map((m) => `<div class="msg ${m.role === 'user' ? 'user' : ''}" data-mid="${esc(m.id)}" data-role="${esc(m.role)}"><div class="meta"><strong>${m.role === 'user' ? 'You' : esc(ag ? ag.name : m.role)}</strong><span>${fmtT(m.created_ms)}</span>${m.trace_id ? `<a href="#" class="muted" title="Inspect trace" onclick="event.preventDefault();jumpTrace(${ja(m.trace_id)})">⋯</a>` : ''}</div>${msgBody(m)}</div>`).join('') : '<div class="muted">Empty thread — send the first message below.</div>';
   if (inlineAprs.length) html += inlineAprs.map((a) => renderApprovalCard(a, true)).join('');
-  el('c-msgs').innerHTML = html; el('c-msgs').scrollTop = el('c-msgs').scrollHeight;
+  el('c-msgs').innerHTML = html; paintReacts(reacts); el('c-msgs').scrollTop = el('c-msgs').scrollHeight;
   if (S.pendingAtts.some((a) => a.thread_id !== id)) { S.pendingAtts = S.pendingAtts.filter((a) => a.thread_id === id); renderPending(); }
 }
 async function searchMsgs() {
@@ -438,17 +485,21 @@ async function pollActiveRun() {
     const run = ended || S.activeTick % 8 === 0 ? await api(`/api/runs/${encodeURIComponent(rid)}`) : null;
     if (rid !== S.activeRunId) return;
     if (Array.isArray(evs) && evs.length) {
+      let reacted = false;
       evs.forEach((ev) => {
         if (ev.seq > S.activeRunSeq) S.activeRunSeq = ev.seq;
         if (ev.kind === 'status' && el('stream-st')) el('stream-st').textContent = ev.text || ev.kind;
         else foldStreamEvent(S.activeSegs, ev);
+        if (ev.kind === 'tool_done') reacted = reacted || reactToolDone(S.activeSegs, parseMeta(ev.meta).id);
       });
+      // The agent reacted: fetch reactions now (no polling while it doesn't).
+      if (reacted) refreshReacts();
       const body = el('stream-body');
       if (body && S.activeSegs.length) renderStreamSegs(body, S.activeSegs);
       el('c-msgs').scrollTop = el('c-msgs').scrollHeight;
     }
     if (run && run.status && run.status !== 'running' && run.status !== 'queued') {
-      finishActiveStream(); await loadThreads(); if (S.curThread) await openThread(S.curThread);
+      finishActiveStream(); await loadThreads(true);
     }
   } finally { S.activePolling = false; }
 }

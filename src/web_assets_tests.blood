@@ -52,3 +52,15 @@ test "chat sends picked, pasted and dropped files and draws them as chips" {
     let index = embedded_web_asset("web/index.html")
     assert index.contains("id=\"c-file\" multiple")
 }
+
+test "chat shows emoji reactions and picks them up live during a run" {
+    let app = embedded_web_asset("web/app.js")
+    assert app.contains("/reactions`)")
+    assert app.contains("/reaction`, { method: 'POST'")
+    assert app.contains("paintReacts(reacts)")
+    assert app.contains("function openPick(btn)")
+    assert app.contains("if (reacted) refreshReacts();")
+    assert !app.contains("S.activeTick % 4")
+    let index = embedded_web_asset("web/index.html")
+    assert index.contains(".react-pick{")
+}

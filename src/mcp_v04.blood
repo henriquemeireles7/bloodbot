@@ -221,6 +221,7 @@ priv fn mcp04_push_tools(mut w: std.json.Writer) {
     push_tool_spec(mut w, "vault_list", "List stored vault secret metadata (never reveals raw secret values)", r#"{"type":"object","properties":{"kind":{"type":"string"}}}"#)
     push_tool_spec(mut w, "channel_post", "Post a message to a shared group channel", r#"{"type":"object","properties":{"channel_id":{"type":"string"},"author":{"type":"string"},"body":{"type":"string"}},"required":["channel_id","body"]}"#)
     push_tool_spec(mut w, "attach_files_to_response", "Attach files from disk to your reply in this chat; the user sees them as file chips and can open or download them", r#"{"type":"object","properties":{"paths":{"type":"array","items":{"type":"string"},"description":"Absolute file paths"},"thread_id":{"type":"string"}},"required":["paths"]}"#)
+    push_tool_spec(mut w, "react_to_user_message", "React with one emoji to the user's latest message in this chat (or to message_id in it) for a clear emotional moment; an empty emoji is refused, react again to replace", r#"{"type":"object","properties":{"emoji":{"type":"string","description":"Exactly one emoji"},"message_id":{"type":"string"},"thread_id":{"type":"string"}},"required":["emoji"]}"#)
     push_tool_spec(mut w, "channel_history", "Read recent messages from a shared group channel", r#"{"type":"object","properties":{"channel_id":{"type":"string"},"limit":{"type":"integer"}},"required":["channel_id"]}"#)
 }
 
@@ -333,6 +334,7 @@ priv fn mcp04_call_tool(
     ts: i64,
 ) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
     if tool_name == "attach_files_to_response" { return .Some(att_t_attach(mut db, args)) }
+    if tool_name == "react_to_user_message" { return .Some(react_t_react(mut db, args)) }
     if tool_name == "spawn_subagent" { return .Some(mcp04_t_spawn(mut db, db_path, args)) }
     if tool_name == "list_subagents" { return .Some(mcp04_t_list_runs(mut db, args)) }
     if tool_name == "stop_subagent" { return .Some(mcp04_t_stop(mut db, args)) }

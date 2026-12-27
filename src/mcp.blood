@@ -28,6 +28,21 @@ pub fn write_mcp_config_for_run(
     mcp04_write_config_run(servers.view_of(), data_dir, self_bin, db_path, browser_enabled, run_id, thread_id)
 }
 
+// A direct (non-queued) turn gets its own MCP config too, so chat tools like
+// react_to_user_message and attach_files_to_response know the chat. A new
+// chat's id is picked here, before the turn creates it.
+pub fn run_turn_in_chat(
+    mut db: bsqlite.Database, self_bin: str, db_path: str, browser_enabled: bool,
+    agent_id: str, thread_id: str, prompt: str, extra_system_prompt: str,
+) -> TurnOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    let tid = if thread_id.is_empty() { make_id("th") } else { thread_id.clone() }
+    let turn_id = make_id("turn")
+    let mcp_path = write_mcp_config_for_run(mut db, default_data_dir(), self_bin, db_path, browser_enabled, turn_id, tid)
+    let outcome = run_agent_turn(mut db, agent_id, tid, prompt, mcp_path, extra_system_prompt)
+    wrk_drop_run_mcp(turn_id)
+    outcome
+}
+
 pub fn write_mcp_config_file(
     data_dir: str,
     self_bin: str,

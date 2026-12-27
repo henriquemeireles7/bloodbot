@@ -1,0 +1,127 @@
+namespace bloodbot
+
+// Emoji reactions on chat messages. Each side (the user, the agent) holds at
+// most one reaction per message: reacting again replaces it, an empty emoji
+// clears it. The user reacts from the web UI (POST /api/messages/<id>/reaction);
+// the agent reacts to the user's latest message in the chat it is answering
+// with the MCP tool `react_to_user_message`.
+
+pub const REACT_BY_USER: str = "user"
+pub const REACT_BY_AGENT: str = "agent"
+const REACT_MAX_BYTES: u64 = 32u64
+
+@derive(std.Json, Eq, Show)
+pub struct Reaction {
+    pub message_id: str
+    pub thread_id: str = ""
+    pub by_role: str = "user"
+    pub emoji: str = ""
+    pub created_ms: i64 = 0
+}
+
+pub fn ensure_reactions_table(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS bb_reactions (message_id TEXT NOT NULL, thread_id TEXT NOT NULL, by_role TEXT NOT NULL, emoji TEXT NOT NULL, created_ms INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (message_id, by_role)); CREATE INDEX IF NOT EXISTS idx_bb_reactions_thread ON bb_reactions(thread_id)")?
+}
+
+// One emoji: no ASCII (so no words, markup or quotes), no 2-byte letters, at
+// most 32 bytes (room for skin tones and ZWJ families).
+pub fn valid_emoji(s: str) -> bool {
+    let n = s.len()
+    if n == 0u64 || n > REACT_MAX_BYTES { return false }
+    if s.byte(0u64) < 0xE0u8 { return false }
+    for i in 0u64..n {
+        if s.byte(i) < 0x80u8 { return false }
+    }
+    true
+}
+
+priv fn react_thread_of(mut db: bsqlite.Database, message_id: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(message_id)]
+    let rs = db.query_params("SELECT thread_id FROM bb_messages WHERE id = ? LIMIT 1", params)?
+    if rs.rows.is_empty() { return .None }
+    .Some(row_str(rs.rows[0u64], 0u64))
+}
+
+/// Set (or clear, with "") one side's reaction; Err is a message for the caller.
+pub fn set_reaction(
+    mut db: bsqlite.Database, message_id: str, by_role: str, emoji: str, now: i64,
+) -> Result<Reaction, str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if by_role != REACT_BY_USER && by_role != REACT_BY_AGENT { return .Err("by must be user or agent") }
+    let e = emoji.trim()
+    if !e.is_empty() && !valid_emoji(e) { return .Err("emoji must be one emoji") }
+    let .Some(tid) = react_thread_of(mut db, message_id)? else { return .Err("message ${message_id} not found") }
+    if e.is_empty() {
+        let del: Vec<bsqlite.OwnedVal> = [sql_text(message_id), sql_text(by_role)]
+        let _ = db.exec_params("DELETE FROM bb_reactions WHERE message_id = ? AND by_role = ?", del)?
+    } else {
+        let ins: Vec<bsqlite.OwnedVal> = [sql_text(message_id), sql_text(tid), sql_text(by_role), sql_text(e), sql_int(now)]
+        let _ = db.exec_params("INSERT OR REPLACE INTO bb_reactions (message_id, thread_id, by_role, emoji, created_ms) VALUES (?, ?, ?, ?, ?)", ins)?
+    }
+    .Ok(Reaction { message_id: message_id.clone(), thread_id: tid, by_role: by_role.clone(), emoji: e, created_ms: now })
+}
+
+pub fn list_reactions(mut db: bsqlite.Database, thread_id: str) -> Vec<Reaction> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(thread_id)]
+    let rs = db.query_params("SELECT message_id, thread_id, by_role, emoji, created_ms FROM bb_reactions WHERE thread_id = ? ORDER BY created_ms ASC", params)?
+    let out: Vec<Reaction> = []
+    for row in rs.rows {
+        out.push(Reaction { message_id: row_str(row, 0u64), thread_id: row_str(row, 1u64), by_role: row_str(row, 2u64), emoji: row_str(row, 3u64), created_ms: row_i64(row, 4u64) })
+    }
+    out
+}
+
+priv fn react_latest_user_message(mut db: bsqlite.Database, thread_id: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(thread_id)]
+    let rs = db.query_params("SELECT id FROM bb_messages WHERE thread_id = ? AND role = 'user' ORDER BY created_ms DESC, rowid DESC LIMIT 1", params)?
+    if rs.rows.is_empty() { return .None }
+    .Some(row_str(rs.rows[0u64], 0u64))
+}
+
+// The agent may only react inside the chat it is answering (BLOODBOT_THREAD_ID
+// of its per-run MCP config), so a message id from another chat is refused.
+priv fn react_tool_target(mut db: bsqlite.Database, tid: str, msg_arg: str) -> Result<str, str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if msg_arg.is_empty() {
+        let .Some(mid) = react_latest_user_message(mut db, tid)? else { return .Err("No user message to react to in this chat") }
+        return .Ok(mid)
+    }
+    let .Some(owner) = react_thread_of(mut db, msg_arg)? else { return .Err("message ${msg_arg} not found") }
+    if owner != tid { return .Err("message ${msg_arg} belongs to another chat") }
+    .Ok(msg_arg.clone())
+}
+
+pub fn react_t_react(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let env_tid = (std.sys.Env.var("BLOODBOT_THREAD_ID") ?? "").trim()
+    let tid = if env_tid.is_empty() { arg_str(args, "thread_id", "").trim() } else { env_tid }
+    if tid.is_empty() { return (false, "No chat to react in: pass thread_id") }
+    let emoji = arg_str(args, "emoji", "")
+    if emoji.trim().is_empty() { return (false, "Pass emoji: exactly one emoji") }
+    let msg_arg = arg_str(args, "message_id", "").trim()
+    let res: Result<Reaction, str> = try {
+        match react_tool_target(mut db, tid, msg_arg)? {
+            .Ok(mid) => set_reaction(mut db, mid, REACT_BY_AGENT, emoji, now_ms())?
+            .Err(msg) => .Err(msg)
+        }
+    } catch { e => .Err("db error: ${e}") }
+    match move res {
+        .Ok(r) => (true, std.json.encode(r))
+        .Err(msg) => (false, msg)
+    }
+}
+
+/// `GET /api/threads/<id>/reactions` and `POST /api/messages/<id>/reaction` {emoji}.
+pub fn handle_reactions_route(mut db: bsqlite.Database, req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if req.method == "GET" && req.path.starts_with("/api/threads/") && req.path.ends_with("/reactions") {
+        let tid = req.path["/api/threads/".len()..req.path.len() - "/reactions".len()].clone()
+        if tid.is_empty() || tid.contains("/") { return .None }
+        return .Some(http_json(200u16, "OK", std.json.encode(list_reactions(mut db, tid)?)))
+    }
+    if req.method == "POST" && req.path.starts_with("/api/messages/") && req.path.ends_with("/reaction") {
+        let mid = req.path["/api/messages/".len()..req.path.len() - "/reaction".len()].clone()
+        if mid.is_empty() || mid.contains("/") { return .None }
+        return match move set_reaction(mut db, mid, REACT_BY_USER, json_str(req.body, "emoji", ""), now_ms())? {
+            .Ok(r) => .Some(http_json(200u16, "OK", std.json.encode(r)))
+            .Err(msg) => .Some(http_error(400u16, msg))
+        }
+    }
+    .None
+}

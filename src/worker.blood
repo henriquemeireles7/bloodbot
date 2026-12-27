@@ -622,7 +622,7 @@ priv fn wrk_pid_alive(pid: i64) -> bool needs { std.sys.Process } {
 }
 
 // A run's MCP config can hold env values of external servers: it goes when the run does.
-priv fn wrk_drop_run_mcp(run_id: str) needs { std.sys.Fs, std.sys.Env } {
+pub fn wrk_drop_run_mcp(run_id: str) needs { std.sys.Fs, std.sys.Env } {
     let _rm = try std.sys.Fs.remove(std.path.join(std.path.join(default_data_dir(), "mcp-runs"), "${run_id}.json"))
 }
 

@@ -352,9 +352,8 @@ priv fn srv_chat_send(mut db: bsqlite.Database, req: HttpRequest, db_path: str, 
             .Err(msg) => http_error(400u16, msg)
         }
     }
-    let mcp_path = write_mcp_config_with_db(mut db, default_data_dir(), self_bin, db_path, browser_on)
     let skills = discover_skill_headers(repo_dir)
-    ok_json(run_agent_turn(mut db, resolved_id, tid, prompt, mcp_path, render_skills_prompt(skills.view_of(), skills_csv)))
+    ok_json(run_turn_in_chat(mut db, self_bin, db_path, browser_on, resolved_id, tid, prompt, render_skills_prompt(skills.view_of(), skills_csv)))
 }
 
 priv fn handle_agents_chat_route(

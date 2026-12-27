@@ -1,0 +1,113 @@
+namespace bloodbot
+
+// Emoji reactions: one per side per message, agents only in their own chat.
+
+priv fn rtest_msg(id: str, tid: str, role: str, created: i64) -> Message {
+    Message { id: id.clone(), thread_id: tid.clone(), agent_id: "ag_1", role: role.clone(), content: "hi", created_ms: created }
+}
+
+priv fn rtest_rm_tree(path: str) needs { std.sys.Fs } {
+    let _rm = try std.sys.Fs.remove_tree(path)
+}
+
+priv fn rtest_tool(mut db: bsqlite.Database, json: str) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let raw = std.bytes.of_str(json)
+    react_t_react(mut db, .Some(std.json.Cursor.new(raw.view_of())))
+}
+
+test "only a single emoji counts as a reaction" {
+    assert valid_emoji("👍")
+    assert valid_emoji("❤️")
+    assert valid_emoji("🎉")
+    assert valid_emoji("👍🏽")
+    assert !valid_emoji("")
+    assert !valid_emoji("ok")
+    assert !valid_emoji("👍 nice")
+    assert !valid_emoji("<b>")
+    assert !valid_emoji("é")
+    assert !valid_emoji("🎉🎉🎉🎉🎉🎉🎉🎉🎉")
+}
+
+test "a reaction is set, replaced and cleared per side" {
+    provide { std.sys.Host } {
+        let base = "/tmp/bloodbot_rtest_${make_id("d")}"
+        std.sys.Fs.make_dir_all(base)?
+        defer rtest_rm_tree(base)
+        let db = open_store("${base}/r.db")?
+        defer bsqlite.Database.close(move db)
+        add_message(mut db, rtest_msg("m_1", "th_1", "assistant", 10))?
+        assert set_reaction(mut db, "m_1", REACT_BY_USER, "👍", 20)? is .Ok(_)
+        assert set_reaction(mut db, "m_1", REACT_BY_USER, "🎉", 30)? is .Ok(_)
+        assert set_reaction(mut db, "m_1", REACT_BY_AGENT, "❤️", 40)? is .Ok(_)
+        let rs = list_reactions(mut db, "th_1")?
+        assert rs.len() == 2u64
+        assert rs[0].by_role == "user" && rs[0].emoji == "🎉"
+        assert rs[1].by_role == "agent"
+        assert set_reaction(mut db, "m_1", REACT_BY_USER, "", 50)? is .Ok(_)
+        assert list_reactions(mut db, "th_1")?.len() == 1u64
+        assert set_reaction(mut db, "m_1", REACT_BY_USER, "lol", 60)? is .Err(_)
+        assert set_reaction(mut db, "m_404", REACT_BY_USER, "👍", 60)? is .Err(_)
+        assert set_reaction(mut db, "m_1", "admin", "👍", 60)? is .Err(_)
+    }
+}
+
+test "the agent reacts to the latest user message in its own chat only" {
+    provide { std.sys.Host } {
+        let base = "/tmp/bloodbot_rtest_${make_id("d")}"
+        std.sys.Fs.make_dir_all(base)?
+        defer rtest_rm_tree(base)
+        let db = open_store("${base}/r.db")?
+        defer bsqlite.Database.close(move db)
+        add_message(mut db, rtest_msg("u_1", "th_1", "user", 10))?
+        add_message(mut db, rtest_msg("a_1", "th_1", "assistant", 11))?
+        add_message(mut db, rtest_msg("u_2", "th_1", "user", 12))?
+        add_message(mut db, rtest_msg("u_x", "th_2", "user", 13))?
+        let ok = rtest_tool(mut db, r#"{"thread_id":"th_1","emoji":"🎉"}"#)
+        assert ok.0
+        assert ok.1.contains("u_2")
+        let foreign = rtest_tool(mut db, r#"{"thread_id":"th_1","emoji":"🎉","message_id":"u_x"}"#)
+        assert !foreign.0
+        assert foreign.1.contains("another chat")
+        assert !rtest_tool(mut db, r#"{"thread_id":"th_1","emoji":"yay"}"#).0
+        assert !rtest_tool(mut db, r#"{"thread_id":"th_1"}"#).0
+        assert !rtest_tool(mut db, r#"{"thread_id":"th_3","emoji":"🎉"}"#).0
+        let rs = list_reactions(mut db, "th_1")?
+        assert rs.len() == 1u64 && rs[0].message_id == "u_2" && rs[0].by_role == "agent"
+    }
+}
+
+test "the web UI reads and sets reactions over HTTP" {
+    provide { std.sys.Host } {
+        let base = "/tmp/bloodbot_rtest_${make_id("d")}"
+        std.sys.Fs.make_dir_all(base)?
+        defer rtest_rm_tree(base)
+        let db = open_store("${base}/r.db")?
+        defer bsqlite.Database.close(move db)
+        // A real chat row: GET /api/threads/<id> must not swallow /reactions.
+        create_thread(mut db, Thread { id: "th_1", agent_id: "ag_1" })?
+        add_message(mut db, rtest_msg("a_1", "th_1", "assistant", 10))?
+        let set = route_api(mut db, HttpRequest { method: "POST", path: "/api/messages/a_1/reaction", query: "", body: r#"{"emoji":"👍"}"# }, ":memory:", ".")
+        assert set.status == 200u16
+        let bad = route_api(mut db, HttpRequest { method: "POST", path: "/api/messages/a_1/reaction", query: "", body: r#"{"emoji":"<script>"}"# }, ":memory:", ".")
+        assert bad.status == 400u16
+        let got = route_api(mut db, HttpRequest { method: "GET", path: "/api/threads/th_1/reactions", query: "" }, ":memory:", ".")
+        assert got.status == 200u16
+        assert got.body.contains("👍") && got.body.contains("\"by_role\":\"user\"")
+    }
+}
+
+test "an older database gets the reactions table on open" {
+    provide { std.sys.Host } {
+        let base = "/tmp/bloodbot_rtest_${make_id("d")}"
+        std.sys.Fs.make_dir_all(base)?
+        defer rtest_rm_tree(base)
+        let path = "${base}/old.db"
+        let old = open_store(path)?
+        let dropped = try old.exec("DROP TABLE bb_reactions")
+        bsqlite.Database.close(move old)
+        assert dropped is .Ok(_)
+        let db = open_store(path)?
+        defer bsqlite.Database.close(move db)
+        assert list_reactions(mut db, "th_1")?.is_empty()
+    }
+}
