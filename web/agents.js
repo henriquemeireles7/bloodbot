@@ -27,6 +27,7 @@ function renderAgentList() {
   const bySec = {};
   agSectionNames().forEach((n) => { bySec[n] = []; });
   S.agents.forEach((a) => { bySec[(a.section || 'general').trim() || 'general'].push(a); });
+  if (typeof uiRenderSidebar === 'function') { uiRenderSidebar(box, bySec); return; }
   box.innerHTML = Object.keys(bySec).map((sec) => `<div class="sec" data-sec="${esc(sec)}">${esc(sec)}</div>` + bySec[sec].map((a) =>
     `<div class="agentrow${a.id === S.curAgent ? ' on' : ''}${a.paused ? ' paused' : ''}" draggable="true" data-ag="${esc(a.id)}"><span class="av">${esc((a.name || '?').slice(0, 1).toUpperCase())}</span><span class="nm"><strong>${esc(a.name)}</strong><small>${esc(a.title || a.provider)}${a.paused ? ' · paused' : ''}</small></span></div>`).join('')).join('');
 }

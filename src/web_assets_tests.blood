@@ -3,7 +3,7 @@ namespace bloodbot
 // Fails when web/ changed but `bun tools/gen-web-assets.ts` was not re-run.
 test "baked web assets match web/ on disk" {
     provide { std.sys.Host } {
-        let names: Vec<str> = ["index.html", "app.js", "blocks.js", "library.js", "agents.js", "settings.js", "skills.js", "onboard.js", "notify.js", "sw.js", "manifest.webmanifest"]
+        let names: Vec<str> = ["index.html", "tokens.css", "layout.css", "views.css", "chrome.js", "inspector.js", "app.js", "blocks.js", "library.js", "agents.js", "settings.js", "skills.js", "onboard.js", "notify.js", "sw.js", "manifest.webmanifest"]
         for n in names {
             let rel = "web/${n}"
             let disk = try { std.sys.Fs.read_text(rel)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
@@ -129,4 +129,17 @@ test "the skills page creates, saves, switches and uninstalls skills" {
     let index = embedded_web_asset("web/index.html")
     assert index.contains("<script src=\"/skills.js\"></script>") && index.contains("id=\"sk-body\"") && index.contains("onclick=\"newSkill()\"")
     assert embedded_web_asset("web/sw.js").contains("'/skills.js'")
+}
+
+test "openbot 4-pane charcoal shell exposes only agents and usage on the left rail" {
+    let index = embedded_web_asset("web/index.html")
+    let tokens = embedded_web_asset("web/tokens.css")
+    let chrome = embedded_web_asset("web/chrome.js")
+    let insp = embedded_web_asset("web/inspector.js")
+    assert tokens.contains("--bg-canvas: #141414")
+    assert index.contains("id=\"rail-rings\"") && index.contains("id=\"top-tabs\"") && index.contains("id=\"insp-pane\"")
+    assert index.contains("class=\"composer-pill\"")
+    assert chrome.contains("uiRenderSidebar") && chrome.contains("uiRenderTopTabs") && chrome.contains("uiRefreshRings")
+    assert insp.contains("uiSyncInspector") && insp.contains("uiOpenInspSub")
+    assert embedded_web_asset("web/sw.js").contains("'/tokens.css'") && embedded_web_asset("web/sw.js").contains("'/chrome.js'")
 }

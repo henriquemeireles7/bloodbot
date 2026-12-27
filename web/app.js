@@ -101,6 +101,7 @@ function go(tab) {
   S.tab = tab; el('title').textContent = TITLES[tab] || tab; toggleSide(false);
   document.querySelectorAll('.nav button').forEach((b) => b.classList.toggle('on', b.dataset.tab === tab));
   document.querySelectorAll('.view').forEach((v) => v.classList.toggle('on', v.id === 'v-' + tab));
+  if (typeof uiSyncShellMode === 'function') uiSyncShellMode(tab);
   const loaders = { mission: loadMission, chat: loadChatTab, channels: loadChannelsTab, agents: loadAgents, board: loadBoard, usage: loadUsage, traces: loadTraces, library: loadLibrary, tables: loadTables, skills: loadSkills, routines: loadRoutinesTab, vault: loadVaultTab };
   if (loaders[tab]) loaders[tab]();
 }
@@ -260,8 +261,15 @@ async function loadChatTab() {
   const keep = S.curAgent && S.agents.some((a) => a.id === S.curAgent);
   sel.value = keep ? S.curAgent : (S.agents[0]?.id || '');
   S.curAgent = sel.value; renderAgentList(); await loadThreads();
+  if (typeof uiSyncInspector === 'function') uiSyncInspector();
 }
-function pickAgent(id) { S.curAgent = id; S.curThread = ''; el('c-agent').value = id; renderAgentList(); loadThreads(); }
+function pickAgent(id) {
+  S.curAgent = id; S.curThread = ''; el('c-agent').value = id;
+  if (typeof uiMarkAgentSeen === 'function') uiMarkAgentSeen(id);
+  renderAgentList(); loadThreads();
+  if (typeof uiSyncInspector === 'function') uiSyncInspector();
+  if (window.innerWidth <= 820) toggleSide(false);
+}
 // keepCur: stay on the current chat even when the list filter hides it.
 async function loadThreads(keepCur) {
   S.curAgent = el('c-agent').value;
@@ -270,10 +278,18 @@ async function loadThreads(keepCur) {
   const vis = (Array.isArray(all) ? all : []).filter((t) => showArch || !t.archived);
   vis.sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0) || (b.updated_ms || 0) - (a.updated_ms || 0));
   S.threads = vis; el('b-thr').textContent = vis.length;
-  el('c-list').innerHTML = vis.length ? vis.map((t) => `<div class="item" style="cursor:pointer;border-color:${t.id === S.curThread ? 'var(--ac)' : 'var(--bd)'}" onclick="openThread(${ja(t.id)})"><div class="row sp"><strong>${t.pinned ? '📌 ' : ''}${esc(t.title)}</strong>${t.archived ? '<span class="badge wr">archived</span>' : ''}</div><div class="row sp"><span class="muted">${fmtT(t.updated_ms)}</span><div class="row" onclick="event.stopPropagation()"><button class="xs" onclick="pinThread(${ja(t.id)},${!t.pinned})">${t.pinned ? 'Unpin' : 'Pin'}</button><button class="xs" onclick="renameThreadUI(${ja(t.id)},${ja(t.title)})">✎</button><button class="xs" onclick="archiveThread(${ja(t.id)},${!t.archived})">${t.archived ? 'Restore' : 'Arch'}</button><button class="xs bad" onclick="deleteThreadUI(${ja(t.id)})">×</button></div></div></div>`).join('') : '<div class="muted">No chats yet. Type below to start one.</div>';
+  if (typeof UI !== 'undefined' && S.curAgent) UI.threadsByAgent[S.curAgent] = vis;
+  el('c-list').innerHTML = vis.length ? vis.map((t) => `<div class="item" style="cursor:pointer;border-color:${t.id === S.curThread ? 'var(--bd-focus)' : 'var(--bd)'}" onclick="openThread(${ja(t.id)});el('threads-pop')?.classList.remove('on')"><div class="row sp"><strong>${t.pinned ? '📌 ' : ''}${esc(t.title)}</strong>${t.archived ? '<span class="badge wr">archived</span>' : ''}</div><div class="row sp"><span class="muted">${fmtT(t.updated_ms)}</span><div class="row" onclick="event.stopPropagation()"><button class="xs" onclick="pinThread(${ja(t.id)},${!t.pinned})">${t.pinned ? 'Unpin' : 'Pin'}</button><button class="xs" onclick="renameThreadUI(${ja(t.id)},${ja(t.title)})">✎</button><button class="xs" onclick="archiveThread(${ja(t.id)},${!t.archived})">${t.archived ? 'Restore' : 'Arch'}</button><button class="xs bad" onclick="deleteThreadUI(${ja(t.id)})">×</button></div></div></div>`).join('') : '<div class="muted">No chats yet. Type below to start one.</div>';
+  if (typeof uiRenderTopTabs === 'function') uiRenderTopTabs();
   if (S.curThread && (keepCur || vis.some((t) => t.id === S.curThread))) await openThread(S.curThread);
   else if (vis[0]) await openThread(vis[0].id);
-  else { S.curThread = ''; el('c-head').textContent = 'New chat'; el('c-msgs').innerHTML = '<div class="muted">Say hello to start a chat.</div>'; el('c-tracebtn').style.display = 'none'; }
+  else {
+    S.curThread = ''; el('c-head').textContent = 'New thread';
+    const ag = (S.agents || []).find((a) => a.id === S.curAgent);
+    el('c-msgs').innerHTML = `<div class="msgs-empty">${ag && typeof uiAvatarSvg === 'function' ? uiAvatarSvg(ag, 48) : ''}<strong>${esc(ag ? ag.name : 'BloodBot')}</strong><div class="muted">${esc(ag?.title || 'Send a message below to start.')}</div></div>`;
+    el('c-tracebtn').style.display = 'none';
+    if (typeof uiRenderTopTabs === 'function') uiRenderTopTabs();
+  }
 }
 async function pinThread(id, pinned) { await api(`/api/threads/${encodeURIComponent(id)}/pin`, { method: 'POST', body: JSON.stringify({ pinned }) }); loadThreads(); }
 async function archiveThread(id, archived) { await api(`/api/threads/${encodeURIComponent(id)}/archive`, { method: 'POST', body: JSON.stringify({ archived }) }); loadThreads(); }
@@ -400,11 +416,14 @@ async function openThread(id) {
   const th = S.threads.find((x) => x.id === id), agId = th?.agent_id || S.curAgent, ag = S.agents.find((x) => x.id === agId);
   el('c-head').textContent = th ? th.title : id;
   el('c-prov').textContent = ag ? `${ag.name} · ${ag.provider}${ag.model ? '/' + ag.model : ''}` : '—';
+  if (el('c-in')) el('c-in').placeholder = ag ? `Message ${ag.name}…` : 'Message…';
+  if (typeof uiRenderTopTabs === 'function') uiRenderTopTabs();
   const [msgs, aprs, reacts] = await Promise.all([api(`/api/threads/${encodeURIComponent(id)}/messages`), api('/api/approvals?status=pending'), api(`/api/threads/${encodeURIComponent(id)}/reactions`)]);
   const last = [...(msgs || [])].reverse().find((m) => m.trace_id);
   S.lastTrace = last ? last.trace_id : ''; el('c-tracebtn').style.display = S.lastTrace ? 'inline-flex' : 'none';
+  if (typeof uiRenderTopTabs === 'function') uiRenderTopTabs();
   const inlineAprs = (Array.isArray(aprs) ? aprs : []).filter((a) => a.thread_id === id || (agId && a.agent_id === agId && !a.thread_id));
-  let html = (msgs || []).length ? msgs.map((m) => `<div class="msg ${m.role === 'user' ? 'user' : ''}" data-mid="${esc(m.id)}" data-role="${esc(m.role)}"><div class="meta"><strong>${m.role === 'user' ? 'You' : esc(ag ? ag.name : m.role)}</strong><span>${fmtT(m.created_ms)}</span>${m.trace_id ? `<a href="#" class="muted" title="Inspect trace" onclick="event.preventDefault();jumpTrace(${ja(m.trace_id)})">⋯</a>` : ''}</div>${msgBody(m)}</div>`).join('') : '<div class="muted">Empty thread — send the first message below.</div>';
+  let html = (msgs || []).length ? msgs.map((m) => `<div class="msg ${m.role === 'user' ? 'user' : ''}" data-mid="${esc(m.id)}" data-role="${esc(m.role)}"><div class="meta"><strong>${m.role === 'user' ? 'You' : esc(ag ? ag.name : m.role)}</strong><span>${fmtT(m.created_ms)}</span>${m.trace_id ? `<a href="#" class="muted" title="Inspect trace" onclick="event.preventDefault();jumpTrace(${ja(m.trace_id)})">⋯</a>` : ''}</div>${msgBody(m)}</div>`).join('') : `<div class="msgs-empty">${ag && typeof uiAvatarSvg === 'function' ? uiAvatarSvg(ag, 48) : ''}<strong>${esc(ag ? ag.name : 'BloodBot')}</strong><div class="muted">${esc(ag?.title || 'Send a message below to start.')}</div></div>`;
   if (inlineAprs.length) html += inlineAprs.map((a) => renderApprovalCard(a, true)).join('');
   el('c-msgs').innerHTML = html; paintReacts(reacts); el('c-msgs').scrollTop = el('c-msgs').scrollHeight;
   if (S.pendingAtts.some((a) => a.thread_id !== id)) { S.pendingAtts = S.pendingAtts.filter((a) => a.thread_id === id); renderPending(); }
@@ -416,8 +435,11 @@ async function searchMsgs() {
 }
 function setComposerStreaming(on) {
   el('c-stop').style.display = on ? 'inline-flex' : 'none';
-  el('c-in').placeholder = on ? 'Steer active run… (Enter sends mid-run steer)' : 'Message agent… (Enter to stream)';
-  el('c-send').textContent = on ? 'Steer' : 'Send'; el('c-send').className = on ? 'wr' : 'pri';
+  el('c-in').placeholder = on ? 'Steer active run…' : 'Message…';
+  const sb = el('c-send');
+  sb.className = on ? 'comp-send wr' : 'comp-send';
+  sb.title = on ? 'Steer active run' : 'Send';
+  if (typeof uiRenderTopTabs === 'function') uiRenderTopTabs();
 }
 function finishActiveStream() {
   if (S.activeRunTimer) { clearInterval(S.activeRunTimer); S.activeRunTimer = null; }
@@ -439,7 +461,7 @@ async function sendOrSteer() {
   const th = S.threads.find((x) => x.id === S.curThread), ag = th?.agent_id || el('c-agent').value || S.agents[0]?.id;
   if (!ag) { toast('Select or create an agent first'); return; }
   if (!S.curThread) await newThread();
-  el('c-in').value = '';
+  el('c-in').value = ''; el('c-in').style.height = 'auto';
   // Name a fresh chat after its first message, as OpenBot does.
   const cur = S.threads.find((x) => x.id === S.curThread);
   if (S.curThread && (!cur || cur.title === 'New chat' || /^Thread \d/.test(cur.title || ''))) {
@@ -629,7 +651,7 @@ async function showTree(id) {
 function svgBars(items, labelFn, valFn, subFn) {
   if (!items.length) return '<div class="muted">No usage recorded yet.</div>';
   const max = Math.max(1, ...items.map(valFn)), h = items.length * 36 + 8;
-  return `<svg width="100%" viewBox="0 0 520 ${h}" style="display:block">${items.map((it, i) => { const y = i * 36 + 4, w = Math.max(6, Math.round((valFn(it) / max) * 280)); return `<text x="0" y="${y + 15}" fill="#eef0f6" font-size="12" font-family="sans-serif">${esc(labelFn(it))}</text><rect x="130" y="${y + 4}" width="280" height="14" rx="4" fill="#090a0f"/><rect x="130" y="${y + 4}" width="${w}" height="14" rx="4" fill="#dc1f3a"/><text x="418" y="${y + 15}" fill="#969db2" font-size="11" font-family="monospace">${esc(subFn(it))}</text>`; }).join('')}</svg>`;
+  return `<svg width="100%" viewBox="0 0 520 ${h}" style="display:block">${items.map((it, i) => { const y = i * 36 + 4, w = Math.max(6, Math.round((valFn(it) / max) * 280)); return `<text x="0" y="${y + 15}" fill="#ececec" font-size="12" font-family="sans-serif">${esc(labelFn(it))}</text><rect x="130" y="${y + 5}" width="280" height="12" rx="6" fill="#121212"/><rect x="130" y="${y + 5}" width="${w}" height="12" rx="6" fill="#d4d4d4"/><text x="418" y="${y + 15}" fill="#9b9b9b" font-size="11" font-family="monospace">${esc(subFn(it))}</text>`; }).join('')}</svg>`;
 }
 async function loadUsage() {
   const d = await api('/api/usage'), s = d.summary || {}, ev = d.events || [];
@@ -731,6 +753,6 @@ function checkVersion() {
     v.onclick = () => location.reload();
   }).catch(() => { if (!bootVersion) setTimeout(checkVersion, 3000); });
 }
-checkVersion();
+setTimeout(checkVersion, 1200);
 setInterval(checkVersion, 60000);
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') checkVersion(); });

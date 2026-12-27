@@ -41,8 +41,14 @@ priv fn static_asset(path: str, res: HttpResponse) -> StaticAsset {
 
 priv fn load_static_assets(repo_dir: str) -> Vec<StaticAsset> needs { std.sys.Fs } {
     let js = "application/javascript; charset=utf-8"
+    let css = "text/css; charset=utf-8"
     let out: Vec<StaticAsset> = []
     out.push(static_asset("/", serve_index_html(repo_dir)))
+    out.push(static_asset("/tokens.css", serve_static_asset(repo_dir, "web/tokens.css", css, "")))
+    out.push(static_asset("/layout.css", serve_static_asset(repo_dir, "web/layout.css", css, "")))
+    out.push(static_asset("/views.css", serve_static_asset(repo_dir, "web/views.css", css, "")))
+    out.push(static_asset("/chrome.js", serve_static_asset(repo_dir, "web/chrome.js", js, "")))
+    out.push(static_asset("/inspector.js", serve_static_asset(repo_dir, "web/inspector.js", js, "")))
     out.push(static_asset("/app.js", serve_static_asset(repo_dir, "web/app.js", js, "")))
     out.push(static_asset("/blocks.js", serve_static_asset(repo_dir, "web/blocks.js", js, "")))
     out.push(static_asset("/library.js", serve_static_asset(repo_dir, "web/library.js", js, "")))

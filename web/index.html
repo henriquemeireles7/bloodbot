@@ -3,518 +3,478 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="theme-color" content="#dc1f3a">
+<meta name="theme-color" content="#121212">
 <meta name="apple-mobile-web-app-capable" content="yes">
-<title>BloodBot — Mission Control</title>
+<title>BloodBot</title>
 <link rel="manifest" href="/manifest.webmanifest">
+<link rel="stylesheet" href="/tokens.css">
+<link rel="stylesheet" href="/layout.css">
+<link rel="stylesheet" href="/views.css">
 <style>
-:root{--bg:#090a0f;--bg2:#11131b;--bg3:#181b26;--bg4:#202433;--bd:rgba(255,255,255,.08);--bd2:rgba(255,255,255,.15);--tx:#eef0f6;--tx2:#969db2;--tx3:#666d84;--ac:#dc1f3a;--ac2:#f13552;--acg:rgba(220,31,58,.15);--ok:#22c55e;--okg:rgba(34,197,94,.14);--wr:#f59e0b;--wrg:rgba(245,158,11,.15);--in:#38bdf8;--ing:rgba(56,189,248,.14);--r:12px;--mono:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;--sans:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Roboto,sans-serif}
-*{box-sizing:border-box;margin:0;padding:0}
-html,body{max-width:100vw;overflow-x:hidden;background:var(--bg);color:var(--tx);font-family:var(--sans);font-size:14px;line-height:1.45}
-body{display:flex;min-height:100vh}
-button,input,select,textarea{font:inherit;color:inherit}
-button{cursor:pointer;border:1px solid var(--bd);background:var(--bg3);padding:7px 12px;border-radius:8px;transition:.15s;display:inline-flex;align-items:center;gap:6px;font-weight:500;max-width:100%}
-button:hover{background:var(--bg4);border-color:var(--bd2)}
-button:disabled{opacity:.55;cursor:not-allowed}
-button.pri{background:var(--ac);border-color:var(--ac);color:#fff}
-button.pri:hover{background:var(--ac2)}
-button.ok{background:var(--okg);border-color:rgba(34,197,94,.35);color:#86efac}
-button.bad{background:var(--acg);border-color:rgba(220,31,58,.45);color:#fda4af}
-button.wr{background:var(--wrg);border-color:rgba(245,158,11,.4);color:#fcd34d}
-button.sm{padding:4px 9px;font-size:12px;border-radius:7px}
-button.xs{padding:2px 6px;font-size:11px;border-radius:6px}
-input,select,textarea{background:var(--bg);border:1px solid var(--bd);border-radius:8px;padding:8px 10px;width:100%;min-width:0;outline:none}
-input:focus,select:focus,textarea:focus{border-color:var(--ac)}
-textarea{resize:vertical;min-height:74px;font-family:var(--mono);font-size:12.5px}
-.side{width:244px;flex:0 0 244px;background:var(--bg2);border-right:1px solid var(--bd);display:flex;flex-direction:column;padding:14px 10px;gap:6px;position:sticky;top:0;height:100vh}
-.logo{display:flex;align-items:center;gap:10px;padding:6px 8px 12px;border-bottom:1px solid var(--bd);margin-bottom:4px}
-.mark{width:30px;height:30px;border-radius:9px;background:linear-gradient(135deg,var(--ac),#7f0c20);display:grid;place-items:center;font-weight:800;font-size:15px;box-shadow:0 0 22px var(--acg);flex:0 0 30px}
-.logo h1{font-size:15px;font-weight:700;letter-spacing:-.01em}
-.logo small{display:block;color:var(--tx3);font-size:11px;font-family:var(--mono)}
-.nav{display:flex;flex-direction:column;gap:2px;flex:1;overflow-y:auto}
-.nav button{justify-content:space-between;background:transparent;border:1px solid transparent;padding:8px 10px;color:var(--tx2);font-size:13px;width:100%}
-.nav button:hover{background:var(--bg3);color:var(--tx)}
-.nav button.on{background:var(--acg);border-color:rgba(220,31,58,.38);color:#fff}
-.badge{font-size:11px;font-family:var(--mono);padding:1px 7px;border-radius:99px;background:var(--bg4);color:var(--tx2);white-space:nowrap}
-.badge.red{background:var(--ac);color:#fff}.badge.ok{background:var(--okg);color:#86efac}.badge.wr{background:var(--wrg);color:#fcd34d}.badge.in{background:var(--ing);color:#7dd3fc}
-.sse{padding:9px 8px;border-top:1px solid var(--bd);font-size:12px;color:var(--tx2);display:flex;align-items:center;gap:8px}
-.dot{width:8px;height:8px;border-radius:50%;background:var(--wr);flex:0 0 8px}
-.dot.live{background:var(--ok);box-shadow:0 0 8px var(--ok)}
-.main{flex:1;min-width:0;display:flex;flex-direction:column;max-width:100%}
-.top{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:12px 18px;border-bottom:1px solid var(--bd);background:rgba(17,19,27,.86);backdrop-filter:blur(10px);position:sticky;top:0;z-index:10;flex-wrap:wrap}
-.top h2{font-size:16px;font-weight:650}
-.mob{display:none}
-.view{padding:18px;display:none;flex-direction:column;gap:16px;max-width:1440px;width:100%;min-width:0}
-.view.on{display:flex}
-.grid{display:grid;gap:14px;min-width:0}
-.g5{grid-template-columns:repeat(auto-fit,minmax(min(165px,100%),1fr))}
-.g3{grid-template-columns:repeat(auto-fit,minmax(min(270px,100%),1fr))}
-.g2{grid-template-columns:repeat(auto-fit,minmax(min(330px,100%),1fr))}
-.card{background:var(--bg2);border:1px solid var(--bd);border-radius:var(--r);padding:15px;display:flex;flex-direction:column;gap:11px;min-width:0}
-.card h3{font-size:13.5px;font-weight:650;color:var(--tx);display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
-.kpi .val{font-size:26px;font-weight:750;letter-spacing:-.02em;font-family:var(--mono)}
-.kpi .sub{font-size:12px;color:var(--tx2)}
-.row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}
-.row.sp{justify-content:space-between}
-.row.nw{flex-wrap:nowrap}
-.col{display:flex;flex-direction:column;gap:8px;min-width:0}
-.item{background:var(--bg3);border:1px solid var(--bd);border-radius:10px;padding:11px;display:flex;flex-direction:column;gap:6px;min-width:0}
-.muted{color:var(--tx2);font-size:12.5px}
-.mono{font-family:var(--mono);font-size:12px;word-break:break-word}
-.split{display:grid;grid-template-columns:minmax(250px,290px) minmax(0,1fr);gap:14px;min-height:70vh}
-.chatbox{position:relative;display:flex;flex-direction:column;height:calc(100vh - 110px);min-width:0}
-.agentlist{gap:4px;max-height:34vh;overflow-y:auto}
-.agentlist .sec{font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--mu,#8a8f98);margin:6px 2px 2px}
-.agentrow{display:flex;align-items:center;gap:8px;padding:7px 9px;border-radius:9px;cursor:pointer;border:1px solid transparent}
-.agentrow:hover{background:rgba(255,255,255,.04)}
-.agentrow.on{border-color:var(--ac);background:rgba(255,255,255,.05)}
-.agentrow .av{width:26px;height:26px;border-radius:8px;display:grid;place-items:center;font-weight:700;font-size:12px;background:var(--ac);color:#fff;flex:none}
-.agentrow .nm{display:flex;flex-direction:column;min-width:0}
-.agentrow .nm small{color:var(--mu,#8a8f98);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.agentrow.paused{opacity:.55}
-.msgs{flex:1;overflow-y:auto;display:flex;flex-direction:column;gap:10px;padding-right:4px;min-width:0}
-.msg{padding:11px 13px;border-radius:11px;border:1px solid var(--bd);background:var(--bg3);max-width:92%;word-break:break-word;overflow-wrap:anywhere}
-.msg.user{align-self:flex-end;background:var(--acg);border-color:rgba(220,31,58,.38)}
-.msg.stream{border-color:var(--in);box-shadow:0 0 0 1px rgba(56,189,248,.18)}
-.msg .meta{font-size:11px;color:var(--tx3);margin-bottom:5px;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
-.toolcard{border:1px solid var(--bd);border-radius:9px;background:var(--bg2);margin:6px 0;font-size:12.5px}
-.toolcard summary{display:flex;align-items:center;gap:8px;padding:6px 10px;cursor:pointer;list-style:none;min-width:0}
-.toolcard summary::-webkit-details-marker{display:none}
-.tc-dot{width:7px;height:7px;border-radius:50%;flex:0 0 7px;background:var(--ok)}
-.tc-running .tc-dot{background:var(--in);animation:pulse 1s infinite}
-.tc-error .tc-dot{background:var(--ac)}
-.tc-in{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--tx3)}
-.tc-st{color:var(--tx3);font-size:11px}
-.tc-error .tc-st{color:#fda4af}
-.tc-lbl{padding:4px 10px 0;color:var(--tx3);font-size:11px}
-.toolcard pre{margin:2px 10px 8px;max-height:220px;overflow:auto;white-space:pre-wrap;word-break:break-word}
-.stream-dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--ac);animation:pulse 1s infinite}
-@keyframes pulse{0%,100%{opacity:1}50%{opacity:.25}}
-.inline-card{background:var(--bg2);border:1px solid rgba(245,158,11,.45);border-left:3px solid var(--wr);border-radius:10px;padding:11px;display:flex;flex-direction:column;gap:7px}
-.inline-card.takeover{border-color:rgba(220,31,58,.5);border-left-color:var(--ac)}
-a.btn{border:1px solid var(--bd);background:var(--bg3);padding:5px 10px;border-radius:8px;color:inherit;text-decoration:none;font-size:12.5px;display:inline-flex;align-items:center}a.btn:hover{background:var(--bg4)}
-.lib-wrap{display:grid;grid-template-columns:minmax(200px,240px) minmax(0,1fr) minmax(240px,340px);gap:14px;min-height:70vh}
-.lib-f{display:flex;align-items:center;gap:6px;padding:7px 9px;border-radius:8px;cursor:pointer;border:1px solid transparent}
-.lib-f:hover,.lib-f.on{background:var(--bg3)}.lib-f.on{border-color:var(--bd2)}.lib-f.drop{border-color:var(--ac);background:var(--bg4)}
-.lib-fn{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.lib-tools{display:none;gap:3px}.lib-f:hover .lib-tools{display:inline-flex}.lib-tools button{padding:1px 6px}
-.lib-bar input{flex:1;min-width:0;margin:0}.lib-bar select{width:auto;margin:0}
-.lib-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px;align-content:start}
-#ag-grid .card{content-visibility:auto;contain-intrinsic-size:auto 190px}
-.ag-menu{position:absolute;z-index:60;display:flex;flex-direction:column;gap:2px;min-width:160px;max-height:260px;overflow:auto;padding:6px;background:var(--bg2,#14161d);border:1px solid var(--bd);border-radius:10px;box-shadow:0 8px 24px rgba(0,0,0,.4)}
-.ag-menu button{text-align:left}.ag-menu button.on{border-color:var(--ac)}
-.sk-row{cursor:pointer}.sk-row.sel{border-color:var(--ac)}
-.st-test{font-size:12px;margin-top:4px}.st-test .ok{color:#86efac}.st-test .bad{color:#fda4af}
-.lib-card{content-visibility:auto;contain-intrinsic-size:auto 170px;position:relative;background:var(--bg3);border:1px solid var(--bd);border-radius:10px;padding:8px;cursor:pointer;display:flex;flex-direction:column;gap:3px;min-width:0}
-.lib-card:hover{border-color:var(--bd2)}.lib-card.sel{border-color:var(--ac)}.lib-card.cur{box-shadow:0 0 0 2px var(--ac) inset}
-.lib-card input{position:absolute;top:6px;left:6px;width:auto;margin:0;z-index:1}
-.lib-pic{height:96px;display:flex;align-items:center;justify-content:center;border-radius:7px;background:var(--bg2);overflow:hidden}.lib-pic img{width:100%;height:100%;object-fit:cover}.lib-ic{font-size:34px}
-.lib-nm{font-weight:600;font-size:12.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}.lib-meta{font-size:11px}
-.lib-big{max-width:100%;border-radius:8px;border:1px solid var(--bd)}.lib-txt{max-height:55vh;overflow:auto;white-space:pre-wrap;word-break:break-word}
-@media(max-width:1100px){.lib-wrap{grid-template-columns:minmax(180px,220px) minmax(0,1fr)}.lib-prev{grid-column:1/-1}}
-@media(max-width:860px){.lib-wrap{grid-template-columns:1fr}}
-.ask-row{gap:6px}.ask-row .ask-in{flex:1;min-width:0;margin:0}
-.att-row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
-.att-chip{background:var(--bg3);border:1px solid var(--bd);border-radius:8px;padding:5px 8px;font-size:12px;display:inline-flex;align-items:center;gap:6px;max-width:100%}
-.att-img{max-width:180px;max-height:120px;border-radius:8px;border:1px solid var(--bd2);display:block;object-fit:cover}
-.att-chip{color:inherit;text-decoration:none;position:relative}.att-chip:hover{border-color:var(--bd2)}
-.att-pic{padding:3px}.att-name{max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.att-x{border:0;background:var(--bg2);color:var(--tx2);border-radius:50%;width:18px;height:18px;padding:0;font-size:10px;line-height:18px;cursor:pointer}
-.att-pic .att-x{position:absolute;top:4px;right:4px}
-.reacts{display:flex;gap:4px;align-items:center;margin-top:6px;flex-wrap:wrap}.react-b{font-size:15px;line-height:1;padding:3px 7px;border-radius:999px;border:1px solid var(--bd);background:var(--bg2)}button.react-b.mine{cursor:pointer;border-color:rgba(220,31,58,.45)}.react-add{position:relative;display:inline-flex}.react-plus{font-size:12px;padding:2px 7px;border-radius:999px;opacity:.55}.msg:hover .react-plus,.react-add.open .react-plus{opacity:1}.react-pick{display:none;position:absolute;bottom:120%;left:0;z-index:5;background:var(--bg2);border:1px solid var(--bd);border-radius:10px;padding:4px;gap:2px;white-space:nowrap}.react-add.open .react-pick{display:flex}.react-pick button{font-size:17px;padding:3px 5px;background:none;border:0;cursor:pointer}
-.msg-atts{margin-top:6px}.utext{white-space:pre-wrap}
-.chatbox.dropping{outline:2px dashed var(--ac);outline-offset:-6px}
-.chatbox.dropping::after{content:"Drop files to attach";position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-weight:600;background:rgba(0,0,0,.35);border-radius:inherit;pointer-events:none}
-.md h1,.md h2,.md h3,.md h4{margin:6px 0 4px;font-weight:700;line-height:1.25}
-.md h1{font-size:16px}.md h2{font-size:15px}.md h3{font-size:14px}
-.md p{margin:4px 0}.md ul,.md ol{padding-left:18px;margin:4px 0}
-.md blockquote{border-left:3px solid var(--ac);padding-left:10px;color:var(--tx2);margin:6px 0}
-.md code{background:var(--bg);padding:1px 5px;border-radius:5px;font-family:var(--mono);font-size:12px}
-.md a{color:var(--in);text-decoration:underline}
-.codeblk{background:var(--bg);border:1px solid var(--bd);border-radius:9px;margin:7px 0;overflow:hidden}
-.codehdr{display:flex;justify-content:space-between;align-items:center;padding:5px 9px;background:rgba(255,255,255,.03);border-bottom:1px solid var(--bd);font-size:11px;font-family:var(--mono);color:var(--tx2)}
-.codeblk pre{padding:9px;overflow-x:auto;font-family:var(--mono);font-size:12px;line-height:1.45;margin:0}
-.codeblk pre code{background:none;padding:0}
-.md hr{border:0;border-top:1px solid var(--bd2);margin:8px 0}.md del{color:var(--tx3)}.md ul.tasks{list-style:none;padding-left:4px}
-.bbsvg text{fill:var(--tx);font:11.5px var(--sans)}.bbsvg .bbmut{fill:var(--tx2);font-size:10.5px}.bbsvg .bbbig{font-size:26px;font-weight:700}.bbsvg .bbgrid{stroke:var(--bd2);stroke-width:1}
-.bbsvg .bbtgt{stroke:var(--wr);stroke-width:1.5;stroke-dasharray:5 4}.bbsvg .bbnode{fill:var(--bg3);stroke:var(--bd2);stroke-width:1.2}.bbsvg .bbnote{fill:var(--wrg);stroke:rgba(245,158,11,.4)}
-.bbsvg .bbedge{fill:none;stroke:#969db2;stroke-width:1.4}.bbsvg .bbedge.dash{stroke-dasharray:4 3}.bbsvg .bbedge.thick{stroke-width:2.6}.bbsvg .bbelbl{fill:var(--bg2);stroke:var(--bd)}
-.bbleg{display:flex;flex-wrap:wrap;gap:10px;font-size:11px;color:var(--tx2);margin-top:4px}.bbleg i{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:4px}
-.bbtitle{font-weight:700;font-size:12.5px;margin-bottom:4px}.bbmut-note{font-size:11px;color:var(--tx3);margin-bottom:4px}.bbdiag{padding:10px;overflow-x:auto;text-align:center}
-.bbhtml{display:block;width:100%;height:120px;border:0;background:#fff}
-.md-chart{background:var(--bg);border:1px solid var(--bd);border-radius:9px;padding:9px;margin:7px 0}
-.tblwrap{overflow:auto;border:1px solid var(--bd);border-radius:10px;max-height:420px;max-width:100%}
-table{width:100%;border-collapse:collapse;font-size:12.5px}
-th,td{padding:7px 9px;border-bottom:1px solid var(--bd);text-align:left;vertical-align:top}
-th{background:var(--bg3);color:var(--tx2);font-weight:600;position:sticky;top:0}
-tr:hover td{background:rgba(255,255,255,.02)}
-.barwrap{height:16px;background:var(--bg);border-radius:5px;overflow:hidden;position:relative;min-width:120px}
-.bar{position:absolute;top:2px;bottom:2px;border-radius:4px;min-width:4px}
-.bar.turn{background:var(--ac)}.bar.provider{background:var(--in)}.bar.tool{background:var(--ok)}.bar.err{background:var(--wr)}
-.modalbg{position:fixed;inset:0;background:rgba(0,0,0,.7);display:none;place-items:center;padding:16px;z-index:50}
-.modalbg.on{display:grid}
-.modal{background:var(--bg2);border:1px solid var(--bd2);border-radius:14px;max-width:580px;width:100%;padding:18px;display:flex;flex-direction:column;gap:12px;max-height:90vh;overflow-y:auto}
-pre.code{background:var(--bg);border:1px solid var(--bd);border-radius:8px;padding:10px;overflow:auto;font-family:var(--mono);font-size:12px;white-space:pre-wrap;word-break:break-word;max-height:300px}
-.pillbtn{display:flex;gap:6px;flex-wrap:wrap}
-.pillbtn button.on{background:var(--acg);border-color:var(--ac);color:#fff}
-.sec-hdr{font-size:11.5px;text-transform:uppercase;letter-spacing:.08em;color:var(--tx3);font-weight:700;padding:4px 2px}
-.toast{position:fixed;right:16px;bottom:16px;background:var(--bg3);border:1px solid var(--bd2);padding:10px 14px;border-radius:10px;font-size:13px;z-index:60;display:none;max-width:calc(100vw - 32px)}
-.toast.on{display:block}
-.backdrop{display:none;position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:35}
-.backdrop.on{display:block}
-@media(max-width:860px){
-  .side{position:fixed;left:-260px;z-index:40;transition:.2s}
-  .side.open{left:0}
-  .mob{display:inline-flex}
-  .split{grid-template-columns:1fr;min-height:auto}
-  .chatbox{height:calc(100vh - 150px)}
-  .view{padding:12px}
-  .top{padding:10px 12px}
-}
-.onb{position:fixed;inset:0;z-index:60;background:rgba(5,6,10,.82);backdrop-filter:blur(6px);display:none;align-items:flex-start;justify-content:center;overflow-y:auto;padding:5vh 14px}
-.onb.on{display:flex}
-.onb-box{background:var(--bg2);border:1px solid var(--bd2);border-radius:16px;padding:24px;width:min(880px,100%);display:flex;flex-direction:column;gap:14px}
-.onb-box h2{font-size:22px}.onb-box label{display:flex;flex-direction:column;gap:5px;color:var(--tx2);font-size:13px}
-.onb-box ol{padding-left:20px;display:flex;flex-direction:column;gap:4px}
-.ob-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(380px,100%),1fr));gap:12px}
-.ob-card.sel{border-color:var(--ac)}.ob-card button[disabled]{opacity:.45;cursor:not-allowed}
-.ob-cmd{display:flex;flex-direction:column;gap:4px;font-size:12px}
-.ob-cmd code{flex:1;min-width:0;overflow-x:auto;white-space:nowrap;background:var(--bg);border:1px solid var(--bd);border-radius:7px;padding:6px 8px;font-family:var(--mono)}
-.ob-ok{color:var(--ok)}.ob-bad{color:var(--ac2);word-break:break-word}
-.ob-dots{display:flex;gap:6px}.ob-dot{width:26px;height:4px;border-radius:4px;background:var(--bg4)}.ob-dot.on{background:var(--ac)}
-.ob-names{font-size:12px;line-height:1.5;margin-top:2px}.ob-found{border-color:var(--ac)}
+.react-pick{display:none;position:absolute;bottom:120%;left:0;z-index:5;background:var(--bg-surf2);border:1px solid var(--bd2);border-radius:10px;padding:4px;gap:2px;white-space:nowrap}
+.ask-row .ask-in{flex:1;min-width:0;margin:0}
 </style>
 </head>
 <body>
-<div class="backdrop" id="backdrop" onclick="toggleSide(false)"></div>
-<aside class="side" id="side">
-  <div class="logo">
-    <div class="mark">B</div>
-    <div><h1>BloodBot</h1><small id="ver">pure blood</small></div>
-  </div>
-  <nav class="nav" id="nav">
-    <button class="on" data-tab="chat"><span>Chats</span><span class="badge" id="b-thr">0</span></button>
-    <button data-tab="mission"><span>Mission Control</span><span class="badge red" id="b-apr">0</span></button>
-    <button data-tab="channels"><span>Channels</span><span class="badge" id="b-chn">0</span></button>
-    <button data-tab="agents"><span>Agents</span><span class="badge" id="b-ag">0</span></button>
-    <button data-tab="board"><span>Work Board</span><span class="badge" id="b-brd">0</span></button>
-    <button data-tab="usage"><span>Usage</span><span class="badge" id="b-usg">0</span></button>
-    <button data-tab="traces"><span>Traces</span><span class="badge" id="b-trc">0</span></button>
-    <button data-tab="library"><span>Library</span><span class="badge" id="b-lib">0</span></button>
-    <button data-tab="tables"><span>Tables</span><span class="badge" id="b-tbl">0</span></button>
-    <button data-tab="skills"><span>Skills</span><span class="badge" id="b-skl">0</span></button>
-    <button data-tab="routines"><span>Routines &amp; Browser</span><span class="badge" id="b-rtn">0</span></button>
-    <button data-tab="vault"><span>Settings</span><span class="badge" id="b-vlt">0</span></button>
-    <button id="nav-setup"><span>Connect providers</span><span class="badge">setup</span></button>
-  </nav>
-  <div class="sse"><span class="dot" id="sse-dot"></span><span id="sse-txt">Connecting SSE…</span></div>
-</aside>
+<div class="backdrop" id="backdrop" onclick="toggleSide(false);el('shell').classList.remove('insp-mob-open')"></div>
 
-<div class="main">
-  <header class="top">
-    <div class="row">
-      <button class="mob sm" onclick="toggleSide()">☰</button>
-      <h2 id="title">Chats</h2>
+<div class="app-shell" id="shell">
+  <!-- TOP 40px BROWSER-STYLE CHROME BAR -->
+  <header class="topbar">
+    <div class="tb-left">
+      <div class="row nw" style="gap:2px">
+        <button class="icon-btn mob-only" onclick="toggleSide()" title="Agents">☰</button>
+        <div class="tb-nav-arrows">
+          <button class="icon-btn" onclick="uiNavHist(-1)" title="Back">←</button>
+          <button class="icon-btn" onclick="uiNavHist(1)" title="Forward">→</button>
+        </div>
+      </div>
+      <button class="icon-btn desk-only" onclick="uiToggleSidebar()" title="Toggle sidebar">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35"><rect x="2" y="2.5" width="12" height="11" rx="2"/><line x1="6" y1="2.5" x2="6" y2="13.5"/></svg>
+      </button>
     </div>
-    <div class="row">
-      <button class="sm" onclick="openTemplateModal()">+ Team Template</button>
-      <button class="sm" onclick="obOpen('import')">Migrate OpenBot</button>
-      <button class="sm pri" onclick="refreshAll()">↻ Refresh</button>
+
+    <div class="tb-center">
+      <div class="tb-tabs" id="top-tabs"></div>
+      <div class="tb-actions">
+        <span id="title" class="sr-only">Chats</span>
+        <button class="icon-btn" id="tb-trace-btn" style="display:none" onclick="jumpTrace(S.lastTrace)" title="Inspect last trace">
+          <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35"><path d="M2 8h2.5l2-4.5 2.5 9 1.8-4.5H14"/></svg>
+        </button>
+        <button class="icon-btn" onclick="obOpen('providers')" title="Providers &amp; OpenBot import">
+          <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35"><path d="M8 2L9.4 6.2L13.6 7.6L9.4 9L8 13.2L6.6 9L2.4 7.6L6.6 6.2Z"/></svg>
+        </button>
+        <button class="icon-btn tb-insp-toggle" onclick="uiToggleInspector()" title="Toggle agent settings">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35"><rect x="2" y="2.5" width="12" height="11" rx="2"/><line x1="10.5" y1="2.5" x2="10.5" y2="13.5"/></svg>
+        </button>
+      </div>
+    </div>
+
+    <div class="tb-right">
+      <div class="tb-insp-tabs" id="insp-tabs">
+        <button class="tb-tab on"><span style="opacity:.7">⚙</span><span class="tb-lbl">Agent settings</span></button>
+      </div>
+      <button class="icon-btn" onclick="uiToggleInspector()" title="Hide inspector">×</button>
     </div>
   </header>
 
-  <!-- 1. MISSION CONTROL -->
-  <section class="view" id="v-mission">
-    <div class="grid g5" id="kpis"></div>
-    <div class="card">
-      <h3><span>Live Active Runs &amp; Subagents</span><div class="row"><button class="sm pri" onclick="openSubagentModal()">+ Spawn Subagent</button><button class="sm" onclick="loadRuns()">Refresh Runs</button></div></h3>
-      <div class="col" id="m-runs"><div class="muted">Loading active runs…</div></div>
-    </div>
-    <div class="grid g2">
-      <div class="card">
-        <h3><span>Needs You — Approvals, Questions &amp; Takeovers</span><button class="sm" onclick="openAprModal()">+ Request</button></h3>
-        <div class="col" id="m-aprs"></div>
-      </div>
-      <div class="card">
-        <h3><span>Active Board Tasks</span><button class="sm" onclick="go('board')">Open Board →</button></h3>
-        <div class="col" id="m-tasks"></div>
-      </div>
-    </div>
-    <div class="card">
-      <h3><span>Subscription Providers &amp; Local Toolchain</span><span class="muted mono" id="m-db"></span></h3>
-      <div class="row" id="m-providers"></div>
-    </div>
-  </section>
+  <div class="workspace">
+    <!-- PANE 1: FAR-LEFT SLIM RAIL (ONLY Agents + Usage + Provider Rings + Gear) -->
+    <aside class="rail" id="rail">
+      <nav class="rail-nav nav" id="nav">
+        <button class="rail-btn on" data-tab="chat" title="Agents">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="6" width="16" height="12" rx="4"/><circle cx="9.5" cy="12" r="1.2" fill="currentColor"/><circle cx="14.5" cy="12" r="1.2" fill="currentColor"/><path d="M12 6V3"/><circle cx="12" cy="2.5" r="1"/></svg>
+          <span class="rail-badge" id="rail-ag-badge">0</span>
+          <span class="sse-pip" id="sse-dot" title="Connecting…"></span>
+        </button>
+        <button class="rail-btn" data-tab="usage" title="Usage">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg>
+        </button>
+      </nav>
 
-  <!-- 2. CHAT & THREADS -->
-  <section class="view on" id="v-chat">
-    <div class="split">
-      <div class="card">
-        <h3><span>Agents</span><span class="row nw"><button class="sm" onclick="agNewSection()" title="Add a sidebar section">+ Section</button><button class="sm" onclick="go('agents')" title="Add or edit agents">+ Agent</button></span></h3>
-        <select id="c-agent" onchange="loadThreads()" style="display:none"></select>
-        <div class="col agentlist" id="c-agents"></div>
-        <h3 style="margin-top:6px"><span>Chats</span><button class="sm pri" onclick="newThread()">+ New chat</button></h3>
-        <div class="row nw"><input id="c-q" placeholder="Search messages…" onkeydown="if(event.key==='Enter')searchMsgs()"><button class="sm" onclick="searchMsgs()">Go</button></div>
-        <label class="row muted" style="font-size:12px"><input type="checkbox" id="c-arch" onchange="loadThreads()" style="width:auto"> Show archived</label>
-        <div class="col" id="c-list" style="overflow-y:auto;max-height:40vh"></div>
+      <div class="rail-spacer"></div>
+      <div class="rail-rings" id="rail-rings"></div>
+      <div class="rail-sep"></div>
+
+      <div class="rail-bot">
+        <button class="rail-btn" id="nav-setup" title="Connect providers &amp; import OpenBot">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M9.5 9.5a2.5 2.5 0 1 1 3.6 2.2c-.7.4-1.1.9-1.1 1.8"/><circle cx="12" cy="17" r=".8" fill="currentColor"/></svg>
+        </button>
+        <button class="rail-btn" data-tab="vault" onclick="go('vault')" title="Settings">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>
+          <span class="sr-only">Settings</span>
+        </button>
+        <span id="sse-txt" class="sr-only">Connecting…</span>
+        <span id="ver" class="sr-only">pure blood</span>
       </div>
-      <div class="card chatbox">
-        <div class="row sp">
-          <div class="row"><strong id="c-head">Select or create a thread</strong><span class="badge in" id="c-prov">—</span></div>
-          <div class="row">
-            <button class="sm bad" id="c-stop" style="display:none" onclick="stopActiveChatRun()">■ Stop Run</button>
-            <button class="sm" id="c-tracebtn" style="display:none" onclick="jumpTrace(S.lastTrace)">Inspect Trace →</button>
+
+      <!-- Hidden compatibility counters updated by app.js/agents.js/settings.js/library.js -->
+      <div class="sr-only" aria-hidden="true">
+        <span id="b-thr">0</span><span id="b-apr">0</span><span id="b-chn">0</span><span id="b-ag">0</span>
+        <span id="b-brd">0</span><span id="b-usg">0</span><span id="b-trc">0</span><span id="b-lib">0</span>
+        <span id="b-tbl">0</span><span id="b-skl">0</span><span id="b-rtn">0</span><span id="b-vlt">0</span>
+      </div>
+    </aside>
+
+    <!-- PANE 2: LEFT AGENTS SIDEBAR (Pinned 3-col Grid + Collapsible Sections) -->
+    <aside class="ag-pane" id="side">
+      <div class="ag-top">
+        <div class="ag-search-wrap">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="7" cy="7" r="4.8"/><path d="M10.7 10.7L14 14"/></svg>
+          <input id="ag-search" placeholder="Search" oninput="uiSearchAgents(this.value)">
+          <button class="icon-btn" style="width:22px;height:22px" onclick="agNewSection()" title="Add section">
+            <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2 4h12M4.5 8h7M6.5 12h3"/></svg>
+          </button>
+        </div>
+        <button class="icon-btn" onclick="uiOpenNewAgentModal()" title="New agent">
+          <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M8 3V13M3 8H13"/></svg>
+        </button>
+      </div>
+
+      <div class="ag-filter-bar">
+        <div class="ag-tabs">
+          <button class="ag-ftab on" id="ag-f-all" onclick="uiSetFilter('all')">All</button>
+          <button class="ag-ftab" id="ag-f-unread" onclick="uiSetFilter('unread')">Unread <span class="ag-ucnt" id="ag-unread-cnt" style="display:none">0</span></button>
+        </div>
+        <button class="icon-btn" onclick="go('agents')" title="Manage all agents &amp; sections">
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M2.5 4.5H13.5M4.5 8H11.5M6.5 11.5H9.5"/></svg>
+        </button>
+      </div>
+
+      <select id="c-agent" onchange="loadThreads()" style="display:none"></select>
+      <div class="ag-scroll" id="c-agents"></div>
+    </aside>
+
+    <!-- PANE 3: CENTER STAGE -->
+    <main class="stage">
+      <!-- CHAT CANVAS -->
+      <section class="view on" id="v-chat">
+        <div class="chatbox">
+          <div class="chat-subbar" id="chat-subbar">
+            <div class="row"><strong id="c-head">New thread</strong><span class="badge" id="c-prov">—</span></div>
+            <div class="row">
+              <button class="xs" id="c-tracebtn" style="display:none" onclick="jumpTrace(S.lastTrace)">Inspect trace</button>
+            </div>
+          </div>
+
+          <div class="msgs" id="c-msgs">
+            <div class="msgs-empty"><div>Pick an agent on the left and start a conversation.</div></div>
+          </div>
+
+          <div class="composer-area">
+            <div class="att-row" id="c-atts"></div>
+            <div class="composer-pill">
+              <input type="file" id="c-file" multiple style="display:none" onchange="uploadAttachment(this)">
+              <button class="comp-plus" title="Attach files (or paste / drop)" onclick="el('c-file').click()">+</button>
+              <textarea id="c-in" rows="1" placeholder="Message…" oninput="this.style.height='auto';this.style.height=Math.min(140,this.scrollHeight)+'px'" onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();sendOrSteer()}"></textarea>
+              <button class="sm bad comp-stop" id="c-stop" style="display:none" onclick="stopActiveChatRun()">■ Stop</button>
+              <button class="comp-mic" onclick="el('c-in').focus()" title="Focus composer">
+                <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round"><rect x="5.7" y="2.2" width="4.6" height="7.4" rx="2.3"/><path d="M3.5 7.5a4.5 4.5 0 0 0 9 0M8 12v2.2"/></svg>
+              </button>
+              <button class="comp-send" id="c-send" onclick="sendOrSteer()" title="Send">
+                <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 12.5V3.5M4 7.5L8 3.5L12 7.5"/></svg>
+              </button>
+            </div>
           </div>
         </div>
-        <div class="msgs" id="c-msgs"><div class="muted">Pick an agent on the left and say hello.</div></div>
-        <div class="att-row" id="c-atts"></div>
-        <div class="row nw">
-          <input type="file" id="c-file" multiple style="display:none" onchange="uploadAttachment(this)">
-          <button class="sm" title="Attach files (or paste / drop them here)" onclick="el('c-file').click()">📎</button>
-          <input id="c-in" placeholder="Message… (Enter to send, Shift+Enter for a new line)" onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();sendOrSteer()}">
-          <button class="pri" id="c-send" onclick="sendOrSteer()">Send</button>
+      </section>
+
+      <!-- USAGE WORKSPACE -->
+      <section class="view" id="v-usage">
+        <div class="view-hdr">
+          <h2>Usage</h2>
+          <div class="row"><button class="sm" onclick="loadUsage();uiRefreshRings()">↻ Refresh</button><button class="sm" onclick="go('chat')">← Back to Agents</button></div>
         </div>
-      </div>
-    </div>
-  </section>
-
-  <!-- 3. CHANNELS -->
-  <section class="view" id="v-channels">
-    <div class="split">
-      <div class="card">
-        <h3><span>Group Channels</span><button class="sm pri" onclick="openChannelModal()">+ New</button></h3>
-        <div class="col" id="ch-list"></div>
-      </div>
-      <div class="card chatbox">
-        <div class="row sp">
-          <div><strong id="ch-head">Select a channel</strong> <span class="muted mono" id="ch-members"></span></div>
-          <button class="sm" onclick="loadChannelMsgs()">↻</button>
-        </div>
-        <div class="msgs" id="ch-msgs"><div class="muted">Create or select a group channel so multiple agents and founders can collaborate in one shared feed.</div></div>
-        <div class="row nw">
-          <select id="ch-author" style="max-width:165px"></select>
-          <input id="ch-in" placeholder="Post to channel… (Markdown supported)" onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();postChannelMsg()}">
-          <button class="pri" onclick="postChannelMsg()">Post</button>
-        </div>
-      </div>
-    </div>
-  </section>
-
-  <!-- 4. AGENTS -->
-  <section class="view" id="v-agents">
-    <div class="card">
-      <h3><span>Create / Update Agent</span><button class="sm" onclick="el('ag-form').style.display=el('ag-form').style.display==='none'?'grid':'none'">Toggle Form</button></h3>
-      <div class="grid g3" id="ag-form">
-        <input id="af-name" placeholder="Name (e.g. Ops Agent)">
-        <input id="af-title" placeholder="Title / Role">
-        <input id="af-sec" list="af-secs" placeholder="Section (e.g. general, engineering, founders)" value="general"><datalist id="af-secs"></datalist>
-        <select id="af-prov"><option value="claude">claude (Claude Code sub)</option><option value="codex">codex (Codex CLI sub)</option><option value="gemini">gemini (Gemini CLI sub)</option><option value="opencode">opencode (OpenCode CLI, free + any provider)</option><option value="mock">mock (local deterministic)</option></select>
-        <input id="af-model" list="af-models" placeholder="Model (empty = provider default)"><datalist id="af-models"></datalist>
-        <input id="af-ws" placeholder="Workspace path" value=".">
-        <label class="row muted"><input type="checkbox" id="af-br" checked style="width:auto"> Enable blood-browser MCP</label>
-        <textarea id="af-inst" placeholder="Instructions / AGENTS.md system prompt…" style="grid-column:1/-1"></textarea>
-        <div class="row" style="grid-column:1/-1"><button class="pri" id="af-save" onclick="saveAgent()">Save Agent</button><button id="af-cancel" style="display:none" onclick="agResetForm()">Cancel edit</button></div>
-      </div>
-    </div>
-    <div class="col" id="ag-grid"></div>
-  </section>
-
-  <!-- 5. WORK BOARD -->
-  <section class="view" id="v-board">
-    <div class="card">
-      <div class="row sp">
-        <div class="pillbtn" id="b-filters">
-          <button class="on sm" onclick="setBoardFilter('',this)">All</button>
-          <button class="sm" onclick="setBoardFilter('open',this)">Open</button>
-          <button class="sm" onclick="setBoardFilter('in_progress',this)">In Progress</button>
-          <button class="sm" onclick="setBoardFilter('done',this)">Done</button>
-        </div>
-        <div class="row">
-          <input id="b-q" placeholder="Search tasks…" style="width:190px" onkeydown="if(event.key==='Enter')searchBoard()">
-          <button class="sm" onclick="searchBoard()">Search</button>
-          <button class="sm pri" onclick="el('b-open-card').style.display=el('b-open-card').style.display==='none'?'flex':'none'">+ Open Task</button>
-        </div>
-      </div>
-    </div>
-    <div class="card" id="b-open-card" style="display:none">
-      <h3>Open New Task</h3>
-      <div class="grid g3">
-        <input id="bt-title" placeholder="Task title *">
-        <input id="bt-owner" placeholder="Owner agent id/name">
-        <input id="bt-proj" placeholder="Project" value="default">
-        <input id="bt-tags" placeholder="Tags CSV" value="always,code">
-        <input id="bt-prio" type="number" value="50" placeholder="Priority">
-        <input id="bt-parent" placeholder="Parent task id (optional)">
-        <input id="bt-why" placeholder="Why this matters" style="grid-column:1/-1">
-        <input id="bt-proof" placeholder="Proof plan" style="grid-column:1/-1">
-      </div>
-      <div class="row"><button class="pri" onclick="openTask()">Create Task</button></div>
-    </div>
-    <div class="col" id="b-list"></div>
-  </section>
-
-  <!-- 6. USAGE -->
-  <section class="view" id="v-usage">
-    <div class="grid g5" id="u-kpis"></div>
-    <div class="grid g2">
-      <div class="card"><h3>Tokens &amp; Turns by Provider</h3><div id="u-prov-svg"></div></div>
-      <div class="card"><h3>Tokens &amp; Turns by Agent</h3><div id="u-ag-svg"></div></div>
-    </div>
-    <div class="card">
-      <h3>Recent Usage Events</h3>
-      <div class="tblwrap"><table><thead><tr><th>Time</th><th>Agent</th><th>Provider</th><th>Model</th><th>In / Cached / Out</th><th>Duration</th><th>Status</th></tr></thead><tbody id="u-rows"></tbody></table></div>
-    </div>
-  </section>
-
-  <!-- 7. TRACES -->
-  <section class="view" id="v-traces">
-    <div class="card">
-      <div class="row">
-        <input id="t-tid" placeholder="Filter by trace_id…" style="max-width:250px">
-        <input id="t-aid" placeholder="Filter by agent_id…" style="max-width:210px">
-        <button class="sm pri" onclick="loadTraces()">Filter</button>
-        <button class="sm" onclick="el('t-tid').value='';el('t-aid').value='';loadTraces()">Clear</button>
-      </div>
-    </div>
-    <div class="grid g2">
-      <div class="col" id="t-list"></div>
-      <div class="card" id="t-detail"><h3>Span Inspector</h3><div class="muted">Click any span bar to inspect input/output previews and errors.</div></div>
-    </div>
-  </section>
-
-  <!-- 8. TABLES -->
-  <section class="view" id="v-library">
-    <div class="lib-wrap">
-      <div class="card lib-side">
-        <h3><span>Folders</span><button class="sm" onclick="libNewFolder()">+ New</button></h3>
-        <div class="col" id="lib-folders"></div>
-        <div class="muted" style="font-size:11.5px">Drag files onto a folder to move them.</div>
-      </div>
-      <div class="card">
-        <div class="row lib-bar"><input id="lib-q" placeholder="Search files, chats and folders" oninput="libSearch(this.value)"><select id="lib-move" style="display:none" onchange="libMoveSel(this.value)"></select><span class="muted" id="lib-count"></span></div>
-        <div class="lib-grid" id="lib-grid"></div>
-      </div>
-      <div class="card lib-prev" id="lib-prev"><div class="muted">Pick a file to preview it.</div></div>
-    </div>
-  </section>
-
-  <section class="view" id="v-tables">
-    <div class="split">
-      <div class="card">
-        <h3><span>SQLite Tables</span><label class="muted row" style="font-size:11.5px"><input type="checkbox" id="tb-sys" onchange="loadTables()" style="width:auto"> bb_*</label></h3>
-        <div class="col" id="tb-list"></div>
-      </div>
-      <div class="card">
-        <h3><span>SQL Workspace</span><span class="mono muted" id="tb-sel">Select a table or write SQL</span></h3>
-        <textarea id="tb-sql" placeholder="SELECT * FROM bb_agents LIMIT 20"></textarea>
-        <div class="row">
-          <button class="pri sm" onclick="runSql(false)">▶ Run Query (SELECT)</button>
-          <button class="sm" onclick="runSql(true)">⚡ Execute SQL (DDL/DML)</button>
-          <button class="bad sm" id="tb-drop" style="display:none" onclick="dropTable()">Drop User Table</button>
-        </div>
-        <div id="tb-msg" class="muted mono"></div>
-        <div class="tblwrap" id="tb-res"></div>
-      </div>
-    </div>
-  </section>
-
-  <!-- 9. SKILLS -->
-  <section class="view" id="v-skills">
-    <div class="split">
-      <div class="col"><div class="row"><button class="sm pri" onclick="newSkill()">+ New skill</button><button class="sm" onclick="loadSkills(true)">↻ Rescan</button></div><div class="col" id="sk-list"></div></div>
-      <div class="card col">
-        <h3><span id="sk-title">Skill</span><span class="badge" id="sk-scope">—</span></h3>
-        <div class="muted mono" id="sk-path"></div>
-        <input id="sk-nm" placeholder="Name (letters, digits, - and _)">
-        <input id="sk-desc" placeholder="One line: when an agent should use this skill">
-        <textarea id="sk-body" style="min-height:52vh" placeholder="Markdown steps the agent follows"></textarea>
-        <div class="row"><button class="sm pri" onclick="saveSkill()">Save</button><button class="sm" id="sk-tog" onclick="toggleSkill()">Turn off</button><button class="sm bad" id="sk-del" onclick="delSkill()">Uninstall</button></div>
-      </div>
-    </div>
-  </section>
-
-  <!-- 10. ROUTINES & BROWSER -->
-  <section class="view" id="v-routines">
-    <div class="grid g2">
-      <div class="card">
-        <h3><span>Cron Routines &amp; Webhooks</span><button class="sm pri" onclick="runDueRoutines()">▶ Run Due Now</button></h3>
+        <div class="usage-rings-row" id="u-rings"></div>
+        <div class="grid g5" id="u-kpis"></div>
         <div class="grid g2">
-          <input id="rf-name" placeholder="Routine name">
-          <select id="rf-ag"></select>
-          <input id="rf-sched" placeholder="Cron (e.g. */15 * * * *)" value="*/30 * * * *">
-          <input id="rf-gate" placeholder="$0 gate (board or shell cmd)">
-          <textarea id="rf-prompt" placeholder="Prompt when due or webhook triggered…" style="grid-column:1/-1"></textarea>
-          <div class="row"><button class="sm pri" onclick="saveRoutine()">+ Add Routine</button></div>
+          <div class="card"><h3>Tokens &amp; Turns by Provider</h3><div id="u-prov-svg"></div></div>
+          <div class="card"><h3>Tokens &amp; Turns by Agent</h3><div id="u-ag-svg"></div></div>
         </div>
-        <div class="col" id="r-list"></div>
-      </div>
-      <div class="col">
-        <div class="card"><h3>blood-browser MCP &amp; clot</h3><div id="r-browser" class="col"></div></div>
         <div class="card">
-          <h3><span>Agent Mailbox</span><button class="sm" onclick="loadMailbox()">Refresh</button></h3>
-          <div class="grid g2">
-            <input id="mb-from" placeholder="From agent" value="founder">
-            <input id="mb-to" placeholder="To agent id/name">
-            <input id="mb-sub" placeholder="Subject" style="grid-column:1/-1">
-            <input id="mb-body" placeholder="Message body" style="grid-column:1/-1">
-            <button class="sm pri" onclick="sendMail()">Send Mail</button>
-          </div>
-          <div class="col" id="mb-list"></div>
+          <h3>Recent Usage Events</h3>
+          <div class="tblwrap"><table><thead><tr><th>Time</th><th>Agent</th><th>Provider</th><th>Model</th><th>In / Cached / Out</th><th>Duration</th><th>Status</th></tr></thead><tbody id="u-rows"></tbody></table></div>
         </div>
-      </div>
-    </div>
-  </section>
+      </section>
 
-  <!-- 11. SETTINGS: co-author, keys, MCP servers, companions -->
-  <section class="view" id="v-vault">
-    <div class="grid g2">
-      <div class="card">
-        <h3><span>Commit co-author</span><span class="badge in">agents</span></h3>
-        <div class="row nw"><input id="st-co" placeholder="Name &lt;email&gt; (empty turns it off)"><button class="sm pri" onclick="saveCoAuthor()">Save</button></div>
-        <div class="muted" id="st-co-state"></div>
-      </div>
-      <div class="card">
-        <h3><span>Agents, models &amp; sections</span></h3>
-        <div class="muted">Each agent's provider, model, section and profile live on the Agents page. Agents change all of these settings themselves by MCP.</div>
-        <div class="row"><button class="sm" onclick="go('agents')">Open Agents</button></div>
-      </div>
-    </div>
-    <div class="grid g2">
-      <div class="card">
-        <h3><span>API keys &amp; secrets</span><span class="badge ok">values never shown</span></h3>
-        <div class="grid g2">
-          <input id="vl-name" placeholder="Secret name (e.g. STRIPE_KEY)">
-          <select id="vl-kind"><option value="api_key">api_key</option><option value="token">token</option><option value="password">password</option><option value="webhook">webhook</option></select>
-          <input id="vl-scope" placeholder="Scope (global or agent_id)" value="global">
-          <input id="vl-val" type="password" placeholder="Secret value (encrypted at rest)">
+      <!-- SETTINGS (Vault, MCP, Co-Author, Companions, Providers) -->
+      <section class="view" id="v-vault">
+        <div class="view-hdr">
+          <h2><span>Settings</span></h2>
+          <div class="row">
+            <button class="sm" onclick="obOpen('providers')">Connect providers</button>
+            <button class="sm" onclick="obOpen('import')">Import from OpenBot</button>
+            <button class="sm" onclick="openTemplateModal()">+ Team template</button>
+            <button class="sm" onclick="go('chat')">← Back to Agents</button>
+          </div>
         </div>
-        <div class="row"><button class="sm pri" onclick="saveVault()">+ Store Secret</button></div>
-        <div class="col" id="vl-list"></div>
-      </div>
-      <div class="card">
-        <h3><span>External MCP servers</span><span class="badge in">every agent</span></h3>
         <div class="grid g2">
-          <input id="mc-name" placeholder="Server name (e.g. github)">
-          <input id="mc-cmd" placeholder="Command (e.g. npx)">
-          <input id="mc-args" placeholder='Args JSON (e.g. ["-y","@mcp/server"])' value="[]">
-          <input id="mc-env" placeholder='Env var names JSON (e.g. ["GITHUB_TOKEN"])' value="[]">
+          <div class="card">
+            <h3><span>Commit co-author</span><span class="badge in">agents</span></h3>
+            <div class="row nw"><input id="st-co" placeholder="Name &lt;email&gt; (empty turns it off)"><button class="sm pri" onclick="saveCoAuthor()">Save</button></div>
+            <div class="muted" id="st-co-state"></div>
+          </div>
+          <div class="card">
+            <h3><span>Workspace &amp; Fleet</span></h3>
+            <div class="muted">Manage all agents, sections, channels, work board, and system pulse.</div>
+            <div class="row">
+              <button class="sm" onclick="go('agents')">All Agents</button>
+              <button class="sm" onclick="go('mission')">System Status</button>
+              <button class="sm" onclick="go('board')">Work Board</button>
+              <button class="sm" onclick="go('channels')">Channels</button>
+            </div>
+          </div>
         </div>
-        <div class="row"><button class="sm pri" onclick="saveMcp()">+ Add MCP Server</button></div>
-        <div class="col" id="mc-list"></div>
+        <div class="grid g2">
+          <div class="card">
+            <h3><span>API keys &amp; secrets</span><span class="badge ok">values never shown</span></h3>
+            <div class="grid g2">
+              <input id="vl-name" placeholder="Secret name (e.g. STRIPE_KEY)">
+              <select id="vl-kind"><option value="api_key">api_key</option><option value="token">token</option><option value="password">password</option><option value="webhook">webhook</option></select>
+              <input id="vl-scope" placeholder="Scope (global or agent_id)" value="global">
+              <input id="vl-val" type="password" placeholder="Secret value (encrypted at rest)">
+            </div>
+            <div class="row"><button class="sm pri" onclick="saveVault()">+ Store Secret</button></div>
+            <div class="col" id="vl-list"></div>
+          </div>
+          <div class="card">
+            <h3><span>External MCP servers</span><span class="badge in">every agent</span></h3>
+            <div class="grid g2">
+              <input id="mc-name" placeholder="Server name (e.g. github)">
+              <input id="mc-cmd" placeholder="Command (e.g. npx)">
+              <input id="mc-args" placeholder='Args JSON (e.g. ["-y","@mcp/server"])' value="[]">
+              <input id="mc-env" placeholder='Env var names JSON (e.g. ["GITHUB_TOKEN"])' value="[]">
+            </div>
+            <div class="row"><button class="sm pri" onclick="saveMcp()">+ Add MCP Server</button></div>
+            <div class="col" id="mc-list"></div>
+          </div>
+        </div>
+        <div class="card">
+          <h3><span>Paired Companion Nodes</span><span class="muted">Remote execution (e.g. Mac-Henry)</span></h3>
+          <div class="grid g3">
+            <input id="cm-name" placeholder="Node name (e.g. Mac-Henry)">
+            <input id="cm-host" placeholder="Host / Tailscale IP (e.g. 100.64.0.12)">
+            <input id="cm-port" type="number" value="7778" placeholder="Port">
+            <input id="cm-tok" type="password" placeholder="Shared pairing token">
+            <select id="cm-os"><option value="macos">macos</option><option value="linux">linux</option><option value="windows">windows</option></select>
+            <button class="pri" onclick="saveCompanion()">+ Pair Node</button>
+          </div>
+          <div class="grid g2" id="cm-list"></div>
+        </div>
+      </section>
+
+      <!-- FILES / LIBRARY (Opened from Inspector Knows -> Files) -->
+      <section class="view" id="v-library">
+        <div class="view-hdr"><h2>Files</h2><button class="sm" onclick="go('chat')">← Back to Agents</button></div>
+        <div class="lib-wrap">
+          <div class="card lib-side">
+            <h3><span>Folders</span><button class="sm" onclick="libNewFolder()">+ New</button></h3>
+            <div class="col" id="lib-folders"></div>
+            <div class="muted" style="font-size:11.5px">Drag files onto a folder to move them.</div>
+          </div>
+          <div class="card">
+            <div class="row lib-bar"><input id="lib-q" placeholder="Search files, chats and folders" oninput="libSearch(this.value)"><select id="lib-move" style="display:none" onchange="libMoveSel(this.value)"></select><span class="muted" id="lib-count"></span></div>
+            <div class="lib-grid" id="lib-grid"></div>
+          </div>
+          <div class="card lib-prev" id="lib-prev"><div class="muted">Pick a file to preview it.</div></div>
+        </div>
+      </section>
+
+      <!-- TABLES (Opened from Inspector Knows -> Tables) -->
+      <section class="view" id="v-tables">
+        <div class="view-hdr"><h2>Tables</h2><button class="sm" onclick="go('chat')">← Back to Agents</button></div>
+        <div class="split">
+          <div class="card">
+            <h3><span>SQLite Tables</span><label class="muted row" style="font-size:11.5px"><input type="checkbox" id="tb-sys" onchange="loadTables()" style="width:auto"> bb_*</label></h3>
+            <div class="col" id="tb-list"></div>
+          </div>
+          <div class="card">
+            <h3><span>SQL Workspace</span><span class="mono muted" id="tb-sel">Select a table or write SQL</span></h3>
+            <textarea id="tb-sql" placeholder="SELECT * FROM bb_agents LIMIT 20"></textarea>
+            <div class="row">
+              <button class="pri sm" onclick="runSql(false)">▶ Run Query</button>
+              <button class="sm" onclick="runSql(true)">Execute SQL</button>
+              <button class="bad sm" id="tb-drop" style="display:none" onclick="dropTable()">Drop User Table</button>
+            </div>
+            <div id="tb-msg" class="muted mono"></div>
+            <div class="tblwrap" id="tb-res"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- SKILLS (Opened from Inspector Knows -> Skills) -->
+      <section class="view" id="v-skills">
+        <div class="view-hdr"><h2>Skills</h2><div class="row"><button class="sm pri" onclick="newSkill()">+ New skill</button><button class="sm" onclick="loadSkills(true)">↻ Rescan</button><button class="sm" onclick="go('chat')">← Back to Agents</button></div></div>
+        <div class="split">
+          <div class="col" id="sk-list"></div>
+          <div class="card col">
+            <h3><span id="sk-title">Skill</span><span class="badge" id="sk-scope">—</span></h3>
+            <div class="muted mono" id="sk-path"></div>
+            <input id="sk-nm" placeholder="Name (letters, digits, - and _)">
+            <input id="sk-desc" placeholder="One line: when an agent should use this skill">
+            <textarea id="sk-body" style="min-height:52vh" placeholder="Markdown steps the agent follows"></textarea>
+            <div class="row"><button class="sm pri" onclick="saveSkill()">Save</button><button class="sm" id="sk-tog" onclick="toggleSkill()">Turn off</button><button class="sm bad" id="sk-del" onclick="delSkill()">Uninstall</button></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ROUTINES (Opened from Inspector Does -> Routines) -->
+      <section class="view" id="v-routines">
+        <div class="view-hdr"><h2>Routines</h2><div class="row"><button class="sm pri" onclick="runDueRoutines()">▶ Run Due Now</button><button class="sm" onclick="go('chat')">← Back to Agents</button></div></div>
+        <div class="grid g2">
+          <div class="card">
+            <h3><span>Cron Routines &amp; Webhooks</span></h3>
+            <div class="grid g2">
+              <input id="rf-name" placeholder="Routine name">
+              <select id="rf-ag"></select>
+              <input id="rf-sched" placeholder="Cron (e.g. */15 * * * *)" value="*/30 * * * *">
+              <input id="rf-gate" placeholder="$0 gate (board or shell cmd)">
+              <textarea id="rf-prompt" placeholder="Prompt when due or webhook triggered…" style="grid-column:1/-1"></textarea>
+              <div class="row"><button class="sm pri" onclick="saveRoutine()">+ Add Routine</button></div>
+            </div>
+            <div class="col" id="r-list"></div>
+          </div>
+          <div class="col">
+            <div class="card"><h3>Browser &amp; Toolchain</h3><div id="r-browser" class="col"></div></div>
+            <div class="card">
+              <h3><span>Agent Mailbox</span><button class="sm" onclick="loadMailbox()">Refresh</button></h3>
+              <div class="grid g2">
+                <input id="mb-from" placeholder="From agent" value="founder">
+                <input id="mb-to" placeholder="To agent id/name">
+                <input id="mb-sub" placeholder="Subject" style="grid-column:1/-1">
+                <input id="mb-body" placeholder="Message body" style="grid-column:1/-1">
+                <button class="sm pri" onclick="sendMail()">Send Mail</button>
+              </div>
+              <div class="col" id="mb-list"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- FULL AGENTS MANAGER -->
+      <section class="view" id="v-agents">
+        <div class="view-hdr"><h2>Manage Agents</h2><button class="sm" onclick="go('chat')">← Back to Agents</button></div>
+        <div class="card">
+          <h3><span>Create / Update Agent</span><button class="sm" onclick="el('ag-form').style.display=el('ag-form').style.display==='none'?'grid':'none'">Toggle Form</button></h3>
+          <div class="grid g3" id="ag-form">
+            <input id="af-name" placeholder="Name (e.g. Ops Agent)">
+            <input id="af-title" placeholder="Title / Role">
+            <input id="af-sec" list="af-secs" placeholder="Section (e.g. general, engineering, founders)" value="general"><datalist id="af-secs"></datalist>
+            <select id="af-prov"><option value="claude">claude (Claude Code sub)</option><option value="codex">codex (Codex CLI sub)</option><option value="gemini">gemini (Gemini CLI sub)</option><option value="opencode">opencode (OpenCode CLI, free + any provider)</option><option value="mock">mock (local deterministic)</option></select>
+            <input id="af-model" list="af-models" placeholder="Model (empty = provider default)"><datalist id="af-models"></datalist>
+            <input id="af-ws" placeholder="Workspace path" value=".">
+            <label class="row muted"><input type="checkbox" id="af-br" checked style="width:auto"> Enable blood-browser MCP</label>
+            <textarea id="af-inst" placeholder="Instructions / AGENTS.md system prompt…" style="grid-column:1/-1"></textarea>
+            <div class="row" style="grid-column:1/-1"><button class="pri" id="af-save" onclick="saveAgent()">Save Agent</button><button id="af-cancel" style="display:none" onclick="agResetForm()">Cancel edit</button></div>
+          </div>
+        </div>
+        <div class="col" id="ag-grid"></div>
+      </section>
+
+      <!-- SECONDARY VIEWS (Mission, Board, Channels, Traces) -->
+      <section class="view" id="v-mission">
+        <div class="view-hdr"><h2>System Status</h2><div class="row"><button class="sm" onclick="loadMission()">↻ Refresh</button><button class="sm" onclick="go('chat')">← Back to Agents</button></div></div>
+        <div class="grid g5" id="kpis"></div>
+        <div class="card"><h3><span>Active Runs &amp; Subagents</span><div class="row"><button class="sm pri" onclick="openSubagentModal()">+ Spawn Subagent</button><button class="sm" onclick="loadRuns()">Refresh</button></div></h3><div class="col" id="m-runs"></div></div>
+        <div class="grid g2">
+          <div class="card"><h3><span>Needs You</span><button class="sm" onclick="openAprModal()">+ Request</button></h3><div class="col" id="m-aprs"></div></div>
+          <div class="card"><h3><span>Active Board Tasks</span><button class="sm" onclick="go('board')">Open Board</button></h3><div class="col" id="m-tasks"></div></div>
+        </div>
+        <div class="card"><h3><span>Providers &amp; Toolchain</span><span class="muted mono" id="m-db"></span></h3><div class="row" id="m-providers"></div></div>
+      </section>
+
+      <section class="view" id="v-board">
+        <div class="view-hdr"><h2>Work Board</h2><button class="sm" onclick="go('chat')">← Back to Agents</button></div>
+        <div class="card"><div class="row sp"><div class="pillbtn" id="b-filters"><button class="on sm" onclick="setBoardFilter('',this)">All</button><button class="sm" onclick="setBoardFilter('open',this)">Open</button><button class="sm" onclick="setBoardFilter('in_progress',this)">In Progress</button><button class="sm" onclick="setBoardFilter('done',this)">Done</button></div><div class="row"><input id="b-q" placeholder="Search tasks…" style="width:180px" onkeydown="if(event.key==='Enter')searchBoard()"><button class="sm" onclick="searchBoard()">Search</button><button class="sm pri" onclick="el('b-open-card').style.display=el('b-open-card').style.display==='none'?'flex':'none'">+ Open Task</button></div></div></div>
+        <div class="card" id="b-open-card" style="display:none"><h3>Open New Task</h3><div class="grid g3"><input id="bt-title" placeholder="Task title *"><input id="bt-owner" placeholder="Owner"><input id="bt-proj" placeholder="Project" value="default"><input id="bt-tags" placeholder="Tags CSV" value="always,code"><input id="bt-prio" type="number" value="50"><input id="bt-parent" placeholder="Parent id"><input id="bt-why" placeholder="Why" style="grid-column:1/-1"><input id="bt-proof" placeholder="Proof plan" style="grid-column:1/-1"></div><div class="row"><button class="pri" onclick="openTask()">Create Task</button></div></div>
+        <div class="col" id="b-list"></div>
+      </section>
+
+      <section class="view" id="v-channels">
+        <div class="view-hdr"><h2>Channels</h2><button class="sm" onclick="go('chat')">← Back to Agents</button></div>
+        <div class="split">
+          <div class="card"><h3><span>Group Channels</span><button class="sm pri" onclick="openChannelModal()">+ New</button></h3><div class="col" id="ch-list"></div></div>
+          <div class="card chatbox" style="min-height:60vh"><div class="row sp"><div><strong id="ch-head">Select a channel</strong> <span class="muted mono" id="ch-members"></span></div><button class="sm" onclick="loadChannelMsgs()">↻</button></div><div class="msgs" id="ch-msgs"></div><div class="row nw"><select id="ch-author" style="max-width:150px"></select><input id="ch-in" placeholder="Post to channel…" onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();postChannelMsg()}"><button class="pri" onclick="postChannelMsg()">Post</button></div></div>
+        </div>
+      </section>
+
+      <section class="view" id="v-traces">
+        <div class="view-hdr"><h2>Traces</h2><button class="sm" onclick="go('chat')">← Back to Agents</button></div>
+        <div class="card"><div class="row"><input id="t-tid" placeholder="Filter by trace_id…" style="max-width:250px"><input id="t-aid" placeholder="Filter by agent_id…" style="max-width:210px"><button class="sm pri" onclick="loadTraces()">Filter</button><button class="sm" onclick="el('t-tid').value='';el('t-aid').value='';loadTraces()">Clear</button></div></div>
+        <div class="grid g2"><div class="col" id="t-list"></div><div class="card" id="t-detail"><h3>Span Inspector</h3><div class="muted">Click any span bar to inspect details.</div></div></div>
+      </section>
+    </main>
+
+    <!-- PANE 4: COLLAPSIBLE RIGHT AGENT INSPECTOR (OpenBot 1:1 Agent Settings) -->
+    <aside class="insp-pane" id="insp-pane">
+      <div class="insp-scroll">
+        <div class="msgs-empty" id="insp-empty" style="display:none"><div>Select an agent to view settings.</div></div>
+
+        <div class="col" id="insp-main" style="gap:11px">
+          <div class="insp-field"><label class="insp-lbl" for="in-name">Name</label><input id="in-name" placeholder="Agent name" onblur="uiSaveInspIdentity()" onkeydown="if(event.key==='Enter'){this.blur()}"></div>
+          <div class="insp-field"><label class="insp-lbl" for="in-title">Title</label><input id="in-title" placeholder="Role or tagline" onblur="uiSaveInspIdentity()" onkeydown="if(event.key==='Enter'){this.blur()}"></div>
+          <div class="insp-field"><label class="insp-lbl" for="in-desc">Description</label><textarea id="in-desc" rows="3" placeholder="What this agent does…" onblur="uiSaveInspDesc()"></textarea></div>
+
+          <div>
+            <div class="insp-sec-lbl">Brain</div>
+            <div class="insp-group">
+              <div class="insp-row">
+                <span class="insp-row-l"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="8" r="2.2"/><path d="M8 2v2M8 12v2M2 8h2M12 8h2M3.8 3.8l1.4 1.4M10.8 10.8l1.4 1.4M12.2 3.8l-1.4 1.4M5.2 10.8l-1.4 1.4"/></svg><span>Model</span></span>
+                <span class="insp-row-r"><span style="color:#a78bfa;font-size:12px">✦</span><select id="in-model" onchange="uiPatchAgent({model:this.value},false)"></select></span>
+              </div>
+              <div class="insp-row">
+                <span class="insp-row-l"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M3 5h10M10 2.5L13 5l-3 2.5M13 11H3M6 8.5L3 11l3 2.5"/></svg><span>Provider</span></span>
+                <span class="insp-row-r"><select id="in-prov" onchange="uiChangeInspProvider(this.value)"><option value="claude">Claude</option><option value="codex">Codex</option><option value="gemini">Gemini</option><option value="opencode">OpenCode</option><option value="mock">Mock</option></select></span>
+              </div>
+              <div class="insp-row">
+                <span class="insp-row-l"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="8" r="5.5"/><circle cx="6" cy="6.5" r=".8" fill="currentColor"/><circle cx="10" cy="6.5" r=".8" fill="currentColor"/><circle cx="8" cy="10.2" r=".8" fill="currentColor"/></svg><span>Chat color</span></span>
+                <span class="insp-row-r"><select id="in-color" onchange="uiChangeInspColor(this.value)"><option value="">Auto</option><option value="emerald">Emerald</option><option value="sky">Sky</option><option value="amber">Amber</option><option value="coral">Coral</option><option value="violet">Violet</option><option value="rose">Rose</option><option value="orange">Orange</option><option value="teal">Teal</option><option value="lime">Lime</option></select></span>
+              </div>
+            </div>
+          </div>
+
+          <div>
+            <div class="insp-sec-lbl">Knows</div>
+            <div class="insp-group">
+              <button class="insp-row click" onclick="uiOpenInspSub('instructions')">
+                <span class="insp-row-l"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M4 2.5h5.5L12.5 5.5v8h-8.5z"/><path d="M9.5 2.5v3h3M6 8h4M6 10.5h3"/></svg><span>Instructions</span></span>
+                <span class="insp-row-r"><span class="insp-chev">›</span></span>
+              </button>
+              <button class="insp-row click" onclick="uiOpenInspSub('memories')">
+                <span class="insp-row-l"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M3 3.5h10v9H3z"/><path d="M6 3.5v9M8.5 6.5h2.5M8.5 9h2.5"/></svg><span>Memories</span></span>
+                <span class="insp-row-r"><span id="in-mem-cnt">0 saved</span><span class="insp-chev">›</span></span>
+              </button>
+              <button class="insp-row click" onclick="go('skills')">
+                <span class="insp-row-l"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M9 2L4 9h4l-1 5 5-7H8z"/></svg><span>Skills</span></span>
+                <span class="insp-row-r"><span id="in-skl-cnt">0 assigned</span><span class="insp-chev">›</span></span>
+              </button>
+              <button class="insp-row click" data-tab="library" onclick="go('library')">
+                <span class="insp-row-l"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M2.5 4.5C2.5 3.7 3.1 3 4 3h2.4l1.3 1.4H12c.8 0 1.5.7 1.5 1.5v5.6c0 .8-.7 1.5-1.5 1.5H4c-.8 0-1.5-.7-1.5-1.5z"/></svg><span>Files</span></span>
+                <span class="insp-row-r"><span id="in-lib-cnt">0 files</span><span class="insp-chev">›</span></span>
+              </button>
+              <button class="insp-row click" onclick="go('tables')">
+                <span class="insp-row-l"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="2.5" y="3" width="11" height="10" rx="1.5"/><path d="M2.5 6.5h11M6.5 6.5V13"/></svg><span>Tables</span></span>
+                <span class="insp-row-r"><span id="in-tbl-cnt">0 tables</span><span class="insp-chev">›</span></span>
+              </button>
+            </div>
+          </div>
+
+          <div>
+            <div class="insp-sec-lbl">Does</div>
+            <div class="insp-group">
+              <div class="insp-row">
+                <span class="insp-row-l"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M8 2.5a4 4 0 0 1 4 4v2.8l1.2 1.7H2.8L4 9.3V6.5a4 4 0 0 1 4-4z"/><path d="M6.7 12.8a1.5 1.5 0 0 0 2.6 0"/></svg><span>Active agent</span></span>
+                <label class="switch"><input type="checkbox" id="in-active" checked onchange="uiToggleInspActive(this.checked)"><span class="switch-track"></span></label>
+              </div>
+              <div class="insp-row">
+                <span class="insp-row-l"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M8 2.5l1.6 3.3 3.6.5-2.6 2.5.6 3.6L8 10.7 4.8 12.4l.6-3.6-2.6-2.5 3.6-.5z"/></svg><span>Pin to top grid</span></span>
+                <label class="switch"><input type="checkbox" id="in-pin" onchange="uiToggleInspPin(this.checked)"><span class="switch-track"></span></label>
+              </div>
+              <button class="insp-row click" onclick="go('routines')">
+                <span class="insp-row-l"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="8" r="5.5"/><path d="M8 5v3.2l2.2 1.3"/></svg><span>Routines</span></span>
+                <span class="insp-row-r"><span id="in-rtn-cnt">0 configured</span><span class="insp-chev">›</span></span>
+              </button>
+              <button class="insp-row click" onclick="go('usage')">
+                <span class="insp-row-l"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M2.5 8h2.5l2-4.5 2.4 9 1.6-4.5h2.5"/></svg><span>Usage</span></span>
+                <span class="insp-row-r"><span class="insp-chev">›</span></span>
+              </button>
+            </div>
+            <div class="insp-note">Workspace: <span class="mono" id="in-ws">.</span></div>
+          </div>
+        </div>
+
+        <!-- Inline drill-down container for Instructions & Memories -->
+        <div class="col" id="insp-sub" style="display:none;gap:10px"></div>
       </div>
-    </div>
-    <div class="card">
-      <h3><span>Paired Companion Nodes</span><span class="muted">Remote execution (e.g. Mac-Henry)</span></h3>
-      <div class="grid g3">
-        <input id="cm-name" placeholder="Node name (e.g. Mac-Henry)">
-        <input id="cm-host" placeholder="Host / Tailscale IP (e.g. 100.64.0.12)">
-        <input id="cm-port" type="number" value="7778" placeholder="Port">
-        <input id="cm-tok" type="password" placeholder="Shared pairing token">
-        <select id="cm-os"><option value="macos">macos</option><option value="linux">linux</option><option value="windows">windows</option></select>
-        <button class="pri" onclick="saveCompanion()">+ Pair Node</button>
-      </div>
-      <div class="grid g2" id="cm-list"></div>
-    </div>
-  </section>
+    </aside>
+  </div>
+</div>
+
+<!-- Threads Dropdown Popover (anchored to "N threads" in top bar) -->
+<div class="popover" id="threads-pop">
+  <div class="row nw"><input id="c-q" placeholder="Search messages…" onkeydown="if(event.key==='Enter')searchMsgs()"><button class="sm" onclick="searchMsgs()">Go</button></div>
+  <label class="row muted" style="font-size:11.5px;padding:2px 4px"><input type="checkbox" id="c-arch" onchange="loadThreads()" style="width:auto"> Show archived</label>
+  <div class="col" id="c-list"></div>
 </div>
 
 <div class="modalbg" id="modalbg" onclick="if(event.target===this)closeModal()"><div class="modal" id="modal"></div></div>
@@ -522,6 +482,8 @@ pre.code{background:var(--bg);border:1px solid var(--bd);border-radius:8px;paddi
 <div class="onb" id="onb"><div class="onb-box" id="onb-box"></div></div>
 <script src="/blocks.js"></script>
 <script src="/library.js"></script>
+<script src="/chrome.js"></script>
+<script src="/inspector.js"></script>
 <script src="/app.js"></script>
 <script src="/agents.js"></script>
 <script src="/settings.js"></script>
