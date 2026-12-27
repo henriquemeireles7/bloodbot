@@ -2,13 +2,62 @@ namespace bloodbot
 
 // The web UI files, loaded once at startup and served from memory. Each one
 // carries an ETag, so a browser reload that already has the file gets a tiny
-// 304 reply instead of the whole file again.
+// 304 reply instead of the whole file again. Text files also keep a gzip copy,
+// made on the first request that accepts it (about a third of the bytes), so
+// server start does not pay for compressing files nobody asked for yet.
 
 priv struct StaticAsset {
     path: str = ""
     ctype: str = ""
     body: str = ""
     etag: str = ""
+    /// Gzip copy of `body`; empty when the file is small or does not shrink.
+    gz: Vec<u8> = []
+    gz_etag: str = ""
+    gz_tried: bool = false
+}
+
+/// Files under this size go out as they are: gzip would save almost nothing.
+priv const GZIP_MIN_BYTES: u64 = 1024u64
+
+/// Adds the gzip copy and its own ETag (a different encoding needs a different strong tag).
+/// Runs once per asset; later calls do nothing.
+priv fn gzip_asset(mut a: StaticAsset) {
+    if a.gz_tried { return }
+    a.gz_tried = true
+    if a.body.len() < GZIP_MIN_BYTES || a.etag.len() < 2u64 { return }
+    let b: [u8] = a.body
+    let g = std.compress.gzip.compress_level(b, 6u8)
+    if g.len() + 64u64 >= a.body.len() { return }
+    a.gz_etag = "${a.etag[0u64..a.etag.len() - 1u64]}-gz\""
+    a.gz = g
+}
+
+priv fn static_key(path: str) -> str { if path == "/index.html" { "/" } else { path.clone() } }
+
+/// True when an `Accept-Encoding` value (lower case) allows gzip: `gzip` or `*` without q=0.
+pub fn accepts_gzip(value: str) -> bool {
+    for part in value.split(",") {
+        let bits = part.split(";")
+        let name = bits[0u64].trim()
+        if name != "gzip" && name != "*" { continue }
+        let refused = false
+        for i in 1u64..bits.len() {
+            let p = bits[i].trim()
+            if p.starts_with("q=") && q_is_zero(p[2u64..p.len()]) { refused = true }
+        }
+        if !refused { return true }
+    }
+    false
+}
+
+priv fn q_is_zero(q: str) -> bool {
+    if q.is_empty() { return false }
+    for i in 0u64..q.len() {
+        let c = q.byte(i)
+        if c != 48u8 && c != 46u8 { return false }
+    }
+    true
 }
 
 /// A strong ETag for `body`: the version plus a fast content hash, quoted.
@@ -63,12 +112,19 @@ priv fn load_static_assets(repo_dir: str) -> Vec<StaticAsset> needs { std.sys.Fs
     out
 }
 
-/// The reply for one in-memory asset: 304 when the browser's copy is current.
-priv fn static_reply(a: StaticAsset, if_none_match: str) -> HttpResponse {
-    if etag_matches(if_none_match, a.etag) {
-        return HttpResponse { status: 304u16, status_text: "Not Modified", content_type: a.ctype.clone(), body: "", etag: a.etag.clone(), is_sse: false }
+/// The reply for one in-memory asset: 304 when the browser's copy is current,
+/// else the gzip copy when the browser takes gzip, else the plain file.
+priv fn static_reply(a: StaticAsset, if_none_match: str, gzip: bool) -> HttpResponse {
+    let use_gz = gzip && !a.gz.is_empty()
+    let tag = if use_gz { a.gz_etag.clone() } else { a.etag.clone() }
+    let vary = if a.gz.is_empty() { "" } else { "Vary: Accept-Encoding\r\n" }
+    if etag_matches(if_none_match, tag) {
+        return HttpResponse { status: 304u16, status_text: "Not Modified", content_type: a.ctype.clone(), body: "", etag: tag, extra_headers: vary, is_sse: false }
     }
-    HttpResponse { status: 200u16, status_text: "OK", content_type: a.ctype.clone(), body: a.body.clone(), etag: a.etag.clone(), is_sse: false }
+    if use_gz {
+        return HttpResponse { status: 200u16, status_text: "OK", content_type: a.ctype.clone(), body_bytes: a.gz.clone(), etag: tag, extra_headers: "Content-Encoding: gzip\r\n${vary}", is_sse: false }
+    }
+    HttpResponse { status: 200u16, status_text: "OK", content_type: a.ctype.clone(), body: a.body.clone(), etag: tag, extra_headers: vary, is_sse: false }
 }
 
 /// One tag for the whole UI: changes when any baked or on-disk asset changes,
@@ -81,21 +137,27 @@ pub fn ui_tag(assets: [StaticAsset]) -> str {
     if t.len() >= 2u64 && t.starts_with("\"") && t.ends_with("\"") { t[1u64..t.len() - 1u64].clone() } else { t }
 }
 
-priv fn find_static(assets: Vec<StaticAsset>, method: str, path: str, if_none_match: str) -> Option<HttpResponse> {
+priv fn find_static(assets: Vec<StaticAsset>, method: str, path: str, if_none_match: str, gzip: bool) -> Option<HttpResponse> {
     if method != "GET" { return .None }
     // Open windows poll this to reload after a rebuild (web/app.js checkVersion).
     if path == "/api/ui-tag" { return .Some(http_json(200u16, "OK", "{\"ui\":${std.json.encode(ui_tag(assets.view_of()))}}")) }
-    let want = if path == "/index.html" { "/" } else { path.clone() }
+    let want = static_key(path)
     for i in 0u64..assets.len() {
         let a = assets[i]
-        if a.path == want && !a.body.is_empty() { return .Some(static_reply(a, if_none_match)) }
+        if a.path == want && !a.body.is_empty() { return .Some(static_reply(a, if_none_match, gzip)) }
     }
     .None
 }
 
 // Static web assets preloaded at startup.
 priv fn srv_static(mut cache: ServerCache, req: HttpRequest) -> Option<HttpResponse> {
-    find_static(cache.assets, req.method, req.path, req.if_none_match)
+    if req.accept_gzip && req.method == "GET" {
+        let want = static_key(req.path)
+        for i in 0u64..cache.assets.len() {
+            if cache.assets[i].path == want { gzip_asset(mut cache.assets[i]) }
+        }
+    }
+    find_static(cache.assets, req.method, req.path, req.if_none_match, req.accept_gzip)
 }
 
 priv struct HeaderMeta {
@@ -105,6 +167,7 @@ priv struct HeaderMeta {
     origin: str = ""
     fetch_site: str = ""
     inm: str = ""
+    gzip: bool = false
     bad: bool = false
     too_large: bool = false
 }
@@ -135,7 +198,8 @@ priv fn parse_header_line(mut m: HeaderMeta, mut seen: HeaderSeen, line: str) {
     if lower.starts_with("host:") { if seen.host { m.bad = true }; seen.host = true; m.host = lower[5u64..lower.len()].trim(); return }
     if lower.starts_with("origin:") { if seen.orig { m.bad = true }; seen.orig = true; m.origin = lower[7u64..lower.len()].trim(); return }
     if lower.starts_with("sec-fetch-site:") { if seen.fs { m.bad = true }; seen.fs = true; m.fetch_site = lower[15u64..lower.len()].trim(); return }
-    if lower.starts_with("if-none-match:") { m.inm = line[14u64..line.len()].trim() }
+    if lower.starts_with("if-none-match:") { m.inm = line[14u64..line.len()].trim(); return }
+    if lower.starts_with("accept-encoding:") { m.gzip = accepts_gzip(lower[16u64..lower.len()].trim()) }
 }
 
 priv fn parse_headers_meta(hdr_block: str) -> HeaderMeta {

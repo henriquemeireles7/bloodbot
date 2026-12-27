@@ -12,6 +12,7 @@ pub struct HttpRequest {
     pub origin_header: str = ""
     pub fetch_site: str = ""
     pub if_none_match: str = ""
+    pub accept_gzip: bool = false
     pub content_length: u64 = 0
     pub body: str = ""
 }
@@ -160,7 +161,7 @@ priv fn build_http_request(hdr_block: str, move meta: HeaderMeta, body: str) -> 
     let q_opt: Option<u64> = try { .Some(target.find("?")?) } catch { NotFound { .. } => .None }
     let raw_path = if q_opt is .Some(qi) { target[0u64..qi].clone() } else { target.clone() }
     let query = if q_opt is .Some(qi) { target[(qi + 1u64)..target.len()].clone() } else { "" }
-    .Some(HttpRequest { method: parts[0u64].trim(), path: url_decode(raw_path), query: query, auth_header: meta.auth, host_header: meta.host, origin_header: meta.origin, fetch_site: meta.fetch_site, if_none_match: meta.inm, content_length: meta.clen, body: body.clone() })
+    .Some(HttpRequest { method: parts[0u64].trim(), path: url_decode(raw_path), query: query, auth_header: meta.auth, host_header: meta.host, origin_header: meta.origin, fetch_site: meta.fetch_site, if_none_match: meta.inm, accept_gzip: meta.gzip, content_length: meta.clen, body: body.clone() })
 }
 
 pub fn parse_http_request(raw: str) -> Option<HttpRequest> {

@@ -21,15 +21,15 @@ test "If-None-Match matches lists, weak tags and star" {
 
 test "static assets answer 304 when the browser copy is current" {
     let assets: Vec<StaticAsset> = [StaticAsset { path: "/app.js", ctype: "application/javascript", body: "console.log(1)", etag: asset_etag("console.log(1)") }]
-    let full = find_static(assets, "GET", "/app.js", "") ?? HttpResponse {}
+    let full = find_static(assets, "GET", "/app.js", "", false) ?? HttpResponse {}
     assert full.status == 200u16
     assert full.body == "console.log(1)"
     assert full.etag == asset_etag("console.log(1)")
-    let again = find_static(assets, "GET", "/app.js", full.etag) ?? HttpResponse {}
+    let again = find_static(assets, "GET", "/app.js", full.etag, false) ?? HttpResponse {}
     assert again.status == 304u16
     assert again.body.is_empty()
-    assert find_static(assets, "POST", "/app.js", "") is .None
-    assert find_static(assets, "GET", "/nope.js", "") is .None
+    assert find_static(assets, "POST", "/app.js", "", false) is .None
+    assert find_static(assets, "GET", "/nope.js", "", false) is .None
 }
 
 test "requests carry If-None-Match through the parser" {
@@ -49,6 +49,67 @@ test "the UI tag changes when any asset changes, so open windows reload after a 
     ]
     assert ui_tag(a.view_of()) == ui_tag(a.view_of())
     assert ui_tag(a.view_of()) != ui_tag(b.view_of())
-    let r = find_static(a, "GET", "/api/ui-tag", "") ?? HttpResponse {}
+    let r = find_static(a, "GET", "/api/ui-tag", "", false) ?? HttpResponse {}
     assert r.status == 200u16 && r.body.contains(ui_tag(a.view_of()))
+}
+
+test "Accept-Encoding allows gzip unless q=0 refuses it" {
+    assert accepts_gzip("gzip, deflate, br")
+    assert accepts_gzip("br;q=1.0, gzip;q=0.8")
+    assert accepts_gzip("*")
+    assert !accepts_gzip("")
+    assert !accepts_gzip("br, deflate")
+    assert !accepts_gzip("gzip;q=0")
+    assert !accepts_gzip("gzip; q=0.000")
+    assert !accepts_gzip("x-gzip")
+    let raw = "GET /app.js HTTP/1.1\r\nHost: 127.0.0.1:7777\r\nAccept-Encoding: GZIP, br\r\n\r\n"
+    let req = parse_http_request(raw) ?? HttpRequest { method: "", path: "", query: "" }
+    assert req.accept_gzip
+    let plain = parse_http_request("GET / HTTP/1.1\r\nHost: 127.0.0.1:7777\r\n\r\n") ?? HttpRequest { method: "", path: "", query: "" }
+    assert !plain.accept_gzip
+}
+
+test "text assets go out gzipped to browsers that take it, with their own ETag" {
+    let b = std.text.Builder.new()
+    for i in 0u64..200u64 { b.push_str("function f${i % 7u64}() { return document.querySelector('#row'); }\n") }
+    let body = b.finish()
+    let assets: Vec<StaticAsset> = [
+        StaticAsset { path: "/app.js", ctype: "application/javascript", body: body.clone(), etag: asset_etag(body) },
+        StaticAsset { path: "/sw.js", ctype: "application/javascript", body: "self.x=1", etag: asset_etag("self.x=1") },
+    ]
+    for i in 0u64..assets.len() { gzip_asset(mut assets[i]) }
+    let gz = find_static(assets, "GET", "/app.js", "", true) ?? HttpResponse {}
+    assert gz.status == 200u16 && gz.body.is_empty()
+    assert gz.extra_headers.contains("Content-Encoding: gzip\r\n") && gz.extra_headers.contains("Vary: Accept-Encoding\r\n")
+    assert gz.body_bytes.len() * 4u64 < body.len()
+    let back = std.compress.gzip.decompress(gz.body_bytes.view_of(), 1_000_000u64)?
+    assert std.text.from_utf8_lossy(back.view_of()) == body
+    let plain = find_static(assets, "GET", "/app.js", "", false) ?? HttpResponse {}
+    assert plain.body == body && plain.body_bytes.is_empty() && !plain.extra_headers.contains("Content-Encoding")
+    assert plain.extra_headers.contains("Vary: Accept-Encoding")
+    assert gz.etag != plain.etag && gz.etag.starts_with("\"bb") && gz.etag.ends_with("-gz\"")
+    let again = find_static(assets, "GET", "/app.js", gz.etag, true) ?? HttpResponse {}
+    assert again.status == 304u16 && again.etag == gz.etag
+    let swap = find_static(assets, "GET", "/app.js", gz.etag, false) ?? HttpResponse {}
+    assert swap.status == 200u16 && swap.body == body
+    let tiny = find_static(assets, "GET", "/sw.js", "", true) ?? HttpResponse {}
+    assert tiny.body == "self.x=1" && tiny.extra_headers.is_empty()
+}
+
+test "the gzip copy is made on the first gzip request, once, and only for that file" {
+    let b = std.text.Builder.new()
+    for i in 0u64..200u64 { b.push_str(".row${i % 9u64} { color: var(--ink); padding: 4px; }\n") }
+    let css = b.finish()
+    let cache = ServerCache {}
+    cache.assets.push(StaticAsset { path: "/", ctype: "text/html", body: css.clone(), etag: asset_etag(css) })
+    cache.assets.push(StaticAsset { path: "/views.css", ctype: "text/css", body: css.clone(), etag: asset_etag(css) })
+    assert !cache.assets[0u64].gz_tried && !cache.assets[1u64].gz_tried
+    let plain = srv_static(mut cache, HttpRequest { method: "GET", path: "/index.html", query: "" }) ?? HttpResponse {}
+    assert plain.body == css && !cache.assets[0u64].gz_tried
+    let gz = srv_static(mut cache, HttpRequest { method: "GET", path: "/index.html", query: "", accept_gzip: true }) ?? HttpResponse {}
+    assert gz.extra_headers.contains("Content-Encoding: gzip") && !gz.body_bytes.is_empty()
+    assert cache.assets[0u64].gz_tried && !cache.assets[0u64].gz.is_empty()
+    assert !cache.assets[1u64].gz_tried
+    let again = srv_static(mut cache, HttpRequest { method: "GET", path: "/", query: "", accept_gzip: true }) ?? HttpResponse {}
+    assert again.body_bytes.len() == gz.body_bytes.len() && again.etag == gz.etag
 }
