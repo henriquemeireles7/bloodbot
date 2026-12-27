@@ -1,0 +1,72 @@
+namespace bloodbot
+
+test "claude usage limit shows the reset time in plain words" {
+    let i = classify_provider_error("claude", "Claude AI usage limit reached|1000007800", 1000000000i64)
+    assert i.kind == "usage_limit"
+    assert i.message.contains("**Claude usage limit reached.**")
+    assert i.message.contains("resets in 2 h 10 min")
+}
+
+test "codex usage limit reuses its own try-again words" {
+    let raw = "You've hit your usage limit. Upgrade to Pro or try again in 3 days 4 hours."
+    let i = classify_provider_error("codex", raw, 0i64)
+    assert i.kind == "usage_limit"
+    assert i.message.contains("resets in 3 days 4 hours")
+}
+
+test "gemini quota and plain 429 map to limit kinds" {
+    assert classify_provider_error("gemini", "[API Error: Quota exceeded for quota metric]", 0i64).kind == "usage_limit"
+    assert classify_provider_error("gemini", "status RESOURCE_EXHAUSTED", 0i64).kind == "usage_limit"
+    assert classify_provider_error("claude", "API Error: 429 rate_limit_error", 0i64).kind == "rate_limit"
+    assert classify_provider_error("claude", "API Error: 529 Overloaded", 0i64).kind == "rate_limit"
+    assert classify_provider_error("opencode", "Rate limit exceeded", 0i64).kind == "rate_limit"
+}
+
+test "sign-in errors point at the right CLI command" {
+    let c = classify_provider_error("claude", "Invalid API key · Please run /login", 0i64)
+    assert c.kind == "auth"
+    assert c.message.contains("/login")
+    let x = classify_provider_error("codex", "stream error: 401 Unauthorized", 0i64)
+    assert x.kind == "auth"
+    assert x.message.contains("codex login")
+    assert classify_provider_error("opencode", "ProviderAuthError: missing", 0i64).message.contains("opencode auth login")
+}
+
+test "missing CLI and unknown errors" {
+    assert classify_provider_error("gemini", "spawn: NotFound /usr/bin/gemini", 0i64).kind == "missing_cli"
+    let u = classify_provider_error("codex", "something odd happened", 0i64)
+    assert u.kind == ""
+    assert provider_error_reply(u, "something odd happened") == "Error: something odd happened"
+    assert classify_provider_error("codex", "  ", 0i64).kind == ""
+}
+
+test "friendly reply keeps a short details line" {
+    let i = classify_provider_error("claude", "API Error: 429", 0i64)
+    let r = provider_error_reply(i, "API Error: 429")
+    assert r.starts_with("**Claude is busy")
+    assert r.ends_with("Details: API Error: 429")
+}
+
+test "failed turns: limit text in the reply, partial answers, unknown errors" {
+    let a = failed_turn_reply("claude", "Claude AI usage limit reached|1000003600", "", 1000000000i64)
+    assert a.contains("resets in 1 h")
+    let b = failed_turn_reply("codex", "Half an answer", "429 Too Many Requests", 0i64)
+    assert b.starts_with("Half an answer\n\n**Codex is busy")
+    assert failed_turn_reply("gemini", "", "boom", 0i64) == "Error: boom"
+    assert failed_turn_reply("gemini", "partial", "boom", 0i64) == "partial"
+}
+
+test "wait_words rounds up to whole minutes" {
+    assert wait_words(0i64) == ""
+    assert wait_words(30i64) == "in 1 min"
+    assert wait_words(3600i64) == "in 1 h"
+    assert wait_words(3 * 86400i64) == "in 3 days"
+}
+
+test "newer claude limit text with a clock reset time" {
+    let i = classify_provider_error("claude", "5-hour limit reached ∙ resets 3pm", 0i64)
+    assert i.kind == "usage_limit"
+    assert i.message.contains("resets at 3pm")
+    assert classify_provider_error("claude", "You've hit your limit · resets 9am (Europe/Warsaw)", 0i64).message.contains("resets at 9am (Europe/Warsaw)")
+    assert classify_provider_error("claude", "Context limit reached", 0i64).kind == ""
+}

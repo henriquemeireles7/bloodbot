@@ -388,7 +388,7 @@ pub fn run_agent_turn_live(
 
     // 10. Persist assistant Message
     let tool_calls_json = std.json.encode(prov_res.tool_calls)
-    let base_reply = if prov_res.ok || !prov_res.reply.is_empty() { prov_res.reply.clone() } else { "Error: ${prov_res.error}" }
+    let base_reply = if prov_res.ok { prov_res.reply.clone() } else { failed_turn_reply(eff_provider, prov_res.reply, prov_res.error, end_ms / 1000i64) }
     // Files the agent attached with attach_files_to_response ride along as chips.
     let assistant_content = reply_with_agent_files(base_reply, agent_files_block(mut db, eff_tid, start_ms))
     let assistant_msg = Message {
