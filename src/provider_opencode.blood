@@ -1,0 +1,139 @@
+namespace bloodbot
+
+// OpenCode provider (`opencode run --format json`), checked against
+// opencode 1.19 `opencode run --help`:
+//   -m provider/model   model (empty = opencode's own default, free Zen models
+//                       need no sign-in)
+//   -s <sessionID>      continue a session
+//   --                  ends flags, so a prompt that starts with "-" is safe
+// Events are NDJSON with a top-level `type`: step_start, text, tool_use,
+// step_finish (part.tokens) and error (error.data.message).
+
+priv fn find_opencode_bin() -> str needs { std.sys.Fs, std.sys.Env } {
+    let ov = env_non_empty("BLOODBOT_OPENCODE_BIN")
+    if !ov.is_empty() && path_exists(ov) { return ov }
+    let p = find_in_path("opencode")
+    if !p.is_empty() { return p }
+    let home = default_home_dir()
+    // Official installer target, then bun's and npm's global bins.
+    for cand in ["${home}/.opencode/bin/opencode", "${home}/.bun/bin/opencode", "${home}/.npm-global/bin/opencode"] {
+        if path_exists(cand) { return cand.clone() }
+    }
+    find_in_openbot_runtimes("opencode", "opencode")
+}
+
+priv fn opencode_status() -> ProviderStatus needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let bin = find_opencode_bin()
+    let found = !bin.is_empty()
+    let data_dir = env_non_empty("XDG_DATA_HOME")
+    let base = if data_dir.is_empty() { "${default_home_dir()}/.local/share" } else { data_dir }
+    // Only the file's presence is checked; its contents (keys) are never read.
+    let has_logins = path_exists("${base}/opencode/auth.json")
+    let note = if !found { "opencode cli not found" }
+        else if has_logins { "opencode cli ready (signed-in providers + free models)" }
+        else { "opencode cli ready (free models); add providers via `opencode auth login`" }
+    ProviderStatus {
+        name: "opencode",
+        available: found,
+        binary_path: bin.clone(),
+        version: if found { probe_version(bin) } else { "" },
+        // Free OpenCode Zen models work without a login, so an installed
+        // CLI can always take a turn.
+        auth_detected: found,
+        note: note,
+    }
+}
+
+priv fn opencode_tool_event(part: std.json.Cursor, mut res: ProviderTurnResult) fails { std.json.Bad } {
+    let id = part.str_or("callID", "")?
+    let name = part.str_or("tool", "tool")?
+    let .Some(state) = part.opt_field("state")? else {
+        upsert_tool_call(mut res.tool_calls, id, name, "", "", "running")
+        return
+    }
+    let st = state.str_or("status", "")?
+    let status = if st == "error" { "error" } else if st == "completed" { "ok" } else { "running" }
+    let inp = opt_field_preview(state, "input", true)?
+    let outp = if st == "error" { opt_field_preview(state, "error", false)? } else { opt_field_preview(state, "output", false)? }
+    upsert_tool_call(mut res.tool_calls, id, name, inp, outp, status)
+}
+
+priv fn opencode_step_tokens(part: std.json.Cursor, mut res: ProviderTurnResult) fails { std.json.Bad } {
+    let .Some(t) = part.opt_field("tokens")? else { return }
+    // Each step reports its own usage, so a multi-step turn sums them.
+    res.input_tokens += t.i64_or("input", 0)?
+    res.output_tokens += t.i64_or("output", 0)?
+    if t.opt_field("cache")? is .Some(cache) {
+        res.cached_tokens += cache.i64_or("read", 0)?
+    }
+}
+
+priv fn opencode_error_text(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    let .Some(e) = c.opt_field("error")? else { return "opencode returned an error" }
+    if e.opt_field("data")? is .Some(d) {
+        let msg = d.str_or("message", "")?
+        if !msg.is_empty() { return msg }
+    }
+    let name = e.str_or("name", "")?
+    if name.is_empty() { "opencode returned an error" } else { name }
+}
+
+pub fn parse_opencode_json(raw: str) -> ProviderTurnResult {
+    let res = ProviderTurnResult { provider: "opencode" }
+    let texts: Vec<str> = []
+    let parsed_any = false
+    for line in raw.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() || !trimmed.starts_with("{") { continue }
+        let _ok: bool = try {
+            let c = std.json.Cursor.new(trimmed)
+            let ev = c.str_or("type", "")?
+            if ev.is_empty() { false } else {
+                parsed_any = true
+                let sid = c.str_or("sessionID", "")?
+                if !sid.is_empty() { res.session_id = sid }
+                if ev == "error" {
+                    res.ok = false
+                    res.error = opencode_error_text(c)?
+                } else if c.opt_field("part")? is .Some(part) {
+                    if ev == "text" {
+                        let txt = part.str_or("text", "")?
+                        if !txt.is_empty() { texts.push(txt) }
+                    } else if ev == "tool_use" {
+                        opencode_tool_event(part, mut res)?
+                    } else if ev == "step_finish" {
+                        opencode_step_tokens(part, mut res)?
+                    }
+                }
+                true
+            }
+        } catch { std.json.Bad { .. } => false }
+    }
+    if !texts.is_empty() { res.reply = std.text.join(texts, "\n") }
+    else if !parsed_any { res.reply = raw.trim() }
+    res
+}
+
+pub fn run_opencode_turn(prompt: str, system_prompt: str, cwd: str, model: str, session_id: str, _mcp_config_path: str) -> ProviderTurnResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let bin = find_opencode_bin()
+    if bin.is_empty() { return err_turn("opencode", model, 0, "opencode cli not found") }
+    let start_ms = now_ms()
+    let cmd = std.sys.command(bin)
+    arg2(mut cmd, "run", "--format")
+    std.sys.arg(mut cmd, "json")
+    if !model.is_empty() { arg2(mut cmd, "-m", model) }
+    if !session_id.is_empty() { arg2(mut cmd, "-s", session_id) }
+    std.sys.arg(mut cmd, "--")
+    // opencode run has no system-prompt flag; prepend it like codex.
+    std.sys.arg(mut cmd, combine_system_and_prompt(system_prompt, prompt))
+    if !cwd.is_empty() && path_exists(cwd) { std.sys.in_dir(mut cmd, cwd) }
+    std.sys.timeout(mut cmd, DEFAULT_TURN_TIMEOUT_NS)
+    match run_cli_status(cmd, "opencode") {
+        .Err(msg) => err_turn("opencode", model, now_ms() - start_ms, msg)
+        .Ok(out) => {
+            let parsed = parse_opencode_json(out.stdout)
+            finalize_cli_turn("opencode", model, start_ms, out, mut parsed)
+            parsed
+        }
+    }
+}

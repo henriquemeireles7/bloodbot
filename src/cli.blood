@@ -397,7 +397,7 @@ priv fn cmd_agent(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sy
         let pos = positional_args(opts.rest, 2u64)
         let name = if !pos.is_empty() { pos[0u64].clone() } else { flag_str(opts.rest, "--name", "") }
         if name.trim().is_empty() {
-            write_stderr("usage: bloodbot agent add <name> [--id ID] [--provider claude|codex|gemini] [--model M] [--workspace DIR] [--title T] [--description D] [--instructions I] [--skills CSV] [--no-browser]")
+            write_stderr("usage: bloodbot agent add <name> [--id ID] [--provider claude|codex|gemini|opencode] [--model M] [--workspace DIR] [--title T] [--description D] [--instructions I] [--skills CSV] [--no-browser]")
             return 2u8
         }
         let ts = now_ms()

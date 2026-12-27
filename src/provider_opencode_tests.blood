@@ -1,0 +1,57 @@
+namespace bloodbot
+
+// Shapes recorded from `opencode run --format json` (opencode 1.19.6),
+// ids shortened.
+
+test "opencode json parses reply, session, summed step tokens and tool calls" {
+    let lines: Vec<str> = [
+        r#"{"type":"step_start","timestamp":1,"sessionID":"ses_oc1","part":{"id":"p1","messageID":"m1","sessionID":"ses_oc1","type":"step-start"}}"#,
+        r#"{"type":"tool_use","timestamp":2,"sessionID":"ses_oc1","part":{"type":"tool","tool":"bash","callID":"call_1","state":{"status":"completed","input":{"command":"ls"},"output":"note.txt\n","title":"ls"},"id":"p2","sessionID":"ses_oc1","messageID":"m1"}}"#,
+        r#"{"type":"step_finish","timestamp":3,"sessionID":"ses_oc1","part":{"id":"p3","reason":"tool-calls","type":"step-finish","tokens":{"total":120,"input":100,"output":20,"reasoning":0,"cache":{"write":0,"read":40}},"cost":0}}"#,
+        r#"{"type":"step_start","timestamp":4,"sessionID":"ses_oc1","part":{"id":"p4","type":"step-start"}}"#,
+        r#"{"type":"text","timestamp":5,"sessionID":"ses_oc1","part":{"id":"p5","type":"text","text":"blueberry","time":{"start":5,"end":5}}}"#,
+        r#"{"type":"step_finish","timestamp":6,"sessionID":"ses_oc1","part":{"id":"p6","reason":"stop","type":"step-finish","tokens":{"total":60,"input":50,"output":10,"reasoning":0,"cache":{"write":0,"read":5}},"cost":0}}"#,
+    ]
+    let res = parse_opencode_json(std.text.join(lines, "\n"))
+    assert res.ok
+    assert res.provider == "opencode"
+    assert res.session_id == "ses_oc1"
+    assert res.reply == "blueberry"
+    assert res.input_tokens == 150
+    assert res.output_tokens == 30
+    assert res.cached_tokens == 45
+    assert res.tool_calls.len() == 1u64
+    assert res.tool_calls[0].id == "call_1"
+    assert res.tool_calls[0].name == "bash"
+    assert res.tool_calls[0].status == "ok"
+    assert res.tool_calls[0].input_preview.contains("ls")
+    assert res.tool_calls[0].output_preview.contains("note.txt")
+}
+
+test "opencode json joins text parts and marks failed tools" {
+    let lines: Vec<str> = [
+        r#"{"type":"text","sessionID":"ses_oc2","part":{"type":"text","text":"first"}}"#,
+        r#"{"type":"tool_use","sessionID":"ses_oc2","part":{"type":"tool","tool":"read","callID":"c2","state":{"status":"error","input":{"filePath":"x"},"error":"File not found"}}}"#,
+        r#"{"type":"text","sessionID":"ses_oc2","part":{"type":"text","text":"second"}}"#,
+    ]
+    let res = parse_opencode_json(std.text.join(lines, "\n"))
+    assert res.ok
+    assert res.reply == "first\nsecond"
+    assert res.tool_calls.len() == 1u64
+    assert res.tool_calls[0].status == "error"
+    assert res.tool_calls[0].output_preview.contains("File not found")
+}
+
+test "opencode json error event fails the turn with its message" {
+    let raw = r#"{"type":"error","timestamp":7,"sessionID":"ses_oc3","error":{"name":"UnknownError","data":{"message":"Unexpected server error. Check server logs for details.","ref":"err_1"}}}"#
+    let res = parse_opencode_json(raw)
+    assert !res.ok
+    assert res.session_id == "ses_oc3"
+    assert res.error.starts_with("Unexpected server error")
+}
+
+test "opencode json without events keeps raw text as reply" {
+    let res = parse_opencode_json("plain output\n")
+    assert res.ok
+    assert res.reply == "plain output"
+}

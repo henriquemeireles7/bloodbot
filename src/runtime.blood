@@ -126,6 +126,14 @@ priv fn dispatch_provider(
             existing_session_id,
             mcp_config_path,
         )
+        "opencode" => run_opencode_turn(
+            user_prompt,
+            system_prompt,
+            agent.workspace,
+            agent.model,
+            existing_session_id,
+            mcp_config_path,
+        )
         "mock" => run_mock_turn(
             user_prompt,
             system_prompt,

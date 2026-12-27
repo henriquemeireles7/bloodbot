@@ -153,14 +153,14 @@ pub fn detect_providers() -> Vec<ProviderStatus> needs { std.sys.Fs, std.sys.Env
     let cauth = path_exists("${home}/.claude/.credentials.json") || path_exists("${home}/.claude")
     let cnote = if ca && cauth { "claude subscription cli ready" }
         else if ca { "cli found; sign in via `claude login`" } else { "claude cli not found" }
-    out.push(ProviderStatus { name: "claude", available: ca, binary_path: cb.clone(), version: if ca { probe_version(cb) } else { "" }, auth_detected: cauth, note: cnote })
+    out.push(ProviderStatus { name: "claude", available: ca, binary_path: cb.clone(), version: if ca { probe_version(cb) } else { "" }, auth_detected: ca && cauth, note: cnote })
 
     let xb = find_codex_bin()
     let xa = !xb.is_empty()
     let xauth = path_exists("${home}/.codex/auth.json")
     let xnote = if xa && xauth { "codex subscription cli ready" }
         else if xa { "cli found; sign in via `codex login`" } else { "codex cli not found" }
-    out.push(ProviderStatus { name: "codex", available: xa, binary_path: xb.clone(), version: if xa { probe_version(xb) } else { "" }, auth_detected: xauth, note: xnote })
+    out.push(ProviderStatus { name: "codex", available: xa, binary_path: xb.clone(), version: if xa { probe_version(xb) } else { "" }, auth_detected: xa && xauth, note: xnote })
 
     let gb = find_gemini_bin()
     let ga = !gb.is_empty()
@@ -169,8 +169,9 @@ pub fn detect_providers() -> Vec<ProviderStatus> needs { std.sys.Fs, std.sys.Env
     let gnote = if ga && gauth { if acp { "antigravity acp subscription ready" } else { "gemini subscription cli ready" } }
         else if ga { if acp { "antigravity found; sign in to populate ~/.gemini" } else { "gemini cli found; sign in to populate ~/.gemini" } }
         else { "gemini/antigravity cli not found" }
-    out.push(ProviderStatus { name: "gemini", available: ga, binary_path: gb.clone(), version: if ga { probe_version(gb) } else { "" }, auth_detected: gauth, note: gnote })
+    out.push(ProviderStatus { name: "gemini", available: ga, binary_path: gb.clone(), version: if ga { probe_version(gb) } else { "" }, auth_detected: ga && gauth, note: gnote })
 
+    out.push(opencode_status())
     out
 }
 
