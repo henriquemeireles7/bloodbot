@@ -136,6 +136,10 @@ priv fn open_ready_db(db_path: str) -> bsqlite.Database needs { std.sys.Fs, std.
     open_store_retry(db_path)?
 }
 
+priv fn open_cli_db(db_path: str, read_only: bool) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if read_only { open_store_ro(db_path)? } else { open_store_retry(db_path)? }
+}
+
 priv fn find_agent_any(
     mut db: bsqlite.Database,
     key: str,
@@ -154,7 +158,7 @@ pub fn build_doctor_report(
     let providers = detect_providers()
     let browser = detect_blood_browser()
     let gate = detect_clot()
-    let skills = discover_skills(repo_dir)
+    let skills = discover_skill_headers(repo_dir)
     let agents_res: Result<Vec<Agent>, bsqlite.Error> = try {
         .Ok(list_agents(mut db)?)
     } catch {
@@ -336,7 +340,7 @@ priv fn cmd_init(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.S
 
 priv fn cmd_doctor(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
     let db = try {
-        open_ready_db(opts.db_path)?
+        open_store_ro(opts.db_path)?
     } catch {
         e => {
             write_stderr("doctor: failed to open db ${opts.db_path}: ${e}")
@@ -470,7 +474,7 @@ priv fn cmd_agent(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sy
     }
     let sub = opts.rest[1u64]
     let db = try {
-        open_ready_db(opts.db_path)?
+        open_cli_db(opts.db_path, sub == "list" || sub == "show")?
     } catch {
         e => {
             write_stderr("db error: ${e}")
@@ -566,7 +570,7 @@ priv fn cmd_thread(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
     }
     let sub = opts.rest[1u64].clone()
     let db = try {
-        open_ready_db(opts.db_path)?
+        open_cli_db(opts.db_path, sub == "list" || sub == "show" || sub == "search")?
     } catch {
         e => { write_stderr("db error: ${e}"); return 1u8 }
     }
@@ -611,25 +615,23 @@ priv fn cmd_chat(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.S
         return 1u8
     }
 
-    let skills = discover_skill_headers(opts.repo_dir)
-    let skills_prompt = render_skills_prompt(skills, ag.skills_csv)
-    let self_bin = resolve_self_bin()
-    let mcp_cfg = write_mcp_config_with_db(mut db, default_data_dir(), self_bin, opts.db_path, ag.browser_enabled)
-
     if opts.dry_run {
         let w = std.json.Writer.new()
         w.begin_object()
         w.field_bool("dry_run", true)
         w.field_str("agent_id", ag.id)
         w.field_str("thread_id", thread_id)
-        w.field_str("mcp_config", mcp_cfg)
+        w.field_str("provider", ag.provider)
         w.field_str("prompt", prompt)
         w.end_object()
         write_stdout("${w.finish()}\n")
         return 0u8
     }
 
-    let outcome = run_turn_in_chat(mut db, self_bin, opts.db_path, ag.browser_enabled, ag.id, thread_id, prompt, skills_prompt)
+    let skills = discover_skill_headers(opts.repo_dir)
+    let skills_prompt = render_skills_prompt(skills, ag.skills_csv)
+    let self_bin = resolve_self_bin()
+    let outcome = run_turn_in_chat_for(mut db, self_bin, opts.db_path, ag.browser_enabled, ag.id, ag.provider, thread_id, prompt, skills_prompt)
     if opts.json {
         write_stdout("${std.json.encode(outcome)}\n")
     } else if outcome.ok {

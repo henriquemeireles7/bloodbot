@@ -179,12 +179,16 @@ priv fn mcp04_write_config_run(
     w.end_object()
     w.end_object()
     let raw = w.finish()
+    let out_path = mcp04_config_path(dir, browser_enabled, run_id)
+    if !run_id.is_empty() {
+        mcp04_write_if_changed(out_path, "${raw}\n")
+        return out_path
+    }
     let pretty = try {
         std.json.format_pretty(raw)?
     } catch {
         std.json.Bad { .. } => raw
     }
-    let out_path = mcp04_config_path(dir, browser_enabled, run_id)
     mcp04_write_if_changed(out_path, "${pretty}\n")
     out_path
 }

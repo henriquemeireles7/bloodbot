@@ -88,12 +88,12 @@ priv fn cmd_routines_add(mut db: bsqlite.Database, opts: CliOpts) -> u8 needs { 
 }
 
 priv fn cmd_routines_run_due(mut db: bsqlite.Database, opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random } {
-    let self_bin = resolve_self_bin()
-    let mcp_cfg = write_mcp_config_file(default_data_dir(), self_bin, opts.db_path, true)
     if opts.dry_run {
-        write_stdout("{\"dry_run\":true,\"mcp_config\":\"${mcp_cfg}\"}\n")
+        write_stdout("{\"dry_run\":true,\"action\":\"routines_run_due\"}\n")
         return 0u8
     }
+    let self_bin = resolve_self_bin()
+    let mcp_cfg = write_mcp_config_file(default_data_dir(), self_bin, opts.db_path, true)
     let ran = run_due_routines(mut db, mcp_cfg)
     if opts.json {
         write_stdout("${std.json.encode(ran)}\n")
@@ -113,7 +113,7 @@ priv fn cmd_routines(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.s
         return 2u8
     }
     let sub = opts.rest[1u64]
-    let db = try { open_ready_db(opts.db_path)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+    let db = try { open_cli_db(opts.db_path, sub == "list")? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
     defer bsqlite.Database.close(move db)
 
     if sub == "list" { return cmd_routines_list(mut db, opts) }
@@ -164,7 +164,7 @@ priv fn cmd_approvals(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, st
         return 2u8
     }
     let sub = opts.rest[1u64]
-    let db = try { open_ready_db(opts.db_path)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+    let db = try { open_cli_db(opts.db_path, sub == "list")? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
     defer bsqlite.Database.close(move db)
 
     if sub == "list" { return cmd_approvals_list(mut db, opts) }
@@ -256,7 +256,7 @@ priv fn cmd_mailbox(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sy
         return 2u8
     }
     let sub = opts.rest[1u64]
-    let db = try { open_ready_db(opts.db_path)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+    let db = try { open_cli_db(opts.db_path, sub == "list")? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
     defer bsqlite.Database.close(move db)
 
     if sub == "list" { return cmd_mailbox_list(mut db, opts) }

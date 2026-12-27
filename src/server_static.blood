@@ -73,3 +73,50 @@ priv fn find_static(assets: Vec<StaticAsset>, method: str, path: str, if_none_ma
 priv fn srv_static(mut cache: ServerCache, req: HttpRequest) -> Option<HttpResponse> {
     find_static(cache.assets, req.method, req.path, req.if_none_match)
 }
+
+priv struct HeaderMeta {
+    clen: u64 = 0u64
+    auth: str = ""
+    host: str = ""
+    origin: str = ""
+    fetch_site: str = ""
+    inm: str = ""
+}
+
+priv fn parse_headers_meta(hdr_block: str) -> HeaderMeta {
+    let clen: u64 = 0u64
+    let auth = ""
+    let host = ""
+    let origin = ""
+    let fetch_site = ""
+    let inm = ""
+    let lines = hdr_block.lines()
+    for i in 1u64..lines.len() {
+        let line = lines[i].trim()
+        let lower = ascii_lower_str(line)
+        if lower.starts_with("content-length:") {
+            let parsed = try { std.num.parse_u64(line[15u64..line.len()].trim())? } catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+            clen = if parsed > MAX_HTTP_BODY_BYTES { MAX_HTTP_BODY_BYTES } else { parsed }
+        } else if lower.starts_with("authorization:") {
+            auth = line[14u64..line.len()].trim()
+        } else if lower.starts_with("host:") {
+            host = lower[5u64..lower.len()].trim()
+        } else if lower.starts_with("origin:") {
+            origin = lower[7u64..lower.len()].trim()
+        } else if lower.starts_with("sec-fetch-site:") {
+            fetch_site = lower[15u64..lower.len()].trim()
+        } else if lower.starts_with("if-none-match:") {
+            inm = line[14u64..line.len()].trim()
+        }
+    }
+    HeaderMeta { clen: clen, auth: auth, host: host, origin: origin, fetch_site: fetch_site, inm: inm }
+}
+
+priv fn find_crlf_crlf(bs: [u8]) -> Option<u64> {
+    if bs.len() < 4u64 { return .None }
+    let lim = bs.len() - 3u64
+    for i in 0u64..lim {
+        if bs[i] == 13u8 && bs[i + 1u64] == 10u8 && bs[i + 2u64] == 13u8 && bs[i + 3u64] == 10u8 { return .Some(i) }
+    }
+    .None
+}

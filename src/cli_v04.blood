@@ -229,7 +229,7 @@ priv fn cliv4_runs(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys
         return 2u8
     }
     let sub = opts.rest[1u64].clone()
-    let db = try { open_ready_db(opts.db_path)? } catch { e => { return cliv4_db_err(e) } }
+    let db = try { open_cli_db(opts.db_path, sub == "list" || sub == "show" || sub == "stream")? } catch { e => { return cliv4_db_err(e) } }
     defer bsqlite.Database.close(move db)
     if sub == "list" { return cliv4_runs_list(mut db, opts) }
     let pos = positional_args(opts.rest, 2u64)
@@ -362,7 +362,7 @@ priv fn cliv4_companion(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, st
     let sub = opts.rest[1u64].clone()
     let port_u16: u16 = if opts.port_set { opts.port } else { 7778u16 }
     if sub == "serve" { return cliv4_companion_serve(opts, port_u16) }
-    let db = try { open_ready_db(opts.db_path)? } catch { e => { return cliv4_db_err(e) } }
+    let db = try { open_cli_db(opts.db_path, sub == "list")? } catch { e => { return cliv4_db_err(e) } }
     defer bsqlite.Database.close(move db)
     if sub == "list" { return cliv4_companion_list(mut db, opts.json) }
     let pos = positional_args(opts.rest, 2u64)
@@ -437,7 +437,7 @@ priv fn cliv4_vault(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sy
         return 2u8
     }
     let sub = opts.rest[1u64].clone()
-    let db = try { open_ready_db(opts.db_path)? } catch { e => { return cliv4_db_err(e) } }
+    let db = try { open_cli_db(opts.db_path, sub == "list")? } catch { e => { return cliv4_db_err(e) } }
     defer bsqlite.Database.close(move db)
     if sub == "list" { return cliv4_vault_list(mut db, opts) }
     let pos = positional_args(opts.rest, 2u64)
@@ -505,7 +505,7 @@ priv fn cliv4_mcp(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sy
         return 2u8
     }
     let sub = opts.rest[1u64].clone()
-    let db = try { open_ready_db(opts.db_path)? } catch { e => { return cliv4_db_err(e) } }
+    let db = try { open_cli_db(opts.db_path, sub == "list")? } catch { e => { return cliv4_db_err(e) } }
     defer bsqlite.Database.close(move db)
     if sub == "list" { return cliv4_mcp_list(mut db, opts.json) }
     let pos = positional_args(opts.rest, 2u64)
@@ -587,7 +587,7 @@ priv fn cliv4_channel(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, st
         return 2u8
     }
     let sub = opts.rest[1u64].clone()
-    let db = try { open_ready_db(opts.db_path)? } catch { e => { return cliv4_db_err(e) } }
+    let db = try { open_cli_db(opts.db_path, sub == "list" || sub == "history")? } catch { e => { return cliv4_db_err(e) } }
     defer bsqlite.Database.close(move db)
     if sub == "list" { return cliv4_channel_list(mut db, opts.json) }
     let pos = positional_args(opts.rest, 2u64)

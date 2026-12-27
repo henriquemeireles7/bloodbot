@@ -70,8 +70,8 @@ pub fn open_store_ro(db_path: str) -> bsqlite.Database needs { std.sys.Fs } fail
     if exists {
         match move try bsqlite.Database.open(db_path) {
             .Ok(db) => {
-                let probe = try db.query("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'bb_channels'")
-                if probe is .Ok(rs) && !rs.rows.is_empty() && row_i64(rs.rows[0u64], 0u64) > 0i64 {
+                let probe = try db.query("SELECT COUNT(*) FROM sqlite_master WHERE (type = 'table' AND name = 'bb_reactions') OR (type = 'index' AND name = 'idx_bb_active_runs_started')")
+                if probe is .Ok(rs) && !rs.rows.is_empty() && row_i64(rs.rows[0u64], 0u64) >= 2i64 {
                     return db
                 }
                 bsqlite.Database.close(move db)
@@ -83,10 +83,10 @@ pub fn open_store_ro(db_path: str) -> bsqlite.Database needs { std.sys.Fs } fail
 }
 
 pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
-    // Probe the newest table: an older database misses it and gets the whole
-    // (IF NOT EXISTS) schema again, so upgrades pick up new tables.
-    let probe = db.query("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'bb_reactions'")?
-    if !probe.rows.is_empty() && row_i64(probe.rows[0u64], 0u64) > 0i64 {
+    // Probe both the newest table and the newest index: an older database missing
+    // either gets the full (IF NOT EXISTS) schema pass cleanly.
+    let probe = db.query("SELECT COUNT(*) FROM sqlite_master WHERE (type = 'table' AND name = 'bb_reactions') OR (type = 'index' AND name = 'idx_bb_active_runs_started')")?
+    if !probe.rows.is_empty() && row_i64(probe.rows[0u64], 0u64) >= 2i64 {
         return
     }
     let ddl = """
@@ -239,6 +239,11 @@ pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlit
             id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '',
             members_csv TEXT NOT NULL DEFAULT '', section TEXT NOT NULL DEFAULT 'channels', created_ms INTEGER NOT NULL DEFAULT 0
         );
+        CREATE INDEX IF NOT EXISTS idx_bb_traces_started ON bb_trace_spans(started_ms DESC, id DESC);
+        CREATE INDEX IF NOT EXISTS idx_bb_board_priority ON bb_board_tasks(priority DESC, updated_ms DESC);
+        CREATE INDEX IF NOT EXISTS idx_bb_usage_provider ON bb_usage_events(provider);
+        CREATE INDEX IF NOT EXISTS idx_bb_usage_agent ON bb_usage_events(agent_id);
+        CREATE INDEX IF NOT EXISTS idx_bb_active_runs_started ON bb_active_runs(started_ms DESC, updated_ms DESC, id DESC);
     """
     let _ = db.exec(ddl)?
     let _alter_opts = try db.exec("ALTER TABLE bb_approvals ADD COLUMN options_json TEXT NOT NULL DEFAULT '[]'")
@@ -528,27 +533,28 @@ pub fn list_usage(mut db: bsqlite.Database, limit: i64) -> Vec<UsageEvent> needs
 }
 
 pub fn summarize_usage(mut db: bsqlite.Database) -> UsageSummary needs { std.sys.Fs } fails { bsqlite.Error } {
-    let totals = db.query("SELECT COALESCE(SUM(turns), 0), COALESCE(SUM(input_tokens), 0), COALESCE(SUM(cached_tokens), 0), COALESCE(SUM(output_tokens), 0), COALESCE(SUM(duration_ms), 0) FROM bb_usage_events")?
+    let p_rs = db.query("SELECT provider, COALESCE(SUM(turns), 0), COALESCE(SUM(input_tokens), 0), COALESCE(SUM(cached_tokens), 0), COALESCE(SUM(output_tokens), 0), COALESCE(SUM(duration_ms), 0) FROM bb_usage_events GROUP BY provider ORDER BY provider ASC")?
     let total_turns: i64 = 0i64
     let total_in: i64 = 0i64
     let total_cached: i64 = 0i64
     let total_out: i64 = 0i64
     let total_dur: i64 = 0i64
-    if !totals.rows.is_empty() {
-        total_turns = row_i64(totals.rows[0u64], 0u64)
-        total_in = row_i64(totals.rows[0u64], 1u64)
-        total_cached = row_i64(totals.rows[0u64], 2u64)
-        total_out = row_i64(totals.rows[0u64], 3u64)
-        total_dur = row_i64(totals.rows[0u64], 4u64)
-    }
-
-    let p_rs = db.query("SELECT provider, COALESCE(SUM(turns), 0), COALESCE(SUM(input_tokens), 0), COALESCE(SUM(cached_tokens), 0), COALESCE(SUM(output_tokens), 0), COALESCE(SUM(duration_ms), 0) FROM bb_usage_events GROUP BY provider ORDER BY provider ASC")?
     let by_provider: Vec<ProviderUsage> = []
     for row in p_rs.rows {
+        let turns = row_i64(row, 1u64)
+        let in_tok = row_i64(row, 2u64)
+        let cached_tok = row_i64(row, 3u64)
+        let out_tok = row_i64(row, 4u64)
+        let dur = row_i64(row, 5u64)
+        total_turns += turns
+        total_in += in_tok
+        total_cached += cached_tok
+        total_out += out_tok
+        total_dur += dur
         by_provider.push(ProviderUsage {
-            provider: row_str(row, 0u64), turns: row_i64(row, 1u64),
-            input_tokens: row_i64(row, 2u64), cached_tokens: row_i64(row, 3u64),
-            output_tokens: row_i64(row, 4u64), duration_ms: row_i64(row, 5u64),
+            provider: row_str(row, 0u64), turns: turns,
+            input_tokens: in_tok, cached_tokens: cached_tok,
+            output_tokens: out_tok, duration_ms: dur,
         })
     }
 

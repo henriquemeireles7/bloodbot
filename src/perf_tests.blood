@@ -167,3 +167,65 @@ test "messages saved in the same millisecond list in insertion order" {
         assert msgs[2].content == "third"
     }
 }
+
+test "delete_thread removes reactions atomically alongside messages" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        create_thread(mut db, Thread { id: "th_del", agent_id: "ag_1", title: "del", created_ms: 100, updated_ms: 100 })?
+        add_message(mut db, Message { id: "msg_del", thread_id: "th_del", agent_id: "ag_1", role: "user", content: "hi", created_ms: 100 })?
+        let r = set_reaction(mut db, "msg_del", REACT_BY_USER, "🔥", 101)?
+        assert r is .Ok(_)
+        assert list_reactions(mut db, "th_del")?.len() == 1u64
+        assert delete_thread(mut db, "th_del")?
+        assert list_reactions(mut db, "th_del")?.is_empty()
+        assert list_messages(mut db, "th_del")?.is_empty()
+    }
+}
+
+test "summarize_usage and build_pulse aggregate accurately in single pass" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        upsert_agent(mut db, perf_mock_agent("ag_sum1"))?
+        let ag2 = perf_mock_agent("ag_sum2")
+        ag2.paused = true
+        upsert_agent(mut db, ag2)?
+        record_usage(mut db, UsageEvent { id: "u1", agent_id: "ag_sum1", thread_id: "t1", provider: "claude", input_tokens: 100, cached_tokens: 20, output_tokens: 50, duration_ms: 40, turns: 1, created_ms: 1 })?
+        record_usage(mut db, UsageEvent { id: "u2", agent_id: "ag_sum2", thread_id: "t2", provider: "codex", input_tokens: 300, cached_tokens: 60, output_tokens: 150, duration_ms: 80, turns: 2, created_ms: 2 })?
+        let sum = summarize_usage(mut db)?
+        assert sum.total_turns == 3i64
+        assert sum.total_input_tokens == 400i64
+        assert sum.total_cached_tokens == 80i64
+        assert sum.total_output_tokens == 200i64
+        assert sum.total_duration_ms == 120i64
+        assert sum.by_provider.len() == 2u64
+        let pulse = build_pulse(mut db, 999)?
+        assert pulse.agents_total == 2i64
+        assert pulse.agents_active == 1i64
+        assert pulse.total_turns == 3i64
+        assert pulse.total_tokens == 600i64
+    }
+}
+
+test "open_store_ro upgrades legacy database missing new secondary indexes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bb-ro-upg")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = std.path.join(root, "legacy.db")
+        {
+            let db = open_store(path)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("DROP INDEX IF EXISTS idx_bb_active_runs_started")?
+        }
+        let ro = open_store_ro(path)?
+        defer bsqlite.Database.close(move ro)
+        let rs = ro.query("SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_bb_active_runs_started'")?
+        assert !rs.rows.is_empty() && row_i64(rs.rows[0u64], 0u64) == 1i64
+    }
+}
+
+test "worker launch script omits set -m so PTY servers never deadlock on SIGTTOU" {
+    assert !WRK_LAUNCH_SH.contains("set -m")
+}

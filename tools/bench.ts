@@ -5,14 +5,14 @@
 // own overhead, not a model's thinking time.
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 
 const argv = Bun.argv.slice(2);
 const flag = (name: string, dflt: string) => {
   const i = argv.indexOf(name);
   return i >= 0 && argv[i + 1] ? argv[i + 1] : dflt;
 };
-const bin = flag("--bin", "./bloodbot");
+const bin = resolve(flag("--bin", "./bloodbot"));
 const port = Number(flag("--port", "7899"));
 const asJson = argv.includes("--json");
 const base = `http://127.0.0.1:${port}`;

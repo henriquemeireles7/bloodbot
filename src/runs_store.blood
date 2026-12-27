@@ -233,15 +233,19 @@ pub fn rename_thread(mut db: bsqlite.Database, thread_id: str, title: str, updat
 }
 
 pub fn delete_thread(mut db: bsqlite.Database, thread_id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    let p_msg: Vec<bsqlite.OwnedVal> = [sql_text(thread_id)]
-    let _ = db.exec_params("DELETE FROM bb_messages WHERE thread_id = ?", p_msg)?
-    let p_steer: Vec<bsqlite.OwnedVal> = [sql_text(thread_id)]
-    let _ = db.exec_params("DELETE FROM bb_steer_queue WHERE thread_id = ?", p_steer)?
-    let p_att: Vec<bsqlite.OwnedVal> = [sql_text(thread_id)]
-    let _ = db.exec_params("DELETE FROM bb_attachments WHERE thread_id = ?", p_att)?
-    let p_th: Vec<bsqlite.OwnedVal> = [sql_text(thread_id)]
-    let n = db.exec_params("DELETE FROM bb_threads WHERE id = ?", p_th)?
-    n > 0i64
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> bool {
+        let p_msg: Vec<bsqlite.OwnedVal> = [sql_text(thread_id)]
+        let _ = tx.exec_params("DELETE FROM bb_messages WHERE thread_id = ?", p_msg)?
+        let p_steer: Vec<bsqlite.OwnedVal> = [sql_text(thread_id)]
+        let _ = tx.exec_params("DELETE FROM bb_steer_queue WHERE thread_id = ?", p_steer)?
+        let p_att: Vec<bsqlite.OwnedVal> = [sql_text(thread_id)]
+        let _ = tx.exec_params("DELETE FROM bb_attachments WHERE thread_id = ?", p_att)?
+        let p_react: Vec<bsqlite.OwnedVal> = [sql_text(thread_id)]
+        let _ = tx.exec_params("DELETE FROM bb_reactions WHERE thread_id = ?", p_react)?
+        let p_th: Vec<bsqlite.OwnedVal> = [sql_text(thread_id)]
+        let n = tx.exec_params("DELETE FROM bb_threads WHERE id = ?", p_th)?
+        n > 0i64
+    })?
 }
 
 // ---------------------------------------------------------------------------

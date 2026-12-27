@@ -1,6 +1,40 @@
 {
-  "max_lines": 800,
-  "exclude_dirs": [".git", ".blood", "build", "node_modules", "desktop/.blood"],
+  "version": 1,
+  "max_file_lines": 800,
+  "max_file_bytes": 4194304,
+  "max_binary_bytes": 1048576,
+  "defaults": true,
+  "anti_cheat": true,
+  "hygiene": true,
+  "entropy_secrets": true,
+  "duplication": false,
+  "duplication_min_lines": 12,
+  "unused_exports": false,
+  "protected_paths": [
+    ".github/workflows/"
+  ],
+  "max_changed_files": 60,
+  "max_changed_lines": 4000,
+  "commit_conventional": true,
+  "required_trailers": [
+    "Task:",
+    "Why:",
+    "Verified:",
+    "Unchecked:"
+  ],
+  "wt_pool_size": 4,
+  "wt_max_age_min": 60,
+  "wt_deps_cache": true,
+  "skip_dirs": [
+    ".git",
+    ".blood",
+    ".cache",
+    "build",
+    "node_modules",
+    "desktop/.blood",
+    "dist",
+    "target"
+  ],
   "rules": [],
   "steps": [
     {
@@ -15,25 +49,39 @@
       "after": ["blood-check"],
       "inputs": ["src/", "skills/", "web/", "package.blood", "package.lock"],
       "timeout_s": 900,
-      "min_tests": 54
+      "min_tests": 122
     },
     {
       "id": "bandage",
-      "cmd": "bandage .",
+      "cmd": "bandage . && bandage complexity .",
       "inputs": ["src/", "desktop/", "web/"],
       "timeout_s": 300
     },
     {
       "id": "clot-check",
-      "cmd": "clot check . --strict",
+      "cmd": "clot check . --strict && clot secrets .",
       "timeout_s": 120
     },
     {
       "id": "build",
-      "cmd": "mkdir -p build && blood build -o build/bloodbot && ./build/bloodbot version",
+      "cmd": "mkdir -p build && blood build -o build/bloodbot && ./build/bloodbot version && ./build/bloodbot doctor --json >/dev/null",
       "after": ["blood-test"],
       "inputs": ["src/", "web/", "package.blood", "package.lock"],
       "timeout_s": 600
     }
-  ]
+  ],
+  "queue_policies": [
+    {
+      "branch": "main",
+      "required": ["blood-check", "blood-test", "bandage", "clot-check", "build"],
+      "min_tests": 122
+    }
+  ],
+  "land_remote": "origin",
+  "land_branch": "main",
+  "commit_rules": {
+    "ticket": "Task: ([jt]_[0-9a-f]{6,}|founder-request|maintenance)\\b",
+    "max_chars": 1500,
+    "land_check": true
+  }
 }

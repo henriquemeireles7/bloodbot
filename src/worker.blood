@@ -222,25 +222,6 @@ pub fn start_async_run(
     } else {
         .None
     }
-    match existing_th {
-        .Some(t) => wrk_touch_thread(mut db, t, now)
-        .None => {
-            let new_thread = Thread {
-                id: eff_tid.clone(),
-                agent_id: agent.id.clone(),
-                title: truncate_preview(prompt, 64u64),
-                provider_session_id: "",
-                status: "running",
-                pinned: false,
-                archived: false,
-                created_ms: now,
-                updated_ms: now,
-            }
-            if !wrk_create_thread(mut db, new_thread) {
-                return .Err("database error creating thread")
-            }
-        }
-    }
 
     let run_id = make_id("run")
     let runs_dir = std.path.join(default_data_dir(), "runs")
@@ -265,8 +246,8 @@ pub fn start_async_run(
         updated_ms: now,
         ended_ms: 0,
     }
-    if !wrk_create_run(mut db, run) {
-        return .Err("database error creating active run")
+    if !wrk_stage_thread_and_run(mut db, existing_th, eff_tid, agent.id, prompt, now, run) {
+        return .Err("database error staging active run")
     }
 
     append_stream_event(stream_path, StreamEvent {
@@ -293,10 +274,11 @@ pub fn start_async_run(
 }
 
 // Start the worker through a short-lived sh (a double fork). The worker is
-// adopted by init, so a long-running server never collects zombie workers;
-// `set -m` still gives it its own process group. Arguments are passed as
-// positional parameters, never spliced into the script.
-const WRK_LAUNCH_SH: str = "set -m; log=\"$1\"; shift; \"$@\" </dev/null >/dev/null 2>>\"$$log\" & echo $!"
+// adopted by init, so a long-running server never collects zombie workers, and
+// inherits sh's own process group (`own_group: true`) without invoking `set -m`
+// (which triggers SIGTTOU and deadlocks when the server runs attached to a PTY).
+// Arguments are passed as positional parameters, never spliced into the script.
+const WRK_LAUNCH_SH: str = "log=\"$1\"; shift; \"$@\" </dev/null >/dev/null 2>>\"$$log\" & echo $!"
 const WRK_LAUNCH_TIMEOUT_NS: u64 = 5_000_000_000u64
 
 priv fn wrk_launch(bin: str, db_path: str, run_id: str, thread_id: str, log_path: str) -> Result<i64, str> needs { std.sys.Process } {
@@ -358,35 +340,51 @@ priv fn wrk_backoff(attempt: i64) needs { std.sys.Clock } {
     store_busy_backoff(attempt)
 }
 
-priv fn wrk_create_thread(mut db: bsqlite.Database, th: Thread) -> bool needs { std.sys.Fs, std.sys.Clock } {
-    let attempt: i64 = 0
-    while attempt <= WRK_BUSY_TRIES {
-        match try create_thread(mut db, th.clone()) {
-            .Ok(_) => { return true }
-            .Err(.Busy) => wrk_backoff(attempt)
-            .Err(_) => { return false }
+// Stage the thread row (create or mark running) and the active_run row in one
+// immediate transaction: one WAL flush instead of two before launching the worker.
+priv fn wrk_stage_once(
+    mut db: bsqlite.Database,
+    existing_th: Option<Thread>,
+    eff_tid: str,
+    agent_id: str,
+    prompt: str,
+    now: i64,
+    run: ActiveRun,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate(|mut tx: bsqlite.Database| {
+        match existing_th {
+            .Some(t) => update_thread_session(mut tx, t.id, t.provider_session_id, "running", now)?
+            .None => {
+                let new_thread = Thread {
+                    id: eff_tid.clone(),
+                    agent_id: agent_id.clone(),
+                    title: truncate_preview(prompt, 64u64),
+                    provider_session_id: "",
+                    status: "running",
+                    pinned: false,
+                    archived: false,
+                    created_ms: now,
+                    updated_ms: now,
+                }
+                create_thread(mut tx, new_thread)?
+            }
         }
-        attempt = attempt + 1
-    }
-    false
+        create_active_run(mut tx, run.clone())?
+    })?
 }
 
-priv fn wrk_touch_thread(mut db: bsqlite.Database, t: Thread, now: i64) needs { std.sys.Fs, std.sys.Clock } {
+priv fn wrk_stage_thread_and_run(
+    mut db: bsqlite.Database,
+    existing_th: Option<Thread>,
+    eff_tid: str,
+    agent_id: str,
+    prompt: str,
+    now: i64,
+    run: ActiveRun,
+) -> bool needs { std.sys.Fs, std.sys.Clock } {
     let attempt: i64 = 0
     while attempt <= WRK_BUSY_TRIES {
-        match try update_thread_session(mut db, t.id, t.provider_session_id, "running", now) {
-            .Ok(_) => { return }
-            .Err(.Busy) => wrk_backoff(attempt)
-            .Err(_) => { return }
-        }
-        attempt = attempt + 1
-    }
-}
-
-priv fn wrk_create_run(mut db: bsqlite.Database, run: ActiveRun) -> bool needs { std.sys.Fs, std.sys.Clock } {
-    let attempt: i64 = 0
-    while attempt <= WRK_BUSY_TRIES {
-        match try create_active_run(mut db, run.clone()) {
+        match try wrk_stage_once(mut db, existing_th.clone(), eff_tid, agent_id, prompt, now, run.clone()) {
             .Ok(_) => { return true }
             .Err(.Busy) => wrk_backoff(attempt)
             .Err(_) => { return false }
@@ -593,13 +591,17 @@ priv fn exec_run_worker_inner(
         return 1u8
     }
 
-    let mcp_cfg = write_mcp_config_for_run(mut db, default_data_dir(), wrk_self_bin(""), db_path, agent.browser_enabled, run.id, run.thread_id)
-    let skills_prompt = render_skills_prompt(discover_skill_headers(repo_dir), agent.skills_csv)
+    let mcp_cfg = if agent.provider == "mock" {
+        ""
+    } else {
+        write_mcp_config_for_run(mut db, default_data_dir(), wrk_self_bin(""), db_path, agent.browser_enabled, run.id, run.thread_id)
+    }
+    let skills_prompt = render_skills_prompt(discover_skill_headers(repo_dir).view_of(), agent.skills_csv)
     wrk_emit(run.stream_path, mut seq, run.id, run.thread_id, "status", "Starting ${agent.provider} turn...", agent.model)
 
     let res = wrk_steer_loop(mut db, run, agent, mut seq, mcp_cfg, skills_prompt)
     let code = wrk_finish(mut db, run, mut seq, res)
-    wrk_drop_run_mcp(run.id)
+    if !mcp_cfg.is_empty() { wrk_drop_run_mcp(run.id) }
     code
 }
 

@@ -145,82 +145,40 @@ priv fn ascii_lower_str(s: str) -> str {
     std.text.from_utf8_lossy(out.view_of())
 }
 
-priv struct HeaderMeta {
-    clen: u64 = 0u64
-    auth: str = ""
-    host: str = ""
-    origin: str = ""
-    fetch_site: str = ""
-    inm: str = ""
-}
-
-priv fn parse_headers_meta(hdr_block: str) -> HeaderMeta {
-    let clen: u64 = 0u64
-    let auth = ""
-    let host = ""
-    let origin = ""
-    let fetch_site = ""
-    let inm = ""
+priv fn build_http_request(hdr_block: str, move meta: HeaderMeta, body: str) -> Option<HttpRequest> {
     let lines = hdr_block.lines()
-    for i in 1u64..lines.len() {
-        let line = lines[i].trim()
-        let lower = ascii_lower_str(line)
-        if lower.starts_with("content-length:") {
-            let parsed = try { std.num.parse_u64(line[15u64..line.len()].trim())? } catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
-            clen = if parsed > MAX_HTTP_BODY_BYTES { MAX_HTTP_BODY_BYTES } else { parsed }
-        } else if lower.starts_with("authorization:") {
-            auth = line[14u64..line.len()].trim()
-        } else if lower.starts_with("host:") {
-            host = lower[5u64..lower.len()].trim()
-        } else if lower.starts_with("origin:") {
-            origin = lower[7u64..lower.len()].trim()
-        } else if lower.starts_with("sec-fetch-site:") {
-            fetch_site = lower[15u64..lower.len()].trim()
-        } else if lower.starts_with("if-none-match:") {
-            inm = line[14u64..line.len()].trim()
-        }
-    }
-    HeaderMeta { clen: clen, auth: auth, host: host, origin: origin, fetch_site: fetch_site, inm: inm }
-}
-
-priv fn parse_content_length_from_headers(hdr_block: str) -> u64 {
-    parse_headers_meta(hdr_block).clen
+    if lines.is_empty() { return .None }
+    let parts = lines[0u64].trim().split(" ")
+    if parts.len() < 2u64 { return .None }
+    let target = parts[1u64].trim()
+    let q_opt: Option<u64> = try { .Some(target.find("?")?) } catch { NotFound { .. } => .None }
+    let raw_path = if q_opt is .Some(qi) { target[0u64..qi].clone() } else { target.clone() }
+    let query = if q_opt is .Some(qi) { target[(qi + 1u64)..target.len()].clone() } else { "" }
+    .Some(HttpRequest { method: parts[0u64].trim(), path: url_decode(raw_path), query: query, auth_header: meta.auth, host_header: meta.host, origin_header: meta.origin, fetch_site: meta.fetch_site, if_none_match: meta.inm, content_length: meta.clen, body: body.clone() })
 }
 
 pub fn parse_http_request(raw: str) -> Option<HttpRequest> {
     if raw.is_empty() { return .None }
     let sep_len: u64 = 4u64
     let sep_pos: u64 = try { raw.find("\r\n\r\n")? } catch {
-        NotFound { .. } => {
-            sep_len = 2u64
-            try { raw.find("\n\n")? } catch { NotFound { .. } => return .None }
-        }
+        NotFound { .. } => { sep_len = 2u64; try { raw.find("\n\n")? } catch { NotFound { .. } => return .None } }
     }
     let hdr_block = raw[0u64..sep_pos].clone()
-    let lines = hdr_block.lines()
-    if lines.is_empty() { return .None }
-    let parts = lines[0u64].trim().split(" ")
-    if parts.len() < 2u64 { return .None }
-    let method = parts[0u64].trim()
-    let target = parts[1u64].trim()
-    let q_opt: Option<u64> = try { .Some(target.find("?")?) } catch { NotFound { .. } => .None }
-    let raw_path = if q_opt is .Some(qi) { target[0u64..qi].clone() } else { target.clone() }
-    let query = if q_opt is .Some(qi) { target[(qi + 1u64)..target.len()].clone() } else { "" }
     let meta = parse_headers_meta(hdr_block)
-    let clen = meta.clen
     let body_start = sep_pos + sep_len
     let body = if body_start < raw.len() {
         let rem = raw.len() - body_start
-        let take = if clen > 0u64 && rem > clen { clen } else { rem }
+        let take = if meta.clen > 0u64 && rem > meta.clen { meta.clen } else { rem }
         raw[body_start..raw.floor_char_boundary(body_start + take)].clone()
     } else { "" }
-    .Some(HttpRequest { method: method, path: url_decode(raw_path), query: query, auth_header: meta.auth, host_header: meta.host, origin_header: meta.origin, fetch_site: meta.fetch_site, if_none_match: meta.inm, content_length: clen, body: body })
+    build_http_request(hdr_block, move meta, body)
 }
 
 priv fn read_http_request(fd: std.os.Fd) -> Option<HttpRequest> needs { std.sys.Net } {
     let buf = std.bytes.Bytes.with_capacity(4096)
     let hdr_end: u64 = 0u64
-    let content_len: u64 = 0u64
+    let hdr_block = ""
+    let meta = HeaderMeta {}
     let have_headers = false
     let max_total = MAX_HTTP_HEADER_BYTES + MAX_HTTP_BODY_BYTES
     loop {
@@ -230,19 +188,24 @@ priv fn read_http_request(fd: std.os.Fd) -> Option<HttpRequest> needs { std.sys.
         let n = try { std.sys.Net.recv_upto(fd, mut buf, chunk)? } catch { std.sys.IoError { .. } => 0u64 }
         if n == 0u64 { break }
         if !have_headers {
-            let preview = std.text.from_utf8_lossy(buf.view_of())
-            let sep_opt: Option<u64> = try { .Some(preview.find("\r\n\r\n")?) } catch { NotFound { .. } => .None }
-            if sep_opt is .Some(pos) {
+            if find_crlf_crlf(buf.view_of()) is .Some(pos) {
                 have_headers = true
                 hdr_end = pos + 4u64
-                content_len = parse_content_length_from_headers(preview[0u64..pos].clone())
-                s04_send_continue(fd, preview[0u64..pos].clone(), buf.len() < hdr_end + content_len)
+                hdr_block = std.text.from_utf8_lossy(buf.view_of()[0u64..pos])
+                meta = parse_headers_meta(hdr_block)
+                s04_send_continue(fd, hdr_block, buf.len() < hdr_end + meta.clen)
             } else if buf.len() >= MAX_HTTP_HEADER_BYTES { break }
         }
-        if have_headers && buf.len() >= hdr_end + content_len { break }
+        if have_headers && buf.len() >= hdr_end + meta.clen { break }
     }
     if buf.is_empty() { return .None }
-    parse_http_request(std.text.from_utf8_lossy(buf.view_of()))
+    if !have_headers { return parse_http_request(std.text.from_utf8_lossy(buf.view_of())) }
+    let body = if hdr_end < buf.len() {
+        let rem = buf.len() - hdr_end
+        let take = if meta.clen > 0u64 && rem > meta.clen { meta.clen } else { rem }
+        std.text.from_utf8_lossy(buf.view_of()[hdr_end..(hdr_end + take)])
+    } else { "" }
+    build_http_request(hdr_block, move meta, body)
 }
 
 // ---------------------------------------------------------------------------
@@ -330,7 +293,9 @@ priv fn srv_post_thread(mut db: bsqlite.Database, req: HttpRequest) -> HttpRespo
     ok_json(th)
 }
 
-priv fn srv_chat_send(mut db: bsqlite.Database, req: HttpRequest, db_path: str, skills: [SkillInfo]) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random } fails { bsqlite.Error } {
+priv fn srv_chat_send_with(
+    mut db: bsqlite.Database, req: HttpRequest, db_path: str, self_bin: str, skills: [SkillInfo],
+) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random } fails { bsqlite.Error } {
     let aid = json_str(req.body, "agent_id", "")
     let tid = json_str(req.body, "thread_id", "")
     let att_ids = json_str_list(req.body, "attachment_ids")
@@ -344,15 +309,19 @@ priv fn srv_chat_send(mut db: bsqlite.Database, req: HttpRequest, db_path: str, 
     let resolved_id = aid.clone()
     let browser_on = true
     let skills_csv = ""
-    if ag_found is .Some(a) { resolved_id = a.id.clone(); browser_on = a.browser_enabled; skills_csv = a.skills_csv.clone() }
-    let self_bin = resolve_self_bin()
+    let provider = ""
+    if ag_found is .Some(a) { resolved_id = a.id.clone(); browser_on = a.browser_enabled; skills_csv = a.skills_csv.clone(); provider = a.provider.clone() }
     if json_bool(req.body, "async", false) {
         return match move start_async_run(mut db, self_bin, db_path, resolved_id, tid, prompt, json_str(req.body, "parent_run_id", ""), json_str(req.body, "role", "agent")) {
             .Ok(run) => http_json(200u16, "OK", "{\"ok\":true,\"async\":true,\"run\":${std.json.encode(run)}}")
             .Err(msg) => http_error(400u16, msg)
         }
     }
-    ok_json(run_turn_in_chat(mut db, self_bin, db_path, browser_on, resolved_id, tid, prompt, render_skills_prompt(skills, skills_csv)))
+    ok_json(run_turn_in_chat_for(mut db, self_bin, db_path, browser_on, resolved_id, provider, tid, prompt, render_skills_prompt(skills, skills_csv)))
+}
+
+priv fn srv_chat_send(mut db: bsqlite.Database, req: HttpRequest, db_path: str, skills: [SkillInfo]) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random } fails { bsqlite.Error } {
+    srv_chat_send_with(mut db, req, db_path, resolve_self_bin(), skills)?
 }
 
 priv fn handle_agents_chat_route(
@@ -589,6 +558,9 @@ pub fn api_request_trusted(req: HttpRequest, port: u16, bind_host: str, api_tok:
 priv struct ServerCache {
     port: u16 = 0u16
     bind_host: str = ""
+    self_bin: str = ""
+    api_tok: str = ""
+    extra_hosts: str = ""
     assets: Vec<StaticAsset> = []
     doctor_json: str = ""
     doctor_at_ms: i64 = 0
@@ -613,28 +585,24 @@ priv struct ServerCache {
 
 priv fn srv_invalidate_caches(mut cache: ServerCache, req: HttpRequest) {
     if req.method == "GET" || req.method == "OPTIONS" { return }
-    cache.pulse_json = ""
-    cache.pulse_at_ms = 0
-    cache.usage_json = ""
-    cache.usage_at_ms = 0
-    cache.traces_json = ""
-    cache.traces_at_ms = 0
+    cache.pulse_json = ""; cache.pulse_at_ms = 0
+    cache.usage_json = ""; cache.usage_at_ms = 0
+    cache.traces_json = ""; cache.traces_at_ms = 0
     if req.path == "/api/tables/exec" || req.path.starts_with("/api/tables/") || req.path == "/api/migrate-openbot" {
         cache.tables_user_json = ""; cache.tables_all_json = ""; cache.tables_at_ms = 0
     }
-    if req.path == "/api/migrate-openbot" { cache.skills_json = ""; cache.skills_at_ms = 0 }
+    if req.path == "/api/migrate-openbot" { cache.skills_json = ""; cache.skills_at_ms = 0; cache.skill_headers_at_ms = 0 }
     if req.path.starts_with("/api/agents") || req.path == "/api/templates/apply" || req.path == "/api/migrate-openbot" {
         cache.agents_json = ""; cache.agents_at_ms = 0; cache.doctor_at_ms = 0
     }
 }
 
 // Bearer-token and browser-origin guard for /api/* requests.
-priv fn srv_guard(req: HttpRequest, port: u16, bind_host: str) -> Option<HttpResponse> needs { std.sys.Env } {
-    let api_tok = std.sys.Env.var("BLOODBOT_API_TOKEN") ?? ""
-    let needs_auth = !api_tok.is_empty() && req.path.starts_with("/api/") && !(req.method == "GET" && req.path == "/api/health")
-    if needs_auth && !comp_check_bearer(req.auth_header, api_tok) { return .Some(http_error(401u16, "Unauthorized: valid Bearer token required")) }
-    let extra_hosts = std.sys.Env.var("BLOODBOT_ALLOWED_HOSTS") ?? ""
-    if req.path.starts_with("/api/") && !api_request_trusted(req, port, bind_host, api_tok, extra_hosts) {
+priv fn srv_guard(req: HttpRequest, cache: ServerCache) -> Option<HttpResponse> {
+    if !req.path.starts_with("/api/") { return .None }
+    let needs_auth = !cache.api_tok.is_empty() && !(req.method == "GET" && req.path == "/api/health")
+    if needs_auth && !comp_check_bearer(req.auth_header, cache.api_tok) { return .Some(http_error(401u16, "Unauthorized: valid Bearer token required")) }
+    if !api_request_trusted(req, cache.port, cache.bind_host, cache.api_tok, cache.extra_hosts) {
         return .Some(http_error(403u16, "Forbidden: cross-origin request to the bloodbot API"))
     }
     .None
@@ -720,7 +688,7 @@ priv fn srv_cached_get(mut db: bsqlite.Database, mut cache: ServerCache, req: Ht
 }
 
 priv fn srv_respond(mut db: bsqlite.Database, mut cache: ServerCache, req: HttpRequest, db_path: str, repo_dir: str) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
-    match move srv_guard(req, cache.port, cache.bind_host) { .Some(r) => return r, .None => {} }
+    match move srv_guard(req, cache) { .Some(r) => return r, .None => {} }
     match move srv_static(mut cache, req) { .Some(r) => return r, .None => {} }
     match move srv_cached_get(mut db, mut cache, req, db_path, repo_dir) { .Some(r) => return r, .None => {} }
     srv_invalidate_caches(mut cache, req)
@@ -756,7 +724,11 @@ pub fn start_http_server(
     } catch { std.sys.IoError { path, .. } => { write_stderr("bloodbot: failed to listen on ${host}:${port} (${path})"); return 1u8 } }
     defer std.sys.Net.close_quiet(move listener)
 
-    let cache = ServerCache { port: port, bind_host: host.trim(), assets: load_static_assets(repo_dir), last_routine_check_ms: now_ms() }
+    let cache = ServerCache {
+        port: port, bind_host: host.trim(), self_bin: resolve_self_bin(),
+        api_tok: api_tok, extra_hosts: std.sys.Env.var("BLOODBOT_ALLOWED_HOSTS") ?? "",
+        assets: load_static_assets(repo_dir), last_routine_check_ms: now_ms(),
+    }
 
     let display_host = if host.trim().is_empty() { "127.0.0.1" } else { host.trim() }
     write_stdout("BloodBot v${VERSION} Mission Control listening on http://${display_host}:${port}\n")
