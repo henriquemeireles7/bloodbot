@@ -90,39 +90,88 @@ priv fn acp_send_and_wait(mut child: std.sys.IoChild, mut buf: std.bytes.Bytes, 
     }
 }
 
-priv fn run_acp_exchange(mut child: std.sys.IoChild, mut buf: std.bytes.Bytes, prompt: str, cwd: str, existing_sid: str, mcp_servers: str) -> Result<str, str> needs { std.sys.Clock } {
-    let pos: u64 = 0u64
-    let names = acp_server_names(mcp_servers)
-    let servers = names.view_of()
-    let init_req = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientInfo":{"name":"bloodbot","version":"0.1.0"}}}"#
-    match acp_send_and_wait(mut child, mut buf, mut pos, init_req, 1, ACP_INIT_TIMEOUT_MS, servers) { .Err(e) => return .Err(e), .Ok(_) => () }
+// Whether the agent said in its initialize result that it can load a session.
+pub fn acp_can_load(init_resp: str) -> bool {
+    try {
+        let c = std.json.Cursor.new(init_resp)
+        if c.opt_field("result")? is .Some(r) {
+            if r.opt_field("agentCapabilities")? is .Some(caps) { caps.bool_or("loadSession", false)? } else { false }
+        } else { false }
+    } catch { std.json.Bad { .. } => false }
+}
 
-    let b2 = std.bytes.Bytes.with_capacity(160u64 + mcp_servers.len())
-    b2.push_str(r#"{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"#)
-    b2.push_str(json_quote(cwd))
-    b2.push_str(r#","mcpServers":"#)
-    b2.push_str(mcp_servers)
-    b2.push_str("}}")
-    let sid = existing_sid.clone()
-    match acp_send_and_wait(mut child, mut buf, mut pos, std.text.from_utf8_lossy(b2.view_of()), 2, ACP_INIT_TIMEOUT_MS, servers) {
-        .Err(e) => return .Err(e)
+// A response with a result (null counts) and no error.
+pub fn acp_rpc_ok(resp: str) -> bool {
+    try {
+        let c = std.json.Cursor.new(resp)
+        let has_result = false
+        let has_error = false
+        while c.next_field()? is .Some(f) {
+            let k = std.text.from_utf8_lossy(f.key_raw)
+            if k == "result" { has_result = true } else if k == "error" { has_error = true }
+        }
+        has_result && !has_error
+    } catch { std.json.Bad { .. } => false }
+}
+
+// session/new (sid "") or session/load (sid set) with BloodBot's MCP servers.
+pub fn acp_session_req(id: i64, method: str, sid: str, cwd: str, mcp_servers: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(192u64 + mcp_servers.len())
+    b.push_str("{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":${json_quote(method)},\"params\":{")
+    if !sid.is_empty() {
+        b.push_str("\"sessionId\":${json_quote(sid)},")
+    }
+    b.push_str("\"cwd\":${json_quote(cwd)},\"mcpServers\":${mcp_servers}}}")
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+// Loads the old session when the agent can (it replays the old chat as
+// session/update lines, all before the load answer), else starts a new one.
+priv fn acp_open_session(mut child: std.sys.IoChild, mut buf: std.bytes.Bytes, mut pos: u64, mut loaded: bool, init_resp: str, cwd: str, existing_sid: str, mcp_servers: str, servers: [str]) -> Result<str, str> needs { std.sys.Clock } {
+    if !existing_sid.is_empty() && acp_can_load(init_resp) {
+        let load = acp_session_req(2, "session/load", existing_sid, cwd, mcp_servers)
+        match acp_send_and_wait(mut child, mut buf, mut pos, load, 2, ACP_INIT_TIMEOUT_MS, servers) {
+            .Err(e) => return .Err(e)
+            .Ok(resp) => if acp_rpc_ok(resp) {
+                loaded = true
+                return .Ok(existing_sid.clone())
+            }
+        }
+    }
+    let req = acp_session_req(4, "session/new", "", cwd, mcp_servers)
+    match acp_send_and_wait(mut child, mut buf, mut pos, req, 4, ACP_INIT_TIMEOUT_MS, servers) {
+        .Err(e) => .Err(e)
         .Ok(resp) => {
             let new_sid = try {
                 let c = std.json.Cursor.new(resp)
                 if c.opt_field("result")? is .Some(r) { r.str_or("sessionId", "")? } else { "" }
             } catch { std.json.Bad { .. } => "" }
-            if !new_sid.is_empty() { sid = new_sid }
+            .Ok(if new_sid.is_empty() { existing_sid.clone() } else { new_sid })
         }
     }
+}
 
-    let b3 = std.bytes.Bytes.with_capacity(prompt.len() + 160u64)
+// Returns the session id; `start` is where the prompt's own lines begin.
+// A loaded session already holds the agent's instructions: only the prompt goes.
+priv fn run_acp_exchange(mut child: std.sys.IoChild, mut buf: std.bytes.Bytes, mut start: u64, system_prompt: str, prompt: str, cwd: str, existing_sid: str, mcp_servers: str) -> Result<str, str> needs { std.sys.Clock } {
+    let pos: u64 = 0u64
+    let names = acp_server_names(mcp_servers)
+    let servers = names.view_of()
+    let init_req = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientInfo":{"name":"bloodbot","version":"0.1.0"}}}"#
+    let init_resp = match acp_send_and_wait(mut child, mut buf, mut pos, init_req, 1, ACP_INIT_TIMEOUT_MS, servers) { .Err(e) => return .Err(e), .Ok(r) => r }
+    let loaded = false
+    let sid = match acp_open_session(mut child, mut buf, mut pos, mut loaded, init_resp, cwd, existing_sid, mcp_servers, servers) { .Err(e) => return .Err(e), .Ok(s) => s }
+    start = pos
+    let text = if loaded { prompt.clone() } else { combine_system_and_prompt(system_prompt, prompt) }
+
+    let b3 = std.bytes.Bytes.with_capacity(text.len() + 160u64)
     b3.push_str(r#"{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"#)
     b3.push_str(json_quote(sid))
     b3.push_str(r#","prompt":[{"type":"text","text":"#)
-    b3.push_str(json_quote(prompt))
+    b3.push_str(json_quote(text))
     b3.push_str(r#"}]}}"#)
     match acp_send_and_wait(mut child, mut buf, mut pos, std.text.from_utf8_lossy(b3.view_of()), 3, ACP_PROMPT_TIMEOUT_MS, servers) { .Err(e) => return .Err(e), .Ok(_) => () }
-    .Ok(std.text.from_utf8_lossy(buf.view_of()))
+    .Ok(sid)
 }
 
 priv fn run_antigravity_acp_inner(bin: str, prompt: str, system_prompt: str, cwd: str, model: str, session_id: str, mcp_config_path: str, start_ms: i64) -> ProviderTurnResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
@@ -139,11 +188,14 @@ priv fn run_antigravity_acp_inner(bin: str, prompt: str, system_prompt: str, cwd
 
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
     let buf = std.bytes.Bytes.with_capacity(4096u64)
-    let ex = run_acp_exchange(mut child, mut buf, combine_system_and_prompt(system_prompt, prompt), eff_cwd, session_id, acp_mcp_from_file(mcp_config_path))
+    let start: u64 = 0u64
+    let ex = run_acp_exchange(mut child, mut buf, mut start, system_prompt, prompt, eff_cwd, session_id, acp_mcp_from_file(mcp_config_path))
     child.close_stdin()
     std.sys.IoChild.abort(move child)
 
-    let res = parse_acp_lines(std.text.from_utf8_lossy(buf.view_of()))
+    let view = buf.view_of()
+    let res = parse_acp_lines(std.text.from_utf8_lossy(view[start..view.len()]))
+    if ex is .Ok(sid) && res.session_id.is_empty() { res.session_id = sid.clone() }
     res.provider = "gemini"
     if res.model.is_empty() && !model.is_empty() { res.model = model.clone() }
     res.duration_ms = now_ms() - start_ms

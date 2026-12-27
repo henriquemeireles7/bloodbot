@@ -1,0 +1,18 @@
+namespace bloodbot
+
+// initialize result shape captured from Gemini CLI 0.74.1 `--acp`.
+test "acp resume: load only when the agent offers it, and only on a clean answer" {
+    assert acp_can_load(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"close":{}}}}}"#)
+    assert !acp_can_load(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{}}}"#)
+    assert !acp_can_load(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#)
+    assert !acp_can_load("not json")
+    assert acp_rpc_ok(r#"{"jsonrpc":"2.0","id":2,"result":{"modes":{}}}"#)
+    assert acp_rpc_ok(r#"{"jsonrpc":"2.0","id":2,"result":null}"#)
+    assert !acp_rpc_ok(r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"Session not found"}}"#)
+    assert !acp_rpc_ok("")
+}
+
+test "acp session requests carry the session id only for session/load" {
+    assert acp_session_req(4, "session/new", "", "/w", "[]") == r#"{"jsonrpc":"2.0","id":4,"method":"session/new","params":{"cwd":"/w","mcpServers":[]}}"#
+    assert acp_session_req(2, "session/load", "s-\"1", "/w", "[]") == r#"{"jsonrpc":"2.0","id":2,"method":"session/load","params":{"sessionId":"s-\"1","cwd":"/w","mcpServers":[]}}"#
+}
