@@ -178,7 +178,8 @@ pub fn list_provider_models(id: str, refresh: bool) -> Vec<ModelInfo> needs { st
 
 pub fn run_provider_test(id: str, model: str) -> ProviderTestResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let probe = Agent { id: "provider-test", name: "provider-test", provider: id.clone(), model: model.clone(), workspace: default_data_dir() }
-    let r = dispatch_provider(probe, "Reply with exactly one word: ready", "", "", "")
+    let sink = live_off()
+    let r = dispatch_provider(probe, "Reply with exactly one word: ready", "", "", "", mut sink)
     ProviderTestResult {
         ok: r.ok && !r.reply.trim().is_empty(),
         provider: id.clone(),

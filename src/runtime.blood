@@ -100,6 +100,7 @@ priv fn dispatch_provider(
     system_prompt: str,
     existing_session_id: str,
     mcp_config_path: str,
+    mut sink: LiveSink,
 ) -> ProviderTurnResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     match agent.provider {
         "claude" => run_claude_turn(
@@ -109,6 +110,7 @@ priv fn dispatch_provider(
             agent.model,
             existing_session_id,
             mcp_config_path,
+            mut sink,
         )
         "codex" => run_codex_turn(
             user_prompt,
@@ -117,6 +119,7 @@ priv fn dispatch_provider(
             agent.model,
             existing_session_id,
             mcp_config_path,
+            mut sink,
         )
         "gemini" | "antigravity" => run_gemini_turn(
             user_prompt,
@@ -207,6 +210,20 @@ pub fn run_agent_turn(
     mcp_config_path: str,
     extra_system_prompt: str,
 ) -> TurnOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let sink = live_off()
+    run_agent_turn_live(mut db, agent_id, thread_id, user_prompt, mcp_config_path, extra_system_prompt, mut sink)
+}
+
+// run_agent_turn that also streams provider output into `sink` live.
+pub fn run_agent_turn_live(
+    mut db: bsqlite.Database,
+    agent_id: str,
+    thread_id: str,
+    user_prompt: str,
+    mcp_config_path: str,
+    extra_system_prompt: str,
+    mut sink: LiveSink,
+) -> TurnOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let start_ms = now_ms()
     let trace_id = make_id("tr")
 
@@ -278,7 +295,7 @@ pub fn run_agent_turn(
     let root_span_id = make_id("sp")
     let provider_span_id = make_id("sp")
     let provider_start_ms = now_ms()
-    let prov_res = dispatch_provider(agent, user_prompt, sys_prompt, existing_sid, mcp_config_path)
+    let prov_res = dispatch_provider(agent, user_prompt, sys_prompt, existing_sid, mcp_config_path, mut sink)
     let end_ms = now_ms()
 
     let elapsed_ms = rt_elapsed_ms(prov_res.duration_ms, start_ms, end_ms)

@@ -16,8 +16,8 @@ Rules for ticking an item:
 - [x] Agents, threads and messages with session resume (claude, codex, gemini ACP, opencode)
 - [x] Stop and steer a running turn (API + MCP `steer_run`)
 - [x] Pin, archive and rename threads; message search
-- [ ] Streaming replies: text appears word by word over SSE while the provider writes
-- [ ] Live tool cards: each tool call shows as a card that updates from running to done/failed
+- [x] Streaming replies: text appears word by word while the provider writes (live run events, claude token deltas, codex items)
+- [x] Live tool cards: each tool call shows as a card that updates from running to done/failed (live and in saved replies)
 - [ ] Markdown rendering with code blocks and a copy button
 - [ ] Charts, mermaid diagrams and static html blocks rendered in chat
 - [ ] Attachments: upload, paste and drag files into a message; the agent receives them

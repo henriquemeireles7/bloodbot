@@ -589,13 +589,14 @@ priv fn run_cli_status(cmd: std.sys.Command, provider: str) -> Result<std.sys.Ou
     catch { std.sys.IoError { path, .. } => .Err("failed to spawn ${provider} (${path})") }
 }
 
-pub fn run_claude_turn(prompt: str, system_prompt: str, cwd: str, model: str, session_id: str, mcp_config_path: str) -> ProviderTurnResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+pub fn run_claude_turn(prompt: str, system_prompt: str, cwd: str, model: str, session_id: str, mcp_config_path: str, mut sink: LiveSink) -> ProviderTurnResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let bin = find_claude_bin()
     if bin.is_empty() { return err_turn("claude", model, 0, "claude subscription cli not found") }
     let start_ms = now_ms()
     let cmd = std.sys.command(bin)
     arg2(mut cmd, "-p", "--verbose")
     arg2(mut cmd, "--output-format", "stream-json")
+    if live_active(sink) { std.sys.arg(mut cmd, "--include-partial-messages") }
     if !mcp_config_path.is_empty() && path_exists(mcp_config_path) { arg2(mut cmd, "--mcp-config", mcp_config_path) }
     if !session_id.is_empty() { arg2(mut cmd, "--resume", session_id) }
     if !model.is_empty() { arg2(mut cmd, "--model", model) }
@@ -603,7 +604,7 @@ pub fn run_claude_turn(prompt: str, system_prompt: str, cwd: str, model: str, se
     std.sys.arg(mut cmd, prompt)
     if !cwd.is_empty() && path_exists(cwd) { std.sys.in_dir(mut cmd, cwd) }
     std.sys.timeout(mut cmd, DEFAULT_TURN_TIMEOUT_NS)
-    match run_cli_status(cmd, "claude") {
+    match run_cli_live(cmd, "claude", mut sink) {
         .Err(msg) => err_turn("claude", model, now_ms() - start_ms, msg)
         .Ok(out) => {
             let parsed = parse_claude_stream_json(out.stdout)
@@ -613,7 +614,7 @@ pub fn run_claude_turn(prompt: str, system_prompt: str, cwd: str, model: str, se
     }
 }
 
-pub fn run_codex_turn(prompt: str, system_prompt: str, cwd: str, model: str, session_id: str, _mcp_config_path: str) -> ProviderTurnResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+pub fn run_codex_turn(prompt: str, system_prompt: str, cwd: str, model: str, session_id: str, _mcp_config_path: str, mut sink: LiveSink) -> ProviderTurnResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let bin = find_codex_bin()
     if bin.is_empty() { return err_turn("codex", model, 0, "codex subscription cli not found") }
     let start_ms = now_ms()
@@ -625,7 +626,7 @@ pub fn run_codex_turn(prompt: str, system_prompt: str, cwd: str, model: str, ses
     if !session_id.is_empty() { arg2(mut cmd, "resume", session_id) }
     std.sys.arg(mut cmd, combine_system_and_prompt(system_prompt, prompt))
     std.sys.timeout(mut cmd, DEFAULT_TURN_TIMEOUT_NS)
-    match run_cli_status(cmd, "codex") {
+    match run_cli_live(cmd, "codex", mut sink) {
         .Err(msg) => err_turn("codex", model, now_ms() - start_ms, msg)
         .Ok(out) => {
             let parsed = parse_codex_jsonl(out.stdout)

@@ -1,0 +1,307 @@
+namespace bloodbot
+
+// Live provider streaming: read a provider CLI's stdout while it runs and
+// turn each complete NDJSON line into run stream events (delta, tool_start,
+// tool_done) so the chat UI shows reply text and tool cards as they happen.
+
+const LIVE_READ_STEP_NS: u64 = 100_000_000u64
+const LIVE_TURN_TIMEOUT_MS: i64 = 600_000
+
+// Where live events go. An empty path turns live streaming off.
+pub struct LiveSink {
+    pub path: str = ""
+    pub run_id: str = ""
+    pub thread_id: str = ""
+    pub seq: i64 = 0
+    pub deltas: i64 = 0
+    pub tools: i64 = 0
+    // Stream file size after our last append; a different size means another
+    // writer (a mid-run steer) appended, so seq must be re-read first.
+    pub known_len: u64 = 0u64
+    // Reply text read but not yet written; one read step's deltas become one event.
+    pub pending: str = ""
+}
+
+// The meta payload of a tool_start / tool_done event.
+@derive(std.Json, Eq, Show)
+pub struct LiveTool {
+    pub id: str = ""
+    pub name: str = ""
+    pub input: str = ""
+    pub output: str = ""
+    pub status: str = ""
+}
+
+pub fn live_off() -> LiveSink { LiveSink {} }
+
+pub fn live_active(sink: LiveSink) -> bool { !sink.path.is_empty() }
+
+// Queues reply text; live_flush writes it as one delta event.
+pub fn live_delta(mut sink: LiveSink, text: str) {
+    if sink.path.is_empty() || text.is_empty() { return }
+    sink.pending = "${sink.pending}${text}"
+    sink.deltas += 1
+}
+
+pub fn live_flush(mut sink: LiveSink) needs { std.sys.Fs, std.sys.Clock } {
+    if sink.pending.is_empty() { return }
+    let txt = sink.pending.clone()
+    sink.pending = ""
+    live_write(mut sink, "delta", txt, "")
+}
+
+// Writes one event, after any queued text so the order stays right.
+pub fn live_emit(mut sink: LiveSink, kind: str, text: str, meta: str) needs { std.sys.Fs, std.sys.Clock } {
+    if sink.path.is_empty() { return }
+    live_flush(mut sink)
+    if kind == "delta" { sink.deltas += 1 }
+    if kind == "tool_start" { sink.tools += 1 }
+    live_write(mut sink, kind, text, meta)
+}
+
+priv fn live_write(mut sink: LiveSink, kind: str, text: str, meta: str) needs { std.sys.Fs, std.sys.Clock } {
+    let cur_len = live_resync(mut sink)
+    sink.seq += 1
+    let ev = StreamEvent {
+        seq: sink.seq,
+        run_id: sink.run_id.clone(),
+        thread_id: sink.thread_id.clone(),
+        kind: kind.clone(),
+        text: text.clone(),
+        meta: meta.clone(),
+        ts_ms: now_ms(),
+    }
+    // Hot path: the file exists, so append directly and track its size
+    // without another stat. The first write goes through the full helper.
+    if cur_len > 0u64 {
+        let wrote = live_append(sink.path, ev)
+        if wrote > 0u64 { sink.known_len = cur_len + wrote; return }
+    } else {
+        append_stream_event(sink.path, ev)
+    }
+    sink.known_len = live_file_len(sink.path)
+}
+
+priv fn live_file_len(path: str) -> u64 needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => 0u64 }
+}
+
+// Appends one event line; returns the bytes written, or 0 on any failure.
+priv fn live_append(path: str, ev: StreamEvent) -> u64 needs { std.sys.Fs } {
+    let entry = "${std.json.encode(ev)}\n"
+    try {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
+        let w_res = try std.sys.Fs.write_all(fd, std.bytes.of_str(entry).view_of())
+        std.sys.Fs.close_quiet(move fd)
+        if w_res.is_ok() { entry.len() } else { 0u64 }
+    } catch { std.sys.IoError { .. } => 0u64 }
+}
+
+// Keeps seq unique when someone else appended to the stream since our last
+// write. Returns the current file size.
+priv fn live_resync(mut sink: LiveSink) -> u64 needs { std.sys.Fs } {
+    let cur = live_file_len(sink.path)
+    if cur == sink.known_len { return cur }
+    for ev in read_stream_events(sink.path, sink.seq) {
+        if ev.seq > sink.seq { sink.seq = ev.seq }
+    }
+    cur
+}
+
+priv fn live_tool_meta(id: str, name: str, input: str, output: str, status: str) -> str {
+    std.json.encode(LiveTool { id: id.clone(), name: name.clone(), input: input.clone(), output: output.clone(), status: status.clone() })
+}
+
+// ---------------------------------------------------------------------------
+// Claude Code stream-json (with --include-partial-messages)
+// ---------------------------------------------------------------------------
+
+priv fn live_claude_partial(mut sink: LiveSink, c: std.json.Cursor) needs { std.sys.Fs, std.sys.Clock } fails { std.json.Bad } {
+    let .Some(ev) = c.opt_field("event")? else { return }
+    let et = ev.str_or("type", "")?
+    if et == "content_block_start" {
+        // A new text block after earlier text: keep the paragraphs apart.
+        let .Some(blk) = ev.opt_field("content_block")? else { return }
+        if blk.str_or("type", "")? == "text" && sink.deltas > 0 { live_delta(mut sink, "\n\n") }
+        return
+    }
+    if et != "content_block_delta" { return }
+    let .Some(d) = ev.opt_field("delta")? else { return }
+    if d.str_or("type", "")? != "text_delta" { return }
+    let txt = d.str_or("text", "")?
+    live_delta(mut sink, txt)
+}
+
+priv fn live_claude_tool_uses(mut sink: LiveSink, c: std.json.Cursor) needs { std.sys.Fs, std.sys.Clock } fails { std.json.Bad } {
+    let .Some(msg) = c.opt_field("message")? else { return }
+    let .Some(content_cur) = msg.opt_field("content")? else { return }
+    let arr = content_cur
+    while arr.next_elem()? is .Some(blk) {
+        if blk.str_or("type", "")? != "tool_use" { continue }
+        let tname = blk.str_or("name", "tool")?
+        let meta = live_tool_meta(blk.str_or("id", "")?, tname, opt_field_preview(blk, "input", true)?, "", "running")
+        live_emit(mut sink, "tool_start", tname, meta)
+    }
+}
+
+priv fn live_claude_tool_results(mut sink: LiveSink, c: std.json.Cursor) needs { std.sys.Fs, std.sys.Clock } fails { std.json.Bad } {
+    let .Some(msg) = c.opt_field("message")? else { return }
+    let .Some(content_cur) = msg.opt_field("content")? else { return }
+    let arr = content_cur
+    while arr.next_elem()? is .Some(blk) {
+        if blk.str_or("type", "")? != "tool_result" { continue }
+        let st = if blk.bool_or("is_error", false)? { "error" } else { "ok" }
+        let meta = live_tool_meta(blk.str_or("tool_use_id", "")?, "", "", opt_field_preview(blk, "content", false)?, st)
+        live_emit(mut sink, "tool_done", st, meta)
+    }
+}
+
+priv fn live_claude_line(mut sink: LiveSink, line: str) needs { std.sys.Fs, std.sys.Clock } fails { std.json.Bad } {
+    let c = std.json.Cursor.new(line)
+    let t = c.str_or("type", "")?
+    if t == "stream_event" { live_claude_partial(mut sink, c)? }
+    else if t == "assistant" { live_claude_tool_uses(mut sink, c)? }
+    else if t == "user" { live_claude_tool_results(mut sink, c)? }
+}
+
+// ---------------------------------------------------------------------------
+// Codex `exec --json`: whole messages and tool items, as they complete
+// ---------------------------------------------------------------------------
+
+priv fn live_codex_tool_name(item: std.json.Cursor, itype: str) -> str fails { std.json.Bad } {
+    if itype == "command_execution" { return "shell" }
+    first_nonempty(item.str_or("tool", "")?, item.str_or("name", itype)?)
+}
+
+priv fn live_codex_is_tool(itype: str) -> bool {
+    itype == "command_execution" || itype == "mcp_tool_call" || itype == "function_call" || itype == "tool_call"
+}
+
+priv fn live_codex_item(mut sink: LiveSink, item: std.json.Cursor, done: bool) needs { std.sys.Fs, std.sys.Clock } fails { std.json.Bad } {
+    let itype = item.str_or("type", "")?
+    if done && (itype == "agent_message" || itype == "message") {
+        let parts: Vec<str> = []
+        codex_message_item(mut parts, item)?
+        let txt = std.text.join(parts, "\n")
+        if txt.is_empty() { return }
+        let lead = if sink.deltas > 0 { "\n\n" } else { "" }
+        live_delta(mut sink, "${lead}${txt}")
+        return
+    }
+    if !live_codex_is_tool(itype) { return }
+    let name = live_codex_tool_name(item, itype)?
+    let input = if itype == "command_execution" { truncate_preview(item.str_or("command", "")?, 240u64) } else { opt_field_preview(item, "arguments", false)? }
+    let id = item.str_or("id", "")?
+    if !done {
+        live_emit(mut sink, "tool_start", name, live_tool_meta(id, name, input, "", "running"))
+        return
+    }
+    let failed = failed_status(item.str_or("status", "ok")?) == "error" || item.i64_or("exit_code", 0)? != 0
+    let st = if failed { "error" } else { "ok" }
+    let out = first_nonempty(truncate_preview(item.str_or("aggregated_output", "")?, 240u64), opt_field_preview(item, "result", false)?)
+    live_emit(mut sink, "tool_done", st, live_tool_meta(id, name, input, out, st))
+}
+
+priv fn live_codex_line(mut sink: LiveSink, line: str) needs { std.sys.Fs, std.sys.Clock } fails { std.json.Bad } {
+    let c = std.json.Cursor.new(line)
+    let t = c.str_or("type", "")?
+    if t != "item.started" && t != "item.completed" { return }
+    let .Some(item) = c.opt_field("item")? else { return }
+    live_codex_item(mut sink, item, t == "item.completed")?
+}
+
+pub fn live_map_line(mut sink: LiveSink, provider: str, line: str) needs { std.sys.Fs, std.sys.Clock } {
+    let obj = json_object_line(line)
+    if obj.is_empty() { return }
+    let _ok: bool = try {
+        if provider == "claude" { live_claude_line(mut sink, obj)? }
+        else if provider == "codex" { live_codex_line(mut sink, obj)? }
+        true
+    } catch { std.json.Bad { .. } => false }
+}
+
+// ---------------------------------------------------------------------------
+// The live reader
+// ---------------------------------------------------------------------------
+
+// Maps every complete line in buf[pos..] and returns the new start of the
+// unfinished tail. `scan` remembers how far we already looked for '\n'.
+priv fn live_drain(buf: std.bytes.Bytes, pos: u64, mut scan: u64, provider: str, mut sink: LiveSink) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    let view = buf.view_of()
+    let start = pos
+    let i = if scan > pos { scan } else { pos }
+    while i < view.len() {
+        if view[i] == 10u8 {
+            if i > start { live_map_line(mut sink, provider, std.text.from_utf8_lossy(view[start..i])) }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    scan = view.len()
+    live_flush(mut sink)
+    start
+}
+
+// One bounded read: Ok(true) while the child may write more, Ok(false) at EOF.
+priv fn live_read_step(mut child: std.sys.IoChild, mut buf: std.bytes.Bytes) -> Result<bool, str> {
+    try { .Ok(child.read_stdout_within(mut buf, LIVE_READ_STEP_NS)? > 0u64) }
+    catch { std.sys.IoError { kind, .. } => if kind is std.sys.IoKind.TimedOut { .Ok(true) } else { .Err("stdout read failed (${kind})") } }
+}
+
+priv fn live_spawn(cmd: std.sys.Command, provider: str) -> Result<std.sys.IoChild, str> needs { std.sys.Process } {
+    // own_group stays false: Stop kills the worker's direct children.
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null, stdout: std.sys.Stream.Capture, stderr: std.sys.Stream.Capture,
+        own_group: false, reset_sigpipe: true, detached: false,
+    }
+    try { .Ok(std.sys.spawn_io(cmd, opts)?) }
+    catch { std.sys.IoError { path, .. } => .Err("failed to spawn ${provider} (${path})") }
+}
+
+// Runs a provider CLI and maps its stdout lines into `sink` as they arrive.
+// The Output carries the full stdout, so final parsing is unchanged.
+pub fn run_cli_live(cmd: std.sys.Command, provider: str, mut sink: LiveSink) -> Result<std.sys.Output, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !live_active(sink) { return run_cli_status(cmd, provider) }
+    let start_ms = now_ms()
+    let child = match live_spawn(cmd, provider) {
+        .Ok(ch) => ch
+        .Err(msg) => { return .Err(msg) }
+    }
+    let buf = std.bytes.Bytes.with_capacity(16_384u64)
+    let pos: u64 = 0u64
+    let scan: u64 = 0u64
+    let read_err = ""
+    loop {
+        let step = live_read_step(mut child, mut buf)
+        pos = live_drain(buf, pos, mut scan, provider, mut sink)
+        match step {
+            .Ok(more) => { if !more { break } }
+            .Err(msg) => { read_err = msg; break }
+        }
+        if now_ms() - start_ms >= LIVE_TURN_TIMEOUT_MS {
+            std.sys.IoChild.abort(move child)
+            return .Ok(std.sys.Output {
+                status: std.sys.Exit.Unknown,
+                stdout: std.text.from_utf8_lossy(buf.view_of()),
+                stderr: "",
+                timed_out: true,
+                elapsed_ms: (now_ms() - start_ms).to_u64(),
+            })
+        }
+    }
+    let tail_len = buf.len()
+    if pos < tail_len { live_map_line(mut sink, provider, std.text.from_utf8_lossy(buf.view_of()[pos..tail_len])) }
+    live_flush(mut sink)
+    let closed: Result<std.sys.Output, str> = try { .Ok(std.sys.IoChild.close(move child)?) }
+        catch { std.sys.IoError { kind, .. } => .Err("${provider} wait failed (${kind})") }
+    match closed {
+        .Err(msg) => .Err(if read_err.is_empty() { msg } else { read_err })
+        .Ok(out) => .Ok(std.sys.Output {
+            status: out.status,
+            stdout: "${std.text.from_utf8_lossy(buf.view_of())}${out.stdout}",
+            stderr: out.stderr.clone(),
+            timed_out: out.timed_out,
+            elapsed_ms: (now_ms() - start_ms).to_u64(),
+        })
+    }
+}

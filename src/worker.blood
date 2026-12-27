@@ -521,7 +521,9 @@ priv fn wrk_steer_loop(
     let cycle: i64 = 0
     while cycle <= WRK_MAX_STEER_CYCLES {
         if wrk_is_cancelled(mut db, run.id) { res.end = .Cancelled; return res }
-        let outcome = run_agent_turn(mut db, agent.id, run.thread_id, current_prompt, mcp_cfg, skills_prompt)
+        let sink = LiveSink { path: run.stream_path.clone(), run_id: run.id.clone(), thread_id: run.thread_id.clone(), seq: seq }
+        let outcome = run_agent_turn_live(mut db, agent.id, run.thread_id, current_prompt, mcp_cfg, skills_prompt, mut sink)
+        seq = sink.seq
         if wrk_is_cancelled(mut db, run.id) { res.end = .Cancelled; return res }
         res.trace_id = outcome.trace_id.clone()
         res.reply = outcome.reply.clone()
@@ -530,7 +532,8 @@ priv fn wrk_steer_loop(
             res.error = if outcome.error.is_empty() { "agent turn failed" } else { outcome.error.clone() }
             return res
         }
-        wrk_emit_reply_deltas(run.stream_path, mut seq, run.id, run.thread_id, outcome.reply, outcome.trace_id)
+        // Live deltas already carried the text; otherwise send it in chunks now.
+        if sink.deltas == 0 { wrk_emit_reply_deltas(run.stream_path, mut seq, run.id, run.thread_id, outcome.reply, outcome.trace_id) }
         wrk_set_state(mut db, run.id, "running", res.trace_id, res.reply, "", false)
         if cycle >= WRK_MAX_STEER_CYCLES { return res }
         let steers: Vec<SteerMessage> = try { pop_pending_steers(mut db, run.id, run.thread_id)? } catch { _ => [] }

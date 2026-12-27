@@ -3,7 +3,7 @@ const S = {
   tab: 'chat', agents: [], threads: [], curThread: '', curAgent: '', boardStatus: '',
   selTable: '', skills: [], lastTrace: '', traces: [], approvals: [], runs: [],
   channels: [], curChannel: '', activeRunId: '', activeRunSeq: 0, activeRunTimer: null,
-  activeStreamText: '', activeSteers: [], attImgCache: {},
+  activeSegs: [], activePolling: false, activeSteers: [], attImgCache: {},
 };
 const el = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -289,7 +289,7 @@ async function openThread(id) {
   const last = [...(msgs || [])].reverse().find((m) => m.trace_id);
   S.lastTrace = last ? last.trace_id : ''; el('c-tracebtn').style.display = S.lastTrace ? 'inline-flex' : 'none';
   const inlineAprs = (Array.isArray(aprs) ? aprs : []).filter((a) => a.thread_id === id || (agId && a.agent_id === agId && !a.thread_id));
-  let html = (msgs || []).length ? msgs.map((m) => `<div class="msg ${m.role === 'user' ? 'user' : ''}"><div class="meta"><strong>${m.role === 'user' ? 'You' : esc(ag ? ag.name : m.role)}</strong><span>${fmtT(m.created_ms)}</span>${m.trace_id ? `<a href="#" class="muted" title="Inspect trace" onclick="event.preventDefault();jumpTrace(${ja(m.trace_id)})">⋯</a>` : ''}</div>${m.role === 'user' ? esc(m.content) : renderMarkdown(m.content)}</div>`).join('') : '<div class="muted">Empty thread — send the first message below.</div>';
+  let html = (msgs || []).length ? msgs.map((m) => `<div class="msg ${m.role === 'user' ? 'user' : ''}"><div class="meta"><strong>${m.role === 'user' ? 'You' : esc(ag ? ag.name : m.role)}</strong><span>${fmtT(m.created_ms)}</span>${m.trace_id ? `<a href="#" class="muted" title="Inspect trace" onclick="event.preventDefault();jumpTrace(${ja(m.trace_id)})">⋯</a>` : ''}</div>${m.role === 'user' ? esc(m.content) : msgToolCards(m) + renderMarkdown(m.content)}</div>`).join('') : '<div class="muted">Empty thread — send the first message below.</div>';
   if (inlineAprs.length) html += inlineAprs.map((a) => renderApprovalCard(a, true)).join('');
   el('c-msgs').innerHTML = html; el('c-msgs').scrollTop = el('c-msgs').scrollHeight;
   loadThreadAttachments(id);
@@ -306,7 +306,7 @@ function setComposerStreaming(on) {
 }
 function finishActiveStream() {
   if (S.activeRunTimer) { clearInterval(S.activeRunTimer); S.activeRunTimer = null; }
-  S.activeRunId = ''; S.activeRunSeq = 0; S.activeStreamText = ''; S.activeSteers = []; setComposerStreaming(false);
+  S.activeRunId = ''; S.activeRunSeq = 0; S.activeSegs = []; S.activeSteers = []; setComposerStreaming(false);
 }
 async function stopActiveChatRun() { if (!S.activeRunId) return; await stopRunById(S.activeRunId); if (S.curThread) openThread(S.curThread); }
 async function sendOrSteer() {
@@ -334,30 +334,77 @@ async function sendOrSteer() {
   if (r.ok === false) { toast('Run error: ' + (r.error || 'failed')); return; }
   const run = r.run; if (!run || !run.id) { await loadThreads(); return; }
   if (run.thread_id) S.curThread = run.thread_id;
-  S.activeRunId = run.id; S.activeRunSeq = 0; S.activeStreamText = ''; S.activeSteers = []; setComposerStreaming(true);
+  S.activeRunId = run.id; S.activeRunSeq = 0; S.activeTick = 0; S.activeSegs = []; S.activeSteers = []; setComposerStreaming(true);
   const box = el('c-msgs');
   box.insertAdjacentHTML('beforeend', `<div class="msg user"><div class="meta"><strong>You</strong><span>${fmtT(Date.now())}</span></div>${esc(prompt)}</div><div class="msg stream" id="stream-msg"><div class="meta"><span class="stream-dot"></span><strong>${esc(agObj ? agObj.name : 'Agent')}</strong><span class="muted" id="stream-st">working…</span></div><div id="stream-steers" class="row" style="margin-bottom:4px"></div><div id="stream-body" class="muted">Thinking…</div></div>`);
   box.scrollTop = box.scrollHeight;
-  S.activeRunTimer = setInterval(pollActiveRun, 400);
+  S.activeRunTimer = setInterval(pollActiveRun, 250);
+}
+// A tool call as a collapsible card: name, input, output and a status dot.
+function toolCard(t) {
+  const st = t.status === 'error' ? 'error' : t.status === 'running' ? 'running' : 'ok';
+  const io = (label, v) => v ? `<div class="tc-lbl">${label}</div><pre>${esc(v)}</pre>` : '';
+  return `<details class="toolcard tc-${st}"><summary><span class="tc-dot"></span><strong>${esc(t.name || 'tool')}</strong><span class="tc-in mono">${esc(String(t.input || '').slice(0, 90))}</span><span class="tc-st">${st === 'running' ? 'running…' : st}</span></summary>${io('Input', t.input)}${io('Output', t.output)}</details>`;
+}
+// Saved tool calls of a finished reply, as the same cards the live stream shows.
+function msgToolCards(m) {
+  let calls = []; try { calls = JSON.parse(m.tool_calls_json || '[]'); } catch { calls = []; }
+  return Array.isArray(calls) ? calls.map((t) => toolCard({ name: t.name, input: t.input_preview, output: t.output_preview, status: t.status })).join('') : '';
+}
+function parseMeta(m) { try { return m ? JSON.parse(m) : {}; } catch { return {}; } }
+// Fold one run event into the live segments (text runs and tool cards, in order).
+function foldStreamEvent(segs, ev) {
+  const addText = (t) => { const last = segs[segs.length - 1]; if (last && last.t === 'text') last.s += t; else segs.push({ t: 'text', s: t }); };
+  if (ev.kind === 'delta' || ev.kind === 'chunk' || ev.kind === 'reply') addText(ev.text || '');
+  else if (ev.kind === 'tool_start') { const m = parseMeta(ev.meta); segs.push({ t: 'tool', id: m.id || '', name: m.name || ev.text, input: m.input || '', output: '', status: 'running' }); }
+  else if (ev.kind === 'tool_done') {
+    const m = parseMeta(ev.meta);
+    const card = segs.find((x) => x.t === 'tool' && m.id && x.id === m.id) || [...segs].reverse().find((x) => x.t === 'tool' && x.status === 'running');
+    if (card) { card.status = m.status || ev.text || 'ok'; card.output = m.output || ''; if (m.input) card.input = m.input; }
+    else segs.push({ t: 'tool', id: m.id || '', name: m.name || 'tool', input: m.input || '', output: m.output || '', status: m.status || 'ok' });
+  }
+  else if (ev.kind === 'tool') segs.push({ t: 'tool', name: ev.text || ev.meta, status: 'ok' });
+  else if (ev.kind === 'error') addText(`\n**Error:** ${ev.text}\n`);
+}
+// One child per segment; only segments that changed are redrawn, so open tool cards stay open.
+function renderStreamSegs(body, segs) {
+  if (!body.dataset.live) { body.textContent = ''; body.dataset.live = '1'; body.classList.remove('muted'); }
+  segs.forEach((x, i) => {
+    const key = x.t === 'text' ? 'T' + x.s.length : 'C' + x.status + (x.output || '').length;
+    let node = body.children[i];
+    if (!node) { node = document.createElement('div'); body.appendChild(node); }
+    if (node.dataset.k === key) return;
+    node.dataset.k = key;
+    if (x.t === 'text') { node.innerHTML = renderMarkdown(x.s); return; }
+    const wasOpen = !!node.querySelector('details[open]');
+    node.innerHTML = toolCard(x);
+    if (wasOpen) node.querySelector('details').open = true;
+  });
 }
 async function pollActiveRun() {
-  if (!S.activeRunId) return;
-  const rid = S.activeRunId;
-  const [evs, run] = await Promise.all([api(`/api/runs/${encodeURIComponent(rid)}/events?after=${S.activeRunSeq}`), api(`/api/runs/${encodeURIComponent(rid)}`)]);
-  if (Array.isArray(evs) && evs.length) {
-    evs.forEach((ev) => {
-      if (ev.seq > S.activeRunSeq) S.activeRunSeq = ev.seq;
-      if (ev.kind === 'delta' || ev.kind === 'chunk' || ev.kind === 'reply') S.activeStreamText += ev.text || '';
-      else if (ev.kind === 'status' && el('stream-st')) el('stream-st').textContent = ev.text || ev.kind;
-      else if (ev.kind === 'tool') S.activeStreamText += `\n> tool: \`${ev.text || ev.meta}\`\n`;
-      else if (ev.kind === 'error') S.activeStreamText += `\n**Error:** ${ev.text}\n`;
-    });
-    const body = el('stream-body'); if (body && S.activeStreamText) body.innerHTML = renderMarkdown(S.activeStreamText);
-    el('c-msgs').scrollTop = el('c-msgs').scrollHeight;
-  }
-  if (run && run.status && run.status !== 'running' && run.status !== 'queued') {
-    finishActiveStream(); await loadThreads(); if (S.curThread) await openThread(S.curThread);
-  }
+  if (!S.activeRunId || S.activePolling) return;
+  const rid = S.activeRunId; S.activePolling = true;
+  try {
+    // Events every tick; the run row only when an end event shows up (or every 2 s as a fallback).
+    const evs = await api(`/api/runs/${encodeURIComponent(rid)}/events?after=${S.activeRunSeq}`);
+    S.activeTick = (S.activeTick || 0) + 1;
+    const ended = Array.isArray(evs) && evs.some((ev) => ev.kind === 'done' || ev.kind === 'error' || ev.kind === 'cancelled');
+    const run = ended || S.activeTick % 8 === 0 ? await api(`/api/runs/${encodeURIComponent(rid)}`) : null;
+    if (rid !== S.activeRunId) return;
+    if (Array.isArray(evs) && evs.length) {
+      evs.forEach((ev) => {
+        if (ev.seq > S.activeRunSeq) S.activeRunSeq = ev.seq;
+        if (ev.kind === 'status' && el('stream-st')) el('stream-st').textContent = ev.text || ev.kind;
+        else foldStreamEvent(S.activeSegs, ev);
+      });
+      const body = el('stream-body');
+      if (body && S.activeSegs.length) renderStreamSegs(body, S.activeSegs);
+      el('c-msgs').scrollTop = el('c-msgs').scrollHeight;
+    }
+    if (run && run.status && run.status !== 'running' && run.status !== 'queued') {
+      finishActiveStream(); await loadThreads(); if (S.curThread) await openThread(S.curThread);
+    }
+  } finally { S.activePolling = false; }
 }
 
 // 3. GROUP CHANNELS

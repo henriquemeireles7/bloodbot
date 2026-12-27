@@ -1,0 +1,86 @@
+namespace bloodbot
+
+// Live streaming: events must land in the run stream while the provider
+// process is still running, not after it exits.
+
+priv fn ltest_sink(dir: str) -> LiveSink {
+    LiveSink { path: "${dir}/live.jsonl", run_id: "run_live", thread_id: "th_live" }
+}
+
+priv fn ltest_kinds(path: str) -> str needs { std.sys.Fs } {
+    let kinds: Vec<str> = []
+    for ev in read_stream_events(path, 0) { kinds.push(ev.kind.clone()) }
+    std.text.join(kinds, ",")
+}
+
+test "run_cli_live streams claude deltas and tool cards before the process ends" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/bloodbot_ltest_${make_id("dir")}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer wtest_cleanup_tree(dir)
+        let sink = ltest_sink(dir)
+        let first = r#"printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Hel"}}}'; sleep 0.4; "#
+        let check = "if grep -q Hel '${sink.path}'; then "
+        let yes = r#"printf '%s\n' '{"type":"result","result":"live=yes"}'; else printf '%s\n' '{"type":"result","result":"live=no"}'; fi; "#
+        let tools = r#"printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"tu1","name":"Read","input":{"p":1}}]}}' '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tu1","content":"done"}]}}'; printf 'tail'"#
+        let cmd = std.sys.command("sh")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, "${first}${check}${yes}${tools}")
+        let out = match run_cli_live(cmd, "claude", mut sink) {
+            .Ok(o) => o
+            .Err(msg) => { assert msg == ""; return }
+        }
+        assert out.stdout.contains("live=yes")
+        assert out.stdout.ends_with("tail")
+        assert parse_claude_stream_json(out.stdout).reply == "live=yes"
+        assert sink.deltas == 1
+        assert sink.tools == 1
+        assert sink.seq == 3
+        assert ltest_kinds(sink.path) == "delta,tool_start,tool_done"
+        let evs = read_stream_events(sink.path, 0)
+        assert evs[0u64].text == "Hel"
+        assert evs[1u64].text == "Read"
+        assert evs[1u64].meta.contains("\"id\":\"tu1\"")
+        assert evs[2u64].meta.contains("\"output\":\"done\"")
+    }
+}
+
+test "run_cli_live without a sink path runs the command the blocking way" {
+    provide { std.sys.Host } {
+        let sink = live_off()
+        let cmd = std.sys.command("sh")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, "printf hi")
+        let got = match run_cli_live(cmd, "claude", mut sink) { .Ok(o) => o.stdout, .Err(e) => e }
+        assert got == "hi"
+        assert sink.seq == 0
+    }
+}
+
+test "live_map_line maps codex items and separates text blocks" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/bloodbot_ltest_${make_id("dir")}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer wtest_cleanup_tree(dir)
+        let sink = ltest_sink(dir)
+        live_map_line(mut sink, "codex", r#"{"type":"item.started","item":{"id":"c1","type":"command_execution","command":"ls"}}"#)
+        live_map_line(mut sink, "codex", r#"{"type":"item.completed","item":{"id":"c1","type":"command_execution","command":"ls","aggregated_output":"a.txt","exit_code":1}}"#)
+        // A steer appended by the server mid-run must not reuse a seq.
+        append_stream_event(sink.path, StreamEvent { seq: sink.seq + 1, run_id: "run_live", kind: "steer", text: "go" })
+        live_map_line(mut sink, "codex", r#"{"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"one"}}"#)
+        live_map_line(mut sink, "codex", r#"{"type":"item.completed","item":{"id":"m2","type":"agent_message","text":"two"}}"#)
+        live_map_line(mut sink, "codex", "not json")
+        live_map_line(mut sink, "claude", r#"{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"text"}}}"#)
+        // Queued text is one event, written on flush.
+        assert ltest_kinds(sink.path) == "tool_start,tool_done,steer"
+        assert sink.deltas == 3
+        live_flush(mut sink)
+        assert ltest_kinds(sink.path) == "tool_start,tool_done,steer,delta"
+        let evs = read_stream_events(sink.path, 0)
+        let i: u64 = 0u64
+        while i < evs.len() { assert evs[i].seq == (i + 1u64).to_i64(); i += 1u64 }
+        assert evs[1u64].text == "error"
+        assert evs[1u64].meta.contains("a.txt")
+        assert evs[3u64].text == "one\n\ntwo\n\n"
+    }
+}
