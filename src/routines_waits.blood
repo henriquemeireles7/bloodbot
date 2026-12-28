@@ -32,21 +32,6 @@ pub struct EventWait {
 }
 
 @derive(std.Json, Eq, Show)
-pub struct RoutineTestReport {
-    pub routine_id: str
-    pub ok: bool = true
-    pub would_fire: bool = false
-    pub dry_run: bool = false
-    pub gate_ran: bool = false
-    pub gate_exit_code: i64 = 0
-    pub gate_passed: bool = true
-    pub gate_output: str = ""
-    pub status: str = ""
-    pub run_id: str = ""
-    pub output: str = ""
-}
-
-@derive(std.Json, Eq, Show)
 pub struct WaitEmitReport {
     pub ok: bool = true
     pub event_kind: str
@@ -91,6 +76,7 @@ pub fn ensure_waits_table(mut db: bsqlite.Database) needs { std.sys.Fs } fails {
     """
     let _ = db.exec(ddl)?
     ensure_reactive_wakes_table(mut db)?
+    ensure_routine_runs_table(mut db)?
 }
 
 priv fn rw_decode_wait(row: bsqlite.OutRow) -> EventWait {
@@ -208,11 +194,15 @@ pub fn list_routines_for_agent(mut db: bsqlite.Database, agent_id: str) -> Vec<R
 
 priv fn rw_patch_routine_fields(mut db: bsqlite.Database, move r: Routine, c: std.json.Cursor, by_http: bool) -> Result<Routine, str> needs { std.sys.Fs } fails { bsqlite.Error, std.json.Bad } {
     let out = r
+    let sched_opt = c.opt_str("schedule")?
+    let kind_opt = c.opt_str("kind")?
     if c.opt_str("name")? is .Some(v) {
         match agt_clean_name(v, RW_NAME_MAX, "Routine name") { .Err(m) => return .Err(m), .Ok(n) => out.name = n }
     }
-    if c.opt_str("schedule")? is .Some(v) {
-        match rw_clean_schedule(v) { .Err(m) => return .Err(m), .Ok(s) => out.schedule = s }
+    if sched_opt.is_some() || kind_opt.is_some() {
+        let raw_k = kind_opt ?? ""
+        let raw_s = sched_opt ?? (if ascii_lower_str(raw_k.trim()) == "webhook" { "" } else { out.schedule.clone() })
+        match rsig_clean_kind_schedule(raw_k, raw_s) { .Err(m) => return .Err(m), .Ok(s) => out.schedule = s }
     }
     if c.opt_str("prompt")? is .Some(v) {
         match rw_clean_prompt(v) { .Err(m) => return .Err(m), .Ok(p) => out.prompt = p }
@@ -229,7 +219,7 @@ priv fn rw_patch_routine_fields(mut db: bsqlite.Database, move r: Routine, c: st
 
 pub fn rw_create_routine(mut db: bsqlite.Database, args: Option<std.json.Cursor>, by_http: bool, ts: i64) -> Result<Routine, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
     let name = match agt_clean_name(arg_str(args, "name", ""), RW_NAME_MAX, "Routine name") { .Err(m) => return .Err(m), .Ok(n) => n }
-    let sched = match rw_clean_schedule(arg_str(args, "schedule", "")) { .Err(m) => return .Err(m), .Ok(s) => s }
+    let sched = match rsig_clean_kind_schedule(arg_str(args, "kind", ""), arg_str(args, "schedule", "")) { .Err(m) => return .Err(m), .Ok(s) => s }
     let prompt = match rw_clean_prompt(arg_str(args, "prompt", "")) { .Err(m) => return .Err(m), .Ok(p) => p }
     let gate = match rw_clean_gate(arg_str(args, "gate_cmd", ""), by_http) { .Err(m) => return .Err(m), .Ok(g) => g }
     let caller = fleet_caller(mut db, .None).0
@@ -272,45 +262,57 @@ priv fn rw_eval_gate(mut db: bsqlite.Database, r: Routine, allow_shell: bool) ->
 }
 
 priv fn rw_mk_report(
-    rid: str, ok: bool, would_fire: bool, dry_run: bool, gate: GateOutcome, status: str, run_id: str, output: str,
+    r: Routine, ok: bool, ran: bool, skipped: bool, would_fire: bool, dry_run: bool, gate: GateOutcome, status: str, run_id: str, output: str, err: str,
 ) -> RoutineTestReport {
     RoutineTestReport {
-        routine_id: rid.clone(), ok: ok, would_fire: would_fire, dry_run: dry_run,
-        gate_ran: gate.ran, gate_exit_code: gate.exit_code, gate_passed: gate.passed,
-        gate_output: gate.output.clone(), status: status.clone(), run_id: run_id.clone(), output: output.clone(),
+        routine_id: r.id.clone(), ok: ok, ran: ran, skipped_by_gate: skipped, would_fire: would_fire,
+        dry_run: dry_run, gate_ran: gate.ran, gate_exit_code: gate.exit_code, gate_passed: gate.passed,
+        gate_output: gate.output.clone(), status: status.clone(), run_id: run_id.clone(),
+        output: output.clone(), error: err.clone(), webhook_path: rsig_webhook_path(r),
     }
 }
 
 priv fn rw_run_test_exec(
-    mut db: bsqlite.Database, db_path: str, r: Routine, agent: Agent, gate: GateOutcome,
+    mut db: bsqlite.Database, db_path: str, r: Routine, agent: Agent, gate: GateOutcome, payload: str,
 ) -> RoutineTestReport needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
     let now = now_ms()
+    let prompt = rsig_test_prompt(r.clone(), payload)
     if agent.provider == "mock" || db_path.is_empty() {
-        let out = run_agent_turn(mut db, agent.id, "", r.prompt, "", "Test run of routine '${r.name}' (${r.schedule}).")
+        let out = run_agent_turn(mut db, agent.id, "", prompt, "", "Test run of routine '${r.name}' (id=${r.id}, schedule=${r.schedule}).")
         let st = if out.ok { "ok" } else { "error" }
         update_routine_run(mut db, r.id, st, now)?
         let msg = truncate_preview(if out.ok { out.reply } else { out.error }, 4096u64)
-        return rw_mk_report(r.id, out.ok, true, false, gate, st, out.trace_id, msg)
+        rsig_record_run_quiet(mut db, r.id, out.trace_id, if out.ok { "ok" } else { "failed" }, msg, now)
+        let err = if out.ok { "" } else { msg.clone() }
+        return rw_mk_report(r, out.ok, true, false, true, false, gate, st, out.trace_id, msg, err)
     }
-    match move start_async_run(mut db, resolve_self_bin(), db_path, agent.id, "", r.prompt, "", "routine_test") {
-        .Ok(run) => { update_routine_run(mut db, r.id, "queued", now)?; rw_mk_report(r.id, true, true, false, gate, "queued", run.id, "dispatched async run ${run.id}") }
-        .Err(msg) => { update_routine_run(mut db, r.id, "error", now)?; rw_mk_report(r.id, false, true, false, gate, "error", "", msg) }
+    let role = if r.schedule == "webhook" { "webhook" } else { "routine_test" }
+    match move start_async_run(mut db, resolve_self_bin(), db_path, agent.id, "", prompt, "", role) {
+        .Ok(run) => { update_routine_run(mut db, r.id, "queued", now)?; rw_mk_report(r, true, true, false, true, false, gate, "queued", run.id, "dispatched async run ${run.id}", "") }
+        .Err(msg) => { update_routine_run(mut db, r.id, "error", now)?; rw_mk_report(r, false, false, false, true, false, gate, "error", "", msg.clone(), msg) }
     }
 }
 
-pub fn run_test_routine(
-    mut db: bsqlite.Database, db_path: str, routine_id: str, dry_run: bool, allow_shell: bool,
+pub fn run_test_routine_with_payload(
+    mut db: bsqlite.Database, db_path: str, routine_id: str, dry_run: bool, allow_shell: bool, payload: str,
 ) -> Result<RoutineTestReport, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
     let rid = routine_id.trim()
     if rid.is_empty() { return .Err("missing required argument: routine_id") }
     let .Some(r) = get_routine(mut db, rid)? else { return .Err("Routine not found: ${rid}") }
     let gate = rw_eval_gate(mut db, r.clone(), allow_shell)
-    if !gate.passed { return .Ok(rw_mk_report(r.id, true, false, dry_run, gate, gate.skip_status, "", "")) }
-    if dry_run { return .Ok(rw_mk_report(r.id, true, r.enabled, true, gate, "dry_run", "", "")) }
+    if !gate.passed { return .Ok(rw_mk_report(r, true, false, true, false, dry_run, gate, gate.skip_status.clone(), "", "", "")) }
+    if dry_run { return .Ok(rw_mk_report(r.clone(), true, false, false, r.enabled, true, gate, "dry_run", "", "", "")) }
     let .Some(agent) = agt_resolve(mut db, r.agent_id)? else {
-        return .Ok(rw_mk_report(r.id, false, false, false, gate, "error", "", "agent not found: ${r.agent_id}"))
+        let msg = "agent not found: ${r.agent_id}"
+        return .Ok(rw_mk_report(r, false, false, false, false, false, gate, "error", "", msg.clone(), msg))
     }
-    .Ok(rw_run_test_exec(mut db, db_path, r, agent, gate)?)
+    .Ok(rw_run_test_exec(mut db, db_path, r, agent, gate, payload)?)
+}
+
+pub fn run_test_routine(
+    mut db: bsqlite.Database, db_path: str, routine_id: str, dry_run: bool, allow_shell: bool,
+) -> Result<RoutineTestReport, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    run_test_routine_with_payload(mut db, db_path, routine_id, dry_run, allow_shell, "")?
 }
 
 // ---------------------------------------------------------------------------
@@ -529,10 +531,11 @@ priv fn rw_on_channel_posted(mut db: bsqlite.Database, m: ChannelMessage) needs 
 
 priv fn rw_specs(mut w: Vec<ToolSpec>) {
     push_tool_spec(mut w, "list_routines", "List scheduled routines, optionally filtered by agent_id", r#"{"type":"object","properties":{"agent_id":{"type":"string"}}}"#)
-    push_tool_spec(mut w, "create_routine", "Create a scheduled cron or webhook routine with an optional $0 gate_cmd", r#"{"type":"object","properties":{"name":{"type":"string"},"schedule":{"type":"string","description":"5-field UTC cron, shorthand (@hourly/@daily/@weekly), or 'webhook'"},"prompt":{"type":"string"},"agent_id":{"type":"string"},"gate_cmd":{"type":"string","description":"Optional $0 pre-wake gate ('board' or shell command)"},"enabled":{"type":"boolean"}},"required":["name","schedule","prompt"]}"#)
-    push_tool_spec(mut w, "update_routine", "Patch an existing routine by routine_id (or id); only provided fields change", r#"{"type":"object","properties":{"routine_id":{"type":"string"},"id":{"type":"string"},"name":{"type":"string"},"schedule":{"type":"string"},"prompt":{"type":"string"},"gate_cmd":{"type":"string"},"enabled":{"type":"boolean"},"agent_id":{"type":"string"}}}"#)
+    push_tool_spec(mut w, "create_routine", "Create a scheduled cron or webhook routine with an optional $0 gate_cmd", r#"{"type":"object","properties":{"name":{"type":"string"},"kind":{"type":"string","enum":["cron","webhook"]},"schedule":{"type":"string","description":"5-field UTC cron, shorthand (@hourly/@daily/@weekly), or 'webhook'"},"prompt":{"type":"string"},"agent_id":{"type":"string"},"gate_cmd":{"type":"string","description":"Optional $0 pre-wake gate ('board' or shell command)"},"enabled":{"type":"boolean"}},"required":["name","prompt"]}"#)
+    push_tool_spec(mut w, "update_routine", "Patch an existing routine by routine_id (or id); only provided fields change", r#"{"type":"object","properties":{"routine_id":{"type":"string"},"id":{"type":"string"},"name":{"type":"string"},"kind":{"type":"string","enum":["cron","webhook"]},"schedule":{"type":"string"},"prompt":{"type":"string"},"gate_cmd":{"type":"string"},"enabled":{"type":"boolean"},"agent_id":{"type":"string"}}}"#)
     push_tool_spec(mut w, "delete_routine", "Delete a scheduled routine by routine_id (or id)", r#"{"type":"object","properties":{"routine_id":{"type":"string"},"id":{"type":"string"}}}"#)
-    push_tool_spec(mut w, "test_routine", "Evaluate a routine's $0 gate and optionally run/dispatch it (use dry_run:true to test gate only)", r#"{"type":"object","properties":{"routine_id":{"type":"string"},"id":{"type":"string"},"dry_run":{"type":"boolean"}}}"#)
+    push_tool_spec(mut w, "test_routine", "Evaluate a routine's $0 gate and optionally run/dispatch it (use dry_run:true to test gate only)", r#"{"type":"object","properties":{"routine_id":{"type":"string"},"id":{"type":"string"},"dry_run":{"type":"boolean"},"payload":{"type":"string"}}}"#)
+    rsig_specs(mut w)
     push_tool_spec(mut w, "await_event", "Register an open event wait (mailbox, approval, webhook, channel, task, custom) that wakes the agent when a matching event arrives", r#"{"type":"object","properties":{"event_kind":{"type":"string"},"match_key":{"type":"string"},"reason":{"type":"string"},"thread_id":{"type":"string"},"timeout_secs":{"type":"integer"},"agent_id":{"type":"string"}},"required":["event_kind"]}"#)
     push_tool_spec(mut w, "list_waits", "List event waits (expires overdue open waits first); filter by agent_id and status (default 'open', or 'all')", r#"{"type":"object","properties":{"agent_id":{"type":"string"},"status":{"type":"string"}}}"#)
     push_tool_spec(mut w, "close_wait", "Close an open event wait by wait_id (or id); idempotent on already closed waits", r#"{"type":"object","properties":{"wait_id":{"type":"string"},"id":{"type":"string"},"note":{"type":"string"}}}"#)
@@ -546,18 +549,20 @@ priv fn rw_res<T: std.Json>(move r: Result<T, str>) -> (bool, str) {
 }
 
 priv fn rw_t_list_routines(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> (bool, str) needs { std.sys.Fs } {
-    try { (true, std.json.encode(list_routines_for_agent(mut db, arg_str(args, "agent_id", ""))?)) }
-    catch { e => mcp04_db_res(e) }
+    try {
+        let rows = list_routines_for_agent(mut db, arg_str(args, "agent_id", ""))?
+        (true, std.json.encode(rsig_routine_views(mut db, rows.view_of())))
+    } catch { e => mcp04_db_res(e) }
 }
 
 priv fn rw_t_create_routine(mut db: bsqlite.Database, args: Option<std.json.Cursor>, by_http: bool, ts: i64) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
     let r = try { rw_create_routine(mut db, args, by_http, ts)? } catch { e => return mcp04_db_res(e) }
-    rw_res(move r)
+    match move r { .Ok(rtn) => (true, std.json.encode(rsig_routine_view_fresh(rtn))), .Err(m) => (false, m) }
 }
 
 priv fn rw_t_update_routine(mut db: bsqlite.Database, id: str, args: Option<std.json.Cursor>, by_http: bool) -> (bool, str) needs { std.sys.Fs } {
     let r = try { rw_update_routine(mut db, id, args, by_http)? } catch { e => return mcp04_db_res(e) }
-    rw_res(move r)
+    match move r { .Ok(rtn) => (true, std.json.encode(rsig_routine_view(mut db, rtn))), .Err(m) => (false, m) }
 }
 
 priv fn rw_t_delete_routine(mut db: bsqlite.Database, id: str) -> (bool, str) needs { std.sys.Fs } {
@@ -565,11 +570,16 @@ priv fn rw_t_delete_routine(mut db: bsqlite.Database, id: str) -> (bool, str) ne
     if rid.is_empty() { return (false, "missing required argument: routine_id") }
     let ok = try { delete_routine(mut db, rid)? } catch { e => return mcp04_db_res(e) }
     if !ok { return (false, "Routine not found: ${rid}") }
-    (true, "{\"deleted\":true,\"routine_id\":${std.json.encode(rid)}}")
+    rsig_delete_runs_for_routine(mut db, rid)
+    let enc_id = std.json.encode(rid)
+    (true, "{\"deleted\":true,\"id\":${enc_id},\"routine_id\":${enc_id}}")
 }
 
-priv fn rw_t_test_routine(mut db: bsqlite.Database, db_path: str, id: str, dry_run: bool, allow_shell: bool) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
-    let r = try { run_test_routine(mut db, db_path, id, dry_run, allow_shell)? } catch { e => return mcp04_db_res(e) }
+priv fn rw_t_test_routine(mut db: bsqlite.Database, db_path: str, id: str, dry_run: bool, allow_shell: bool, payload: str) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let r = try {
+        if payload.trim().is_empty() { run_test_routine(mut db, db_path, id, dry_run, allow_shell)? }
+        else { run_test_routine_with_payload(mut db, db_path, id, dry_run, allow_shell, payload)? }
+    } catch { e => return mcp04_db_res(e) }
     rw_res(move r)
 }
 
@@ -625,8 +635,8 @@ priv fn rw_call_routines(mut db: bsqlite.Database, db_path: str, tool_name: str,
     if tool_name == "create_routine" { return .Some(rw_t_create_routine(mut db, args, true, ts)) }
     if tool_name == "update_routine" { return .Some(rw_t_update_routine(mut db, rid, args, true)) }
     if tool_name == "delete_routine" { return .Some(rw_t_delete_routine(mut db, rid)) }
-    if tool_name == "test_routine" { return .Some(rw_t_test_routine(mut db, db_path, rid, arg_bool(args, "dry_run", false), false)) }
-    .None
+    if tool_name == "test_routine" { return .Some(rw_t_test_routine(mut db, db_path, rid, arg_bool(args, "dry_run", false), false, arg_str(args, "payload", ""))) }
+    rsig_call_tool(mut db, tool_name, args, ts)
 }
 
 priv fn rw_call_tool(mut db: bsqlite.Database, db_path: str, tool_name: str, args: Option<std.json.Cursor>, ts: i64) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
@@ -689,10 +699,11 @@ priv fn rw_http_emit(mut db: bsqlite.Database, db_path: str, args: Option<std.js
 }
 
 priv fn rw_http_routines(mut db: bsqlite.Database, req: HttpRequest, db_path: str) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    match move rsig_http_route(mut db, req)? { .Some(r) => return .Some(r), .None => {} }
     if req.method == "GET" {
         let .Some(id) = s04_seg_after(req.path, "/api/routines/") else { return .None }
         return .Some(match get_routine(mut db, id)? {
-            .Some(r) => http_json(200u16, "OK", std.json.encode(r))
+            .Some(r) => http_json(200u16, "OK", std.json.encode(rsig_routine_view(mut db, r)))
             .None => http_error(404u16, "Routine not found: ${id}")
         })
     }
@@ -703,7 +714,7 @@ priv fn rw_http_routines(mut db: bsqlite.Database, req: HttpRequest, db_path: st
     let body = if req.body.trim().is_empty() { "{}" } else { req.body }
     let raw = std.bytes.of_str(body)
     let args: Option<std.json.Cursor> = .Some(std.json.Cursor.new(raw.view_of()))
-    if req.method == "PUT" {
+    if req.method == "PUT" || req.method == "PATCH" {
         let .Some(id) = s04_seg_after(req.path, "/api/routines/") else { return .None }
         return .Some(rw_http_res(rw_t_update_routine(mut db, id, args, true)))
     }
@@ -712,7 +723,7 @@ priv fn rw_http_routines(mut db: bsqlite.Database, req: HttpRequest, db_path: st
         return .Some(rw_http_res(rw_t_update_routine(mut db, id, args, true)))
     }
     if s04_seg_between(req.path, "/api/routines/", "/test") is .Some(id) {
-        return .Some(rw_http_res(rw_t_test_routine(mut db, db_path, id, arg_bool(args, "dry_run", false), false)))
+        return .Some(rw_http_res(rw_t_test_routine(mut db, db_path, id, arg_bool(args, "dry_run", false), false, arg_str(args, "payload", ""))))
     }
     .None
 }

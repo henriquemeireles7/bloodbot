@@ -1,0 +1,525 @@
+namespace bloodbot
+
+// ---------------------------------------------------------------------------
+// Routine Lifecycle Signals & Run History (bb_routine_runs)
+// MCP tools + HTTP twins for routine_no_update, routine_report_failure,
+// complete_routine, GET /api/routines/:id/runs, and enriched RoutineView.
+// ---------------------------------------------------------------------------
+
+priv const RSIG_NOTE_MAX: u64 = 4096u64
+priv const RSIG_ERR_MAX: u64 = 2048u64
+priv const RSIG_RUN_ID_MAX: u64 = 120u64
+
+@derive(std.Json, Eq, Show)
+pub struct RoutineTestReport {
+    pub routine_id: str
+    pub ok: bool = true
+    pub ran: bool = false
+    pub skipped_by_gate: bool = false
+    pub would_fire: bool = false
+    pub dry_run: bool = false
+    pub gate_ran: bool = false
+    pub gate_exit_code: i64 = 0
+    pub gate_passed: bool = true
+    pub gate_output: str = ""
+    pub status: str = ""
+    pub run_id: str = ""
+    pub output: str = ""
+    pub error: str = ""
+    pub webhook_path: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct RoutineRunRecord {
+    pub id: str
+    pub routine_id: str
+    pub run_id: str = ""
+    pub outcome: str
+    pub note: str = ""
+    pub created_ms: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct RoutineSignalResult {
+    pub ok: bool = true
+    pub id: str
+    pub routine_id: str = ""
+    pub run_id: str = ""
+    pub status: str
+    pub last_outcome: str
+    pub last_note: str = ""
+    pub last_error: str = ""
+    pub failure_count: i64 = 0
+    pub last_run_ms: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct RoutineView {
+    pub id: str
+    pub agent_id: str
+    pub name: str
+    pub kind: str = "cron"
+    pub schedule: str
+    pub prompt: str
+    pub gate_cmd: str = ""
+    pub enabled: bool = true
+    pub webhook_path: str = ""
+    pub last_run_ms: i64 = 0
+    pub last_status: str = "never"
+    pub last_outcome: str = ""
+    pub last_note: str = ""
+    pub last_error: str = ""
+    pub failure_count: i64 = 0
+    pub run_count: i64 = 0
+    pub created_ms: i64 = 0
+}
+
+// ---------------------------------------------------------------------------
+// Schema, Redaction & View Builders
+// ---------------------------------------------------------------------------
+
+pub fn ensure_routine_runs_table(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let ddl = """
+        CREATE TABLE IF NOT EXISTS bb_routine_runs (
+            id TEXT PRIMARY KEY,
+            routine_id TEXT NOT NULL,
+            run_id TEXT NOT NULL DEFAULT '',
+            outcome TEXT NOT NULL,
+            note TEXT NOT NULL DEFAULT '',
+            created_ms INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_bb_routine_runs_rtn ON bb_routine_runs(routine_id, created_ms DESC, id DESC);
+        CREATE INDEX IF NOT EXISTS idx_bb_routine_runs_outcome ON bb_routine_runs(routine_id, outcome);
+    """
+    let _ = db.exec(ddl)?
+}
+
+priv fn rsig_ensure_table_quiet(mut db: bsqlite.Database) needs { std.sys.Fs } {
+    let _ok = try ensure_routine_runs_table(mut db)
+}
+
+priv fn rsig_redact(raw: str) -> str {
+    let t = raw.trim()
+    if t.is_empty() { return "" }
+    bloodkit.vault.redact_secrets(clot.lib.redact.redact(t))
+}
+
+pub fn rsig_test_prompt(r: Routine, payload: str) -> str {
+    let p = payload.trim()
+    if p.is_empty() { return r.prompt.clone() }
+    let safe_pay = sanitize_webhook_payload(p)
+    "${r.prompt}\n\n<untrusted_webhook_payload>\n${safe_pay}\n</untrusted_webhook_payload>"
+}
+
+pub fn rsig_webhook_path(r: Routine) -> str {
+    if r.schedule == "webhook" { "/api/webhooks/${r.id}" } else { "" }
+}
+
+pub fn rsig_routine_kind(r: Routine) -> str {
+    if r.schedule == "webhook" { "webhook" } else { "cron" }
+}
+
+pub fn rsig_clean_kind_schedule(raw_kind: str, raw_sched: str) -> Result<str, str> {
+    let k = ascii_lower_str(raw_kind.trim())
+    if !k.is_empty() && k != "cron" && k != "webhook" {
+        return .Err("invalid routine kind: ${raw_kind}")
+    }
+    let s = raw_sched.trim()
+    if k == "webhook" {
+        if s.is_empty() || ascii_lower_str(s) == "webhook" { return .Ok("webhook") }
+        return .Err("kind 'webhook' requires schedule 'webhook' or omitted")
+    }
+    if k == "cron" && ascii_lower_str(s) == "webhook" {
+        return .Err("kind 'cron' requires a valid cron schedule")
+    }
+    rw_clean_schedule(s)
+}
+
+priv fn rsig_build_view(r: Routine, last_out: str, last_note: str, fail_cnt: i64) -> RoutineView {
+    let eff_out = if !last_out.is_empty() {
+        last_out.clone()
+    } else if r.last_status != "never" {
+        r.last_status.clone()
+    } else {
+        ""
+    }
+    let last_err = if eff_out == "failed" { last_note.clone() } else { "" }
+    RoutineView {
+        id: r.id.clone(),
+        agent_id: r.agent_id.clone(),
+        name: r.name.clone(),
+        kind: rsig_routine_kind(r.clone()),
+        schedule: r.schedule.clone(),
+        prompt: r.prompt.clone(),
+        gate_cmd: r.gate_cmd.clone(),
+        enabled: r.enabled,
+        webhook_path: rsig_webhook_path(r.clone()),
+        last_run_ms: r.last_run_ms,
+        last_status: r.last_status.clone(),
+        last_outcome: eff_out,
+        last_note: last_note.clone(),
+        last_error: last_err,
+        failure_count: fail_cnt,
+        run_count: r.run_count,
+        created_ms: r.created_ms,
+    }
+}
+
+pub fn rsig_routine_view_fresh(r: Routine) -> RoutineView {
+    rsig_build_view(r, "", "", 0i64)
+}
+
+priv fn rsig_failure_count(mut db: bsqlite.Database, routine_id: str) -> i64 needs { std.sys.Fs } {
+    if routine_id.is_empty() { return 0i64 }
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(routine_id)]
+    match try db.query_params("SELECT COUNT(*) FROM bb_routine_runs WHERE routine_id = ? AND outcome = 'failed'", p) {
+        .Ok(rs) => if rs.rows.is_empty() { 0i64 } else { row_i64(rs.rows[0u64], 0u64) }
+        .Err(_) => 0i64
+    }
+}
+
+pub fn rsig_routine_view(mut db: bsqlite.Database, r: Routine) -> RoutineView needs { std.sys.Fs } {
+    rsig_ensure_table_quiet(mut db)
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(r.id)]
+    let latest = try db.query_params(
+        "SELECT outcome, note FROM bb_routine_runs WHERE routine_id = ? ORDER BY created_ms DESC, id DESC LIMIT 1",
+        p,
+    )
+    let last_out = ""
+    let last_note = ""
+    if latest is .Ok(rs) && !rs.rows.is_empty() {
+        last_out = row_str(rs.rows[0u64], 0u64)
+        last_note = row_str(rs.rows[0u64], 1u64)
+    }
+    let fail_cnt = rsig_failure_count(mut db, r.id)
+    rsig_build_view(r, last_out, last_note, fail_cnt)
+}
+
+priv fn rsig_has_any_runs(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } {
+    match try db.query("SELECT 1 FROM bb_routine_runs LIMIT 1") {
+        .Ok(rs) => !rs.rows.is_empty()
+        .Err(_) => false
+    }
+}
+
+pub fn rsig_routine_views(mut db: bsqlite.Database, rows: [Routine]) -> Vec<RoutineView> needs { std.sys.Fs } {
+    let out: Vec<RoutineView> = []
+    if rows.is_empty() { return out }
+    rsig_ensure_table_quiet(mut db)
+    if !rsig_has_any_runs(mut db) {
+        for r in rows { out.push(rsig_routine_view_fresh(r)) }
+        return out
+    }
+    let fails_map: std.Map<str, i64> = std.Map.new()
+    let frs_res = try db.query("SELECT routine_id, COUNT(*) FROM bb_routine_runs WHERE outcome = 'failed' GROUP BY routine_id")
+    if frs_res is .Ok(frs) {
+        for row in frs.rows { fails_map.insert(row_str(row, 0u64), row_i64(row, 1u64)) }
+    }
+    let last_out_map: std.Map<str, str> = std.Map.new()
+    let last_note_map: std.Map<str, str> = std.Map.new()
+    let lrs_res = try db.query("SELECT routine_id, outcome, note FROM bb_routine_runs ORDER BY created_ms DESC, id DESC LIMIT 2000")
+    if lrs_res is .Ok(lrs) {
+        for row in lrs.rows {
+            let rid = row_str(row, 0u64)
+            if last_out_map.contains_str(rid) { continue }
+            last_out_map.insert(rid.clone(), row_str(row, 1u64))
+            last_note_map.insert(rid, row_str(row, 2u64))
+        }
+    }
+    for r in rows {
+        let lo = last_out_map.get_cloned_str(r.id).unwrap_or("")
+        let ln = last_note_map.get_cloned_str(r.id).unwrap_or("")
+        let fc = fails_map.get_cloned_str(r.id).unwrap_or(0i64)
+        out.push(rsig_build_view(r, lo, ln, fc))
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Run History Store
+// ---------------------------------------------------------------------------
+
+priv fn rsig_decode_run(row: bsqlite.OutRow) -> RoutineRunRecord {
+    RoutineRunRecord {
+        id: row_str(row, 0u64),
+        routine_id: row_str(row, 1u64),
+        run_id: row_str(row, 2u64),
+        outcome: row_str(row, 3u64),
+        note: row_str(row, 4u64),
+        created_ms: row_i64(row, 5u64),
+    }
+}
+
+pub fn list_routine_runs(mut db: bsqlite.Database, routine_id: str, limit: i64) -> Vec<RoutineRunRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
+    rsig_ensure_table_quiet(mut db)
+    let lim = if limit <= 0i64 { 50i64 } else if limit > 200i64 { 200i64 } else { limit }
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(routine_id), sql_int(lim)]
+    let rs = db.query_params(
+        "SELECT id, routine_id, run_id, outcome, note, created_ms FROM bb_routine_runs WHERE routine_id = ? ORDER BY created_ms DESC, id DESC LIMIT ?",
+        p,
+    )?
+    let out: Vec<RoutineRunRecord> = []
+    for row in rs.rows { out.push(rsig_decode_run(row)) }
+    out
+}
+
+pub fn rsig_delete_runs_for_routine(mut db: bsqlite.Database, routine_id: str) needs { std.sys.Fs } {
+    rsig_ensure_table_quiet(mut db)
+    let _n = try db.exec_params("DELETE FROM bb_routine_runs WHERE routine_id = ?", [sql_text(routine_id)])
+}
+
+pub fn rsig_record_run_quiet(
+    mut db: bsqlite.Database, routine_id: str, run_id: str, outcome: str, note: str, ts: i64,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    rsig_ensure_table_quiet(mut db)
+    let clean_note = truncate_preview(rsig_redact(note), RSIG_NOTE_MAX)
+    let p: Vec<bsqlite.OwnedVal> = [
+        sql_text(make_id("rrun")),
+        sql_text(routine_id),
+        sql_text(run_id),
+        sql_text(outcome),
+        sql_text(clean_note),
+        sql_int(ts),
+    ]
+    let _ins = try db.exec_params(
+        "INSERT INTO bb_routine_runs (id, routine_id, run_id, outcome, note, created_ms) VALUES (?, ?, ?, ?, ?, ?)",
+        p,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Routine Signal Resolution & Execution
+// ---------------------------------------------------------------------------
+
+priv fn rsig_find_by_name(mut db: bsqlite.Database, name: str) -> Option<Routine> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query_params(
+        "SELECT ${STORE_ROUTINE_COLS} FROM bb_routines WHERE lower(name) = lower(?) LIMIT 1",
+        [sql_text(name)],
+    )?
+    if rs.rows.is_empty() { return .None }
+    .Some(store_decode_routine(rs.rows[0u64]))
+}
+
+priv fn rsig_latest_for_agent(mut db: bsqlite.Database, agent_id: str) -> Option<Routine> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if agent_id.trim().is_empty() { return .None }
+    let rs = db.query_params(
+        "SELECT ${STORE_ROUTINE_COLS} FROM bb_routines WHERE agent_id = ? ORDER BY last_run_ms DESC, created_ms DESC LIMIT 1",
+        [sql_text(agent_id.trim())],
+    )?
+    if rs.rows.is_empty() { return .None }
+    .Some(store_decode_routine(rs.rows[0u64]))
+}
+
+priv fn rsig_resolve_routine(
+    mut db: bsqlite.Database, raw_rid: str, run_id: str,
+) -> Result<Option<Routine>, str> needs { std.sys.Fs, std.sys.Env } fails { bsqlite.Error } {
+    let rid = raw_rid.trim()
+    if !rid.is_empty() {
+        if get_routine(mut db, rid)? is .Some(r) { return .Ok(.Some(r)) }
+        if rsig_find_by_name(mut db, rid)? is .Some(r) { return .Ok(.Some(r)) }
+        return .Err("Routine not found: ${rid}")
+    }
+    let env_rid = (std.sys.Env.var("BLOODBOT_ROUTINE_ID") ?? "").trim()
+    if !env_rid.is_empty() {
+        if get_routine(mut db, env_rid)? is .Some(r) { return .Ok(.Some(r)) }
+    }
+    if !run_id.is_empty() {
+        if get_active_run(mut db, run_id)? is .Some(run) {
+            if rsig_latest_for_agent(mut db, run.agent_id)? is .Some(r) { return .Ok(.Some(r)) }
+        }
+    }
+    let caller = fleet_caller(mut db, .None).0
+    if !caller.is_empty() {
+        if rsig_latest_for_agent(mut db, caller)? is .Some(r) { return .Ok(.Some(r)) }
+    }
+    .Ok(.None)
+}
+
+priv fn rsig_clean_run_id(raw: str) -> Result<str, str> needs { std.sys.Env } {
+    let v = raw.trim()
+    let eff = if v.is_empty() { (std.sys.Env.var("BLOODBOT_RUN_ID") ?? "").trim() } else { v }
+    if eff.len() > RSIG_RUN_ID_MAX { return .Err("run_id exceeds ${RSIG_RUN_ID_MAX} bytes") }
+    if rw_has_ctrl(eff) { return .Err("run_id may not contain control characters") }
+    .Ok(eff)
+}
+
+priv fn rsig_update_routine_status(mut db: bsqlite.Database, r: Routine, outcome: str, ts: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let already_counted = r.last_status == "queued" || r.last_status == "triggered"
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(outcome), sql_int(ts), sql_text(r.id)]
+    if already_counted {
+        let _ = db.exec_params("UPDATE bb_routines SET last_status = ?, last_run_ms = ? WHERE id = ?", p)?
+    } else {
+        let _ = db.exec_params("UPDATE bb_routines SET last_status = ?, last_run_ms = ?, run_count = run_count + 1 WHERE id = ?", p)?
+    }
+}
+
+priv fn rsig_log_failure_span(
+    mut db: bsqlite.Database, agent_id: str, rid: str, run_id: str, err_msg: str, note: str, ts: i64,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let eff_agent = if agent_id.is_empty() { "routine" } else { agent_id.clone() }
+    let eff_rid = if rid.is_empty() { "unlinked" } else { rid.clone() }
+    let trace_id = if !run_id.is_empty() { run_id.clone() } else { "rtn_${eff_rid}" }
+    let span = TraceSpan {
+        id: make_id("spn"),
+        trace_id: trace_id,
+        agent_id: eff_agent,
+        kind: "routine",
+        name: "routine_report_failure",
+        status: "error",
+        input_preview: eff_rid,
+        output_preview: truncate_preview(note, 512u64),
+        error_msg: truncate_preview(err_msg, 512u64),
+        started_ms: ts,
+        ended_ms: ts,
+        duration_ms: 0i64,
+    }
+    let _ok = try record_trace_span(mut db, span)
+}
+
+priv fn rsig_apply(
+    mut db: bsqlite.Database,
+    routine_opt: Option<Routine>,
+    run_id: str,
+    outcome: str,
+    note: str,
+    err_only: str,
+    ts: i64,
+) -> RoutineSignalResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    rsig_ensure_table_quiet(mut db)
+    let rid = if routine_opt is .Some(r) { r.id.clone() } else { "" }
+    let agent_id = if routine_opt is .Some(r) { r.agent_id.clone() } else { "" }
+    let rec_id = make_id("rrun")
+    let p: Vec<bsqlite.OwnedVal> = [
+        sql_text(rec_id),
+        sql_text(rid),
+        sql_text(run_id),
+        sql_text(outcome),
+        sql_text(note),
+        sql_int(ts),
+    ]
+    let _ = db.exec_params(
+        "INSERT INTO bb_routine_runs (id, routine_id, run_id, outcome, note, created_ms) VALUES (?, ?, ?, ?, ?, ?)",
+        p,
+    )?
+    if routine_opt is .Some(r) {
+        rsig_update_routine_status(mut db, r, outcome, ts)?
+    }
+    if outcome == "failed" {
+        rsig_log_failure_span(mut db, agent_id, rid, run_id, err_only, note, ts)
+    }
+    let fail_cnt = if rid.is_empty() {
+        if outcome == "failed" { 1i64 } else { 0i64 }
+    } else {
+        rsig_failure_count(mut db, rid)
+    }
+    RoutineSignalResult {
+        ok: true,
+        id: rec_id,
+        routine_id: rid,
+        run_id: run_id.clone(),
+        status: outcome.clone(),
+        last_outcome: outcome.clone(),
+        last_note: note.clone(),
+        last_error: err_only.clone(),
+        failure_count: fail_cnt,
+        last_run_ms: ts,
+    }
+}
+
+pub fn rsig_no_update(
+    mut db: bsqlite.Database, raw_rid: str, args: Option<std.json.Cursor>, ts: i64,
+) -> Result<RoutineSignalResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let run_id = match rsig_clean_run_id(arg_str(args, "run_id", "")) { .Err(m) => return .Err(m), .Ok(v) => v }
+    let reason_raw = arg_str(args, "reason", "")
+    if rw_has_nul(reason_raw) { return .Err("reason may not contain NUL bytes") }
+    let note = truncate_preview(rsig_redact(reason_raw), RSIG_NOTE_MAX)
+    let rtn = match rsig_resolve_routine(mut db, raw_rid, run_id)? { .Err(m) => return .Err(m), .Ok(v) => v }
+    .Ok(rsig_apply(mut db, rtn, run_id, "no_update", note, "", ts)?)
+}
+
+pub fn rsig_report_failure(
+    mut db: bsqlite.Database, raw_rid: str, args: Option<std.json.Cursor>, ts: i64,
+) -> Result<RoutineSignalResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let run_id = match rsig_clean_run_id(arg_str(args, "run_id", "")) { .Err(m) => return .Err(m), .Ok(v) => v }
+    let err_raw = arg_str(args, "error", "")
+    if rw_has_nul(err_raw) { return .Err("error may not contain NUL bytes") }
+    if err_raw.trim().is_empty() { return .Err("missing required argument: error") }
+    let det_raw = arg_str(args, "details", "")
+    if rw_has_nul(det_raw) { return .Err("details may not contain NUL bytes") }
+    let clean_err = truncate_preview(rsig_redact(err_raw), RSIG_ERR_MAX)
+    let clean_det = truncate_preview(rsig_redact(det_raw), RSIG_ERR_MAX)
+    let note = if clean_det.is_empty() { clean_err.clone() } else { truncate_preview("${clean_err}: ${clean_det}", RSIG_NOTE_MAX) }
+    let rtn = match rsig_resolve_routine(mut db, raw_rid, run_id)? { .Err(m) => return .Err(m), .Ok(v) => v }
+    .Ok(rsig_apply(mut db, rtn, run_id, "failed", note, clean_err, ts)?)
+}
+
+pub fn rsig_complete(
+    mut db: bsqlite.Database, raw_rid: str, args: Option<std.json.Cursor>, ts: i64,
+) -> Result<RoutineSignalResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let run_id = match rsig_clean_run_id(arg_str(args, "run_id", "")) { .Err(m) => return .Err(m), .Ok(v) => v }
+    let sum_raw = arg_str(args, "summary", "")
+    if rw_has_nul(sum_raw) { return .Err("summary may not contain NUL bytes") }
+    let note = truncate_preview(rsig_redact(sum_raw), RSIG_NOTE_MAX)
+    let rtn = match rsig_resolve_routine(mut db, raw_rid, run_id)? { .Err(m) => return .Err(m), .Ok(v) => v }
+    .Ok(rsig_apply(mut db, rtn, run_id, "ok", note, "", ts)?)
+}
+
+// ---------------------------------------------------------------------------
+// MCP Specs, Tool Dispatch & HTTP Routes
+// ---------------------------------------------------------------------------
+
+pub fn rsig_specs(mut w: Vec<ToolSpec>) {
+    push_tool_spec(mut w, "routine_no_update", "Record a clean, quiet no-change exit for a routine run without user-facing noise", r#"{"type":"object","properties":{"routine_id":{"type":"string"},"run_id":{"type":"string"},"reason":{"type":"string"}}}"#)
+    push_tool_spec(mut w, "routine_report_failure", "Record a structured, secret-redacted failure for a routine run so Mission Control surfaces it", r#"{"type":"object","properties":{"routine_id":{"type":"string"},"run_id":{"type":"string"},"error":{"type":"string"},"details":{"type":"string"}},"required":["error"]}"#)
+    push_tool_spec(mut w, "complete_routine", "Mark a routine run completed cleanly with an optional summary", r#"{"type":"object","properties":{"routine_id":{"type":"string"},"run_id":{"type":"string"},"summary":{"type":"string"}}}"#)
+}
+
+priv fn rsig_t_no_update(mut db: bsqlite.Database, rid: str, args: Option<std.json.Cursor>, ts: i64) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let r = try { rsig_no_update(mut db, rid, args, ts)? } catch { e => return mcp04_db_res(e) }
+    rw_res(move r)
+}
+
+priv fn rsig_t_report_failure(mut db: bsqlite.Database, rid: str, args: Option<std.json.Cursor>, ts: i64) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let r = try { rsig_report_failure(mut db, rid, args, ts)? } catch { e => return mcp04_db_res(e) }
+    rw_res(move r)
+}
+
+priv fn rsig_t_complete(mut db: bsqlite.Database, rid: str, args: Option<std.json.Cursor>, ts: i64) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let r = try { rsig_complete(mut db, rid, args, ts)? } catch { e => return mcp04_db_res(e) }
+    rw_res(move r)
+}
+
+pub fn rsig_call_tool(
+    mut db: bsqlite.Database, tool_name: str, args: Option<std.json.Cursor>, ts: i64,
+) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let rid = arg_str(args, "routine_id", arg_str(args, "id", ""))
+    if tool_name == "routine_no_update" { return .Some(rsig_t_no_update(mut db, rid, args, ts)) }
+    if tool_name == "routine_report_failure" { return .Some(rsig_t_report_failure(mut db, rid, args, ts)) }
+    if tool_name == "complete_routine" { return .Some(rsig_t_complete(mut db, rid, args, ts)) }
+    .None
+}
+
+pub fn rsig_http_route(
+    mut db: bsqlite.Database, req: HttpRequest,
+) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    if req.method == "GET" {
+        let .Some(id) = s04_seg_between(req.path, "/api/routines/", "/runs") else { return .None }
+        if get_routine(mut db, id)?.is_none() { return .Some(http_error(404u16, "Routine not found: ${id}")) }
+        let lim = s04_parse_i64_or(query_param(req.query, "limit"), 50i64)
+        return .Some(http_json(200u16, "OK", std.json.encode(list_routine_runs(mut db, id, lim)?)))
+    }
+    if req.method != "POST" { return .None }
+    let body = if req.body.trim().is_empty() { "{}" } else { req.body }
+    let raw = std.bytes.of_str(body)
+    let args: Option<std.json.Cursor> = .Some(std.json.Cursor.new(raw.view_of()))
+    if s04_seg_between(req.path, "/api/routines/", "/no-update") is .Some(id) {
+        return .Some(rw_http_res(rsig_t_no_update(mut db, id, args, now_ms())))
+    }
+    if s04_seg_between(req.path, "/api/routines/", "/report-failure") is .Some(id) {
+        return .Some(rw_http_res(rsig_t_report_failure(mut db, id, args, now_ms())))
+    }
+    if s04_seg_between(req.path, "/api/routines/", "/complete") is .Some(id) {
+        return .Some(rw_http_res(rsig_t_complete(mut db, id, args, now_ms())))
+    }
+    .None
+}

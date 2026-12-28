@@ -139,13 +139,13 @@ priv fn cron_field_matches(field: str, value: i64, min_v: i64, max_v: i64, is_do
 }
 
 priv fn expand_cron_shorthand(expr: str) -> str {
-    let t = expr.trim()
+    let t = ascii_lower_str(expr.trim())
     if t == "@hourly" { return "0 * * * *" }
     if t == "@daily" || t == "@midnight" { return "0 0 * * *" }
     if t == "@weekly" { return "0 0 * * 0" }
     if t == "@monthly" { return "0 0 1 * *" }
     if t == "@yearly" || t == "@annually" { return "0 0 1 1 *" }
-    t
+    expr.trim()
 }
 
 pub fn cron_matches(expr: str, unix_secs: i64) -> bool {
@@ -285,6 +285,23 @@ priv fn routine_claim_minute(mut db: bsqlite.Database, id: str, cur_minute: i64,
     match out { .Ok(n) => n > 0i64, .Err(_) => false }
 }
 
+priv fn routine_finish_turn(
+    mut db: bsqlite.Database, r_id: str, outcome: TurnOutcome, now: i64,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let cur_st = try {
+        match get_routine(mut db, r_id)? { .Some(cur) => cur.last_status, .None => "running" }
+    } catch { _ => "running" }
+    if cur_st != "running" {
+        return "ran:${r_id}:${cur_st}:${outcome.trace_id}"
+    }
+    let final_st = if outcome.ok { "ok" } else { "error" }
+    routine_mark(mut db, r_id, final_st, now)
+    let run_out = if outcome.ok { "ok" } else { "failed" }
+    let note = if outcome.ok { outcome.reply.clone() } else { outcome.error.clone() }
+    rsig_record_run_quiet(mut db, r_id, outcome.trace_id, run_out, note, now)
+    if outcome.ok { "ran:${r_id}:ok:${outcome.trace_id}" } else { "ran:${r_id}:error:${outcome.error}" }
+}
+
 pub fn run_due_routines_safe(
     mut db: bsqlite.Database,
     mcp_config_path: str,
@@ -303,11 +320,9 @@ pub fn run_due_routines_safe(
             continue
         }
         if !routine_claim_minute(mut db, r.id, cur_minute, now) { continue }
-        let extra = "Scheduled routine '${r.name}' (${r.schedule})."
+        let extra = "Scheduled routine '${r.name}' (id=${r.id}, schedule=${r.schedule})."
         let outcome = run_agent_turn(mut db, r.agent_id, "", r.prompt, mcp_config_path, extra)
-        routine_mark(mut db, r.id, if outcome.ok { "ok" } else { "error" }, now)
-        if outcome.ok { report.push("ran:${r.id}:ok:${outcome.trace_id}") }
-        else { report.push("ran:${r.id}:error:${outcome.error}") }
+        report.push(routine_finish_turn(mut db, r.id, outcome, now))
     }
     report
 }
