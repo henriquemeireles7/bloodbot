@@ -60,7 +60,13 @@ pub fn live_emit(mut sink: LiveSink, kind: str, text: str, meta: str) needs { st
 }
 
 priv fn live_redact(s: str) -> str {
-    if s.is_empty() { return "" }
+    let n = s.len()
+    if n == 0u64 { return "" }
+    // Every clot.lib.redact detector needs >= 14 bytes (PEM, prefixes, auth schemes,
+    // high-entropy) or '=' / ':' (keyed secrets, URL passwords).
+    if n < 14u64 && std.text.find_byte_in(s, 0u64, n, '=') == n && std.text.find_byte_in(s, 0u64, n, ':') == n {
+        return s.clone()
+    }
     clot.lib.redact.redact(s)
 }
 
@@ -80,6 +86,8 @@ priv fn live_redact_tool_json(meta: str) -> Option<str> {
 
 priv fn live_redact_meta(kind: str, meta: str) -> str {
     if meta.is_empty() { return "" }
+    // Fast path: 1 scan skips JSON decode + 3x redact + re-encode when clean.
+    if !clot.lib.redact.has_secret(meta) { return meta.clone() }
     if (kind == "tool_start" || kind == "tool_done") && meta.starts_with("{") {
         if live_redact_tool_json(meta) is .Some(safe) { return safe }
     }
@@ -116,9 +124,10 @@ priv fn live_file_len(path: str) -> u64 needs { std.sys.Fs } {
 // Appends one event line; returns the bytes written, or 0 on any failure.
 priv fn live_append(path: str, ev: StreamEvent) -> u64 needs { std.sys.Fs } {
     let entry = "${std.json.encode(ev)}\n"
+    let raw: [u8] = entry
     try {
         let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
-        let w_res = try std.sys.Fs.write_all(fd, std.bytes.of_str(entry).view_of())
+        let w_res = try std.sys.Fs.write_all(fd, raw)
         std.sys.Fs.close_quiet(move fd)
         if w_res.is_ok() { entry.len() } else { 0u64 }
     } catch { std.sys.IoError { .. } => 0u64 }

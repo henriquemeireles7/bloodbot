@@ -229,3 +229,50 @@ test "open_store_ro upgrades legacy database missing new secondary indexes" {
 test "worker launch script omits set -m so PTY servers never deadlock on SIGTTOU" {
     assert !WRK_LAUNCH_SH.contains("set -m")
 }
+
+
+test "speed rounds: lazy MCP schemas, batched ACP deltas, exact redact and sanitize fast-paths" {
+    provide { std.sys.Host } {
+        // Round 1: McpBridge parses JSON schemas lazily on first tool call
+        let br = mcp_bridge_new(":memory:")?
+        assert br.schemas.len() == 0u64
+        assert br.raw_schemas.len() > 50u64
+        assert mcp_validate_tool_args(mut br, "board_open", r#"{"title":"Fast"}"#) is .Ok(_)
+        assert br.schemas.len() == 1u64
+        assert mcp_validate_tool_args(mut br, "board_open", r#"{"priority":"bad"}"#) is .Err(_)
+
+        // Round 2: ACP drain handles AgentText in single parse while preserving per-chunk deltas
+        let dir = std.r#test.TempDir.with_prefix("bb-acp-batch")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+        let sink = LiveSink { path: std.path.join(root, "acp.jsonl"), run_id: "r1", thread_id: "t1" }
+        let framer = clot.lib.acp.Framer.new(.Lines)
+        let client = clot.lib.acp.Client.new()
+        let replies: Vec<str> = []
+        let captured = std.bytes.Bytes.new()
+        let servers: Vec<str> = ["bloodbot"]
+        let chunk = r#"{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Hello "}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"world!"}}}}
+{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}
+"#
+        let cb: [u8] = chunk
+        framer.push(cb)
+        let matched = acp_drain_for_id(mut framer, mut client, 3, servers.view_of(), mut replies, mut captured, mut sink)
+        assert matched.is_some()
+        let evs = read_stream_events(sink.path, 0)
+        assert evs.len() == 2u64 && evs[0u64].kind == "delta" && evs[0u64].text == "Hello " && evs[1u64].text == "world!"
+
+        // Round 3: live_redact short-string fast-path never misses short keyed secrets
+        assert live_redact("ok") == "ok"
+        assert live_redact("board_list") == "board_list"
+        assert live_redact("pwd=topsecret").contains("[REDACTED:")
+        assert live_redact("http://u:p@h").contains("[REDACTED:")
+
+        // Round 3: zero-alloc out_has_unsafe_html preserves clean markdown and catches case variants
+        assert !out_has_unsafe_html("## Status: green at 12:30 UTC (https://example.com)")
+        assert out_has_unsafe_html("Hi <SCRIPT>alert(1)</SCRIPT>")
+        assert out_has_unsafe_html("Click JAVASCRIPT:void(0)")
+        assert out_has_unsafe_html("<img OnError=alert(1)>")
+        assert out_has_unsafe_html("javascript&#58;alert(1)")
+    }
+}

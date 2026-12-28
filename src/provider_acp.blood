@@ -104,19 +104,42 @@ priv fn acp_next_frame(mut framer: clot.lib.acp.Framer) -> Option<str> {
 // Drains framed lines from `framer` until a JSON-RPC reply matching `target_id`,
 // streaming session/update lines into `sink` (active only during session/prompt),
 // appending framed lines to `captured`, and collecting permission replies.
+priv fn acp_handle_update(mut sink: LiveSink, update: clot.lib.acp.Update, line: str) needs { std.sys.Fs, std.sys.Clock } {
+    if !live_active(sink) { return }
+    match update {
+        .AgentText { text } => {
+            if !text.is_empty() {
+                live_delta(mut sink, text)
+                live_flush(mut sink)
+            }
+        }
+        .ToolCall { .. } | .ToolUpdate { .. } | .Other { .. } => {
+            let lb: [u8] = line
+            acp_live_line(mut sink, lb)
+        }
+        _ => ()
+    }
+}
+
 pub fn acp_drain_for_id(mut framer: clot.lib.acp.Framer, mut client: clot.lib.acp.Client, target_id: i64, servers: [str], mut replies: Vec<str>, mut captured: std.bytes.Bytes, mut sink: LiveSink) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
     while acp_next_frame(mut framer) is .Some(line) {
-        captured.push_str(clot.lib.acp.frame(.Lines, line))
+        captured.push_str(line)
+        captured.push_byte('\n')
         match client.receive(line) {
-            .Reply { id, .. } => if id == target_id { return .Some(line) }
-            .Update { .. } => acp_live_line(mut sink, std.bytes.of_str(line).view_of())
-            .Permission { .. } => {
-                let answer = acp_permission_reply(std.bytes.of_str(line).view_of(), servers)
+            .Reply { id, .. } => if id == target_id {
+                live_flush(mut sink)
+                return .Some(line)
+            }
+            .Update { update, .. } => acp_handle_update(mut sink, update, line)
+            .Permission { id, tool_call_id, options, .. } => {
+                let lb: [u8] = line
+                let answer = acp_permission_from_event(id, tool_call_id, options, lb, servers)
                 if !answer.is_empty() { replies.push(answer) }
             }
             _ => ()
         }
     }
+    live_flush(mut sink)
     .None
 }
 

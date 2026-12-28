@@ -468,11 +468,13 @@ priv fn call_mcp_tool(
 pub struct McpBridge {
     session: mcp.Session
     db_path: str
+    raw_schemas: std.Map<str, str>
     schemas: std.Map<str, std.json.Value>
 }
 
-// Every tool in `mcp_tools_list_result`, as catalog entries + pre-parsed JSON Schemas.
-priv fn mcp_catalog_tools(mut schemas: std.Map<str, std.json.Value>) -> Vec<mcp.Tool> fails { mcp.Error } {
+// Every tool in `mcp_tools_list_result`, as catalog entries + raw schema strings
+// (parsed lazily into std.json.Value on first call to each tool).
+priv fn mcp_catalog_tools(mut raw_schemas: std.Map<str, str>) -> Vec<mcp.Tool> fails { mcp.Error } {
     let out: Vec<mcp.Tool> = []
     let raw = mcp_tools_list_result()
     let bytes: [u8] = raw
@@ -482,7 +484,7 @@ priv fn mcp_catalog_tools(mut schemas: std.Map<str, std.json.Value>) -> Vec<mcp.
             let name = t.str_or("name", "")?
             let desc = t.str_or("description", "")?
             let schema = std.text.from_utf8_lossy(t.field("inputSchema")?.raw()?)
-            schemas.insert(name.clone(), std.json.Value.parse(schema)?)
+            raw_schemas.insert(name.clone(), schema.clone())
             out.push(mcp.Tool.new(name, desc, mcp.Schema.parse(schema)?))
         }
         true
@@ -495,12 +497,13 @@ priv fn mcp_catalog_tools(mut schemas: std.Map<str, std.json.Value>) -> Vec<mcp.
 }
 
 pub fn mcp_bridge_new(db_path: str) -> McpBridge fails { mcp.Error } {
-    let schemas: std.Map<str, std.json.Value> = std.Map.new()
-    let catalog = mcp.Catalog.new(tools: mcp_catalog_tools(mut schemas)?)?
+    let raw_schemas: std.Map<str, str> = std.Map.new()
+    let catalog = mcp.Catalog.new(tools: mcp_catalog_tools(mut raw_schemas)?)?
     McpBridge {
         session: mcp.Session.new(mcp.Session.Config.new("bloodbot", VERSION.clone()), move catalog)?,
         db_path: db_path.clone(),
-        schemas,
+        raw_schemas,
+        schemas: std.Map.new(),
     }
 }
 
@@ -512,18 +515,35 @@ priv fn mcp_format_schema_issue(tool_name: str, issue: clot.lib.schema.Issue) ->
     }
 }
 
-pub fn mcp_validate_tool_args(
-    schemas: std.Map<str, std.json.Value>,
-    tool_name: str,
-    args_raw: str,
-) -> Result<(), str> {
-    let .Some(schema) = schemas.lookup_str(tool_name) else { return .Ok(()) }
-    let trimmed = args_raw.trim()
-    let payload = if trimmed.is_empty() { "{}" } else { trimmed }
+priv fn mcp_validate_against(schema: std.json.Value, tool_name: str, args_raw: str) -> Result<(), str> {
+    let n = args_raw.len()
+    let payload = if n == 0u64 {
+        "{}"
+    } else if args_raw.byte(0u64) > ' ' && args_raw.byte(n - 1u64) > ' ' {
+        args_raw.clone()
+    } else {
+        let trimmed = args_raw.trim()
+        if trimmed.is_empty() { "{}" } else { trimmed }
+    }
     let doc = std.json.Value.parse(payload) ?? return .Err("invalid arguments for ${tool_name} (json): arguments are not valid JSON")
     let issues = clot.lib.schema.validate(schema, doc)
     if issues.is_empty() { return .Ok(()) }
     .Err(mcp_format_schema_issue(tool_name, issues[0u64]))
+}
+
+pub fn mcp_validate_tool_args(
+    mut br: McpBridge,
+    tool_name: str,
+    args_raw: str,
+) -> Result<(), str> {
+    if br.schemas.get_view(tool_name) is .Some(schema) {
+        return mcp_validate_against(schema, tool_name, args_raw)
+    }
+    let .Some(raw) = br.raw_schemas.get_view(tool_name) else { return .Ok(()) }
+    let parsed = std.json.Value.parse(raw) ?? return .Ok(())
+    br.schemas.insert(tool_name.clone(), move parsed)
+    let .Some(schema) = br.schemas.get_view(tool_name) else { return .Ok(()) }
+    mcp_validate_against(schema, tool_name, args_raw)
 }
 
 // A tool's (ok, text) as an MCP result: an image block for read_image, the
@@ -543,7 +563,7 @@ pub fn mcp_bridge_on_call(
     mut db: bsqlite.Database,
     move call: mcp.Tool.Call,
 ) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
-    if mcp_validate_tool_args(br.schemas, call.name, call.arguments_raw) is .Err(err_msg) {
+    if mcp_validate_tool_args(mut br, call.name, call.arguments_raw) is .Err(err_msg) {
         let _ = br.session.reply_tool(call.id, mcp.Tool.Result.error(err_msg))
         return
     }

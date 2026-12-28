@@ -89,15 +89,29 @@ priv fn acp_is_our_tool(tool_call_id: str, server: str, servers: [str]) -> bool 
 /// by the user) are allowed once; anything else (shell commands, file edits)
 /// is rejected, like the other providers' non-interactive modes. Before this,
 /// an unanswered request held the turn until its 5-minute timeout.
+// Answers a permission request already parsed by clot.lib.acp.Client.receive,
+// avoiding a second JSON parse and only inspecting _meta when tool_call_id
+// does not already identify one of BloodBot's MCP servers.
+pub fn acp_permission_from_event(
+    id: jsonrpc.Id,
+    tool_call_id: str,
+    options: Vec<clot.lib.acp.PermissionOption>,
+    line: [u8],
+    servers: [str],
+) -> str {
+    let ours = acp_is_our_tool(tool_call_id, "", servers)
+        || acp_is_our_tool(tool_call_id, acp_meta_server(line), servers)
+    let first = acp_option_id(options, if ours { "allow_once" } else { "reject_once" })
+    let opt = if first.is_empty() && !ours { acp_option_id(options, "reject_always") } else { first }
+    let choice: Option<str> = if opt.is_empty() { .None } else { .Some(opt) }
+    clot.lib.acp.permission_reply(id, choice)
+}
+
 pub fn acp_permission_reply(line: [u8], servers: [str]) -> str {
     let client = clot.lib.acp.Client.new()
     match client.receive(std.text.from_utf8_lossy(line)) {
         .Permission { id, tool_call_id, options, .. } => {
-            let ours = acp_is_our_tool(tool_call_id, acp_meta_server(line), servers)
-            let first = acp_option_id(options, if ours { "allow_once" } else { "reject_once" })
-            let opt = if first.is_empty() && !ours { acp_option_id(options, "reject_always") } else { first }
-            let choice: Option<str> = if opt.is_empty() { .None } else { .Some(opt) }
-            clot.lib.acp.permission_reply(id, choice)
+            acp_permission_from_event(id, tool_call_id, options, line, servers)
         }
         _ => ""
     }

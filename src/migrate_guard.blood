@@ -80,16 +80,41 @@ pub fn mig_is_sensitive_table(name: str) -> bool {
     ])
 }
 
-priv fn mig_has_cookie_header(lo: str) -> bool {
-    if lo.contains("set-cookie:") { return true }
-    let found: Option<u64> = try { .Some(lo.find("cookie:")?) } catch { std.NotFound { .. } => .None }
-    let .Some(idx) = found else { return false }
-    let tail = lo[(idx + 7u64)..lo.len()].clone()
-    tail.contains("=")
+priv fn mig_has_upper(s: str) -> bool {
+    let b: [u8] = s
+    for i in 0u64..b.len() {
+        if b[i] >= 'A' && b[i] <= 'Z' { return true }
+    }
+    false
+}
+
+priv fn mig_has_cookie_header(content: str) -> bool {
+    let idx = std.text.find_fold_from(content, "cookie:", 0u64) ?? return false
+    if idx >= 4u64 && std.text.eq_ignore_ascii_case(content[(idx - 4u64)..idx], "set-") {
+        return true
+    }
+    std.text.find_byte_in(content, idx + 7u64, content.len(), '=' ) < content.len()
+}
+
+priv fn mig_has_extra_marker(content: str) -> bool {
+    let n = content.len()
+    let has_dash = std.text.find_byte_in(content, 0u64, n, '-') < n
+    let has_under = std.text.find_byte_in(content, 0u64, n, '_') < n
+    if has_dash && mig_contains_any(content, [
+        "PRIVATE KEY-----", "-----BEGIN RSA", "-----BEGIN EC", "-----BEGIN OPENSSH", "sk-ant-",
+    ]) {
+        return true
+    }
+    if has_under && mig_contains_any(content, [
+        "pk_live_", "xoxr_", "\"refresh_token\"", "\"access_token\"", "refresh_token=", "access_token=",
+    ]) {
+        return true
+    }
+    false
 }
 
 pub fn mig_looks_secret_text(label: str, content: str) -> bool {
-    let lo_l = tbl_ascii_lower(label)
+    let lo_l = if mig_has_upper(label) { tbl_ascii_lower(label) } else { label.clone() }
     if mig_contains_any(lo_l, [
         "secret", "token", "password", "passwd", "cookie", "credential",
         "api_key", "apikey", "bearer", "oauth", "jwt", "private_key", "session_id",
@@ -100,14 +125,8 @@ pub fn mig_looks_secret_text(label: str, content: str) -> bool {
     if clot.lib.redact.has_secret(content) { return true }
     // Keep extra BloodBot migration markers (truncated PEM/prefixes, OAuth
     // token JSON keys, and cookie headers) beyond clot.lib.redact.
-    if mig_contains_any(content, [
-        "PRIVATE KEY-----", "-----BEGIN RSA", "-----BEGIN EC", "-----BEGIN OPENSSH",
-        "sk-ant-", "pk_live_", "xoxr_",
-        "\"refresh_token\"", "\"access_token\"", "refresh_token=", "access_token=",
-    ]) {
-        return true
-    }
-    mig_has_cookie_header(tbl_ascii_lower(content))
+    if mig_has_extra_marker(content) { return true }
+    mig_has_cookie_header(content)
 }
 
 pub fn mig_resolve_root(root_dir: str) -> str needs { std.sys.Fs } {

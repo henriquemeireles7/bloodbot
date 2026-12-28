@@ -109,18 +109,33 @@ pub fn sanitize_safe_url(raw: str) -> Option<str> {
     clot.lib.sanitize.safe_url(raw)
 }
 
-const OUT_UNSAFE_HTML_TOKENS: [str; 14] = [
-    "<script", "<iframe", "<object", "<embed", "<style", "<svg", "<form",
-    "<meta", "javascript:", "javascript&#", "vbscript:", "onerror=", "onload=", "onclick=",
+const OUT_UNSAFE_TAGS: [str; 8] = [
+    "<script", "<iframe", "<object", "<embed", "<style", "<svg", "<form", "<meta",
 ]
+const OUT_UNSAFE_EVENTS: [str; 3] = ["onerror=", "onload=", "onclick="]
 
-priv fn out_has_unsafe_html(s: str) -> bool {
-    if !s.contains("<") && !s.contains(":") { return false }
-    let low = std.text.ascii_lower_str(s)
-    for tok in OUT_UNSAFE_HTML_TOKENS {
-        if low.contains(tok) { return true }
+priv fn out_contains_fold_any(s: str, toks: [str]) -> bool {
+    for tok in toks {
+        if (try { let _ = std.text.find_fold_from(s, tok, 0u64)?; true } catch { std.NotFound { .. } => false }) {
+            return true
+        }
     }
     false
+}
+
+priv fn out_has_unsafe_html(s: str) -> bool {
+    let n = s.len()
+    if n == 0u64 { return false }
+    if std.text.find_byte_in(s, 0u64, n, '<') < n && out_contains_fold_any(s, OUT_UNSAFE_TAGS) {
+        return true
+    }
+    if std.text.find_byte_in(s, 0u64, n, ':') < n && out_contains_fold_any(s, ["javascript:", "vbscript:"]) {
+        return true
+    }
+    if std.text.find_byte_in(s, 0u64, n, '=') < n && out_contains_fold_any(s, OUT_UNSAFE_EVENTS) {
+        return true
+    }
+    std.text.find_byte_in(s, 0u64, n, '&') < n && out_contains_fold_any(s, ["javascript&#"])
 }
 
 priv fn out_sanitize_dashboard_body(raw: str) -> str {

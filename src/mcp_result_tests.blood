@@ -53,13 +53,13 @@ test "McpBridge validates tool arguments against pre-parsed JSON schemas via clo
         let _ = handle_mcp_request(mut br, mut db, r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
 
         // Direct validator checks: valid, missing required, wrong type, empty default, unknown pass-through
-        assert mcp_validate_tool_args(br.schemas, "board_open", r#"{"title":"Ship v1","priority":10}"#) is .Ok(_)
-        assert mcp_validate_tool_args(br.schemas, "list_agents", "") is .Ok(_)
-        assert mcp_validate_tool_args(br.schemas, "unknown_tool_xyz", r#"{"anything":1}"#) is .Ok(_)
-        assert mcp_validate_tool_args(br.schemas, "board_open", r#"{"project":"bloodbot"}"#) is .Err(e1) && e1.contains("required") && e1.contains("title")
-        assert mcp_validate_tool_args(br.schemas, "board_open", r#"{"title":123}"#) is .Err(e2) && e2.contains("type") && e2.contains("/title")
-        assert mcp_validate_tool_args(br.schemas, "board_search", r#"{"query":"hi","limit":"ten"}"#) is .Err(e3) && e3.contains("type") && e3.contains("/limit")
-        assert mcp_validate_tool_args(br.schemas, "board_open", "{bad json") is .Err(e4) && e4.contains("json")
+        assert mcp_validate_tool_args(mut br, "board_open", r#"{"title":"Ship v1","priority":10}"#) is .Ok(_)
+        assert mcp_validate_tool_args(mut br, "list_agents", "") is .Ok(_)
+        assert mcp_validate_tool_args(mut br, "unknown_tool_xyz", r#"{"anything":1}"#) is .Ok(_)
+        assert mcp_validate_tool_args(mut br, "board_open", r#"{"project":"bloodbot"}"#) is .Err(e1) && e1.contains("required") && e1.contains("title")
+        assert mcp_validate_tool_args(mut br, "board_open", r#"{"title":123}"#) is .Err(e2) && e2.contains("type") && e2.contains("/title")
+        assert mcp_validate_tool_args(mut br, "board_search", r#"{"query":"hi","limit":"ten"}"#) is .Err(e3) && e3.contains("type") && e3.contains("/limit")
+        assert mcp_validate_tool_args(mut br, "board_open", "{bad json") is .Err(e4) && e4.contains("json")
 
         // End-to-end bridge rejects missing required field before calling the tool
         let .Some(miss) = handle_mcp_request(mut br, mut db, r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"board_claim","arguments":{"task_id":"t_1"}}}"#) else { assert false; return }
