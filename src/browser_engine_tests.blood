@@ -44,6 +44,8 @@ class H(http.server.BaseHTTPRequestHandler):
             self._send(200, "<title>Next Page</title><p>ARRIVED_NEXT</p>")
         elif u.path == "/login":
             self._send(200, "<title>Login</title><form action='/auth' method='POST'><input id='user' name='username' type='text'><input id='pass' name='password' type='password'><button id='go' type='submit'>Sign In</button></form>")
+        elif u.path == "/totp":
+            self._send(200, "<title>Verify 2FA</title><form action='/totp-verify' method='POST'><input id='otp_code' name='totp' autocomplete='one-time-code' type='text'><button id='go' type='submit'>Verify</button></form>")
         else:
             self._send(404, "<title>Missing</title>")
     def do_POST(self):
@@ -60,6 +62,12 @@ class H(http.server.BaseHTTPRequestHandler):
                 self._send(200, "<title>Authed</title><p>AUTH_OK</p>", [("Set-Cookie", "session=authed_alice; Path=/; Max-Age=3600")])
             else:
                 self._send(403, "<title>Denied</title><p>AUTH_FAIL</p>")
+        elif self.path == "/totp-verify":
+            c = (qs.get("totp") or [""])[0]
+            if c == "324550":
+                self._send(200, "<title>2FA OK</title><p>TOTP_VERIFIED</p>", [("Set-Cookie", "mfa=verified; Path=/; Max-Age=3600")])
+            else:
+                self._send(403, "<title>2FA Denied</title><p>TOTP_FAIL</p>")
         else:
             self._send(404, "<title>Missing</title>")
 
@@ -238,12 +246,42 @@ test "end-to-end cookie isolation and browser actions on local HTTP server" {
                 let _ = br_http_exec("alpha", alpha_dir, BrDriverReq { action: "open", url: "http://127.0.0.1:${port}/page" }, now_ms())
                 let r_click = br_http_exec("alpha", alpha_dir, BrDriverReq { action: "click", selector: "#next" }, now_ms())
                 assert r_click.ok && r_click.title == "Next Page" && r_click.text.contains("ARRIVED_NEXT")
+
+                // 5. list_tabs returns active tab metadata without leaking cookies, screenshot returns clean fallback error
+                let r_tabs = br_http_exec("alpha", alpha_dir, BrDriverReq { action: "list_tabs" }, now_ms())
+                assert r_tabs.ok && r_tabs.result.contains("Next Page") && !r_tabs.result.contains("alpha_secret")
+                let r_shot = br_http_exec("alpha", alpha_dir, BrDriverReq { action: "screenshot" }, now_ms())
+                assert !r_shot.ok && r_shot.error.contains("Chromium") && !r_shot.error.contains("alpha_secret")
             }
         }
     }
 }
 
-test "end-to-end real headless Chromium persistent-context cookie isolation" {
+test "browser MCP tool parity registers screenshot navigate list_tabs and totp submit_secret" {
+    let specs: Vec<ToolSpec> = []
+    br_specs(mut specs)
+    login_specs(mut specs)
+    let sb = std.text.Builder.new()
+    for sp in specs {
+        sb.push_str("\"${sp.name}\":${sp.schema};")
+    }
+    let encoded = sb.finish()
+    assert encoded.contains("\"browser_open\"")
+    assert encoded.contains("\"browser_navigate\"")
+    assert encoded.contains("\"browser_snapshot\"")
+    assert encoded.contains("\"browser_screenshot\"")
+    assert encoded.contains("\"browser_list_tabs\"")
+    assert encoded.contains("\"browser_click\"")
+    assert encoded.contains("\"browser_type\"")
+    assert encoded.contains("\"browser_run_script\"")
+    assert encoded.contains("\"set_browser_profile\"")
+    assert encoded.contains("\"list_logins\"")
+    assert encoded.contains("\"save_login\"")
+    assert encoded.contains("\"submit_secret\"")
+    assert encoded.contains("\"totp\"") && encoded.contains("\"authenticator\"")
+}
+
+test "end-to-end real headless Chromium persistent-context cookie isolation screenshot and TOTP fill" {
     provide { std.sys.Host } {
         let pw = detect_playwright_chromium()
         if !pw.0 { return }
@@ -264,6 +302,26 @@ test "end-to-end real headless Chromium persistent-context cookie isolation" {
 
                 let r3 = br_exec_playwright(pw.1, pw.2, "alpha", alpha_dir, BrDriverReq { action: "open", url: "http://127.0.0.1:${port}/whoami" })
                 assert r3.ok && r3.backend == "chromium" && r3.text.contains("session=alpha_secret")
+
+                // Real Chromium PNG screenshot returns valid base64 PNG header & zero cookie leak
+                let shot = br_exec_playwright(pw.1, pw.2, "alpha", alpha_dir, BrDriverReq { action: "screenshot" })
+                assert shot.ok && shot.backend == "chromium"
+                assert shot.result.starts_with("iVBORw0KGgo") && shot.result.len() <= BR_MAX_SCREENSHOT_B64
+                assert !shot.result.contains("alpha_secret") && !shot.text.contains("alpha_secret")
+
+                // Real Chromium TOTP fill_secret injects code via stdin pipe without echoing code
+                let open_2fa = br_exec_playwright(pw.1, pw.2, "alpha", alpha_dir, BrDriverReq { action: "open", url: "http://127.0.0.1:${port}/totp" })
+                assert open_2fa.ok && open_2fa.title == "Verify 2FA"
+                let fill_2fa = br_exec_playwright(pw.1, pw.2, "alpha", alpha_dir, BrDriverReq {
+                    action: "fill_secret",
+                    url: open_2fa.url,
+                    submit: true,
+                    expected_domain: "127.0.0.1",
+                    field: "totp",
+                    password: "324550",
+                })
+                assert fill_2fa.ok && fill_2fa.title == "2FA OK" && fill_2fa.text.contains("TOTP_VERIFIED")
+                assert !std.json.encode(fill_2fa).contains("324550")
             }
         }
     }

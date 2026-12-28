@@ -1,0 +1,203 @@
+namespace bloodbot
+
+// Pure-Blood RFC 4648 Base32, FIPS 180-4 SHA-1, RFC 2104 HMAC-SHA1, and
+// RFC 6238 / RFC 4226 TOTP generator. Zero I/O, zero external processes.
+
+priv fn totp_b32_val(b: u8) -> i32 {
+    if b >= 'A' && b <= 'Z' { return (b - 'A').to_i32() }
+    if b >= 'a' && b <= 'z' { return (b - 'a').to_i32() }
+    if b >= '2' && b <= '7' { return 26i32 + (b - '2').to_i32() }
+    if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '-' { return -3i32 }
+    if b == '=' { return -2i32 }
+    -1i32
+}
+
+pub fn base32_decode(raw: str) -> Result<Vec<u8>, str> {
+    let out: Vec<u8> = []
+    let acc: u32 = 0u32
+    let bits: u32 = 0u32
+    let pad_seen = false
+    for i in 0u64..raw.len() {
+        let v = totp_b32_val(raw.byte(i))
+        if v == -3i32 { continue }
+        if v == -2i32 {
+            pad_seen = true
+            continue
+        }
+        if v < 0i32 || pad_seen {
+            return .Err("Invalid Base32 character in TOTP secret")
+        }
+        acc = (acc << 5u32) | v.to_u32()
+        bits += 5u32
+        if bits >= 8u32 {
+            bits -= 8u32
+            out.push(((acc >> bits) & 0xFFu32).to_u8())
+        }
+    }
+    if bits >= 5u32 {
+        return .Err("Truncated Base32 TOTP secret")
+    }
+    if out.is_empty() {
+        return .Err("Empty Base32 TOTP secret")
+    }
+    .Ok(out)
+}
+
+priv fn totp_rotl32(x: u32, n: u32) -> u32 {
+    (x << n) | (x >> (32u32 - n))
+}
+
+priv fn totp_add2(a: u32, b: u32) -> u32 {
+    ((a.to_u64() + b.to_u64()) & 0xFFFF_FFFFu64).to_u32()
+}
+
+priv fn totp_add5(a: u32, b: u32, c: u32, d: u32, e: u32) -> u32 {
+    ((a.to_u64() + b.to_u64() + c.to_u64() + d.to_u64() + e.to_u64()) & 0xFFFF_FFFFu64).to_u32()
+}
+
+priv fn totp_be64(v: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push(((v >> 56u64) & 0xFFu64).to_u8())
+    out.push(((v >> 48u64) & 0xFFu64).to_u8())
+    out.push(((v >> 40u64) & 0xFFu64).to_u8())
+    out.push(((v >> 32u64) & 0xFFu64).to_u8())
+    out.push(((v >> 24u64) & 0xFFu64).to_u8())
+    out.push(((v >> 16u64) & 0xFFu64).to_u8())
+    out.push(((v >> 8u64) & 0xFFu64).to_u8())
+    out.push((v & 0xFFu64).to_u8())
+    out
+}
+
+priv fn totp_push_be32(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push((v & 0xFFu32).to_u8())
+}
+
+priv fn totp_sha1_pad(msg: [u8]) -> Vec<u8> {
+    let buf: Vec<u8> = []
+    for i in 0u64..msg.len() { buf.push(msg[i]) }
+    let bit_len = msg.len() * 8u64
+    buf.push(0x80u8)
+    while (buf.len() % 64u64) != 56u64 { buf.push(0u8) }
+    for b in totp_be64(bit_len) { buf.push(b) }
+    buf
+}
+
+priv fn totp_sha1_schedule(buf: [u8], off: u64) -> Vec<u32> {
+    let w: Vec<u32> = []
+    for i in 0u64..16u64 {
+        let base = off + i * 4u64
+        let word = (buf[base].to_u32() << 24u32)
+            | (buf[base + 1u64].to_u32() << 16u32)
+            | (buf[base + 2u64].to_u32() << 8u32)
+            | buf[base + 3u64].to_u32()
+        w.push(word)
+    }
+    for t in 16u64..80u64 {
+        let x = w[t - 3u64] ^ w[t - 8u64] ^ w[t - 14u64] ^ w[t - 16u64]
+        w.push(totp_rotl32(x, 1u32))
+    }
+    w
+}
+
+priv fn totp_sha1_fk(t: u64, b: u32, c: u32, d: u32) -> (u32, u32) {
+    if t < 20u64 { return ((b & c) | ((b ^ 0xFFFF_FFFFu32) & d), 0x5A82_7999u32) }
+    if t < 40u64 { return (b ^ c ^ d, 0x6ED9_EBA1u32) }
+    if t < 60u64 { return ((b & c) | (b & d) | (c & d), 0x8F1B_BCDCu32) }
+    (b ^ c ^ d, 0xCA62_C1D6u32)
+}
+
+pub fn sha1_bytes(msg: [u8]) -> Vec<u8> {
+    let buf = totp_sha1_pad(msg)
+    let h0: u32 = 0x6745_2301u32
+    let h1: u32 = 0xEFCD_AB89u32
+    let h2: u32 = 0x98BA_DCFEu32
+    let h3: u32 = 0x1032_5476u32
+    let h4: u32 = 0xC3D2_E1F0u32
+    let off = 0u64
+    while off < buf.len() {
+        let w = totp_sha1_schedule(buf.view_of(), off)
+        let a = h0
+        let b = h1
+        let c = h2
+        let d = h3
+        let e = h4
+        for t in 0u64..80u64 {
+            let (f, k) = totp_sha1_fk(t, b, c, d)
+            let tmp = totp_add5(totp_rotl32(a, 5u32), f, e, k, w[t])
+            e = d
+            d = c
+            c = totp_rotl32(b, 30u32)
+            b = a
+            a = tmp
+        }
+        h0 = totp_add2(h0, a)
+        h1 = totp_add2(h1, b)
+        h2 = totp_add2(h2, c)
+        h3 = totp_add2(h3, d)
+        h4 = totp_add2(h4, e)
+        off += 64u64
+    }
+    let digest: Vec<u8> = []
+    totp_push_be32(mut digest, h0)
+    totp_push_be32(mut digest, h1)
+    totp_push_be32(mut digest, h2)
+    totp_push_be32(mut digest, h3)
+    totp_push_be32(mut digest, h4)
+    digest
+}
+
+pub fn hmac_sha1(key: [u8], msg: [u8]) -> Vec<u8> {
+    let k_block: Vec<u8> = []
+    if key.len() > 64u64 {
+        for b in sha1_bytes(key) { k_block.push(b) }
+    } else {
+        for i in 0u64..key.len() { k_block.push(key[i]) }
+    }
+    while k_block.len() < 64u64 { k_block.push(0u8) }
+
+    let inner: Vec<u8> = []
+    for i in 0u64..64u64 { inner.push(k_block[i] ^ 0x36u8) }
+    for i in 0u64..msg.len() { inner.push(msg[i]) }
+    let inner_hash = sha1_bytes(inner.view_of())
+
+    let outer: Vec<u8> = []
+    for i in 0u64..64u64 { outer.push(k_block[i] ^ 0x5Cu8) }
+    for b in inner_hash { outer.push(b) }
+    sha1_bytes(outer.view_of())
+}
+
+priv fn totp_pow10(digits: u32) -> u64 {
+    let m: u64 = 1u64
+    for _ in 0u64..digits.to_u64() { m = m * 10u64 }
+    m
+}
+
+pub fn totp_generate(secret_b32: str, unix_secs: i64, period_secs: i64, digits: u32) -> Result<str, str> {
+    if unix_secs < 0i64 { return .Err("unix_secs must be non-negative") }
+    let period = if period_secs <= 0i64 { 30i64 } else { period_secs }
+    let d = if digits == 0u32 { 6u32 } else { digits }
+    if d < 6u32 || d > 10u32 { return .Err("TOTP digits must be between 6 and 10") }
+    let key = match base32_decode(secret_b32) {
+        .Ok(k) => k
+        .Err(e) => return .Err(e)
+    }
+    let counter = (unix_secs / period).to_u64()
+    let cbytes = totp_be64(counter)
+    let mac = hmac_sha1(key.view_of(), cbytes.view_of())
+    let offset = (mac[19u64] & 0x0Fu8).to_u64()
+    let bin_code: u64 = (((mac[offset] & 0x7Fu8).to_u64()) << 24u64)
+        | (mac[offset + 1u64].to_u64() << 16u64)
+        | (mac[offset + 2u64].to_u64() << 8u64)
+        | mac[offset + 3u64].to_u64()
+    let otp = bin_code % totp_pow10(d)
+    let raw = "${otp}"
+    let need = d.to_u64()
+    let pad = if raw.len() < need { need - raw.len() } else { 0u64 }
+    let b = std.text.Builder.new()
+    for _ in 0u64..pad { b.push_str("0") }
+    b.push_str(raw)
+    .Ok(b.finish())
+}

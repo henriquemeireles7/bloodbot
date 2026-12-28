@@ -82,6 +82,34 @@ pub fn br_read_session_url(profile_dir: str) -> str needs { std.sys.Fs } {
     s04_json_str(raw, "url", "")
 }
 
+@derive(std.Json, Eq, Show)
+pub struct BrTabInfo {
+    pub id: str = "tab-1"
+    pub active: bool = true
+    pub url: str = ""
+    pub title: str = ""
+    pub profile: str = "shared"
+}
+
+pub fn br_list_tabs_result(profile: str, profile_dir: str) -> BrowserActionResult needs { std.sys.Fs } {
+    let raw = brh_read_file(br_session_path(profile_dir))
+    let url = if raw.is_empty() { "" } else { s04_json_str(raw, "url", "") }
+    let title = if raw.is_empty() { "" } else { s04_json_str(raw, "title", "") }
+    let tabs: Vec<BrTabInfo> = []
+    if !url.is_empty() {
+        tabs.push(BrTabInfo { id: "tab-1", active: true, url: url.clone(), title: title.clone(), profile: profile.clone() })
+    }
+    BrowserActionResult {
+        ok: true,
+        backend: "session",
+        profile: profile.clone(),
+        profile_dir: profile_dir.clone(),
+        url: url,
+        title: title,
+        result: std.json.encode(tabs),
+    }
+}
+
 priv fn brh_load_cookies(profile_dir: str) -> Vec<BrCookie> needs { std.sys.Fs } {
     let raw = brh_read_file(brh_cookies_path(profile_dir))
     if raw.is_empty() { return [] }
@@ -627,11 +655,23 @@ pub fn br_http_exec(profile: str, profile_dir: str, req: BrDriverReq, ts: i64) -
             .Err(msg) => BrowserActionResult { ok: false, backend: "blood-http", profile: profile.clone(), profile_dir: profile_dir.clone(), error: msg }
         }
     }
+    if req.action == "list_tabs" { return br_list_tabs_result(profile, profile_dir) }
     let sess = brh_load_session(profile_dir)
     if sess.url.is_empty() {
         return BrowserActionResult { ok: false, backend: "blood-http", profile: profile.clone(), profile_dir: profile_dir.clone(), error: "No active page in profile; call browser_open first" }
     }
     if req.action == "snapshot" { return brh_make_res(profile, profile_dir, sess, "snapshot") }
+    if req.action == "screenshot" {
+        return BrowserActionResult {
+            ok: false,
+            backend: "blood-http",
+            profile: profile.clone(),
+            profile_dir: profile_dir.clone(),
+            url: sess.url.clone(),
+            title: sess.title.clone(),
+            error: "Screenshot requires Chromium or blood-browser backend (unavailable in blood-http fallback)",
+        }
+    }
     if req.action == "click" { return brh_exec_click(profile, profile_dir, sess, req.selector, req.text, ts) }
     if req.action == "run_script" { return brh_make_res(profile, profile_dir, sess, brh_eval_script(profile_dir, sess, req.script)) }
     if req.action == "type" {
@@ -651,25 +691,53 @@ pub fn br_http_exec(profile: str, profile_dir: str, req: BrDriverReq, ts: i64) -
     BrowserActionResult { ok: false, backend: "blood-http", profile: profile.clone(), profile_dir: profile_dir.clone(), error: "Unknown browser action: ${req.action}" }
 }
 
-// Fill secret fields in memory ONLY: never persist the password into session.json.
+priv fn brh_is_totp_hint(s: str) -> bool {
+    let low = std.text.ascii_lower_str(s)
+    low.contains("totp") || low.contains("otp") || low.contains("2fa") || low.contains("code") || low.contains("token")
+}
+
+priv fn brh_find_totp_selector(elems: [BrowserElement]) -> str {
+    for e in elems {
+        if e.tag == "input" && (brh_is_totp_hint(e.name) || brh_is_totp_hint(e.selector)) {
+            return e.selector.clone()
+        }
+    }
+    for e in elems {
+        let it = std.text.ascii_lower_str(e.input_type)
+        if e.tag == "input" && (it == "tel" || it == "number" || it == "text" || it == "password" || it.is_empty()) {
+            return e.selector.clone()
+        }
+    }
+    "#totp"
+}
+
+// Fill secret fields in memory ONLY: never persist the password or TOTP code into session.json.
 priv fn brh_exec_fill_secret(profile: str, profile_dir: str, sess: BrHttpSession, req: BrDriverReq, ts: i64) -> BrowserActionResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let page_host = extract_url_host(sess.url)
     if !req.expected_domain.is_empty() && !login_domain_matches(page_host, req.expected_domain) {
         return BrowserActionResult { ok: false, backend: "blood-http", profile: profile.clone(), profile_dir: profile_dir.clone(), url: sess.url.clone(), error: "Domain mismatch: refusing to fill secret on ${page_host}" }
     }
+    let fld = std.text.ascii_lower_str(req.field.trim())
+    if fld == "authenticator" { fld = "totp" }
     let elems = brh_extract_elements(sess.html)
     let fields = sess.inputs.clone()
     let filled = false
-    if req.field == "username" || req.field == "both" {
-        let usel = if !req.username_selector.is_empty() { req.username_selector.clone() } else if req.field == "username" && !req.selector.is_empty() { req.selector.clone() } else { "#user" }
+    if fld == "username" || fld == "both" {
+        let usel = if !req.username_selector.is_empty() { req.username_selector.clone() } else if fld == "username" && !req.selector.is_empty() { req.selector.clone() } else { "#user" }
         let uname = brh_field_name_for_selector(elems.view_of(), usel)
         brh_set_field(mut fields, usel, uname, req.username)
         filled = true
     }
-    if req.field == "password" || req.field == "both" {
+    if fld == "password" || fld == "both" {
         let psel = if !req.password_selector.is_empty() { req.password_selector.clone() } else if !req.selector.is_empty() { req.selector.clone() } else { "#pass" }
         let pname = brh_field_name_for_selector(elems.view_of(), psel)
         brh_set_field(mut fields, psel, pname, req.password)
+        filled = true
+    }
+    if fld == "totp" {
+        let tsel = if !req.selector.is_empty() { req.selector.clone() } else if !req.password_selector.is_empty() { req.password_selector.clone() } else { brh_find_totp_selector(elems.view_of()) }
+        let tname = brh_field_name_for_selector(elems.view_of(), tsel)
+        brh_set_field(mut fields, tsel, tname, req.password)
         filled = true
     }
     if !filled {
@@ -679,7 +747,7 @@ priv fn brh_exec_fill_secret(profile: str, profile_dir: str, sess: BrHttpSession
         return BrowserActionResult { ok: true, backend: "blood-http", profile: profile.clone(), profile_dir: profile_dir.clone(), url: sess.url.clone(), title: sess.title.clone(), result: "filled" }
     }
     match brh_submit_form(profile_dir, sess, fields.view_of(), ts, req.password, req.expected_domain) {
-        .Ok(ns) => BrowserActionResult { ok: true, backend: "blood-http", profile: profile.clone(), profile_dir: profile_dir.clone(), url: ns.url, title: ns.title, result: "filled_and_submitted" }
+        .Ok(ns) => BrowserActionResult { ok: true, backend: "blood-http", profile: profile.clone(), profile_dir: profile_dir.clone(), url: scrub_secret_text(ns.url, req.password), title: scrub_secret_text(ns.title, req.password), result: "filled_and_submitted" }
         .Err(msg) => BrowserActionResult { ok: false, backend: "blood-http", profile: profile.clone(), profile_dir: profile_dir.clone(), error: scrub_secret_text(msg, req.password) }
     }
 }

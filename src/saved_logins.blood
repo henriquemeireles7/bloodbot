@@ -21,6 +21,7 @@ pub struct SavedLoginMeta {
     pub username: str = ""
     pub profile: str = "shared"
     pub has_password: bool = true
+    pub has_totp: bool = false
     pub created_ms: i64 = 0
     pub updated_ms: i64 = 0
 }
@@ -52,10 +53,15 @@ priv struct LoginMetaRow {
 // Schema & Domain Matching
 // ---------------------------------------------------------------------------
 
+priv fn login_try_add_totp_col(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } {
+    try { let _ = db.exec("ALTER TABLE bb_login_meta ADD COLUMN has_totp INTEGER NOT NULL DEFAULT 0")?; true } catch { _ => false }
+}
+
 pub fn ensure_logins_table(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
     let _ = db.exec(
-        "CREATE TABLE IF NOT EXISTS bb_login_meta (id TEXT PRIMARY KEY, vault_id TEXT NOT NULL, name TEXT NOT NULL, domain TEXT NOT NULL, url TEXT NOT NULL DEFAULT '', username TEXT NOT NULL DEFAULT '', profile TEXT NOT NULL DEFAULT 'shared', created_ms INTEGER NOT NULL DEFAULT 0, updated_ms INTEGER NOT NULL DEFAULT 0); CREATE INDEX IF NOT EXISTS idx_bb_login_meta_domain ON bb_login_meta(domain); CREATE INDEX IF NOT EXISTS idx_bb_login_meta_dom_prof ON bb_login_meta(domain, profile)"
+        "CREATE TABLE IF NOT EXISTS bb_login_meta (id TEXT PRIMARY KEY, vault_id TEXT NOT NULL, name TEXT NOT NULL, domain TEXT NOT NULL, url TEXT NOT NULL DEFAULT '', username TEXT NOT NULL DEFAULT '', profile TEXT NOT NULL DEFAULT 'shared', has_totp INTEGER NOT NULL DEFAULT 0, created_ms INTEGER NOT NULL DEFAULT 0, updated_ms INTEGER NOT NULL DEFAULT 0); CREATE INDEX IF NOT EXISTS idx_bb_login_meta_domain ON bb_login_meta(domain); CREATE INDEX IF NOT EXISTS idx_bb_login_meta_dom_prof ON bb_login_meta(domain, profile)"
     )?
+    let _ = login_try_add_totp_col(mut db)
 }
 
 pub fn normalize_login_domain(raw_domain: str, raw_url: str) -> str {
@@ -104,19 +110,27 @@ priv fn login_decode_row(row: bsqlite.OutRow) -> LoginMetaRow {
             username: row_str(row, 5u64),
             profile: row_str(row, 6u64),
             has_password: true,
-            created_ms: row_i64(row, 7u64),
-            updated_ms: row_i64(row, 8u64),
+            has_totp: row_i64(row, 7u64) != 0i64,
+            created_ms: row_i64(row, 8u64),
+            updated_ms: row_i64(row, 9u64),
         },
     }
 }
 
-priv const LOGIN_META_COLS: str = "id, vault_id, name, domain, url, username, profile, created_ms, updated_ms"
+priv const LOGIN_META_COLS: str = "id, vault_id, name, domain, url, username, profile, has_totp, created_ms, updated_ms"
 
 priv fn login_find_row(mut db: bsqlite.Database, login_id: str) -> Option<LoginMetaRow> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let params: Vec<bsqlite.OwnedVal> = [sql_text(login_id)]
+    let sql = "SELECT ${LOGIN_META_COLS} FROM bb_login_meta WHERE id = ? LIMIT 1"
+    let p1: Vec<bsqlite.OwnedVal> = [sql_text(login_id)]
     let rs = try {
-        db.query_params("SELECT ${LOGIN_META_COLS} FROM bb_login_meta WHERE id = ? LIMIT 1", params)?
-    } catch { _ => return .None }
+        db.query_params(sql, p1)?
+    } catch {
+        _ => {
+            if !login_try_add_totp_col(mut db) { return .None }
+            let p2: Vec<bsqlite.OwnedVal> = [sql_text(login_id)]
+            try { db.query_params(sql, p2)? } catch { _ => return .None }
+        }
+    }
     if rs.rows.is_empty() { .None } else { .Some(login_decode_row(rs.rows[0u64])) }
 }
 
@@ -156,6 +170,9 @@ pub fn save_saved_login(
     }
     let clean_url = url.trim()
     let clean_user = username.trim()
+    let clean_totp = totp_secret.trim()
+    if clean_totp.len() > LOGIN_FIELD_MAX { return .Err("totp_secret exceeds 4096 bytes") }
+    let has_totp = !clean_totp.is_empty()
     let login_id = if id_arg.trim().is_empty() { make_id("lgn") } else { id_arg.trim() }
     let vault_id = "vlt_${login_id}"
     let created = ts
@@ -168,11 +185,11 @@ pub fn save_saved_login(
         url: clean_url.clone(),
         username: clean_user.clone(),
         password: password.clone(),
-        totp_secret: totp_secret.trim(),
+        totp_secret: clean_totp,
     }
     let _vmeta = v04_save_vault_secret_masked(mut db, vault_id, "login:${clean_name}", "login", clean_prof, "****", std.json.encode(env), ts)?
 
-    let sql = "INSERT OR REPLACE INTO bb_login_meta (${LOGIN_META_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    let sql = "INSERT OR REPLACE INTO bb_login_meta (${LOGIN_META_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
     let params: Vec<bsqlite.OwnedVal> = [
         sql_text(login_id),
         sql_text(vault_id),
@@ -181,6 +198,7 @@ pub fn save_saved_login(
         sql_text(clean_url),
         sql_text(clean_user),
         sql_text(clean_prof),
+        sql_int(if has_totp { 1i64 } else { 0i64 }),
         sql_int(created),
         sql_int(ts),
     ]
@@ -193,9 +211,26 @@ pub fn save_saved_login(
         username: clean_user,
         profile: clean_prof,
         has_password: true,
+        has_totp: has_totp,
         created_ms: created,
         updated_ms: ts,
     })
+}
+
+priv fn login_query_list(mut db: bsqlite.Database, dom: str, prof: str) -> bsqlite.RowSet needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !dom.is_empty() && !prof.is_empty() {
+        let p: Vec<bsqlite.OwnedVal> = [sql_text(dom), sql_text(prof)]
+        return db.query_params("SELECT ${LOGIN_META_COLS} FROM bb_login_meta WHERE domain = ? AND profile = ? ORDER BY name ASC, id ASC", p)?
+    }
+    if !dom.is_empty() {
+        let p: Vec<bsqlite.OwnedVal> = [sql_text(dom)]
+        return db.query_params("SELECT ${LOGIN_META_COLS} FROM bb_login_meta WHERE domain = ? ORDER BY name ASC, id ASC", p)?
+    }
+    if !prof.is_empty() {
+        let p: Vec<bsqlite.OwnedVal> = [sql_text(prof)]
+        return db.query_params("SELECT ${LOGIN_META_COLS} FROM bb_login_meta WHERE profile = ? ORDER BY name ASC, id ASC", p)?
+    }
+    db.query("SELECT ${LOGIN_META_COLS} FROM bb_login_meta ORDER BY name ASC, id ASC")? // clot-ok: compile-time const column list (LOGIN_META_COLS)
 }
 
 pub fn list_saved_logins(
@@ -207,19 +242,13 @@ pub fn list_saved_logins(
     let dom = normalize_login_domain(domain_filter, url_filter)
     let prof = profile_filter.trim()
     let rs = try {
-        if !dom.is_empty() && !prof.is_empty() {
-            let p: Vec<bsqlite.OwnedVal> = [sql_text(dom), sql_text(prof)]
-            db.query_params("SELECT ${LOGIN_META_COLS} FROM bb_login_meta WHERE domain = ? AND profile = ? ORDER BY name ASC, id ASC", p)?
-        } else if !dom.is_empty() {
-            let p: Vec<bsqlite.OwnedVal> = [sql_text(dom)]
-            db.query_params("SELECT ${LOGIN_META_COLS} FROM bb_login_meta WHERE domain = ? ORDER BY name ASC, id ASC", p)?
-        } else if !prof.is_empty() {
-            let p: Vec<bsqlite.OwnedVal> = [sql_text(prof)]
-            db.query_params("SELECT ${LOGIN_META_COLS} FROM bb_login_meta WHERE profile = ? ORDER BY name ASC, id ASC", p)?
-        } else {
-            db.query("SELECT ${LOGIN_META_COLS} FROM bb_login_meta ORDER BY name ASC, id ASC")? // clot-ok: compile-time const column list (LOGIN_META_COLS)
+        login_query_list(mut db, dom, prof)?
+    } catch {
+        _ => {
+            if !login_try_add_totp_col(mut db) { return [] }
+            try { login_query_list(mut db, dom, prof)? } catch { _ => return [] }
         }
-    } catch { _ => return [] }
+    }
     let out: Vec<SavedLoginMeta> = []
     for row in rs.rows { out.push(login_decode_row(row).meta.clone()) }
     out
@@ -245,11 +274,56 @@ priv fn login_scrub_both(text: str, env: LoginSecretEnvelope) -> str {
     bloodkit.vault.redact_secrets(s2)
 }
 
+priv fn login_scrub_all(text: str, env: LoginSecretEnvelope, totp_code: str) -> str {
+    scrub_secret_text(login_scrub_both(text, env), totp_code)
+}
+
 priv fn login_valid_field(raw: str) -> Result<str, str> {
     let f = std.text.ascii_lower_str(raw.trim())
     if f.is_empty() { return .Ok("password") }
-    if f == "password" || f == "username" || f == "both" { return .Ok(f) }
-    .Err("field must be password, username, or both")
+    if f == "authenticator" { return .Ok("totp") }
+    if f == "password" || f == "username" || f == "both" || f == "totp" { return .Ok(f) }
+    .Err("field must be password, username, both, totp, or authenticator")
+}
+
+priv fn login_build_secret_req(
+    page_url: str,
+    domain: str,
+    field: str,
+    selector: str,
+    username_selector: str,
+    password_selector: str,
+    submit: bool,
+    env: LoginSecretEnvelope,
+    ts: i64,
+) -> Result<(BrDriverReq, str), str> {
+    let totp_code = ""
+    let send_user = env.username.clone()
+    let send_secret = env.password.clone()
+    if field == "totp" {
+        if env.totp_secret.trim().is_empty() {
+            return .Err("Saved login has no totp_secret configured")
+        }
+        totp_code = match totp_generate(env.totp_secret, ts / 1000i64, 30i64, 6u32) {
+            .Ok(code) => code
+            .Err(e) => return .Err(login_scrub_all("Failed to generate TOTP code: ${e}", env, ""))
+        }
+        send_user = ""
+        send_secret = totp_code.clone()
+    }
+    let req = BrDriverReq {
+        action: "fill_secret",
+        url: page_url.clone(),
+        selector: selector.trim(),
+        submit: submit,
+        expected_domain: domain.clone(),
+        field: field.clone(),
+        username_selector: username_selector.trim(),
+        password_selector: password_selector.trim(),
+        username: send_user,
+        password: send_secret,
+    }
+    .Ok((req, totp_code))
 }
 
 pub fn submit_saved_login_secret(
@@ -292,21 +366,13 @@ pub fn submit_saved_login_secret(
         .Err(_) => return .Err("Corrupted encrypted login payload for '${id}'")
     }
 
-    let req = BrDriverReq {
-        action: "fill_secret",
-        url: page_url,
-        selector: selector.trim(),
-        submit: submit,
-        expected_domain: row.meta.domain.clone(),
-        field: field.clone(),
-        username_selector: username_selector.trim(),
-        password_selector: password_selector.trim(),
-        username: env.username.clone(),
-        password: env.password.clone(),
+    let (req, totp_code) = match login_build_secret_req(page_url, row.meta.domain.clone(), field.clone(), selector, username_selector, password_selector, submit, env.clone(), ts) {
+        .Ok(pair) => pair
+        .Err(e) => return .Err(e)
     }
     let res = br_dispatch(eff_prof, profile_dir, req, ts)
     if !res.ok {
-        let safe_err = login_scrub_both(if res.error.is_empty() { "Secret submission failed" } else { res.error }, env)
+        let safe_err = login_scrub_all(if res.error.is_empty() { "Secret submission failed" } else { res.error }, env, totp_code)
         return .Err(safe_err)
     }
     .Ok(SubmitSecretResult {
@@ -323,9 +389,9 @@ pub fn submit_saved_login_secret(
 // ---------------------------------------------------------------------------
 
 priv fn login_specs(mut w: Vec<ToolSpec>) {
-    push_tool_spec(mut w, "list_logins", "List saved login metadata (domain, url, username, profile). NEVER returns passwords or raw secrets.", r#"{"type":"object","properties":{"domain":{"type":"string"},"url":{"type":"string"},"profile":{"type":"string"}}}"#)
+    push_tool_spec(mut w, "list_logins", "List saved login metadata (domain, url, username, profile, has_totp). NEVER returns passwords, TOTP secrets, or codes.", r#"{"type":"object","properties":{"domain":{"type":"string"},"url":{"type":"string"},"profile":{"type":"string"}}}"#)
     push_tool_spec(mut w, "save_login", "Save an encrypted login in the local vault (returns metadata only, never echoes secrets)", r#"{"type":"object","properties":{"id":{"type":"string"},"name":{"type":"string"},"url":{"type":"string"},"domain":{"type":"string"},"username":{"type":"string"},"password":{"type":"string"},"totp_secret":{"type":"string"},"profile":{"type":"string"}},"required":["name","password"]}"#)
-    push_tool_spec(mut w, "submit_secret", "Inject a saved login's username/password directly into the active browser page via private pipe after verifying domain match. Never reveals the secret.", r#"{"type":"object","properties":{"login_id":{"type":"string"},"selector":{"type":"string"},"field":{"type":"string","enum":["password","username","both"]},"username_selector":{"type":"string"},"password_selector":{"type":"string"},"submit":{"type":"boolean"},"profile":{"type":"string"},"agent_id":{"type":"string"}},"required":["login_id"]}"#)
+    push_tool_spec(mut w, "submit_secret", "Inject a saved login's username, password, or live 6-digit TOTP 2FA code directly into the active browser page via private pipe after verifying domain match. Never reveals the secret or code.", r#"{"type":"object","properties":{"login_id":{"type":"string"},"selector":{"type":"string"},"field":{"type":"string","enum":["password","username","both","totp","authenticator"]},"username_selector":{"type":"string"},"password_selector":{"type":"string"},"submit":{"type":"boolean"},"profile":{"type":"string"},"agent_id":{"type":"string"}},"required":["login_id"]}"#)
 }
 
 priv fn login_t_list(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> (bool, str) needs { std.sys.Fs } {

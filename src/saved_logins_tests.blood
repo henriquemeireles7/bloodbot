@@ -36,11 +36,11 @@ test "saved logins encrypt in vault and NEVER expose plaintext in MCP, HTTP, or 
 
             let saved = lgtest_call(mut db, "save_login", "{\"name\":\"Corp Bank\",\"url\":\"https://app.bank.example/login\",\"username\":\"alice@bank.example\",\"password\":\"${pw}\",\"totp_secret\":\"${totp}\",\"profile\":\"work\"}")
             assert saved.0
-            assert saved.1.contains("\"domain\":\"app.bank.example\"") && saved.1.contains("\"has_password\":true")
+            assert saved.1.contains("\"domain\":\"app.bank.example\"") && saved.1.contains("\"has_password\":true") && saved.1.contains("\"has_totp\":true")
             assert !saved.1.contains(pw) && !saved.1.contains(totp)
 
             let listed = lgtest_call(mut db, "list_logins", "{\"domain\":\"app.bank.example\"}")
-            assert listed.0 && listed.1.contains("Corp Bank") && listed.1.contains("alice@bank.example")
+            assert listed.0 && listed.1.contains("Corp Bank") && listed.1.contains("alice@bank.example") && listed.1.contains("\"has_totp\":true")
             assert !listed.1.contains(pw) && !listed.1.contains(totp)
 
             let by_url = lgtest_call(mut db, "list_logins", r#"{"url":"https://app.bank.example/dashboard","profile":"work"}"#)
@@ -67,7 +67,7 @@ test "saved logins encrypt in vault and NEVER expose plaintext in MCP, HTTP, or 
             assert http_get is .Some(g) && g.status == 200u16 && g.body.contains("Corp Bank") && !g.body.contains(pw) && !g.body.contains(totp)
 
             let http_post = handle_logins_route(mut db, lgtest_req("POST", "/api/logins", "", "{\"name\":\"Mail\",\"url\":\"https://mail.example/signin\",\"username\":\"bob\",\"password\":\"${pw}\"}"))?
-            assert http_post is .Some(p) && p.status == 200u16 && !p.body.contains(pw)
+            assert http_post is .Some(p) && p.status == 200u16 && p.body.contains("\"has_totp\":false") && !p.body.contains(pw)
 
             let http_del = handle_logins_route(mut db, lgtest_req("DELETE", "/api/logins/${lid}", "", ""))?
             assert http_del is .Some(d) && d.status == 200u16 && d.body.contains("\"deleted\":true")
@@ -105,9 +105,128 @@ test "submit_secret refuses cross-domain injection and scrubs secrets from all e
         let r3 = submit_saved_login_secret(mut db, "lgn_bank", "password", "#pass", "", "", false, "alpha", "", base, now_ms())?
         assert r3 is .Err(m3) && m3.contains("Domain mismatch") && !m3.contains(pw)
 
+        // TOTP on hostile domain is also refused without leaking totp_secret or code
+        let saved_2fa = save_saved_login(mut db, "lgn_2fa", "Bank 2FA", "https://bank.example/totp", "bank.example", "alice", pw, "JBSWY3DPEHPK3PXP", "alpha", now_ms())?
+        assert saved_2fa is .Ok(m2fa) && m2fa.has_totp
+        let r4 = submit_saved_login_secret(mut db, "lgn_2fa", "totp", "", "", "", false, "alpha", "", base, 1_700_000_000_000i64)?
+        assert r4 is .Err(m4) && m4.contains("Domain mismatch") && !m4.contains("JBSWY3DPEHPK3PXP") && !m4.contains("324550")
+
+        // Missing totp_secret returns clear error for both "totp" and "authenticator"
+        let saved_no_2fa = save_saved_login(mut db, "lgn_no2fa", "No 2FA", "https://bank.example/login", "bank.example", "alice", pw, "", "alpha", now_ms())?
+        assert saved_no_2fa is .Ok(mno) && !mno.has_totp
+        let _ = br_write_private_file(br_session_path(pdir), r#"{"url":"https://bank.example/totp","title":"2FA","html":"","inputs":[],"updated_ms":1}"#)
+        let r5 = submit_saved_login_secret(mut db, "lgn_no2fa", "authenticator", "", "", "", false, "alpha", "", base, 1_700_000_000_000i64)?
+        assert r5 is .Err(m5) && m5.contains("no totp_secret configured") && !m5.contains(pw)
+
         // Error scrubbing guarantees secret is stripped even if a driver echoes it
         let scrubbed = scrub_secret_text("driver crashed with ${pw} in field", pw)
         assert !scrubbed.contains(pw) && scrubbed.contains("[REDACTED]")
+    }
+}
+
+test "RFC 4648 base32 SHA-1 HMAC-SHA1 and RFC 6238 TOTP official test vectors" {
+    // Base32 RFC 4648 decode (padding, unpadded, lowercase, spaces/hyphens)
+    assert base32_decode("MY======") is .Ok(b1) && std.text.from_utf8_lossy(b1.view_of()) == "f"
+    assert base32_decode("MZXQ====") is .Ok(b2) && std.text.from_utf8_lossy(b2.view_of()) == "fo"
+    assert base32_decode("MZXW6===") is .Ok(b3) && std.text.from_utf8_lossy(b3.view_of()) == "foo"
+    assert base32_decode("MZXW6YQ=") is .Ok(b4) && std.text.from_utf8_lossy(b4.view_of()) == "foob"
+    assert base32_decode("mzxw 6ytb") is .Ok(b5) && std.text.from_utf8_lossy(b5.view_of()) == "fooba"
+    assert base32_decode("MZXW-6YTB-OI") is .Ok(b6) && std.text.from_utf8_lossy(b6.view_of()) == "foobar"
+
+    // Invalid Base32 rejected cleanly
+    assert base32_decode("") is .Err(_)
+    assert base32_decode("   ") is .Err(_)
+    assert base32_decode("======") is .Err(_)
+    assert base32_decode("TOTP999") is .Err(_)
+    assert base32_decode("JBSW0189") is .Err(_)
+    assert base32_decode("MY===AA") is .Err(_)
+    assert base32_decode("A") is .Err(_)
+
+    // FIPS 180-4 SHA-1 & RFC 2104 HMAC-SHA1
+    let empty_b: [u8] = ""
+    let abc_b: [u8] = "abc"
+    let long_b: [u8] = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+    assert std.enc.hex_str(sha1_bytes(empty_b).view_of()) == "da39a3ee5e6b4b0d3255bfef95601890afd80709"
+    assert std.enc.hex_str(sha1_bytes(abc_b).view_of()) == "a9993e364706816aba3e25717850c26c9cd0d89d"
+    assert std.enc.hex_str(sha1_bytes(long_b).view_of()) == "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
+    let hk: [u8] = "key"
+    let hm: [u8] = "The quick brown fox jumps over the lazy dog"
+    assert std.enc.hex_str(hmac_sha1(hk, hm).view_of()) == "de7c9b85b8b78aa6bc8a7a36f70a90701c9db4d9"
+
+    // Official RFC 6238 Appendix B (SHA-1) test vectors for "12345678901234567890"
+    let rfc_b32 = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+    assert totp_generate(rfc_b32, 59i64, 30i64, 8u32) is .Ok(v1) && v1 == "94287082"
+    assert totp_generate(rfc_b32, 1_111_111_109i64, 30i64, 8u32) is .Ok(v2) && v2 == "07081804"
+    assert totp_generate(rfc_b32, 1_111_111_111i64, 30i64, 8u32) is .Ok(v3) && v3 == "14050471"
+    assert totp_generate(rfc_b32, 1_234_567_890i64, 30i64, 8u32) is .Ok(v4) && v4 == "89005924"
+    assert totp_generate(rfc_b32, 2_000_000_000i64, 30i64, 8u32) is .Ok(v5) && v5 == "69279037"
+    assert totp_generate(rfc_b32, 20_000_000_000i64, 30i64, 8u32) is .Ok(v6) && v6 == "65353130"
+
+    // 6-digit zero-padded outputs & RFC 4226 counters 0..3
+    assert totp_generate(rfc_b32, 1_234_567_890i64, 30i64, 6u32) is .Ok(z1) && z1 == "005924"
+    assert totp_generate(rfc_b32, 0i64, 1i64, 6u32) is .Ok(c0) && c0 == "755224"
+    assert totp_generate(rfc_b32, 1i64, 1i64, 6u32) is .Ok(c1) && c1 == "287082"
+    assert totp_generate(rfc_b32, 2i64, 1i64, 6u32) is .Ok(c2) && c2 == "359152"
+    assert totp_generate(rfc_b32, 3i64, 1i64, 6u32) is .Ok(c3) && c3 == "969429"
+    assert totp_generate("jbsw-y3dp ehpk-3pxp", 1_700_000_000i64, 30i64, 6u32) is .Ok(j1) && j1 == "324550"
+
+    // Parameter guards
+    assert totp_generate("INVALID999", 100i64, 30i64, 6u32) is .Err(_)
+    assert totp_generate(rfc_b32, -1i64, 30i64, 6u32) is .Err(_)
+    assert totp_generate(rfc_b32, 100i64, 30i64, 4u32) is .Err(_)
+}
+
+test "submit_secret TOTP injects live 6-digit code end-to-end and scrubs totp_secret and code" {
+    provide { std.sys.Host } {
+        match move brtest_start_http_server() {
+            .Err(_) => { assert false }
+            .Ok((srv, port)) => {
+                defer std.sys.IoChild.abort(move srv)
+
+                let base = "/tmp/bb_totp_e2e_${make_id("t")}"
+                let db = open_memory_store()?
+                defer bsqlite.Database.close(move db)
+                let pw = "LocalPass#2026"
+                let totp_b32 = "JBSWY3DPEHPK3PXP"
+                let ts = 1_700_000_000_000i64 // live 6-digit code = 324550
+
+                let saved = save_saved_login(mut db, "lgn_totp_e2e", "Local 2FA", "http://127.0.0.1:${port}/totp", "127.0.0.1", "alice", pw, totp_b32, "totp_prof", ts)?
+                assert saved is .Ok(meta) && meta.has_totp
+
+                let pdir = match ensure_browser_profile_dir(base, "", "totp_prof") { .Ok(d) => d, .Err(_) => "" }
+                let opened = br_dispatch("totp_prof", pdir, BrDriverReq { action: "open", url: "http://127.0.0.1:${port}/totp" }, ts)
+                assert opened.ok && opened.title == "Verify 2FA"
+
+                // Submit live 6-digit code via submit_saved_login_secret(field: "authenticator")
+                let sub = submit_saved_login_secret(mut db, "lgn_totp_e2e", "authenticator", "", "", "", true, "totp_prof", "", base, ts)?
+                let .Ok(ok_res) = sub else { assert false; return }
+                assert ok_res.ok && ok_res.field == "totp" && ok_res.filled
+                let sub_json = std.json.encode(ok_res)
+                assert !sub_json.contains(pw) && !sub_json.contains(totp_b32) && !sub_json.contains("324550")
+
+                // Server sets mfa=verified cookie ONLY when exact 6-digit TOTP code 324550 matched
+                let who = br_dispatch("totp_prof", pdir, BrDriverReq { action: "open", url: "http://127.0.0.1:${port}/whoami" }, ts)
+                assert who.ok && who.text.contains("mfa=verified")
+
+                // Disk session file MUST NOT contain secret or generated 6-digit code
+                let sess_disk = try { std.sys.Fs.read_text(br_session_path(pdir))? } catch { _ => "" }
+                assert !sess_disk.contains(pw) && !sess_disk.contains(totp_b32) && !sess_disk.contains("324550")
+
+                // Isolated second profile MUST NOT see totp_prof's mfa=verified cookie; pure-Blood HTTP fallback handles field: "totp"
+                let hdir = match ensure_browser_profile_dir(base, "", "totp_http") { .Ok(d) => d, .Err(_) => "" }
+                let h_iso = br_http_exec("totp_http", hdir, BrDriverReq { action: "open", url: "http://127.0.0.1:${port}/whoami" }, ts)
+                assert h_iso.ok && !h_iso.text.contains("mfa=verified")
+                let _ = br_http_exec("totp_http", hdir, BrDriverReq { action: "open", url: "http://127.0.0.1:${port}/totp" }, ts)
+                let h_totp = br_http_exec("totp_http", hdir, BrDriverReq { action: "fill_secret", field: "totp", expected_domain: "127.0.0.1", submit: true, password: "324550" }, ts)
+                assert h_totp.ok && h_totp.title == "2FA OK" && !std.json.encode(h_totp).contains("324550")
+
+                // Error scrubbing strips password, totp_secret, AND generated 6-digit code
+                let env = LoginSecretEnvelope { password: pw.clone(), totp_secret: totp_b32.clone() }
+                let clean_err = login_scrub_all("err pw=${pw} sec=${totp_b32} code=324550", env, "324550")
+                assert !clean_err.contains(pw) && !clean_err.contains(totp_b32) && !clean_err.contains("324550")
+                assert clean_err.contains("[REDACTED]")
+            }
+        }
     }
 }
 
