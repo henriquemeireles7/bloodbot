@@ -17,6 +17,11 @@ test "parse_backup_target parses cross-provider, acp, bare provider, and same-pr
     assert parse_backup_target("custom:local-7b", "opencode") == BackupTarget { provider: "opencode", model: "custom:local-7b" }
     assert parse_backup_target("  CLAUDE:haiku  ", "codex") == BackupTarget { provider: "claude", model: "haiku" }
     assert parse_backup_target("mock:backup-1", "claude") == BackupTarget { provider: "mock", model: "backup-1" }
+    assert parse_backup_target("claude@work:sonnet", "claude") == BackupTarget { provider: "claude@work", model: "sonnet" }
+    assert parse_backup_target("claude@work", "claude") == BackupTarget { provider: "claude@work", model: "" }
+    assert parse_backup_target("codex@team:gpt-5.4", "codex") == BackupTarget { provider: "codex@team", model: "gpt-5.4" }
+    assert parse_fallback_spec("claude@work:sonnet") == BackupTarget { provider: "claude@work", model: "sonnet" }
+    assert parse_fallback_spec("claude@../evil:sonnet") == BackupTarget { provider: "", model: "claude@../evil:sonnet" }
 }
 
 test "same_provider_backups keeps only same-provider model names for claude fallback flags" {
@@ -52,6 +57,8 @@ test "should_failover_turn matches limits, missing cli, and cross-provider auth 
     let auth_err = ProviderTurnResult { ok: false, provider: "claude", error: "Not logged in · Please run /login" }
     assert should_failover_turn("claude", "claude", auth_err, now_s) == ""
     assert should_failover_turn("claude", "codex", auth_err, now_s) == "auth"
+    assert should_failover_turn("claude", "claude@work", auth_err, now_s) == "auth"
+    assert should_failover_turn("claude@personal", "claude@work", usage_err, now_s) == "usage_limit"
 
     let unsup_err = ProviderTurnResult { ok: false, provider: "unknown_prov", error: "unsupported provider: unknown_prov" }
     assert should_failover_turn("unknown_prov", "mock", unsup_err, now_s) == "provider_error"

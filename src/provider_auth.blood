@@ -68,6 +68,16 @@ priv fn auth_cache_path(cache_dir: str, id: str) -> str {
     std.path.join(cache_dir, "cache/auth-${id}.json")
 }
 
+priv fn auth_account_cache_key(id: str, account: str) -> str {
+    if account.is_empty() { id.clone() } else { "${id}--${account}" }
+}
+
+pub fn invalidate_provider_account_auth_cache_in(cache_dir: str, id: str, account: str) needs { std.sys.Fs } {
+    if !is_known_auth_provider(id) || !is_valid_account_slug(account) { return }
+    try { std.sys.Fs.remove(auth_cache_path(cache_dir, auth_account_cache_key(id, account)))? }
+    catch { std.sys.IoError { .. } => () }
+}
+
 priv fn read_file_quiet(path: str) -> str needs { std.sys.Fs } {
     if path.is_empty() { return "" }
     try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
@@ -126,15 +136,27 @@ pub fn probe_capture_spawn_opts() -> std.sys.SpawnOptions {
     }
 }
 
-priv fn run_auth_cli(bin: str, a1: str, a2: str) -> Option<(str, str, bool)> needs { std.sys.Env, std.sys.Process } {
-    if bin.is_empty() { return .None }
+priv fn build_auth_cmd_env(bin: str, a1: str, a2: str, env_key: str, env_val: str) -> std.sys.Command needs { std.sys.Env } {
     let cmd = build_auth_cmd(bin, a1, a2)
+    if !env_key.is_empty() && !env_val.is_empty() {
+        pa_set_env(mut cmd, env_key, env_val)
+    }
+    cmd
+}
+
+priv fn run_auth_cli_with_env(bin: str, a1: str, a2: str, env_key: str, env_val: str) -> Option<(str, str, bool)> needs { std.sys.Env, std.sys.Process } {
+    if bin.is_empty() { return .None }
+    let cmd = build_auth_cmd_env(bin, a1, a2, env_key, env_val)
     std.sys.timeout(mut cmd, AUTH_PROBE_TIMEOUT_NS)
     try {
         let out = std.sys.Process.run_status(cmd)?
         if out.timed_out { return .None }
         .Some((out.stdout, out.stderr, exit_ok(out.status)))
     } catch { std.sys.IoError { .. } => .None }
+}
+
+priv fn run_auth_cli(bin: str, a1: str, a2: str) -> Option<(str, str, bool)> needs { std.sys.Env, std.sys.Process } {
+    run_auth_cli_with_env(bin, a1, a2, "", "")
 }
 
 // ---------------------------------------------------------------------------
@@ -521,4 +543,96 @@ pub fn check_claude_codex_auth_parallel(cache_dir: str, claude_bin: str, codex_b
         .None => finalize_parallel_codex(cache_dir, codex_bin, home, now, move x_proc)
     }
     (c_info, x_info)
+}
+
+// ---------------------------------------------------------------------------
+// Isolated Multi-Account Auth Check (Per-Account Config Dir)
+// ---------------------------------------------------------------------------
+
+priv fn probe_claude_account_auth(bin: str, env_key: str, profile_dir: str) -> ProviderAuthInfo needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if run_auth_cli_with_env(bin, "auth", "status", env_key, profile_dir) is .Some((so, _, ok)) {
+        let parsed = parse_claude_auth_status(so, ok)
+        if parsed.state != "unknown" { return parsed }
+    }
+    if claude_creds_valid(read_file_quiet("${profile_dir}/.credentials.json")) {
+        return ProviderAuthInfo { provider: "claude", state: "signed_in", note: "claude account credentials detected" }
+    }
+    ProviderAuthInfo { provider: "claude", state: "signed_out", note: "account not signed in; click Sign In" }
+}
+
+priv fn probe_codex_account_auth(bin: str, env_key: str, profile_dir: str) -> ProviderAuthInfo needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if run_auth_cli_with_env(bin, "login", "status", env_key, profile_dir) is .Some((so, se, ok)) {
+        let parsed = parse_codex_auth_status(so, se, ok)
+        if parsed.state != "unknown" { return parsed }
+    }
+    if codex_creds_valid(read_file_quiet("${profile_dir}/auth.json")) {
+        return ProviderAuthInfo { provider: "codex", state: "signed_in", note: "codex account credentials detected" }
+    }
+    ProviderAuthInfo { provider: "codex", state: "signed_out", note: "account not signed in; click Sign In" }
+}
+
+priv fn probe_gemini_account_auth(profile_dir: str) -> ProviderAuthInfo needs { std.sys.Fs } {
+    let oauth_sub = read_file_quiet("${profile_dir}/.gemini/oauth_creds.json")
+    let oauth = if !oauth_sub.trim().is_empty() { oauth_sub } else { read_file_quiet("${profile_dir}/oauth_creds.json") }
+    let acc_sub = read_file_quiet("${profile_dir}/.gemini/google_accounts.json")
+    let accounts = if !acc_sub.trim().is_empty() { acc_sub } else { read_file_quiet("${profile_dir}/google_accounts.json") }
+    parse_gemini_creds(oauth, accounts, false)
+}
+
+priv fn probe_opencode_account_auth(bin: str, env_key: str, profile_dir: str) -> ProviderAuthInfo needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let sub = read_file_quiet("${profile_dir}/opencode/auth.json")
+    let raw = if !sub.trim().is_empty() { sub } else { read_file_quiet("${profile_dir}/auth.json") }
+    if json_object_has_fields(raw) is .Some(true) {
+        return ProviderAuthInfo { provider: "opencode", state: "signed_in", note: "opencode account credentials detected" }
+    }
+    if !raw.trim().is_empty() {
+        if run_auth_cli_with_env(bin, "auth", "list", env_key, profile_dir) is .Some((so, se, ok)) {
+            let parsed = parse_opencode_auth_list(so, se, ok)
+            if parsed.state != "unknown" { return parsed }
+        }
+    }
+    ProviderAuthInfo { provider: "opencode", state: "signed_out", plan: "free", note: "free models ready (sign-in optional)" }
+}
+
+priv fn read_account_auth_cache(cache_dir: str, id: str, account: str, bin_key: str, now: i64) -> Option<ProviderAuthInfo> needs { std.sys.Fs } {
+    let raw = read_file_quiet(auth_cache_path(cache_dir, auth_account_cache_key(id, account)))
+    if raw.is_empty() || bin_key.is_empty() { return .None }
+    let entry = match try std.json.decode<AuthCacheEntry>(raw) { .Ok(e) => e, .Err(_) => return .None }
+    let fresh = entry.info.checked_ms > 0 && now >= entry.info.checked_ms && now - entry.info.checked_ms <= AUTH_CACHE_TTL_MS
+    let valid = entry.bin_key == bin_key && entry.info.provider == id && is_valid_account_slug(account) && is_valid_auth_state(entry.info.state)
+    if fresh && valid { .Some(entry.info) } else { .None }
+}
+
+priv fn write_account_auth_cache(cache_dir: str, id: str, account: str, bin_key: str, info: ProviderAuthInfo) needs { std.sys.Fs } {
+    if bin_key.is_empty() || info.checked_ms <= 0 || !is_valid_account_slug(account) { return }
+    let entry = AuthCacheEntry { bin_key: bin_key.clone(), info: info.clone() }
+    try {
+        std.sys.Fs.make_dir_all(std.path.join(cache_dir, "cache"))?
+        std.sys.write_text(auth_cache_path(cache_dir, auth_account_cache_key(id, account)), std.json.encode(entry))?
+    } catch { std.sys.IoError { .. } => () }
+}
+
+pub fn check_provider_account_auth_at(cache_dir: str, id: str, account: str, bin: str, env_key: str, profile_dir: str, refresh: bool, now: i64) -> ProviderAuthInfo needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if bin.is_empty() || !path_exists(bin) {
+        return ProviderAuthInfo { provider: id.clone(), state: "missing_cli", note: "${id} cli not found", checked_ms: now }
+    }
+    if !is_known_auth_provider(id) || !is_valid_account_slug(account) {
+        return ProviderAuthInfo { provider: id.clone(), state: "unknown", note: "unsupported provider account", checked_ms: now }
+    }
+    let bin_key = auth_bin_key(bin)
+    if refresh {
+        invalidate_provider_account_auth_cache_in(cache_dir, id, account)
+    } else if read_account_auth_cache(cache_dir, id, account, bin_key, now) is .Some(cached) {
+        return cached
+    }
+    let info = match id {
+        "claude" => probe_claude_account_auth(bin, env_key, profile_dir)
+        "codex" => probe_codex_account_auth(bin, env_key, profile_dir)
+        "gemini" => probe_gemini_account_auth(profile_dir)
+        "opencode" => probe_opencode_account_auth(bin, env_key, profile_dir)
+        _ => ProviderAuthInfo { provider: id.clone(), state: "unknown" }
+    }
+    info.checked_ms = now
+    write_account_auth_cache(cache_dir, id, account, bin_key, info.clone())
+    info
 }

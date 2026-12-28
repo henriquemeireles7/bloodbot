@@ -16,6 +16,7 @@ const ACTION_RAW_CAP_BYTES: u64 = 32_768u64
 pub struct ProviderActionState {
     pub provider: str = ""
     pub kind: str = ""
+    pub account: str = ""
     pub state: str = "idle"
     pub pid: i64 = 0
     pub url: str = ""
@@ -348,10 +349,13 @@ pub fn login_spec_for(id: str, bin: str) -> Result<(str, str, Vec<str>), str> {
 // State File Storage (0600, atomic rename) & Stale Timeout Settlement
 // ---------------------------------------------------------------------------
 
-priv fn pa_state_path(data_dir: str, kind: str, id: str) -> str { std.path.join(data_dir, "cache/action-${kind}-${id}.json") }
+priv fn pa_state_path_for(data_dir: str, kind: str, id: str, account: str) -> str {
+    let key = if account.is_empty() { id.clone() } else { "${id}--${account}" }
+    std.path.join(data_dir, "cache/action-${kind}-${key}.json")
+}
 priv fn pa_write_state(data_dir: str, st: ProviderActionState) needs { std.sys.Fs } {
     try { std.sys.Fs.make_dir_all(std.path.join(data_dir, "cache"))? } catch { std.sys.IoError { .. } => {} }
-    let path = pa_state_path(data_dir, st.kind, st.provider)
+    let path = pa_state_path_for(data_dir, st.kind, st.provider, st.account)
     let body = std.json.encode(st)
     let seed = std.sys.Fs.temp_seed("pa")
     let tmp = "${path}.tmp.${seed.0}.${seed.1}"
@@ -370,14 +374,21 @@ pub fn settle_action_state(src: ProviderActionState, now: i64) -> ProviderAction
     }
     st
 }
-pub fn read_provider_action_in(data_dir: str, kind: str, id: str, now: i64) -> ProviderActionState needs { std.sys.Fs } {
-    let idle = ProviderActionState { provider: id.clone(), kind: kind.clone(), state: "idle" }
+pub fn read_provider_action_for_in(data_dir: str, kind: str, id: str, account: str, now: i64) -> ProviderActionState needs { std.sys.Fs } {
+    let idle = ProviderActionState { provider: id.clone(), kind: kind.clone(), account: account.clone(), state: "idle" }
     if !pa_valid_kind(kind) || !is_builtin_provider(id) { return idle }
-    let text = try { std.sys.Fs.read_text(pa_state_path(data_dir, kind, id))? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return idle }
+    if !account.is_empty() && !is_valid_account_slug(account) { return idle }
+    let text = try { std.sys.Fs.read_text(pa_state_path_for(data_dir, kind, id, account))? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return idle }
     match move try std.json.decode<ProviderActionState>(text) { .Ok(st) => settle_action_state(st, now), .Err(_) => idle }
 }
+pub fn read_provider_action_in(data_dir: str, kind: str, id: str, now: i64) -> ProviderActionState needs { std.sys.Fs } {
+    read_provider_action_for_in(data_dir, kind, id, "", now)
+}
+pub fn read_provider_action_for(kind: str, id: str, account: str, now: i64) -> ProviderActionState needs { std.sys.Fs, std.sys.Env } {
+    read_provider_action_for_in(default_data_dir(), kind, id, account, now)
+}
 pub fn read_provider_action(kind: str, id: str, now: i64) -> ProviderActionState needs { std.sys.Fs, std.sys.Env } {
-    read_provider_action_in(default_data_dir(), kind, id, now)
+    read_provider_action_for_in(default_data_dir(), kind, id, "", now)
 }
 
 // ---------------------------------------------------------------------------
@@ -406,11 +417,16 @@ priv fn pa_set_env(mut cmd: std.sys.Command, key: str, val: str) {
     kept.push("${prefix}${val}")
     cmd.env = .Some(kept)
 }
-priv fn pa_build_cmd(kind: str, id: str, prog: str, args: [str]) -> std.sys.Command needs { std.sys.Env } {
+priv fn pa_build_cmd(data_dir: str, kind: str, id: str, account: str, prog: str, args: [str]) -> std.sys.Command needs { std.sys.Fs, std.sys.Env } {
     let cmd = std.sys.command(prog)
     scrub_child_env(mut cmd)
     pa_set_env(mut cmd, "PATH", service_path_env(std.sys.Env.var("PATH") ?? "", default_home_dir()))
     if kind == "login" && id == "gemini" { pa_set_env(mut cmd, "NO_BROWSER", "true") }
+    if kind == "login" && !account.is_empty() {
+        if resolve_account_env(data_dir, id, account) is .Some((ek, pdir)) {
+            pa_set_env(mut cmd, ek, pdir)
+        }
+    }
     for a in args { std.sys.arg(mut cmd, a) }
     cmd
 }
@@ -431,8 +447,8 @@ priv fn pa_apply_output(mut st: ProviderActionState, raw: str, now: i64) {
     if st.state == "running" && (!st.url.is_empty() || !st.code.is_empty()) { st.state = "waiting_browser" }
     st.updated_ms = now
 }
-priv fn pa_cancelled_on_disk(data_dir: str, kind: str, id: str) -> Option<ProviderActionState> needs { std.sys.Fs } {
-    let cur = read_provider_action_in(data_dir, kind, id, 0)
+priv fn pa_cancelled_on_disk(data_dir: str, kind: str, id: str, account: str) -> Option<ProviderActionState> needs { std.sys.Fs } {
+    let cur = read_provider_action_for_in(data_dir, kind, id, account, 0)
     if cur.state == "cancelled" { .Some(cur) } else { .None }
 }
 priv fn pa_read_pipe(mut child: std.sys.IoChild, mut chunk: std.bytes.Bytes, is_err: bool) -> bool {
@@ -455,7 +471,7 @@ priv fn pa_finalize_child(data_dir: str, mut st: ProviderActionState, mut raw: s
         }
         .Err(_) => prior ?? std.sys.Exit.Unknown
     }
-    if pa_cancelled_on_disk(data_dir, st.kind, st.provider) is .Some(c) { return c }
+    if pa_cancelled_on_disk(data_dir, st.kind, st.provider, st.account) is .Some(c) { return c }
     let now = now_ms()
     pa_apply_output(mut st, std.text.from_utf8_lossy(raw.view_of()), now)
     if exit_ok(status) { st.state = "succeeded"; st.error = "" }
@@ -471,17 +487,17 @@ priv fn pa_poll_slice(data_dir: str, mut child: std.sys.IoChild, mut out_eof: bo
     if chunk.is_empty() { return false }
     pa_append_capped(mut raw, chunk)
     pa_apply_output(mut st, std.text.from_utf8_lossy(raw.view_of()), now_ms())
-    if pa_cancelled_on_disk(data_dir, st.kind, st.provider) is .Some(_) { return true }
+    if pa_cancelled_on_disk(data_dir, st.kind, st.provider, st.account) is .Some(_) { return true }
     pa_write_state(data_dir, st.clone())
     false
 }
-pub fn run_action_command_in(data_dir: str, kind: str, id: str, display: str, prog: str, args: [str], timeout_ms: i64) -> ProviderActionState needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+pub fn run_action_command_for_in(data_dir: str, kind: str, id: str, account: str, display: str, prog: str, args: [str], timeout_ms: i64) -> ProviderActionState needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let start = now_ms()
     let eff_timeout = if timeout_ms > 0 { timeout_ms } else { ACTION_TIMEOUT_MS }
-    let st = ProviderActionState { provider: id.clone(), kind: kind.clone(), state: "running", pid: std.sys.Process.pid().to_i64(), command_label: display.clone(), started_ms: start, updated_ms: start }
+    let st = ProviderActionState { provider: id.clone(), kind: kind.clone(), account: account.clone(), state: "running", pid: std.sys.Process.pid().to_i64(), command_label: display.clone(), started_ms: start, updated_ms: start }
     pa_write_state(data_dir, st.clone())
     let opts = std.sys.SpawnOptions { stdin: std.sys.StdinMode.Null, stdout: std.sys.Stream.Capture, stderr: std.sys.Stream.Capture, own_group: false, reset_sigpipe: true, detached: false }
-    let child = match try std.sys.spawn_io(pa_build_cmd(kind, id, prog, args), opts) {
+    let child = match try std.sys.spawn_io(pa_build_cmd(data_dir, kind, id, account, prog, args), opts) {
         .Ok(c) => c
         .Err(std.sys.IoError { kind: k, .. }) => return pa_fail_state(data_dir, mut st, "failed to start ${display} (${k})")
     }
@@ -490,24 +506,28 @@ pub fn run_action_command_in(data_dir: str, kind: str, id: str, display: str, pr
     let err_eof = false
     let exited: Option<std.sys.Exit> = .None
     loop {
-        if pa_cancelled_on_disk(data_dir, kind, id) is .Some(c) { std.sys.IoChild.abort(move child); return c }
+        if pa_cancelled_on_disk(data_dir, kind, id, account) is .Some(c) { std.sys.IoChild.abort(move child); return c }
         if pa_poll_slice(data_dir, mut child, mut out_eof, mut err_eof, mut raw, mut st) {
             std.sys.IoChild.abort(move child)
-            return read_provider_action_in(data_dir, kind, id, now_ms())
+            return read_provider_action_for_in(data_dir, kind, id, account, now_ms())
         }
         exited = try { child.try_wait()? } catch { std.sys.IoError { .. } => .None }
         if exited is .Some(_) || (out_eof && err_eof) { break }
         if now_ms() - start >= eff_timeout {
             std.sys.IoChild.abort(move child)
-            if pa_cancelled_on_disk(data_dir, kind, id) is .Some(c) { return c }
+            if pa_cancelled_on_disk(data_dir, kind, id, account) is .Some(c) { return c }
             return pa_fail_state(data_dir, mut st, "${display} timed out")
         }
     }
     pa_finalize_child(data_dir, mut st, mut raw, move child, exited)
 }
-priv fn pa_spawn_detached_worker(kind: str, id: str) -> str needs { std.sys.Env, std.sys.Process } {
+pub fn run_action_command_in(data_dir: str, kind: str, id: str, display: str, prog: str, args: [str], timeout_ms: i64) -> ProviderActionState needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    run_action_command_for_in(data_dir, kind, id, "", display, prog, args, timeout_ms)
+}
+priv fn pa_spawn_detached_worker(kind: str, id: str, account: str) -> str needs { std.sys.Env, std.sys.Process } {
     let cmd = std.sys.command(wrk_self_bin(""))
     std.sys.arg(mut cmd, "_provider-action"); std.sys.arg(mut cmd, kind); std.sys.arg(mut cmd, id)
+    if !account.is_empty() { std.sys.arg(mut cmd, "--account"); std.sys.arg(mut cmd, account) }
     let opts = std.sys.SpawnOptions { stdin: std.sys.StdinMode.Null, stdout: std.sys.Stream.Null, stderr: std.sys.Stream.Null, own_group: true, reset_sigpipe: true, detached: true }
     try {
         let child = std.sys.spawn_io(cmd, opts)?
@@ -517,26 +537,32 @@ priv fn pa_spawn_detached_worker(kind: str, id: str) -> str needs { std.sys.Env,
         }
     } catch { std.sys.IoError { kind: k, .. } => "failed to start action worker (${k})" }
 }
-pub fn start_provider_action(kind: str, id: str) -> ProviderActionState needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+pub fn start_provider_action_for(kind: str, id: str, account: str) -> ProviderActionState needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let now = now_ms()
     let data_dir = default_data_dir()
     if !pa_valid_kind(kind) || !is_builtin_provider(id) {
-        return ProviderActionState { provider: id.clone(), kind: kind.clone(), state: "failed", error: "invalid provider action: ${kind}/${id}", updated_ms: now, done_ms: now }
+        return ProviderActionState { provider: id.clone(), kind: kind.clone(), account: account.clone(), state: "failed", error: "invalid provider action: ${kind}/${id}", updated_ms: now, done_ms: now }
     }
-    let cur = read_provider_action_in(data_dir, kind, id, now)
+    if !account.is_empty() && resolve_account_env(data_dir, id, account).is_none() {
+        return ProviderActionState { provider: id.clone(), kind: kind.clone(), account: account.clone(), state: "failed", error: "unknown provider account: ${id}@${account}", updated_ms: now, done_ms: now }
+    }
+    let cur = read_provider_action_for_in(data_dir, kind, id, account, now)
     if pa_is_active(cur.state) { return cur }
     let display = match pa_resolve_spec(kind, id) {
         .Ok((label, _, _)) => label
-        .Err(msg) => { let st = ProviderActionState { provider: id.clone(), kind: kind.clone(), started_ms: now }; return pa_fail_state(data_dir, mut st, msg) }
+        .Err(msg) => { let st = ProviderActionState { provider: id.clone(), kind: kind.clone(), account: account.clone(), started_ms: now }; return pa_fail_state(data_dir, mut st, msg) }
     }
-    let running = ProviderActionState { provider: id.clone(), kind: kind.clone(), state: "running", command_label: display.clone(), started_ms: now, updated_ms: now }
+    let running = ProviderActionState { provider: id.clone(), kind: kind.clone(), account: account.clone(), state: "running", command_label: display.clone(), started_ms: now, updated_ms: now }
     pa_write_state(data_dir, running.clone())
-    let err = pa_spawn_detached_worker(kind, id)
+    let err = pa_spawn_detached_worker(kind, id, account)
     if err.is_empty() { running } else { pa_fail_state(data_dir, mut running, err) }
 }
-pub fn cancel_provider_action_in(data_dir: str, kind: str, id: str) -> ProviderActionState needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+pub fn start_provider_action(kind: str, id: str) -> ProviderActionState needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    start_provider_action_for(kind, id, "")
+}
+pub fn cancel_provider_action_for_in(data_dir: str, kind: str, id: str, account: str) -> ProviderActionState needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let now = now_ms()
-    let st = read_provider_action_in(data_dir, kind, id, now)
+    let st = read_provider_action_for_in(data_dir, kind, id, account, now)
     if !pa_is_active(st.state) { return st }
     let pid = st.pid
     st.state = "cancelled"; st.pid = 0; st.error = "cancelled by user"; st.done_ms = now; st.updated_ms = now
@@ -544,14 +570,40 @@ pub fn cancel_provider_action_in(data_dir: str, kind: str, id: str) -> ProviderA
     if pid > 0 { wrk_terminate(pid) }
     st
 }
+pub fn cancel_provider_action_in(data_dir: str, kind: str, id: str) -> ProviderActionState needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    cancel_provider_action_for_in(data_dir, kind, id, "")
+}
+pub fn cancel_provider_action_for(kind: str, id: str, account: str) -> ProviderActionState needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    cancel_provider_action_for_in(default_data_dir(), kind, id, account)
+}
 pub fn cancel_provider_action(kind: str, id: str) -> ProviderActionState needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     cancel_provider_action_in(default_data_dir(), kind, id)
 }
-priv fn pa_bust_caches(data_dir: str, kind: str, id: str) needs { std.sys.Fs, std.sys.Env } {
-    invalidate_provider_auth_cache(id)
+priv fn pa_bust_caches(data_dir: str, kind: str, id: str, account: str) needs { std.sys.Fs, std.sys.Env } {
+    if account.is_empty() {
+        invalidate_provider_auth_cache(id)
+    } else {
+        invalidate_provider_account_auth_cache_in(data_dir, id, account)
+    }
     invalidate_provider_cards_cache()
     if kind == "install" {
         let _ = try std.sys.Fs.remove(std.path.join(data_dir, "cache/version-${id}.txt"))
+    }
+}
+pub fn run_provider_action_worker_for(kind: str, id: str, account: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if !pa_valid_kind(kind) || !is_builtin_provider(id) { return 2u8 }
+    let data_dir = default_data_dir()
+    if !account.is_empty() && resolve_account_env(data_dir, id, account).is_none() {
+        let st = ProviderActionState { provider: id.clone(), kind: kind.clone(), account: account.clone(), started_ms: now_ms() }
+        let _ = pa_fail_state(data_dir, mut st, "unknown provider account: ${id}@${account}")
+        return 1u8
+    }
+    match pa_resolve_spec(kind, id) {
+        .Err(msg) => { let st = ProviderActionState { provider: id.clone(), kind: kind.clone(), account: account.clone(), started_ms: now_ms() }; let _ = pa_fail_state(data_dir, mut st, msg); 1u8 }
+        .Ok((display, prog, args)) => {
+            let res = run_action_command_for_in(data_dir, kind, id, account, display, prog, args.view_of(), ACTION_TIMEOUT_MS)
+            if res.state == "succeeded" { pa_bust_caches(data_dir, kind, id, account); 0u8 } else { 1u8 }
+        }
     }
 }
 pub fn run_provider_action_worker(kind: str, id: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
@@ -561,15 +613,17 @@ pub fn run_provider_action_worker(kind: str, id: str) -> u8 needs { std.sys.Fs, 
         .Err(msg) => { let st = ProviderActionState { provider: id.clone(), kind: kind.clone(), started_ms: now_ms() }; let _ = pa_fail_state(data_dir, mut st, msg); 1u8 }
         .Ok((display, prog, args)) => {
             let res = run_action_command_in(data_dir, kind, id, display, prog, args.view_of(), ACTION_TIMEOUT_MS)
-            if res.state == "succeeded" { pa_bust_caches(data_dir, kind, id); 0u8 } else { 1u8 }
+            if res.state == "succeeded" { pa_bust_caches(data_dir, kind, id, ""); 0u8 } else { 1u8 }
         }
     }
 }
 pub fn cli_provider_action(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     let pos = positional_args(opts.rest, 1u64)
     if pos.len() < 2u64 || !pa_valid_kind(pos[0u64]) || !is_builtin_provider(pos[1u64]) {
-        write_stderr("usage: bloodbot _provider-action <login|install> <claude|codex|gemini|opencode>")
+        write_stderr("usage: bloodbot _provider-action <login|install> <claude|codex|gemini|opencode> [--account slug]")
         return 2u8
     }
-    run_provider_action_worker(pos[0u64], pos[1u64])
+    let account = flag_str(opts.rest, "--account", "")
+    if account.is_empty() { run_provider_action_worker(pos[0u64], pos[1u64]) }
+    else { run_provider_action_worker_for(pos[0u64], pos[1u64], account) }
 }

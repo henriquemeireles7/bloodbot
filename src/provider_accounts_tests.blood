@@ -1,0 +1,209 @@
+namespace bloodbot
+
+// Unit & integration tests for multi-account provider profiles, slug validation,
+// path traversal rejection, native config-dir env mapping, isolated auth checks,
+// isolated login actions, and HTTP CRUD routes.
+
+test "account slug validation rejects traversal, separators, uppercase, and oversized slugs" {
+    assert is_valid_account_slug("work")
+    assert is_valid_account_slug("team-2")
+    assert is_valid_account_slug("backup_01")
+    assert is_valid_account_slug("a")
+    assert is_valid_account_slug("a1234567890123456789012345678901")
+
+    assert !is_valid_account_slug("")
+    assert !is_valid_account_slug("..")
+    assert !is_valid_account_slug("../etc")
+    assert !is_valid_account_slug("work/sub")
+    assert !is_valid_account_slug("work\\sub")
+    assert !is_valid_account_slug("Work")
+    assert !is_valid_account_slug("work space")
+    assert !is_valid_account_slug("work;rm")
+    assert !is_valid_account_slug("a12345678901234567890123456789012")
+}
+
+test "parse_provider_account_spec and provider_account_env_var map all built-in providers" {
+    assert parse_provider_account_spec("claude@work") == ("claude", "work")
+    assert parse_provider_account_spec("codex@team-1") == ("codex", "team-1")
+    assert parse_provider_account_spec("claude") == ("claude", "")
+    assert parse_provider_account_spec("acp:goose") == ("acp:goose", "")
+    assert parse_provider_account_spec("  gemini@alt  ") == ("gemini", "alt")
+
+    assert provider_account_env_var("claude") == "CLAUDE_CONFIG_DIR"
+    assert provider_account_env_var("codex") == "CODEX_HOME"
+    assert provider_account_env_var("gemini") == "GEMINI_CLI_HOME"
+    assert provider_account_env_var("opencode") == "XDG_CONFIG_HOME"
+    assert provider_account_env_var("acp:goose") == ""
+    assert provider_account_env_var("unknown") == ""
+}
+
+test "create_provider_account_in enforces 0700 profile dir, 0600 registry, and safe env resolution" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/bb-accounts-unit-${now_ms()}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer wtest_cleanup_tree(dir)
+
+        // Reject unsupported providers and traversal slugs.
+        assert create_provider_account_in(dir, "acp:goose", "work", "Goose", 1000) is .Err(_)
+        assert create_provider_account_in(dir, "claude", "../escape", "Bad", 1000) is .Err(_)
+        assert create_provider_account_in(dir, "claude", "a/b", "Bad", 1000) is .Err(_)
+
+        let created = match create_provider_account_in(dir, "claude", "work", "Work Claude", 1000) {
+            .Ok(a) => a
+            .Err(_) => { assert false; return }
+        }
+        assert created.id == "claude@work"
+        assert created.provider == "claude"
+        assert created.slug == "work"
+        assert created.label == "Work Claude"
+        assert created.profile_dir == "${dir}/provider-accounts/claude/work"
+        assert created.created_ms == 1000
+
+        // Verify 0700 on profile directory and 0600 on registry JSON.
+        let dir_st = std.sys.Fs.lstat(created.profile_dir)?
+        assert (dir_st.mode & 0o777u16) == 0o700u16
+        let reg_st = std.sys.Fs.lstat(provider_accounts_path(dir))?
+        assert (reg_st.mode & 0o777u16) == 0o600u16
+
+        // resolve_account_env returns exact native env var + isolated profile dir.
+        assert resolve_account_env(dir, "claude", "work") == .Some(("CLAUDE_CONFIG_DIR", created.profile_dir.clone()))
+        assert resolve_account_env(dir, "claude", "missing").is_none()
+        assert resolve_account_env(dir, "claude", "../escape").is_none()
+        assert count_provider_accounts_in(dir, "claude") == 1
+        assert count_provider_accounts_in(dir, "codex") == 0
+
+        // Delete removes from registry and never deletes outside provider-accounts/.
+        assert delete_provider_account_in(dir, "claude", "work") == .Ok(true)
+        assert delete_provider_account_in(dir, "claude", "work") == .Ok(false)
+        assert resolve_account_env(dir, "claude", "work").is_none()
+        assert count_provider_accounts_in(dir, "claude") == 0
+    }
+}
+
+test "isolated account auth check uses per-account config dir env var without leaking primary creds" {
+    provide { std.sys.Host } {
+        let root = "/tmp/bb-acct-auth-${now_ms()}"
+        let data_dir = "${root}/data"
+        std.sys.Fs.make_dir_all(data_dir)?
+        defer wtest_cleanup_tree(root)
+
+        let acc = match create_provider_account_in(data_dir, "claude", "work", "Work Claude", 1000) {
+            .Ok(a) => a
+            .Err(_) => { assert false; return }
+        }
+        let fake_claude = "${root}/fake-claude"
+        let script = "#!/bin/sh\nif [ -f \"$$CLAUDE_CONFIG_DIR/.credentials.json\" ]; then\n  echo '{\"loggedIn\":true,\"planTier\":\"max_5x\"}'\nelse\n  echo '{\"loggedIn\":false}'\nfi\n"
+        std.sys.write_text(fake_claude, script)?
+        let ch = std.sys.command("chmod")
+        std.sys.arg(mut ch, "+x"); std.sys.arg(mut ch, fake_claude)
+        let _ = try std.sys.Process.run_status(ch)
+
+        // Initially signed out in isolated profile dir.
+        let s1 = check_provider_account_auth_at(data_dir, "claude", "work", fake_claude, "CLAUDE_CONFIG_DIR", acc.profile_dir, true, 2000)
+        assert s1.state == "signed_out"
+        assert !auth_is_signed_in(s1)
+
+        // Writing credentials inside isolated profile dir signs in ONLY this account.
+        std.sys.write_text("${acc.profile_dir}/.credentials.json", r#"{"accessToken":"demo_tok_ok"}"#)?
+        let s2 = check_provider_account_auth_at(data_dir, "claude", "work", fake_claude, "CLAUDE_CONFIG_DIR", acc.profile_dir, true, 3000)
+        assert s2.state == "signed_in"
+        assert s2.plan == "max_5x"
+
+        // Gemini isolated profile check without spawning interactive CLI.
+        let g_acc = match create_provider_account_in(data_dir, "gemini", "alt", "Alt Gemini", 1000) {
+            .Ok(a) => a
+            .Err(_) => { assert false; return }
+        }
+        let g1 = check_provider_account_auth_at(data_dir, "gemini", "alt", fake_claude, "GEMINI_CLI_HOME", g_acc.profile_dir, true, 4000)
+        assert g1.state == "signed_out"
+        std.sys.Fs.make_dir_all("${g_acc.profile_dir}/.gemini")?
+        std.sys.write_text("${g_acc.profile_dir}/.gemini/oauth_creds.json", r#"{"access_token":"g_tok"}"#)?
+        let g2 = check_provider_account_auth_at(data_dir, "gemini", "alt", fake_claude, "GEMINI_CLI_HOME", g_acc.profile_dir, true, 5000)
+        assert g2.state == "signed_in"
+        assert g2.plan == "google"
+    }
+}
+
+priv layer AcctHttpTestEnv(dir: str): std.sys.Env needs { std.sys.Env } {
+    fn var(name: str) -> Option<str> {
+        if name == "BLOODBOT_HOME" { .Some(dir.clone()) } else { std.sys.Env.var(name) }
+    }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> {
+        if name == "BLOODBOT_HOME" { .Some(std.bytes.Bytes.from_vec(std.bytes.of_str(dir))) } else { std.sys.Env.var_bytes(name) }
+    }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { std.sys.Env.vars_bytes() }
+    fn arg(i: u64) -> Option<str> { std.sys.Env.arg(i) }
+    fn arg0_bytes() -> Option<std.bytes.Bytes> { std.sys.Env.arg0_bytes() }
+    fn arg_bytes(i: u64) -> Option<std.bytes.Bytes> { std.sys.Env.arg_bytes(i) }
+    fn hostname() -> str fails { std.sys.IoError } { std.sys.Env.hostname()? }
+}
+
+test "provider accounts HTTP CRUD and ?account= login routes work end-to-end" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/bb-acct-http-${now_ms()}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer wtest_cleanup_tree(dir)
+
+        provide { AcctHttpTestEnv(dir) } {
+            // Reject bad slug via HTTP.
+            let bad = handle_providers_route(HttpRequest {
+                method: "POST", path: "/api/providers/accounts", query: "",
+                body: r#"{"provider":"claude","slug":"../bad","label":"Bad"}"#,
+            })
+            assert bad is .Some(br) && br.status == 400u16
+
+            // Create claude@work via HTTP.
+            let add = handle_providers_route(HttpRequest {
+                method: "POST", path: "/api/providers/accounts", query: "",
+                body: r#"{"provider":"claude","slug":"work","label":"Work Claude"}"#,
+            })
+            assert add is .Some(ar) && ar.status == 200u16 && ar.body.contains("\"id\":\"claude@work\"")
+
+            // List accounts returns view with env_var and auth_state.
+            let list = handle_providers_route(HttpRequest {
+                method: "GET", path: "/api/providers/accounts", query: "",
+            })
+            assert list is .Some(lr) && lr.status == 200u16
+                && lr.body.contains("\"id\":\"claude@work\"")
+                && lr.body.contains("\"env_var\":\"CLAUDE_CONFIG_DIR\"")
+
+            // Login status for registered account works; unknown account returns 404; bad slug returns 400.
+            let login_ok = handle_providers_route(HttpRequest {
+                method: "GET", path: "/api/providers/claude/login", query: "account=work",
+            })
+            assert login_ok is .Some(lo) && lo.status == 200u16 && lo.body.contains("\"account\":\"work\"")
+
+            let login_404 = handle_providers_route(HttpRequest {
+                method: "GET", path: "/api/providers/claude/login", query: "account=missing",
+            })
+            assert login_404 is .Some(lm) && lm.status == 404u16
+
+            let login_400 = handle_providers_route(HttpRequest {
+                method: "GET", path: "/api/providers/claude/login", query: "account=../evil",
+            })
+            assert login_400 is .Some(lb) && lb.status == 400u16
+
+            // Run isolated login action command and verify exact env var value is passed to child process.
+            let expected_dir = "${dir}/provider-accounts/claude/work"
+            let check_cmd = "if [ \"$$CLAUDE_CONFIG_DIR\" = \"${expected_dir}\" ]; then echo 'env_dir_verified_ok'; else echo 'env_mismatch'; exit 1; fi"
+            let res = run_action_command_for_in(
+                dir, "login", "claude", "work", "env check",
+                "/bin/sh", ["-c", check_cmd], 5000
+            )
+            assert res.state == "succeeded"
+            assert res.account == "work"
+            assert res.output_tail.contains("env_dir_verified_ok")
+
+            // DELETE account removes it cleanly and second DELETE returns 404.
+            let del = handle_providers_route(HttpRequest {
+                method: "DELETE", path: "/api/providers/accounts/claude/work", query: "",
+            })
+            assert del is .Some(dr) && dr.status == 200u16 && dr.body.contains("\"deleted\":true")
+
+            let del2 = handle_providers_route(HttpRequest {
+                method: "DELETE", path: "/api/providers/accounts/claude/work", query: "",
+            })
+            assert del2 is .Some(dr2) && dr2.status == 404u16
+        }
+    }
+}

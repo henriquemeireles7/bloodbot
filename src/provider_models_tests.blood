@@ -1,0 +1,209 @@
+namespace bloodbot
+
+// Unit & integration tests for rich provider model catalogs, local CLI
+// discovery (Claude settings, Codex models_cache/config.toml, Gemini settings),
+// actionable provider diagnostics, and built-in one-click ACP presets.
+
+priv fn pm_find_model(models: [ModelInfo], id: str) -> Option<ModelInfo> {
+    for m in models {
+        if m.id == id { return .Some(m.clone()) }
+    }
+    .None
+}
+
+test "curated provider catalogs expose up-to-date models, context windows, and per-model efforts" {
+    let claude = claude_catalog_models()
+    assert pm_find_model(claude.view_of(), "claude-opus-4-6") is .Some(opus)
+        && opus.efforts == ["low", "medium", "high", "max"]
+        && opus.context_window == 200_000
+        && opus.source == "catalog"
+    assert pm_find_model(claude.view_of(), "claude-sonnet-4-6") is .Some(son)
+        && son.efforts == ["low", "medium", "high", "max"]
+    assert pm_find_model(claude.view_of(), "claude-haiku-4-5") is .Some(hai)
+        && hai.efforts == ["low", "medium", "high"]
+    assert pm_find_model(claude.view_of(), "opus").is_some()
+    assert pm_find_model(claude.view_of(), "sonnet").is_some()
+    assert pm_find_model(claude.view_of(), "haiku").is_some()
+
+    let codex = codex_catalog_models()
+    assert pm_find_model(codex.view_of(), "gpt-5.4") is .Some(g54)
+        && g54.efforts == ["low", "medium", "high", "xhigh"]
+        && g54.context_window == 272_000
+    assert pm_find_model(codex.view_of(), "gpt-5.3-codex").is_some()
+    assert pm_find_model(codex.view_of(), "gpt-5.2-codex").is_some()
+    assert pm_find_model(codex.view_of(), "gpt-5-mini").is_some()
+    assert pm_find_model(codex.view_of(), "o3") is .Some(o3)
+        && o3.efforts == ["low", "medium", "high"]
+    assert pm_find_model(codex.view_of(), "o4-mini").is_some()
+
+    let gemini = gemini_catalog_models()
+    assert pm_find_model(gemini.view_of(), "gemini-2.5-pro") is .Some(g25)
+        && g25.efforts == ["low", "medium", "high"]
+        && g25.context_window == 1_048_576
+    assert pm_find_model(gemini.view_of(), "gemini-2.5-flash").is_some()
+    assert pm_find_model(gemini.view_of(), "gemini-3-pro").is_some()
+    assert pm_find_model(gemini.view_of(), "gemini-3-flash").is_some()
+}
+
+test "parse_codex_models_cache and config.toml discover newly released models and efforts" {
+    let cache_json = r#"{"models":[{"slug":"gpt-5.5-codex","display_name":"GPT-5.5 Codex","context_window":400000,"supported_reasoning_levels":[{"effort":"low"},{"effort":"medium"},{"effort":"high"},{"effort":"xhigh"}]},{"slug":"gpt-5.4","context_window":300000},"gpt-5.6-preview"]}"#
+    let parsed = parse_codex_models_cache(cache_json)
+    assert parsed.len() == 3u64
+    assert pm_find_model(parsed.view_of(), "gpt-5.5-codex") is .Some(m)
+        && m.label == "GPT-5.5 Codex"
+        && m.context_window == 400_000
+        && m.efforts == ["low", "medium", "high", "xhigh"]
+        && m.source == "cache"
+    assert pm_find_model(parsed.view_of(), "gpt-5.6-preview").is_some()
+
+    let toml = "# Codex config\nmodel = \"gpt-5.7-edge\" # comment\n[profiles.fast]\nmodel = 'gpt-5-nano'\nother = \"ignored\"\n"
+    let from_toml = parse_codex_config_toml_models(toml)
+    assert from_toml.len() == 2u64
+    assert from_toml[0u64].id == "gpt-5.7-edge"
+    assert from_toml[1u64].id == "gpt-5-nano"
+
+    // Malformed JSON returns empty without panicking.
+    assert parse_codex_models_cache("{not valid json").is_empty()
+}
+
+test "list_provider_models_in merges local Claude, Codex, and Gemini settings from isolated home" {
+    provide { std.sys.Host } {
+        let root = "/tmp/bb-pm-models-${now_ms()}"
+        let data_dir = "${root}/data"
+        let home = "${root}/home"
+        std.sys.Fs.make_dir_all("${home}/.claude")?
+        std.sys.Fs.make_dir_all("${home}/.codex")?
+        std.sys.Fs.make_dir_all("${home}/.gemini")?
+        defer wtest_cleanup_tree(root)
+
+        std.sys.write_text("${home}/.claude/settings.json", r#"{"model":"claude-opus-4-7-preview","availableModels":["claude-sonnet-4-6","claude-custom-1"]}"#)?
+        std.sys.write_text("${home}/.codex/models_cache.json", r#"{"models":[{"slug":"gpt-5.5-codex","display_name":"GPT-5.5 Codex"}]}"#)?
+        std.sys.write_text("${home}/.codex/config.toml", "model = \"gpt-5.8-alpha\"\n")?
+        std.sys.write_text("${home}/.gemini/settings.json", r#"{"model":{"name":"gemini-3-ultra"},"models":["gemini-2.5-pro","gemini-3-experimental"]}"#)?
+
+        let cl = list_provider_models_in(data_dir, home, "claude", false, 1000)
+        assert pm_find_model(cl.view_of(), "claude-opus-4-6").is_some()
+        assert pm_find_model(cl.view_of(), "claude-opus-4-7-preview") is .Some(cm) && cm.source == "cache"
+        assert pm_find_model(cl.view_of(), "claude-custom-1").is_some()
+
+        let cx = list_provider_models_in(data_dir, home, "codex", false, 1000)
+        assert pm_find_model(cx.view_of(), "gpt-5.4").is_some()
+        assert pm_find_model(cx.view_of(), "gpt-5.5-codex").is_some()
+        assert pm_find_model(cx.view_of(), "gpt-5.8-alpha").is_some()
+
+        let gm = list_provider_models_in(data_dir, home, "gemini", false, 1000)
+        assert pm_find_model(gm.view_of(), "gemini-2.5-pro").is_some()
+        assert pm_find_model(gm.view_of(), "gemini-3-ultra") is .Some(gu) && gu.source == "cache"
+        assert pm_find_model(gm.view_of(), "gemini-3-experimental").is_some()
+    }
+}
+
+test "detect_provider_diagnostic catches OpenCode v1->v2 SQLite schema mismatch, missing npm, and expired OAuth" {
+    let oc_err = "SQLiteError: no such column: session.parent_id while running migration"
+    let oc_diag = detect_provider_diagnostic("opencode", oc_err)
+    assert oc_diag.contains("v1->v2")
+    assert oc_diag.contains("opencode.db")
+    assert oc_diag.contains("opencode models")
+
+    let oc_db = detect_provider_diagnostic("opencode", "Error: database schema migration failed")
+    assert oc_db.contains("v1->v2")
+
+    let npm_diag = detect_provider_diagnostic("codex", "npm is required to install codex")
+    assert npm_diag.contains("Node.js")
+    assert npm_diag.contains("codex")
+
+    let oauth_diag = detect_provider_diagnostic("claude", "OAuth token expired: invalid_grant")
+    assert oauth_diag.contains("claude auth login")
+
+    let limit_diag = detect_provider_diagnostic("claude", "5-hour usage limit reached")
+    assert limit_diag.contains("second account")
+
+    assert detect_provider_diagnostic("claude", "claude subscription cli ready").is_empty()
+    assert detect_provider_diagnostic("opencode", "").is_empty()
+
+    // ProviderCard surfaces diagnostics directly from note.
+    let card = provider_card_from(ProviderStatus {
+        name: "opencode", available: true, auth_detected: true,
+        note: "SQLiteError: no such column: session.parent_id",
+    })
+    assert card.diagnostic.contains("v1->v2")
+}
+
+priv layer PmPresetTestEnv(dir: str, path_env: str): std.sys.Env needs { std.sys.Env } {
+    fn var(name: str) -> Option<str> {
+        if name == "BLOODBOT_HOME" { return .Some(dir.clone()) }
+        if name == "PATH" { return .Some(path_env.clone()) }
+        std.sys.Env.var(name)
+    }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> {
+        if name == "BLOODBOT_HOME" { return .Some(std.bytes.Bytes.from_vec(std.bytes.of_str(dir))) }
+        if name == "PATH" { return .Some(std.bytes.Bytes.from_vec(std.bytes.of_str(path_env))) }
+        std.sys.Env.var_bytes(name)
+    }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { std.sys.Env.vars_bytes() }
+    fn arg(i: u64) -> Option<str> { std.sys.Env.arg(i) }
+    fn arg0_bytes() -> Option<std.bytes.Bytes> { std.sys.Env.arg0_bytes() }
+    fn arg_bytes(i: u64) -> Option<std.bytes.Bytes> { std.sys.Env.arg_bytes(i) }
+    fn hostname() -> str fails { std.sys.IoError } { std.sys.Env.hostname()? }
+}
+
+test "ACP presets list all 8 built-ins, detect PATH binary without spawning, and support 1-click HTTP add" {
+    provide { std.sys.Host } {
+        let root = "/tmp/bb-acp-presets-${now_ms()}"
+        let data_dir = "${root}/data"
+        let bin_dir = "${root}/bin"
+        std.sys.Fs.make_dir_all(data_dir)?
+        std.sys.Fs.make_dir_all(bin_dir)?
+        defer wtest_cleanup_tree(root)
+
+        // Create a dummy goose binary in fake PATH (must NOT be executed during preset listing).
+        std.sys.write_text("${bin_dir}/goose", "#!/bin/sh\nexit 99\n")?
+
+        provide { PmPresetTestEnv(data_dir, bin_dir) } {
+            let list_resp = handle_providers_route(HttpRequest {
+                method: "GET", path: "/api/providers/acp/presets", query: "",
+            })
+            assert list_resp is .Some(lr) && lr.status == 200u16
+            let lr_body = match list_resp { .Some(r) => r.body, .None => "" }
+            let presets = std.json.decode<Vec<AcpPreset>>(lr_body)?
+            assert presets.len() == 8u64
+
+            let found_goose = false
+            let found_copilot = false
+            let found_vibe = false
+            for p in presets {
+                if p.id == "goose" {
+                    found_goose = true
+                    assert p.command == "goose"
+                    assert p.args == ["acp"]
+                    assert p.install_mac == "brew install block-goose-cli"
+                    assert p.installed
+                    assert p.binary_path == "${bin_dir}/goose"
+                    assert !p.already_added
+                }
+                if p.id == "copilot" { found_copilot = true; assert p.args == ["--acp"] }
+                if p.id == "vibe" { found_vibe = true; assert p.command == "vibe-acp" && p.args.is_empty() }
+            }
+            assert found_goose && found_copilot && found_vibe
+
+            // 1-click add unknown preset returns 404.
+            let bad = handle_providers_route(HttpRequest {
+                method: "POST", path: "/api/providers/acp/presets/unknown-tool", query: "",
+            })
+            assert bad is .Some(br) && br.status == 404u16
+
+            // 1-click add Goose succeeds and marks already_added=true on subsequent GET.
+            let add = handle_providers_route(HttpRequest {
+                method: "POST", path: "/api/providers/acp/presets/goose", query: "",
+            })
+            assert add is .Some(ar) && ar.status == 200u16 && ar.body.contains("\"id\":\"goose\"")
+
+            let after = acp_builtin_presets()
+            let goose_added = false
+            for p in after {
+                if p.id == "goose" { goose_added = p.already_added }
+            }
+            assert goose_added
+        }
+    }
+}

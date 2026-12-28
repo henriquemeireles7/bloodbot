@@ -10,15 +10,21 @@ test "model lines keep provider/model ids and drop noise" {
     assert !ms[0].is_default
 }
 
-test "claude offers CLI default plus aliases, codex only the default" {
-    let c = static_models("claude")
-    assert c.len() == 4u64
+test "claude and codex offer curated catalogs with default entry and reasoning efforts" {
+    let c = catalog_models_for("claude")
+    assert c.len() == 7u64
     assert c[0].is_default
     assert c[0].id == ""
-    assert c[1].id == "fable"
-    let x = static_models("codex")
-    assert x.len() == 1u64
+    assert c[1].id == "claude-opus-4-6"
+    assert c[1].efforts.len() == 4u64
+    assert c[2].id == "claude-sonnet-4-6"
+    assert c[3].id == "claude-haiku-4-5"
+    assert c[3].efforts.len() == 3u64
+    let x = catalog_models_for("codex")
+    assert x.len() == 7u64
     assert x[0].is_default
+    assert x[1].id == "gpt-5.4"
+    assert x[1].efforts.len() == 4u64
 }
 
 test "provider card needs the CLI for signed_in and ready, extracts plan, respects login_optional" {
@@ -89,7 +95,8 @@ test "providers route rejects unknown ids and handles models, actions, and ACP C
         let claude = handle_providers_route(HttpRequest { method: "GET", path: "/api/providers/claude/models", query: "" })
         if claude is .Some(resp) {
             assert resp.status == 200u16
-            assert resp.body.contains("fable")
+            assert resp.body.contains("claude-opus-4-6")
+            assert resp.body.contains("\"efforts\"")
         } else { assert false }
 
         let bad_acp = handle_providers_route(HttpRequest { method: "POST", path: "/api/providers/acp", query: "", body: "{\"id\":\"bad;id\",\"label\":\"Bad\",\"command\":\"echo\"}" })

@@ -7,15 +7,20 @@ namespace bloodbot
 //   GET    /api/providers/acp             -> [AcpProviderConfig]
 //   POST   /api/providers/acp             -> AcpProviderConfig
 //   DELETE /api/providers/acp/<id>        -> {"ok":true,"deleted":bool}
+//   GET    /api/providers/acp/presets     -> [AcpPreset]
+//   POST   /api/providers/acp/presets/<id> -> AcpProviderConfig
+//   GET    /api/providers/accounts        [?refresh=1] -> [ProviderAccountView]
+//   POST   /api/providers/accounts        -> ProviderAccount
+//   DELETE /api/providers/accounts/<p>/<s> -> {"ok":true,"deleted":bool}
 //   GET    /api/providers/<id>/models     -> [ModelInfo]
 //   POST   /api/providers/<id>/test       -> ProviderTestResult
 //   GET    /api/providers/<id>/test       -> ProviderTestResult
 //   POST   /api/providers/<id>/install    -> ProviderActionState
 //   GET    /api/providers/<id>/install    -> ProviderActionState
 //   POST   /api/providers/<id>/install/cancel -> ProviderActionState
-//   POST   /api/providers/<id>/login      -> ProviderActionState
-//   GET    /api/providers/<id>/login      -> ProviderActionState
-//   POST   /api/providers/<id>/login/cancel   -> ProviderActionState
+//   POST   /api/providers/<id>/login      [?account=slug] -> ProviderActionState
+//   GET    /api/providers/<id>/login      [?account=slug] -> ProviderActionState
+//   POST   /api/providers/<id>/login/cancel [?account=slug] -> ProviderActionState
 
 const MODELS_CACHE_TTL_MS: i64 = 600_000
 const MODELS_FAIL_RETRY_MS: i64 = 60_000
@@ -28,6 +33,9 @@ pub struct ModelInfo {
     pub id: str
     pub label: str
     pub is_default: bool = false
+    pub efforts: Vec<str> = []
+    pub context_window: i64 = 0
+    pub source: str = ""
 }
 
 @derive(std.Json, Eq, Show)
@@ -50,6 +58,8 @@ pub struct ProviderCard {
     pub auth_state: str = ""
     pub plan: str = ""
     pub is_acp: bool = false
+    pub diagnostic: str = ""
+    pub accounts_count: i64 = 0
 }
 
 @derive(std.Json, Eq, Show)
@@ -114,7 +124,15 @@ pub fn provider_card_from(st: ProviderStatus) -> ProviderCard {
     card.version = st.version.clone()
     card.binary_path = st.binary_path.clone()
     card.note = st.note.clone()
+    card.diagnostic = detect_provider_diagnostic(card.id, card.note)
     card
+}
+
+priv fn enrich_provider_card(data_dir: str, mut card: ProviderCard) needs { std.sys.Fs } {
+    if card.diagnostic.is_empty() {
+        card.diagnostic = read_provider_diagnostic_in(data_dir, card.id, card.note)
+    }
+    card.accounts_count = count_provider_accounts_in(data_dir, card.id)
 }
 
 priv fn provider_cards_cache_path() -> str needs { std.sys.Env } {
@@ -142,23 +160,26 @@ ${encoded}")?
     } catch { std.sys.IoError { .. } => () }
 }
 
+pub fn list_provider_cards_at(refresh: bool, now: i64) -> Vec<ProviderCard> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let data_dir = default_data_dir()
+    let out: Vec<ProviderCard> = []
+    for st in detect_providers_at(refresh, now) {
+        let card = provider_card_from(st)
+        enrich_provider_card(data_dir, mut card)
+        out.push(card)
+    }
+    for acp in acp_provider_cards() { out.push(acp.clone()) }
+    out
+}
+
 pub fn list_provider_cards_json_at(refresh: bool, now: i64) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     if !refresh {
         if read_provider_cards_json_cache(now) is .Some(cached_json) { return cached_json }
     }
-    let out: Vec<ProviderCard> = []
-    for st in detect_providers_at(refresh, now) { out.push(provider_card_from(st)) }
-    for acp in acp_provider_cards() { out.push(acp.clone()) }
+    let out = list_provider_cards_at(refresh, now)
     let encoded = std.json.encode(out)
     write_provider_cards_json_cache(now, encoded)
     encoded
-}
-
-pub fn list_provider_cards_at(refresh: bool, now: i64) -> Vec<ProviderCard> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
-    let out: Vec<ProviderCard> = []
-    for st in detect_providers_at(refresh, now) { out.push(provider_card_from(st)) }
-    for acp in acp_provider_cards() { out.push(acp.clone()) }
-    out
 }
 
 pub fn list_provider_cards_fresh(refresh: bool) -> Vec<ProviderCard> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
@@ -175,20 +196,6 @@ pub fn parse_model_lines(raw: str) -> Vec<ModelInfo> {
         out.push(ModelInfo { id: t.clone(), label: t.clone() })
     }
     out
-}
-
-priv fn static_models(id: str) -> Vec<ModelInfo> {
-    let out: Vec<ModelInfo> = [ModelInfo { id: "", label: "CLI default", is_default: true }]
-    if id == "claude" {
-        out.push(ModelInfo { id: "fable", label: "Fable (latest)" })
-        out.push(ModelInfo { id: "opus", label: "Opus (latest)" })
-        out.push(ModelInfo { id: "sonnet", label: "Sonnet (latest)" })
-    }
-    out
-}
-
-priv fn models_cache_path(id: str) -> str needs { std.sys.Env } {
-    std.path.join(default_data_dir(), "cache/models-${id}.txt")
 }
 
 // Cache file: first line is the write time in ms, the rest is CLI output.
@@ -222,40 +229,8 @@ priv fn read_models_cache(path: str, now: i64) -> Option<str> needs { std.sys.Fs
     models_cache_fresh(read_cache_text(path), now)
 }
 
-priv fn probe_opencode_models() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
-    let bin = find_opencode_bin()
-    if bin.is_empty() { return "" }
-    let cmd = std.sys.command(bin)
-    scrub_child_env(mut cmd)
-    std.sys.arg(mut cmd, "models")
-    std.sys.timeout(mut cmd, MODELS_PROBE_TIMEOUT_NS)
-    try {
-        let out = std.sys.Process.run_status(cmd)?
-        if out.timed_out || !exit_ok(out.status) { "" } else { out.stdout.clone() }
-    } catch { std.sys.IoError { .. } => "" }
-}
-
 pub fn list_provider_models(id: str, refresh: bool) -> Vec<ModelInfo> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
-    let out = static_models(id)
-    if id != "opencode" { return out }
-    let path = models_cache_path(id)
-    let now = now_ms()
-    let cached: Option<str> = if refresh { .None } else { read_models_cache(path, now) }
-    let raw = match move cached {
-        .Some(r) => r
-        .None => {
-            let fresh = probe_opencode_models()
-            let ok = !fresh.trim().is_empty()
-            let text = if ok { "${now}\n${fresh}" } else { models_cache_after_fail(read_cache_text(path), now) }
-            try {
-                std.sys.Fs.make_dir_all(std.path.join(default_data_dir(), "cache"))?
-                std.sys.write_text(path, text)?
-            } catch { std.sys.IoError { .. } => {} }
-            if ok { fresh } else { models_cache_fresh(text, now) ?? "" }
-        }
-    }
-    for m in parse_model_lines(raw) { out.push(m.clone()) }
-    out
+    list_provider_models_in(default_data_dir(), default_home_dir(), id, refresh, now_ms())
 }
 
 pub fn run_provider_test(id: str, model: str) -> ProviderTestResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
@@ -406,7 +381,28 @@ priv fn parse_acp_body(body: str) -> Result<AcpProviderConfig, str> {
     } catch { std.json.Bad { .. } => .Err("invalid ACP provider payload") }
 }
 
+priv fn handle_acp_presets_route(req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env } {
+    if req.method == "GET" && req.path == "/api/providers/acp/presets" {
+        return .Some(ok_json(acp_builtin_presets()))
+    }
+    if req.method == "POST" && req.path.starts_with("/api/providers/acp/presets/") {
+        let preset_id = req.path[27u64..req.path.len()].clone()
+        if preset_id.is_empty() || preset_id.contains("/") {
+            return .Some(http_error(400u16, "invalid acp preset id"))
+        }
+        return match add_acp_preset(preset_id) {
+            .Ok(saved) => { invalidate_provider_cards_cache(); .Some(ok_json(saved)) }
+            .Err(msg) => {
+                let code = if msg.starts_with("unknown acp preset") { 404u16 } else { 400u16 }
+                .Some(http_error(code, msg))
+            }
+        }
+    }
+    .None
+}
+
 priv fn handle_acp_providers_route(req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env } {
+    if handle_acp_presets_route(req) is .Some(r) { return .Some(r) }
     if req.method == "GET" && req.path == "/api/providers/acp" {
         return .Some(ok_json(list_acp_providers()))
     }
@@ -431,17 +427,84 @@ priv fn handle_acp_providers_route(req: HttpRequest) -> Option<HttpResponse> nee
     .None
 }
 
-priv fn handle_provider_action_kind(req: HttpRequest, kind: str) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
-    let suffix = "/${kind}"
-    let cancel_suffix = "/${kind}/cancel"
-    if req.method == "POST" && s04_seg_between(req.path, "/api/providers/", cancel_suffix) is .Some(pid) {
-        if !is_builtin_provider(pid) { return .Some(http_error(404u16, "unknown provider: ${pid}")) }
-        return .Some(ok_json(cancel_provider_action(kind, pid)))
+priv fn parse_delete_account_path(path: str) -> Option<(str, str)> {
+    let prefix = "/api/providers/accounts/"
+    if !path.starts_with(prefix) { return .None }
+    let rest = path[prefix.len()..path.len()].clone()
+    let sl = try { rest.find("/")? } catch { NotFound { .. } => return .None }
+    let prov = rest[0u64..sl].clone()
+    let slug = rest[(sl + 1u64)..rest.len()].clone()
+    if prov.is_empty() || slug.is_empty() || slug.contains("/") { return .None }
+    .Some((prov, slug))
+}
+
+priv fn handle_provider_accounts_route(req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if req.method == "GET" && req.path == "/api/providers/accounts" {
+        return .Some(ok_json(list_provider_account_views(query_param(req.query, "refresh") == "1")))
     }
-    if s04_seg_between(req.path, "/api/providers/", suffix) is .Some(pid) {
-        if !is_builtin_provider(pid) { return .Some(http_error(404u16, "unknown provider: ${pid}")) }
-        if req.method == "POST" { return .Some(ok_json(start_provider_action(kind, pid))) }
-        if req.method == "GET" { return .Some(ok_json(read_provider_action(kind, pid, now_ms()))) }
+    if req.method == "POST" && req.path == "/api/providers/accounts" {
+        let prov = s04_json_str(req.body, "provider", "")
+        let slug = s04_json_str(req.body, "slug", "")
+        let label = s04_json_str(req.body, "label", "")
+        return match create_provider_account_in(default_data_dir(), prov, slug, label, now_ms()) {
+            .Ok(saved) => { invalidate_provider_cards_cache(); .Some(ok_json(saved)) }
+            .Err(msg) => .Some(http_error(400u16, msg))
+        }
+    }
+    if req.method == "DELETE" && parse_delete_account_path(req.path) is .Some((prov, slug)) {
+        return match delete_provider_account_in(default_data_dir(), prov, slug) {
+            .Ok(deleted) => {
+                if deleted {
+                    invalidate_provider_cards_cache()
+                    .Some(http_json(200u16, "OK", "{\"ok\":true,\"deleted\":true}"))
+                } else {
+                    .Some(http_error(404u16, "provider account not found: ${prov}@${slug}"))
+                }
+            }
+            .Err(msg) => .Some(http_error(400u16, msg))
+        }
+    }
+    .None
+}
+
+priv fn pa_extract_action_account(req: HttpRequest, kind: str) -> Result<str, HttpResponse> {
+    let account = if kind == "login" { query_param(req.query, "account").trim() } else { "" }
+    if !account.is_empty() && !is_valid_account_slug(account) {
+        return .Err(http_error(400u16, "invalid account slug: ${account}"))
+    }
+    .Ok(account)
+}
+
+priv fn handle_provider_action_cancel(req: HttpRequest, kind: str, pid: str) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if !is_builtin_provider(pid) { return http_error(404u16, "unknown provider: ${pid}") }
+    let account = match pa_extract_action_account(req, kind) { .Ok(a) => a, .Err(resp) => return resp }
+    let st = if account.is_empty() { cancel_provider_action(kind, pid) } else { cancel_provider_action_for(kind, pid, account) }
+    ok_json(st)
+}
+
+priv fn handle_provider_action_exec(req: HttpRequest, kind: str, pid: str) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if !is_builtin_provider(pid) { return .Some(http_error(404u16, "unknown provider: ${pid}")) }
+    let account = match pa_extract_action_account(req, kind) { .Ok(a) => a, .Err(resp) => return .Some(resp) }
+    if !account.is_empty() && resolve_account_env(default_data_dir(), pid, account).is_none() {
+        return .Some(http_error(404u16, "provider account not found: ${pid}@${account}"))
+    }
+    if req.method == "POST" {
+        let st = if account.is_empty() { start_provider_action(kind, pid) } else { start_provider_action_for(kind, pid, account) }
+        return .Some(ok_json(st))
+    }
+    if req.method == "GET" {
+        let st = if account.is_empty() { read_provider_action(kind, pid, now_ms()) } else { read_provider_action_for(kind, pid, account, now_ms()) }
+        return .Some(ok_json(st))
+    }
+    .None
+}
+
+priv fn handle_provider_action_kind(req: HttpRequest, kind: str) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if req.method == "POST" && s04_seg_between(req.path, "/api/providers/", "/${kind}/cancel") is .Some(pid) {
+        return .Some(handle_provider_action_cancel(req, kind, pid))
+    }
+    if s04_seg_between(req.path, "/api/providers/", "/${kind}") is .Some(pid) {
+        return handle_provider_action_exec(req, kind, pid)
     }
     .None
 }
@@ -451,6 +514,7 @@ pub fn handle_providers_route(req: HttpRequest) -> Option<HttpResponse> needs { 
     if req.method == "GET" && req.path == "/api/providers" {
         return .Some(http_json(200u16, "OK", list_provider_cards_json_at(query_param(req.query, "refresh") == "1", now_ms())))
     }
+    if handle_provider_accounts_route(req) is .Some(r) { return .Some(r) }
     if handle_acp_providers_route(req) is .Some(r) { return .Some(r) }
     if handle_provider_action_kind(req, "install") is .Some(r) { return .Some(r) }
     if handle_provider_action_kind(req, "login") is .Some(r) { return .Some(r) }

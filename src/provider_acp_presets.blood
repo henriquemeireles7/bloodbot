@@ -1,0 +1,170 @@
+namespace bloodbot
+
+// Built-in one-click ACP provider presets with pure PATH binary detection
+// (zero subprocess execution) and validation through the ACP registry.
+
+@derive(std.Json, Eq, Show)
+pub struct AcpPreset {
+    pub id: str
+    pub label: str
+    pub installed: bool = false
+    pub already_added: bool = false
+    pub binary_path: str = ""
+    pub command: str
+    pub args: Vec<str> = []
+    pub blurb: str = ""
+    pub install_cmd: str = ""
+    pub install_mac: str = ""
+    pub login_cmd: str = ""
+    pub docs_url: str = ""
+}
+
+priv fn acp_preset_catalog() -> Vec<AcpPreset> {
+    [
+        AcpPreset {
+            id: "goose",
+            label: "Goose",
+            blurb: "Block's open-source Goose agent over ACP",
+            command: "goose",
+            args: ["acp"],
+            install_cmd: "curl -fsSL https://github.com/block/goose/releases/download/stable/download_cli.sh | bash",
+            install_mac: "brew install block-goose-cli",
+            login_cmd: "goose configure",
+            docs_url: "https://block.github.io/goose/docs/",
+        },
+        AcpPreset {
+            id: "cursor",
+            label: "Cursor Agent",
+            blurb: "Cursor CLI agent over ACP",
+            command: "cursor-agent",
+            args: ["acp"],
+            install_cmd: "curl https://cursor.com/install -fsS | bash",
+            install_mac: "curl https://cursor.com/install -fsS | bash",
+            login_cmd: "cursor-agent login",
+            docs_url: "https://docs.cursor.com/cli",
+        },
+        AcpPreset {
+            id: "copilot",
+            label: "GitHub Copilot",
+            blurb: "GitHub Copilot CLI agent over ACP",
+            command: "copilot",
+            args: ["--acp"],
+            install_cmd: "npm install -g @github/copilot",
+            install_mac: "brew install copilot-cli",
+            login_cmd: "copilot login",
+            docs_url: "https://docs.github.com/en/copilot",
+        },
+        AcpPreset {
+            id: "cline",
+            label: "Cline",
+            blurb: "Cline coding agent over ACP",
+            command: "cline",
+            args: ["acp"],
+            install_cmd: "npm install -g cline",
+            install_mac: "npm install -g cline",
+            login_cmd: "cline auth",
+            docs_url: "https://docs.cline.bot",
+        },
+        AcpPreset {
+            id: "kimi",
+            label: "Kimi CLI",
+            blurb: "Moonshot Kimi CLI agent over ACP",
+            command: "kimi",
+            args: ["acp"],
+            install_cmd: "uv tool install kimi-cli",
+            install_mac: "uv tool install kimi-cli",
+            login_cmd: "kimi login",
+            docs_url: "https://moonshotai.github.io/kimi-cli/",
+        },
+        AcpPreset {
+            id: "vibe",
+            label: "Mistral Vibe",
+            blurb: "Mistral Vibe coding agent over ACP",
+            command: "vibe-acp",
+            args: [],
+            install_cmd: "uv tool install mistral-vibe",
+            install_mac: "uv tool install mistral-vibe",
+            login_cmd: "vibe",
+            docs_url: "https://docs.mistral.ai",
+        },
+        AcpPreset {
+            id: "grok",
+            label: "Grok CLI",
+            blurb: "xAI Grok CLI agent over ACP",
+            command: "grok",
+            args: ["acp"],
+            install_cmd: "npm install -g @vibe-kit/grok-cli",
+            install_mac: "npm install -g @vibe-kit/grok-cli",
+            login_cmd: "grok",
+            docs_url: "https://docs.x.ai",
+        },
+        AcpPreset {
+            id: "amp",
+            label: "Amp",
+            blurb: "Sourcegraph Amp coding agent over ACP",
+            command: "amp",
+            args: ["acp"],
+            install_cmd: "npm install -g @sourcegraph/amp",
+            install_mac: "npm install -g @sourcegraph/amp",
+            login_cmd: "amp login",
+            docs_url: "https://ampcode.com/manual",
+        },
+    ]
+}
+
+priv fn acp_preset_is_added(existing: [AcpProviderConfig], id: str) -> bool {
+    for item in existing {
+        if item.id == id { return true }
+    }
+    false
+}
+
+pub fn find_acp_preset(id: str) -> Option<AcpPreset> {
+    let want = std.text.ascii_lower_str(id.trim())
+    for p in acp_preset_catalog() {
+        if p.id == want { return .Some(p.clone()) }
+    }
+    .None
+}
+
+/// Lists all built-in ACP presets with live PATH binary detection and
+/// `already_added` status. Zero subprocesses spawned.
+pub fn acp_builtin_presets_in(data_dir: str) -> Vec<AcpPreset> needs { std.sys.Fs, std.sys.Env } {
+    let existing = list_acp_providers_in(data_dir)
+    let out: Vec<AcpPreset> = []
+    for p in acp_preset_catalog() {
+        let bin = resolve_acp_command(p.command)
+        let item = p.clone()
+        item.binary_path = bin.clone()
+        item.installed = !bin.is_empty()
+        item.already_added = acp_preset_is_added(existing.view_of(), item.id)
+        out.push(item)
+    }
+    out
+}
+
+pub fn acp_builtin_presets() -> Vec<AcpPreset> needs { std.sys.Fs, std.sys.Env } {
+    acp_builtin_presets_in(default_data_dir())
+}
+
+pub fn add_acp_preset_in(data_dir: str, preset_id: str) -> Result<AcpProviderConfig, str> needs { std.sys.Fs } {
+    let .Some(p) = find_acp_preset(preset_id) else {
+        return .Err("unknown acp preset: ${preset_id}")
+    }
+    let cfg = AcpProviderConfig {
+        id: p.id,
+        label: p.label,
+        blurb: p.blurb,
+        command: p.command,
+        args: p.args,
+        install_cmd: p.install_cmd,
+        install_mac: p.install_mac,
+        login_cmd: p.login_cmd,
+        docs_url: p.docs_url,
+    }
+    upsert_acp_provider_in(data_dir, cfg)
+}
+
+pub fn add_acp_preset(preset_id: str) -> Result<AcpProviderConfig, str> needs { std.sys.Fs, std.sys.Env } {
+    add_acp_preset_in(default_data_dir(), preset_id)
+}

@@ -1,0 +1,520 @@
+namespace bloodbot
+
+// Rich live model catalogs with per-model reasoning effort capabilities,
+// local CLI settings/cache discovery, and actionable provider diagnostics.
+
+const PM_DIAG_MAX_BYTES: u64 = 512u64
+
+// ---------------------------------------------------------------------------
+// Per-Model Reasoning Effort Capabilities
+// ---------------------------------------------------------------------------
+
+priv fn pm_claude_efforts(low: str) -> Vec<str> {
+    if low.contains("haiku") { return ["low", "medium", "high"] }
+    ["low", "medium", "high", "max"]
+}
+
+priv fn pm_codex_efforts(low: str) -> Vec<str> {
+    if low.starts_with("o3") || low.starts_with("o4") {
+        return ["low", "medium", "high"]
+    }
+    ["low", "medium", "high", "xhigh"]
+}
+
+priv fn pm_gemini_efforts(low: str) -> Vec<str> {
+    if low.is_empty() || low.starts_with("gemini-2.5") || low.starts_with("gemini-3") {
+        return ["low", "medium", "high"]
+    }
+    ["low", "medium", "high"]
+}
+
+priv fn pm_generic_efforts(low: str) -> Vec<str> {
+    if low.contains("claude-opus") || low.contains("claude-sonnet") {
+        return ["low", "medium", "high", "max"]
+    }
+    if low.contains("gpt-5") { return ["low", "medium", "high", "xhigh"] }
+    if low.contains("gemini-2.5") || low.contains("gemini-3") {
+        return ["low", "medium", "high"]
+    }
+    []
+}
+
+pub fn model_efforts_for(provider: str, model_id: str) -> Vec<str> {
+    let p = std.text.ascii_lower_str(provider.trim())
+    let m = std.text.ascii_lower_str(model_id.trim())
+    match p {
+        "claude" => pm_claude_efforts(m)
+        "codex" => pm_codex_efforts(m)
+        "gemini" => pm_gemini_efforts(m)
+        _ => pm_generic_efforts(m)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Curated Up-to-Date Provider Catalogs
+// ---------------------------------------------------------------------------
+
+priv fn pm_default_model(provider: str) -> ModelInfo {
+    ModelInfo {
+        id: "",
+        label: "CLI default",
+        is_default: true,
+        efforts: model_efforts_for(provider, ""),
+        context_window: 0,
+        source: "catalog",
+    }
+}
+
+priv fn pm_cat(id: str, label: str, efforts: Vec<str>, ctx: i64) -> ModelInfo {
+    ModelInfo {
+        id: id.clone(),
+        label: label.clone(),
+        is_default: false,
+        efforts: efforts.clone(),
+        context_window: ctx,
+        source: "catalog",
+    }
+}
+
+pub fn claude_catalog_models() -> Vec<ModelInfo> {
+    let hi: Vec<str> = ["low", "medium", "high", "max"]
+    let med: Vec<str> = ["low", "medium", "high"]
+    [
+        pm_default_model("claude"),
+        pm_cat("claude-opus-4-6", "Claude Opus 4.6", hi.clone(), 200_000),
+        pm_cat("claude-sonnet-4-6", "Claude Sonnet 4.6", hi.clone(), 200_000),
+        pm_cat("claude-haiku-4-5", "Claude Haiku 4.5", med.clone(), 200_000),
+        pm_cat("opus", "Opus (latest)", hi.clone(), 200_000),
+        pm_cat("sonnet", "Sonnet (latest)", hi.clone(), 200_000),
+        pm_cat("haiku", "Haiku (latest)", med, 200_000),
+    ]
+}
+
+pub fn codex_catalog_models() -> Vec<ModelInfo> {
+    let xhi: Vec<str> = ["low", "medium", "high", "xhigh"]
+    let med: Vec<str> = ["low", "medium", "high"]
+    [
+        pm_default_model("codex"),
+        pm_cat("gpt-5.4", "GPT-5.4", xhi.clone(), 272_000),
+        pm_cat("gpt-5.3-codex", "GPT-5.3 Codex", xhi.clone(), 272_000),
+        pm_cat("gpt-5.2-codex", "GPT-5.2 Codex", xhi.clone(), 272_000),
+        pm_cat("gpt-5-mini", "GPT-5 Mini", xhi, 272_000),
+        pm_cat("o3", "o3", med.clone(), 200_000),
+        pm_cat("o4-mini", "o4-mini", med, 200_000),
+    ]
+}
+
+pub fn gemini_catalog_models() -> Vec<ModelInfo> {
+    let med: Vec<str> = ["low", "medium", "high"]
+    [
+        pm_default_model("gemini"),
+        pm_cat("gemini-2.5-pro", "Gemini 2.5 Pro", med.clone(), 1_048_576),
+        pm_cat("gemini-2.5-flash", "Gemini 2.5 Flash", med.clone(), 1_048_576),
+        pm_cat("gemini-3-pro", "Gemini 3 Pro", med.clone(), 1_048_576),
+        pm_cat("gemini-3-flash", "Gemini 3 Flash", med, 1_048_576),
+    ]
+}
+
+pub fn catalog_models_for(id: str) -> Vec<ModelInfo> {
+    match id {
+        "claude" => claude_catalog_models()
+        "codex" => codex_catalog_models()
+        "gemini" => gemini_catalog_models()
+        _ => [pm_default_model(id)]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Local Discovery Parsers (Claude settings, Codex cache/config, Gemini settings)
+// ---------------------------------------------------------------------------
+
+priv fn pm_valid_model_id(raw: str) -> bool {
+    let s = raw.trim()
+    if s.is_empty() || s.len() > 128u64 { return false }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b <= 0x20u8 || b == 0x7Fu8 || b == '"' || b == '\'' || b == '\\' { return false }
+    }
+    true
+}
+
+priv fn pm_valid_effort(raw: str) -> str {
+    let s = std.text.ascii_lower_str(raw.trim())
+    match s {
+        "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" => s
+        _ => ""
+    }
+}
+
+priv fn pm_push_unique_effort(mut out: Vec<str>, raw: str) {
+    let e = pm_valid_effort(raw)
+    if !e.is_empty() && !ags_has(out.view_of(), e) { out.push(e) }
+}
+
+priv fn pm_parse_effort_array(mut arr: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    while arr.next_elem()? is .Some(el) {
+        let k = el.kind()?
+        if k is .Str {
+            pm_push_unique_effort(mut out, el.as_str()?)
+        } else if k is .Object {
+            let e = el.str_or("effort", el.str_or("id", el.str_or("level", "")?)?)?
+            pm_push_unique_effort(mut out, e)
+        }
+    }
+    out
+}
+
+priv fn pm_extract_codex_efforts(item: std.json.Cursor, id: str) -> Vec<str> fails { std.json.Bad } {
+    for key in ["supported_reasoning_levels", "reasoning_effort_levels", "efforts"] {
+        if item.opt_field(key)? is .Some(f) && (f.kind()? is .Array) {
+            let cur = f
+            let parsed = pm_parse_effort_array(mut cur)?
+            if !parsed.is_empty() { return parsed }
+        }
+    }
+    model_efforts_for("codex", id)
+}
+
+priv fn pm_parse_codex_model_entry(item: std.json.Cursor) -> Option<ModelInfo> fails { std.json.Bad } {
+    let k = item.kind()?
+    if k is .Str {
+        let id = item.as_str()?.trim()
+        if !pm_valid_model_id(id) { return .None }
+        return .Some(ModelInfo {
+            id: id.clone(),
+            label: id.clone(),
+            efforts: model_efforts_for("codex", id),
+            source: "cache",
+        })
+    }
+    if !(k is .Object) { return .None }
+    let id = item.str_or("slug", item.str_or("id", item.str_or("model", "")?)?)?.trim()
+    if !pm_valid_model_id(id) { return .None }
+    let lbl = item.str_or("display_name", item.str_or("name", id.clone())?)?.trim()
+    let ctx = item.i64_or("context_window", 0)?
+    let eff = pm_extract_codex_efforts(item, id)?
+    .Some(ModelInfo {
+        id: id.clone(),
+        label: if lbl.is_empty() { id.clone() } else { lbl },
+        efforts: eff,
+        context_window: if ctx > 0 { ctx } else { 0 },
+        source: "cache",
+    })
+}
+
+priv fn pm_parse_codex_array(mut arr: std.json.Cursor) -> Vec<ModelInfo> fails { std.json.Bad } {
+    let out: Vec<ModelInfo> = []
+    while arr.next_elem()? is .Some(el) {
+        if pm_parse_codex_model_entry(el)? is .Some(m) { out.push(m) }
+    }
+    out
+}
+
+pub fn parse_codex_models_cache(raw: str) -> Vec<ModelInfo> {
+    let t = raw.trim()
+    if t.is_empty() { return [] }
+    try {
+        let c = std.json.Cursor.new(t)
+        let k = c.kind()?
+        if k is .Array { return pm_parse_codex_array(mut c)? }
+        if k is .Object {
+            if c.opt_field("models")? is .Some(arr) && (arr.kind()? is .Array) {
+                let cur = arr
+                return pm_parse_codex_array(mut cur)?
+            }
+        }
+        []
+    } catch { std.json.Bad { .. } => [] }
+}
+
+priv fn pm_strip_toml_comment(line: str) -> str {
+    let in_sq = false
+    let in_dq = false
+    for i in 0u64..line.len() {
+        let b = line.byte(i)
+        if b == '\'' && !in_dq { in_sq = !in_sq }
+        else if b == '"' && !in_sq { in_dq = !in_dq }
+        else if b == '#' && !in_sq && !in_dq { return line[0u64..i].clone() }
+    }
+    line.clone()
+}
+
+priv fn pm_unquote_toml(raw: str) -> str {
+    let t = raw.trim()
+    if t.len() >= 2u64 {
+        let first = t.byte(0u64)
+        let last = t.byte(t.len() - 1u64)
+        if (first == '"' && last == '"') || (first == '\'' && last == '\'') {
+            return t[1u64..(t.len() - 1u64)].trim()
+        }
+    }
+    t
+}
+
+pub fn parse_codex_config_toml_models(raw: str) -> Vec<ModelInfo> {
+    let out: Vec<ModelInfo> = []
+    for line in raw.lines() {
+        let clean = pm_strip_toml_comment(line).trim()
+        let eq = try { clean.find("=")? } catch { NotFound { .. } => continue }
+        let key = clean[0u64..eq].trim()
+        if key != "model" { continue }
+        let val = pm_unquote_toml(clean[(eq + 1u64)..clean.len()].clone())
+        if !pm_valid_model_id(val) { continue }
+        out.push(ModelInfo {
+            id: val.clone(),
+            label: val.clone(),
+            efforts: model_efforts_for("codex", val),
+            source: "cache",
+        })
+    }
+    out
+}
+
+priv fn pm_extract_string_or_obj_model(v: std.json.Cursor, provider: str) -> Option<ModelInfo> fails { std.json.Bad } {
+    let k = v.kind()?
+    let id = if k is .Str {
+        v.as_str()?.trim()
+    } else if k is .Object {
+        v.str_or("id", v.str_or("name", "")?)?.trim()
+    } else {
+        ""
+    }
+    if !pm_valid_model_id(id) { return .None }
+    .Some(ModelInfo {
+        id: id.clone(),
+        label: id.clone(),
+        efforts: model_efforts_for(provider, id),
+        source: "cache",
+    })
+}
+
+priv fn pm_collect_models_array(c: std.json.Cursor, key: str, provider: str, mut out: Vec<ModelInfo>) fails { std.json.Bad } {
+    let .Some(arr) = c.opt_field(key)? else { return }
+    if !(arr.kind()? is .Array) { return }
+    while arr.next_elem()? is .Some(el) {
+        if pm_extract_string_or_obj_model(el, provider)? is .Some(m) { out.push(m) }
+    }
+}
+
+pub fn parse_claude_settings_models(raw: str) -> Vec<ModelInfo> {
+    let t = raw.trim()
+    if t.is_empty() { return [] }
+    let out: Vec<ModelInfo> = []
+    try {
+        let c = std.json.Cursor.new(t)
+        if !(c.kind()? is .Object) { return [] }
+        if c.opt_field("model")? is .Some(f) {
+            if pm_extract_string_or_obj_model(f, "claude")? is .Some(m) { out.push(m) }
+        }
+        pm_collect_models_array(c, "availableModels", "claude", mut out)?
+        pm_collect_models_array(c, "models", "claude", mut out)?
+        out
+    } catch { std.json.Bad { .. } => [] }
+}
+
+pub fn parse_gemini_settings_models(raw: str) -> Vec<ModelInfo> {
+    let t = raw.trim()
+    if t.is_empty() { return [] }
+    let out: Vec<ModelInfo> = []
+    try {
+        let c = std.json.Cursor.new(t)
+        if !(c.kind()? is .Object) { return [] }
+        if c.opt_field("model")? is .Some(f) {
+            if pm_extract_string_or_obj_model(f, "gemini")? is .Some(m) { out.push(m) }
+        }
+        pm_collect_models_array(c, "models", "gemini", mut out)?
+        out
+    } catch { std.json.Bad { .. } => [] }
+}
+
+// ---------------------------------------------------------------------------
+// Merge & Deduplication
+// ---------------------------------------------------------------------------
+
+priv fn pm_merge_one(mut out: Vec<ModelInfo>, item: ModelInfo) {
+    for cur in mut out {
+        if cur.id != item.id { continue }
+        if !item.efforts.is_empty() && cur.efforts.is_empty() { cur.efforts = item.efforts.clone() }
+        if item.context_window > 0 && cur.context_window == 0 { cur.context_window = item.context_window }
+        if !item.source.is_empty() && cur.source == "catalog" { cur.source = item.source.clone() }
+        return
+    }
+    out.push(item.clone())
+}
+
+pub fn merge_model_lists(base: Vec<ModelInfo>, discovered: Vec<ModelInfo>) -> Vec<ModelInfo> {
+    let out = base.clone()
+    for m in discovered { pm_merge_one(mut out, m.clone()) }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Actionable Provider Diagnostics
+// ---------------------------------------------------------------------------
+
+priv fn pm_login_cmd_hint(id: str) -> str {
+    match id {
+        "claude" => "claude auth login"
+        "codex" => "codex login --device-auth"
+        "gemini" => "gemini"
+        "opencode" => "opencode auth login"
+        _ => "${id} login"
+    }
+}
+
+priv fn pm_is_opencode_schema_err(id: str, low: str) -> bool {
+    if id != "opencode" && !low.contains("opencode") { return false }
+    let schema_hit = low.contains("no such column") || low.contains("no such table") || low.contains("schema mismatch")
+    if schema_hit { return true }
+    (low.contains("sqlite") || low.contains("database") || low.contains("migration"))
+        && (low.contains("error") || low.contains("fail") || low.contains("corrupt") || low.contains("column") || low.contains("table") || low.contains("schema"))
+}
+
+priv fn pm_is_missing_npm_err(low: str) -> bool {
+    (low.contains("npm") && (low.contains("not found") || low.contains("required") || low.contains("enoent")))
+        || (low.contains("node") && low.contains("command not found"))
+}
+
+priv fn pm_is_expired_oauth_err(low: str) -> bool {
+    low.contains("token expired") || low.contains("session expired")
+        || low.contains("invalid_grant") || low.contains("oauth") && (low.contains("expired") || low.contains("invalid") || low.contains("failed"))
+        || low.contains("re-authenticate") || low.contains("unauthorized")
+}
+
+pub fn detect_provider_diagnostic(id: str, stderr_or_note: str) -> str {
+    let low = std.text.ascii_lower_str(stderr_or_note.trim())
+    if low.is_empty() { return "" }
+    if pm_is_opencode_schema_err(id, low) {
+        return "OpenCode database schema mismatch (v1->v2). Fix: back up and reset ~/.local/share/opencode/opencode.db, then run 'opencode models'."
+    }
+    if pm_is_missing_npm_err(low) {
+        return "Node.js / npm is required to install ${id}. Fix: install Node.js (https://nodejs.org) or use Homebrew on macOS."
+    }
+    if pm_is_expired_oauth_err(low) {
+        return "${id} sign-in session expired or invalid. Fix: run '${pm_login_cmd_hint(id)}' or click Sign In to re-authenticate."
+    }
+    if low.contains("usage limit") || low.contains("rate limit") || low.contains("quota exceeded") {
+        return "${id} hit a plan usage or rate limit. Fix: wait for reset, switch to a backup model, or add a second account."
+    }
+    ""
+}
+
+priv fn pm_diag_path(data_dir: str, id: str) -> str {
+    std.path.join(data_dir, "cache/diag-${safe_provider_cache_key(id)}.txt")
+}
+
+pub fn save_provider_diagnostic_in(data_dir: str, id: str, diag: str) needs { std.sys.Fs } {
+    let path = pm_diag_path(data_dir, id)
+    let clean = diag.trim()
+    if clean.is_empty() {
+        let _rm = try std.sys.Fs.remove(path)
+        return
+    }
+    let clipped = if clean.len() > PM_DIAG_MAX_BYTES { truncate_preview(clean, PM_DIAG_MAX_BYTES) } else { clean }
+    try {
+        std.sys.Fs.make_dir_all(std.path.join(data_dir, "cache"))?
+        std.sys.write_text(path, clipped)?
+    } catch { std.sys.IoError { .. } => () }
+}
+
+pub fn read_provider_diagnostic_in(data_dir: str, id: str, note: str) -> str needs { std.sys.Fs } {
+    let from_note = detect_provider_diagnostic(id, note)
+    if !from_note.is_empty() { return from_note }
+    let cached = read_file_quiet(pm_diag_path(data_dir, id)).trim()
+    if !cached.is_empty() { return cached }
+    if is_builtin_provider(id) {
+        for kind in ["install", "login"] {
+            let act = read_provider_action_in(data_dir, kind, id, 0)
+            if act.state == "failed" {
+                let d = detect_provider_diagnostic(id, "${act.error}\n${act.output_tail}")
+                if !d.is_empty() { return d }
+            }
+        }
+    }
+    ""
+}
+
+// ---------------------------------------------------------------------------
+// Unified Live Model Discovery Entrypoint
+// ---------------------------------------------------------------------------
+
+priv fn pm_probe_opencode_with_err() -> (str, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let bin = find_opencode_bin()
+    if bin.is_empty() { return ("", "") }
+    let cmd = std.sys.command(bin)
+    scrub_child_env(mut cmd)
+    std.sys.arg(mut cmd, "models")
+    std.sys.timeout(mut cmd, MODELS_PROBE_TIMEOUT_NS)
+    try {
+        let out = std.sys.Process.run_status(cmd)?
+        if out.timed_out || !exit_ok(out.status) {
+            ("", "${out.stderr}\n${out.stdout}")
+        } else {
+            (out.stdout.clone(), "")
+        }
+    } catch { std.sys.IoError { .. } => ("", "") }
+}
+
+priv fn pm_parse_model_lines_src(raw: str, source: str) -> Vec<ModelInfo> {
+    let out: Vec<ModelInfo> = []
+    for m in parse_model_lines(raw) {
+        let eff = model_efforts_for("opencode", m.id)
+        out.push(ModelInfo {
+            id: m.id.clone(),
+            label: m.label.clone(),
+            is_default: m.is_default,
+            efforts: eff,
+            context_window: m.context_window,
+            source: source.clone(),
+        })
+    }
+    out
+}
+
+priv fn pm_list_opencode_models_in(data_dir: str, refresh: bool, now: i64) -> Vec<ModelInfo> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let out = catalog_models_for("opencode")
+    let path = std.path.join(data_dir, "cache/models-opencode.txt")
+    let cached: Option<str> = if refresh { .None } else { read_models_cache(path, now) }
+    let (raw, src) = match move cached {
+        .Some(r) => (r, "cache")
+        .None => {
+            let (fresh, err_out) = pm_probe_opencode_with_err()
+            let ok = !fresh.trim().is_empty()
+            if ok {
+                save_provider_diagnostic_in(data_dir, "opencode", "")
+            } else {
+                let diag = detect_provider_diagnostic("opencode", err_out)
+                if !diag.is_empty() { save_provider_diagnostic_in(data_dir, "opencode", diag) }
+            }
+            let text = if ok { "${now}\n${fresh}" } else { models_cache_after_fail(read_cache_text(path), now) }
+            try {
+                std.sys.Fs.make_dir_all(std.path.join(data_dir, "cache"))?
+                std.sys.write_text(path, text)?
+            } catch { std.sys.IoError { .. } => {} }
+            if ok { (fresh, "live") } else { (models_cache_fresh(text, now) ?? "", "cache") }
+        }
+    }
+    merge_model_lists(out, pm_parse_model_lines_src(raw, src))
+}
+
+pub fn list_provider_models_in(data_dir: str, home: str, id: str, refresh: bool, now: i64) -> Vec<ModelInfo> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if id == "claude" {
+        let discovered = parse_claude_settings_models(read_file_quiet("${home}/.claude/settings.json"))
+        return merge_model_lists(claude_catalog_models(), discovered)
+    }
+    if id == "codex" {
+        let from_cache = parse_codex_models_cache(read_file_quiet("${home}/.codex/models_cache.json"))
+        let from_toml = parse_codex_config_toml_models(read_file_quiet("${home}/.codex/config.toml"))
+        let step1 = merge_model_lists(codex_catalog_models(), from_cache)
+        return merge_model_lists(step1, from_toml)
+    }
+    if id == "gemini" {
+        let discovered = parse_gemini_settings_models(read_file_quiet("${home}/.gemini/settings.json"))
+        return merge_model_lists(gemini_catalog_models(), discovered)
+    }
+    if id == "opencode" {
+        return pm_list_opencode_models_in(data_dir, refresh, now)
+    }
+    catalog_models_for(id)
+}

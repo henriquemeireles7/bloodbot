@@ -6,6 +6,8 @@ namespace bloodbot
 //   - "codex:gpt-5"                   -> provider "codex", model "gpt-5"
 //   - "opencode:opencode/big-pickle"  -> provider "opencode", model "opencode/big-pickle"
 //   - "acp:goose" / "acp:goose:fast"  -> provider "acp:goose", model "" / "fast"
+//   - "claude@work:sonnet"            -> provider "claude@work", model "sonnet"
+//   - "claude@work"                   -> provider "claude@work", model ""
 //   - "gemini" / "codex:"             -> provider with default model ""
 
 priv const FAILOVER_CONTEXT_HEADER: str = "## Prior conversation context (continued after provider failover)\n"
@@ -40,7 +42,10 @@ pub struct FailoverOutcome {
 priv fn is_known_backup_provider(p: str) -> bool {
     match p {
         "claude" | "codex" | "gemini" | "antigravity" | "opencode" | "mock" => true
-        _ => false
+        _ => {
+            let (base, acct) = parse_provider_account_spec(p)
+            !acct.is_empty() && is_builtin_provider(base) && is_valid_account_slug(acct)
+        }
     }
 }
 
@@ -82,6 +87,11 @@ pub fn parse_backup_target(spec: str, primary_provider: str) -> BackupTarget {
     BackupTarget { provider: primary_provider.clone(), model: t }
 }
 
+/// Parses a standalone fallback spec (such as `"claude@work:sonnet"` or `"codex:gpt-5.4"`).
+pub fn parse_fallback_spec(spec: str) -> BackupTarget {
+    parse_backup_target(spec, "")
+}
+
 /// Returns deduplicated model names from `backups` that target `provider`.
 pub fn same_provider_backups(backups: [str], provider: str) -> Vec<str> {
     let want = std.text.ascii_lower_str(provider.trim())
@@ -105,11 +115,12 @@ priv fn cross_provider_reason(kind: str, raw_err: str, raw_reply: str) -> str {
 /// Non-empty reason when a failed primary turn should fail over to `target_provider`.
 pub fn should_failover_turn(primary_provider: str, target_provider: str, res: ProviderTurnResult, now_s: i64) -> str {
     if res.ok && !res.reply.trim().is_empty() { return "" }
-    let err_info = classify_provider_error(primary_provider, res.error, now_s)
+    let (base_p, _) = parse_provider_account_spec(std.text.ascii_lower_str(primary_provider.trim()))
+    let err_info = classify_provider_error(base_p, res.error, now_s)
     let kind = if !err_info.kind.is_empty() {
         err_info.kind
     } else {
-        classify_provider_error(primary_provider, res.reply, now_s).kind
+        classify_provider_error(base_p, res.reply, now_s).kind
     }
     if kind == "usage_limit" || kind == "rate_limit" || kind == "missing_cli" { return kind }
     let p_low = std.text.ascii_lower_str(primary_provider.trim())

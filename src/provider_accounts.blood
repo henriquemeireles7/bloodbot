@@ -1,0 +1,307 @@
+namespace bloodbot
+
+// Multi-Account / Multi-Profile Registry per Built-in Provider.
+//
+// Stores metadata ONLY in ${data_dir}/provider-accounts.json (0600, atomic rename):
+//   {id, provider, slug, label, profile_dir, created_ms}
+// NEVER stores tokens, passwords, or cookies. Each account gets an isolated
+// 0700 profile directory under ${data_dir}/provider-accounts/<provider>/<slug>
+// wired to the CLI's native config-dir environment variable.
+
+const PROVIDER_ACCOUNTS_FILE: str = "provider-accounts.json"
+const ACCOUNT_SLUG_MAX_LEN: u64 = 32u64
+const ACCOUNT_LABEL_MAX_LEN: u64 = 80u64
+
+@derive(std.Json, Eq, Show)
+pub struct ProviderAccount {
+    pub id: str
+    pub provider: str
+    pub slug: str
+    pub label: str
+    pub profile_dir: str
+    pub created_ms: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ProviderAccountView {
+    pub id: str
+    pub provider: str
+    pub slug: str
+    pub label: str
+    pub profile_dir: str
+    pub created_ms: i64 = 0
+    pub env_var: str = ""
+    pub signed_in: bool = false
+    pub plan: str = ""
+    pub auth_state: str = "signed_out"
+    pub note: str = ""
+}
+
+// ---------------------------------------------------------------------------
+// Validation, Native Env Mapping & `provider@account` Parsing
+// ---------------------------------------------------------------------------
+
+priv fn pac_is_slug_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+}
+
+pub fn is_valid_account_slug(slug: str) -> bool {
+    if slug.is_empty() || slug.len() > ACCOUNT_SLUG_MAX_LEN { return false }
+    for i in 0u64..slug.len() {
+        if !pac_is_slug_byte(slug.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn pac_has_ctrl(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 32u8 || b == 127u8 { return true }
+    }
+    false
+}
+
+/// Maps built-in CLI provider id to its native isolated config directory env var.
+pub fn provider_account_env_var(provider: str) -> str {
+    match provider {
+        "claude" => "CLAUDE_CONFIG_DIR"
+        "codex" => "CODEX_HOME"
+        "gemini" => "GEMINI_CLI_HOME"
+        "opencode" => "XDG_CONFIG_HOME"
+        _ => ""
+    }
+}
+
+/// Splits `"claude@work"` into `("claude", "work")` and `"claude"` into `("claude", "")`.
+pub fn parse_provider_account_spec(spec: str) -> (str, str) {
+    let t = spec.trim()
+    let at = try { t.find("@")? } catch { NotFound { .. } => return (t, "") }
+    let prov = t[0u64..at].trim()
+    let acct = t[(at + 1u64)..t.len()].trim()
+    (prov, acct)
+}
+
+pub fn provider_accounts_path(data_dir: str) -> str {
+    if data_dir.is_empty() { PROVIDER_ACCOUNTS_FILE } else { std.path.join(data_dir, PROVIDER_ACCOUNTS_FILE) }
+}
+
+pub fn provider_account_profile_dir(data_dir: str, provider: str, slug: str) -> str {
+    std.path.join(std.path.join(std.path.join(data_dir, "provider-accounts"), provider), slug)
+}
+
+priv fn pac_is_symlink(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.lstat(path)?.kind is std.sys.FileKind.Symlink }
+    catch { std.sys.IoError { .. } => false }
+}
+
+priv fn pac_ensure_private_dir(path: str) -> Result<bool, str> needs { std.sys.Fs } {
+    if pac_is_symlink(path) {
+        return .Err("refusing symlinked account profile directory")
+    }
+    if !path_exists(path) {
+        try { std.sys.Fs.create_dir_mode(path, 0o700u32)? } catch {
+            std.sys.IoError { kind, .. } => return .Err("failed to create profile directory: ${kind}")
+        }
+    }
+    match move try std.sys.Fs.open(path, std.sys.OpenHow.Read) {
+        .Ok(fd) => {
+            let _m = try std.sys.set_file_mode(fd, 0o700u32)
+            std.sys.Fs.close_quiet(move fd)
+        }
+        .Err(_) => ()
+    }
+    .Ok(true)
+}
+
+priv fn pac_prepare_profile_dir(data_dir: str, provider: str, slug: str) -> Result<str, str> needs { std.sys.Fs } {
+    if !data_dir.is_empty() {
+        try { std.sys.Fs.make_dir_all(data_dir)? } catch {
+            std.sys.IoError { kind, .. } => return .Err("failed to create data directory: ${kind}")
+        }
+    }
+    let root = std.path.join(data_dir, "provider-accounts")
+    if pac_ensure_private_dir(root) is .Err(e) { return .Err(e) }
+    let prov_dir = std.path.join(root, provider)
+    if pac_ensure_private_dir(prov_dir) is .Err(e) { return .Err(e) }
+    let prof_dir = std.path.join(prov_dir, slug)
+    if pac_ensure_private_dir(prof_dir) is .Err(e) { return .Err(e) }
+    .Ok(prof_dir)
+}
+
+priv fn pac_valid_stored(data_dir: str, acc: ProviderAccount) -> bool {
+    if !is_builtin_provider(acc.provider) || !is_valid_account_slug(acc.slug) { return false }
+    if acc.id != "${acc.provider}@${acc.slug}" { return false }
+    let expected = provider_account_profile_dir(data_dir, acc.provider, acc.slug)
+    acc.profile_dir == expected
+}
+
+priv fn pac_write_registry(data_dir: str, items: Vec<ProviderAccount>) -> Result<bool, str> needs { std.sys.Fs } {
+    if !data_dir.is_empty() {
+        try { std.sys.Fs.make_dir_all(data_dir)? } catch {
+            std.sys.IoError { .. } => return .Err("failed to create accounts registry directory")
+        }
+    }
+    let target = provider_accounts_path(data_dir)
+    let seed = std.sys.Fs.temp_seed("pac")
+    let tmp = "${target}.tmp.${seed.0}.${seed.1}"
+    if !br_write_private_file(tmp, std.json.encode(items)) {
+        return .Err("failed to write provider accounts temp file")
+    }
+    try {
+        std.sys.Fs.rename(tmp, target)?
+        .Ok(true)
+    } catch {
+        std.sys.IoError { .. } => {
+            let _rm = try std.sys.Fs.remove(tmp)
+            .Err("failed to commit provider accounts file")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Registry CRUD & Env Resolution
+// ---------------------------------------------------------------------------
+
+pub fn list_provider_accounts_in(data_dir: str) -> Vec<ProviderAccount> needs { std.sys.Fs } {
+    let raw = read_file_quiet(provider_accounts_path(data_dir)).trim()
+    if raw.is_empty() { return [] }
+    let decoded = try std.json.decode<Vec<ProviderAccount>>(raw)
+    let items: Vec<ProviderAccount> = match move decoded { .Ok(v) => v, .Err(_) => return [] }
+    let out: Vec<ProviderAccount> = []
+    for item in items {
+        if pac_valid_stored(data_dir, item.clone()) { out.push(item.clone()) }
+    }
+    out
+}
+
+pub fn get_provider_account_in(data_dir: str, provider: str, slug: str) -> Option<ProviderAccount> needs { std.sys.Fs } {
+    if !is_builtin_provider(provider) || !is_valid_account_slug(slug) { return .None }
+    for item in list_provider_accounts_in(data_dir) {
+        if item.provider == provider && item.slug == slug { return .Some(item.clone()) }
+    }
+    .None
+}
+
+/// Returns `(env_var_name, isolated_profile_dir)` for a registered provider account.
+pub fn resolve_account_env(data_dir: str, provider: str, account: str) -> Option<(str, str)> needs { std.sys.Fs } {
+    let p = std.text.ascii_lower_str(provider.trim())
+    let s = account.trim()
+    let .Some(acc) = get_provider_account_in(data_dir, p, s) else { return .None }
+    let env_key = provider_account_env_var(acc.provider)
+    if env_key.is_empty() { return .None }
+    .Some((env_key, acc.profile_dir))
+}
+
+pub fn count_provider_accounts_in(data_dir: str, provider: str) -> i64 needs { std.sys.Fs } {
+    if !is_builtin_provider(provider) { return 0 }
+    let n: i64 = 0
+    for item in list_provider_accounts_in(data_dir) {
+        if item.provider == provider { n += 1 }
+    }
+    n
+}
+
+priv fn pac_validate_create(provider: str, slug: str, label: str) -> Result<str, str> {
+    if !is_builtin_provider(provider) {
+        return .Err("accounts are only supported for built-in providers (claude, codex, gemini, opencode)")
+    }
+    if !is_valid_account_slug(slug) {
+        return .Err("account slug must be 1..32 chars of [a-z0-9_-]")
+    }
+    let clean_label = label.trim()
+    if clean_label.len() > ACCOUNT_LABEL_MAX_LEN {
+        return .Err("account label exceeds 80 bytes")
+    }
+    if pac_has_ctrl(clean_label) {
+        return .Err("account label must not contain control characters")
+    }
+    .Ok(if clean_label.is_empty() { "${provider} (${slug})" } else { clean_label })
+}
+
+pub fn create_provider_account_in(data_dir: str, provider: str, slug: str, label: str, now: i64) -> Result<ProviderAccount, str> needs { std.sys.Fs } {
+    let p = std.text.ascii_lower_str(provider.trim())
+    let s = slug.trim()
+    let clean_label = match pac_validate_create(p, s, label) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let profile_dir = match pac_prepare_profile_dir(data_dir, p, s) {
+        .Ok(d) => d
+        .Err(e) => return .Err(e)
+    }
+    let items = list_provider_accounts_in(data_dir)
+    let updated: Vec<ProviderAccount> = []
+    let created_ms = now
+    let replaced = false
+    for item in items {
+        if item.provider == p && item.slug == s {
+            created_ms = if item.created_ms > 0 { item.created_ms } else { now }
+            updated.push(ProviderAccount {
+                id: "${p}@${s}", provider: p.clone(), slug: s.clone(),
+                label: clean_label.clone(), profile_dir: profile_dir.clone(), created_ms: created_ms,
+            })
+            replaced = true
+        } else {
+            updated.push(item.clone())
+        }
+    }
+    let saved = ProviderAccount {
+        id: "${p}@${s}", provider: p.clone(), slug: s.clone(),
+        label: clean_label, profile_dir: profile_dir, created_ms: created_ms,
+    }
+    if !replaced { updated.push(saved.clone()) }
+    match pac_write_registry(data_dir, updated) {
+        .Ok(_) => .Ok(saved)
+        .Err(e) => .Err(e)
+    }
+}
+
+pub fn delete_provider_account_in(data_dir: str, provider: str, slug: str) -> Result<bool, str> needs { std.sys.Fs } {
+    let p = std.text.ascii_lower_str(provider.trim())
+    let s = slug.trim()
+    if !is_builtin_provider(p) { return .Err("unknown provider: ${provider}") }
+    if !is_valid_account_slug(s) { return .Err("invalid account slug: ${slug}") }
+    let items = list_provider_accounts_in(data_dir)
+    let kept: Vec<ProviderAccount> = []
+    let removed = false
+    for item in items {
+        if item.provider == p && item.slug == s { removed = true } else { kept.push(item.clone()) }
+    }
+    if !removed { return .Ok(false) }
+    invalidate_provider_account_auth_cache_in(data_dir, p, s)
+    match pac_write_registry(data_dir, kept) {
+        .Ok(_) => .Ok(true)
+        .Err(e) => .Err(e)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live Account Status Views
+// ---------------------------------------------------------------------------
+
+pub fn list_provider_account_views_in(data_dir: str, refresh: bool, now: i64) -> Vec<ProviderAccountView> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let out: Vec<ProviderAccountView> = []
+    for acc in list_provider_accounts_in(data_dir) {
+        let env_var = provider_account_env_var(acc.provider)
+        let bin = pa_provider_bin(acc.provider)
+        let info = check_provider_account_auth_at(data_dir, acc.provider, acc.slug, bin, env_var, acc.profile_dir, refresh, now)
+        out.push(ProviderAccountView {
+            id: acc.id.clone(),
+            provider: acc.provider.clone(),
+            slug: acc.slug.clone(),
+            label: acc.label.clone(),
+            profile_dir: acc.profile_dir.clone(),
+            created_ms: acc.created_ms,
+            env_var: env_var,
+            signed_in: auth_is_signed_in(info),
+            plan: info.plan.clone(),
+            auth_state: info.state.clone(),
+            note: info.note.clone(),
+        })
+    }
+    out
+}
+
+pub fn list_provider_account_views(refresh: bool) -> Vec<ProviderAccountView> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    list_provider_account_views_in(default_data_dir(), refresh, now_ms())
+}
