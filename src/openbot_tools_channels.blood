@@ -20,6 +20,7 @@ pub struct ChannelLead {
 // ---------------------------------------------------------------------------
 
 pub fn ensure_channel_lead_table(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if schema_objects_present(mut db, "name = 'bb_channel_lead'", 1i64) { return }
     let ddl = "CREATE TABLE IF NOT EXISTS bb_channel_lead (channel_id TEXT PRIMARY KEY, lead_agent_id TEXT NOT NULL DEFAULT '', updated_ms INTEGER NOT NULL DEFAULT 0);"
     let _ = db.exec(ddl)?
 }

@@ -348,13 +348,18 @@ priv fn th_in_clause(tids: [str]) -> (str, Vec<bsqlite.OwnedVal>) {
     (ph.finish(), params)
 }
 
+// Per-thread seeks on idx_bb_agent_tasks_thread / idx_bb_messages_thread.
+// bsqlite does not index-plan multi-value IN lists, so one IN (...) query
+// scanned every task / message row; a page is at most a few dozen threads.
+// Parity with the old IN-list versions: the task map kept the last row in
+// rowid order (max rowid); the stats kept, among messages at MAX(created_ms),
+// the one with the highest rowid; threads with no messages get no entry.
 priv fn th_task_ids_map(mut db: bsqlite.Database, tids: [str]) -> std.Map<str, str> needs { std.sys.Fs } fails { bsqlite.Error } {
     let out: std.Map<str, str> = std.Map.new()
-    if tids.is_empty() { return out }
-    let (in_ph, params) = th_in_clause(tids)
-    let rs = db.query_params("SELECT thread_id, id FROM bb_agent_tasks WHERE thread_id IN (${in_ph})", params)?
-    for row in rs.rows {
-        out.insert(row_str(row, 0u64), row_str(row, 1u64))
+    for tid in tids {
+        if out.contains_str(tid) { continue }
+        let rs = db.query_params("SELECT id FROM bb_agent_tasks WHERE thread_id = ? ORDER BY rowid DESC LIMIT 1", [sql_text(tid)])?
+        if !rs.rows.is_empty() { out.insert(tid.clone(), row_str(rs.rows[0u64], 0u64)) }
     }
     out
 }
@@ -367,19 +372,17 @@ priv struct ThreadMsgStats {
 
 priv fn th_thread_stats_map(mut db: bsqlite.Database, tids: [str]) -> std.Map<str, ThreadMsgStats> needs { std.sys.Fs } fails { bsqlite.Error } {
     let out: std.Map<str, ThreadMsgStats> = std.Map.new()
-    if tids.is_empty() { return out }
-    // Single indexed query over idx_bb_messages_thread(thread_id, created_ms)
-    // replaces 2N per-thread queries with 1 prepare + covering index GROUP BY + seek.
-    let (in_ph, params) = th_in_clause(tids)
-    let sql = "SELECT m.thread_id, s.cnt, substr(m.content, 1, 240), m.created_ms FROM (SELECT thread_id, COUNT(*) AS cnt, MAX(created_ms) AS max_ms FROM bb_messages WHERE thread_id IN (${in_ph}) GROUP BY thread_id) s JOIN bb_messages m ON m.thread_id = s.thread_id AND m.created_ms = s.max_ms ORDER BY m.rowid DESC"
-    let rs = db.query_params(sql, params)?
-    for row in rs.rows {
-        let tid = row_str(row, 0u64)
+    for tid in tids {
         if out.contains_str(tid) { continue }
-        out.insert(tid, ThreadMsgStats {
-            count: row_i64(row, 1u64),
-            last_ms: row_i64(row, 3u64),
-            last_preview: truncate_preview(row_str(row, 2u64), 160u64),
+        let c_rs = db.query_params("SELECT COUNT(*) FROM bb_messages WHERE thread_id = ?", [sql_text(tid)])?
+        let cnt = if c_rs.rows.is_empty() { 0i64 } else { row_i64(c_rs.rows[0u64], 0u64) }
+        if cnt <= 0i64 { continue }
+        let rs = db.query_params("SELECT substr(content, 1, 240), created_ms FROM bb_messages WHERE thread_id = ? ORDER BY created_ms DESC, rowid DESC LIMIT 1", [sql_text(tid)])?
+        if rs.rows.is_empty() { continue }
+        out.insert(tid.clone(), ThreadMsgStats {
+            count: cnt,
+            last_ms: row_i64(rs.rows[0u64], 1u64),
+            last_preview: truncate_preview(row_str(rs.rows[0u64], 0u64), 160u64),
         })
     }
     out

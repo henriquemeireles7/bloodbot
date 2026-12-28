@@ -4,7 +4,7 @@ namespace bloodbot
 // Store Opening & Schema Initialization (all system tables prefixed bb_)
 // ---------------------------------------------------------------------------
 
-priv const STORE_SCHEMA_VERSION: i64 = 6i64
+priv const STORE_SCHEMA_VERSION: i64 = 7i64
 
 priv fn store_user_version(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
     let rs = db.query("PRAGMA user_version")?
@@ -13,7 +13,7 @@ priv fn store_user_version(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs }
 
 priv fn store_has_fast_guard(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
     let rs = db.query("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('bb_reactions', 'bb_crm_wake_events', 'bb_reactive_wakes', 'bb_routine_runs', 'idx_bb_active_runs_started', 'idx_bb_mailbox_status', 'bb_memories_fts', 'bb_board_tasks_fts', 'bb_fleet_activity', 'idx_bb_tasks_owner_nc_upd', 'idx_bb_mailbox_to_nc_cre', 'idx_bb_routine_runs_outcome_rtn', 'idx_bb_msg_deliv_created')")?
-    !rs.rows.is_empty() && row_i64(rs.rows[0u64], 0u64) >= 13i64
+    !rs.rows.is_empty() && row_i64(rs.rows[0u64], 0u64) >= 13i64 && store_has_v7_objects(mut db)
 }
 
 priv fn open_store_migrate(db_path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
@@ -53,7 +53,7 @@ pub fn open_store_ro(db_path: str) -> bsqlite.Database needs { std.sys.Fs, std.s
                 }
                 if ver == 0i64 {
                     let probe = try db.query("SELECT COUNT(*) FROM sqlite_master WHERE (type = 'table' AND name IN ('bb_reactions', 'bb_waits', 'bb_reactive_wakes', 'bb_routine_runs', 'bb_dashboards', 'bb_sites', 'bb_agent_skills', 'bb_agent_tasks', 'bb_crm_wake_events', 'bb_messages_fts', 'bb_memories_fts', 'bb_board_tasks_fts', 'bb_fleet_activity')) OR (type = 'index' AND name IN ('idx_bb_active_runs_started', 'idx_bb_mailbox_status', 'idx_bb_tasks_owner_nc_upd', 'idx_bb_mailbox_to_nc_cre', 'idx_bb_routine_runs_outcome_rtn', 'idx_bb_msg_deliv_created')) OR (type = 'table' AND name = 'bb_agents' AND sql LIKE '%extra_json%')")
-                    if probe is .Ok(rs) && !rs.rows.is_empty() && row_i64(rs.rows[0u64], 0u64) >= 20i64 {
+                    if probe is .Ok(rs) && !rs.rows.is_empty() && row_i64(rs.rows[0u64], 0u64) >= 20i64 && store_has_v7_objects(mut db) {
                         return db
                     }
                 }
@@ -95,7 +95,7 @@ priv fn init_messages_fts(mut db: bsqlite.Database) needs { std.sys.Fs } fails {
 priv fn init_schema_tx(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
     let own_tx = !db.is_in_transaction() && (try { let _ = db.exec("BEGIN IMMEDIATE")?; true } catch { _ => false })
     let res = try init_schema_body(mut db)
-    if res.is_ok() { let _v = try db.exec("PRAGMA user_version = 6") }
+    if res.is_ok() { let _v = try db.exec("PRAGMA user_version = ${STORE_SCHEMA_VERSION}") }
     if own_tx { let _end = try db.exec(if res.is_ok() { "COMMIT" } else { "ROLLBACK" }) }
     res?
 }
@@ -103,8 +103,8 @@ priv fn init_schema_tx(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bs
 pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
     if store_user_version(mut db)? >= STORE_SCHEMA_VERSION && store_has_fast_guard(mut db)? { return }
     let probe = db.query("SELECT COUNT(*) FROM sqlite_master WHERE (type = 'table' AND name IN ('bb_reactions', 'bb_library', 'bb_library_folders', 'bb_sections', 'bb_settings', 'bb_waits', 'bb_reactive_wakes', 'bb_routine_runs', 'bb_dashboards', 'bb_sites', 'bb_agent_skills', 'bb_agent_tasks', 'bb_crm_wake_events', 'bb_messages_fts', 'bb_memories_fts', 'bb_board_tasks_fts', 'bb_fleet_activity')) OR (type = 'index' AND name IN ('idx_bb_active_runs_started', 'idx_bb_mailbox_status', 'idx_bb_tasks_owner_nc_upd', 'idx_bb_mailbox_to_nc_cre', 'idx_bb_routine_runs_outcome_rtn', 'idx_bb_msg_deliv_created')) OR (type = 'table' AND name = 'bb_agents' AND sql LIKE '%extra_json%')")?
-    if !probe.rows.is_empty() && row_i64(probe.rows[0u64], 0u64) >= 24i64 {
-        let _v = try db.exec("PRAGMA user_version = 6")
+    if !probe.rows.is_empty() && row_i64(probe.rows[0u64], 0u64) >= 24i64 && store_has_v7_objects(mut db) {
+        let _v = try db.exec("PRAGMA user_version = ${STORE_SCHEMA_VERSION}")
         return
     }
     init_schema_tx(mut db)?
@@ -294,6 +294,7 @@ priv fn init_schema_body(mut db: bsqlite.Database) needs { std.sys.Fs } fails { 
     init_messages_fts(mut db)?
     init_memories_fts(mut db)?
     init_board_tasks_fts(mut db)?
+    init_schema_v7(mut db)?
 }
 
 // ---------------------------------------------------------------------------
@@ -578,7 +579,9 @@ pub fn record_usage(mut db: bsqlite.Database, u: UsageEvent) needs { std.sys.Fs,
         sql_int(u.cached_tokens), sql_int(u.output_tokens), sql_int(u.duration_ms),
         sql_int(u.turns), sql_text(u.status), sql_int(u.created_ms),
     ]
+    usage_roll_keys(mut db, u.provider, u.agent_id)
     let _ = db_exec_params_retry(mut db, sql, params.view_of())?
+    usage_roll_heal(mut db)
 }
 
 pub fn list_usage(mut db: bsqlite.Database, limit: i64) -> Vec<UsageEvent> needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -590,47 +593,17 @@ pub fn list_usage(mut db: bsqlite.Database, limit: i64) -> Vec<UsageEvent> needs
     out
 }
 
+// Rollup fast path (src/usage_rollup.blood) when it is known exact; else the
+// original GROUP BY scan. Both build the same UsageSummary.
 pub fn summarize_usage(mut db: bsqlite.Database) -> UsageSummary needs { std.sys.Fs } fails { bsqlite.Error } {
+    if usage_summary_fast(mut db) is .Some(s) { return s }
+    summarize_usage_exact(mut db)?
+}
+
+priv fn summarize_usage_exact(mut db: bsqlite.Database) -> UsageSummary needs { std.sys.Fs } fails { bsqlite.Error } {
     let p_rs = db.query("SELECT provider, COALESCE(SUM(turns), 0), COALESCE(SUM(input_tokens), 0), COALESCE(SUM(cached_tokens), 0), COALESCE(SUM(output_tokens), 0), COALESCE(SUM(duration_ms), 0) FROM bb_usage_events GROUP BY provider ORDER BY provider ASC")?
-    let total_turns: i64 = 0i64
-    let total_in: i64 = 0i64
-    let total_cached: i64 = 0i64
-    let total_out: i64 = 0i64
-    let total_dur: i64 = 0i64
-    let by_provider: Vec<ProviderUsage> = []
-    for row in p_rs.rows {
-        let turns = row_i64(row, 1u64)
-        let in_tok = row_i64(row, 2u64)
-        let cached_tok = row_i64(row, 3u64)
-        let out_tok = row_i64(row, 4u64)
-        let dur = row_i64(row, 5u64)
-        total_turns += turns
-        total_in += in_tok
-        total_cached += cached_tok
-        total_out += out_tok
-        total_dur += dur
-        by_provider.push(ProviderUsage {
-            provider: row_str(row, 0u64), turns: turns,
-            input_tokens: in_tok, cached_tokens: cached_tok,
-            output_tokens: out_tok, duration_ms: dur,
-        })
-    }
-
     let a_rs = db.query("SELECT u.agent_id, COALESCE(MAX(a.name), ''), COALESCE(SUM(u.turns), 0), COALESCE(SUM(u.input_tokens), 0), COALESCE(SUM(u.output_tokens), 0), COALESCE(SUM(u.duration_ms), 0) FROM bb_usage_events u LEFT JOIN bb_agents a ON a.id = u.agent_id GROUP BY u.agent_id ORDER BY u.agent_id ASC")?
-    let by_agent: Vec<AgentUsage> = []
-    for row in a_rs.rows {
-        by_agent.push(AgentUsage {
-            agent_id: row_str(row, 0u64), agent_name: row_str(row, 1u64),
-            turns: row_i64(row, 2u64), input_tokens: row_i64(row, 3u64),
-            output_tokens: row_i64(row, 4u64), duration_ms: row_i64(row, 5u64),
-        })
-    }
-
-    UsageSummary {
-        total_turns: total_turns, total_input_tokens: total_in,
-        total_cached_tokens: total_cached, total_output_tokens: total_out,
-        total_duration_ms: total_dur, by_provider: by_provider, by_agent: by_agent,
-    }
+    usage_summary_from_rows(p_rs.rows.view_of(), a_rs.rows.view_of())
 }
 
 pub fn record_trace_span(mut db: bsqlite.Database, s: TraceSpan) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {

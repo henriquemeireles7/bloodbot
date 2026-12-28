@@ -49,6 +49,7 @@ pub struct BrowserGuard {
 }
 
 pub fn ensure_computer_control_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if schema_objects_present(mut db, "name IN ('bb_computer_sessions', 'bb_screen_leases', 'bb_browser_guard')", 3i64) { return }
     let _ = db.exec("""
         CREATE TABLE IF NOT EXISTS bb_computer_sessions (
             run_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL DEFAULT '',

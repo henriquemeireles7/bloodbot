@@ -72,6 +72,31 @@ priv fn drop_idle(mut p: std.sys.Poller, mut idle: Vec<IdleConn>, raw: i32) need
     }
 }
 
+/// Drops every expired waiting socket. Silent ones are closed here; the ones
+/// stuck mid-request are returned so the caller can send its own 408 and close.
+priv fn reap_idle(mut p: std.sys.Poller, mut idle: Vec<IdleConn>, now: i64) -> Vec<i32> needs { std.sys.Net, std.sys.Poll } {
+    let late = Vec.new<i32>()
+    for raw in idle_expired(idle.view_of(), now) {
+        let mid_request = match idle_index(idle.view_of(), raw) {
+            .Some(idx) => idle[idx].rd.reading
+            .None => false
+        }
+        drop_idle(mut p, mut idle, raw)
+        if mid_request { late.push(raw) } else { std.sys.Net.close_quiet(move std.os.from_raw(raw)) }
+    }
+    late
+}
+
+/// Opens a poller with `listener` armed on LISTEN_TOKEN; .None if either step fails.
+priv fn open_listener_poller(listener: std.os.Fd) -> Option<std.sys.Poller> needs { std.sys.Poll } {
+    let p = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => return .None }
+    let lraw = listener.borrow().raw_fd()
+    let armed = try { std.sys.Poll.register(mut p, lraw, std.sys.Token { raw: LISTEN_TOKEN }, std.sys.Interest.of(.Readable))?; true } catch { std.sys.IoError { .. } => false }
+    if armed { return .Some(move p) }
+    try { std.sys.Poll.close(mut p)? } catch { std.sys.IoError { .. } => () }
+    .None
+}
+
 priv fn park_conn_state(
     mut p: std.sys.Poller, mut idle: Vec<IdleConn>, move conn: std.os.Fd, move rd: ConnReadBuf,
 ) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
@@ -155,11 +180,8 @@ priv fn serve_event(
 priv fn serve_poll_loop(
     mut db: bsqlite.Database, mut cache: ServerCache, listener: std.os.Fd, db_path: str, repo_dir: str,
 ) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Poll } {
-    let p = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => return false }
+    let .Some(p) = open_listener_poller(listener) else { return false }
     defer { try { std.sys.Poll.close(mut p)? } catch { std.sys.IoError { .. } => () } }
-    let lraw = listener.borrow().raw_fd()
-    let armed = try { std.sys.Poll.register(mut p, lraw, std.sys.Token { raw: LISTEN_TOKEN }, std.sys.Interest.of(.Readable))?; true } catch { std.sys.IoError { .. } => false }
-    if !armed { return false }
     let idle = Vec.new<IdleConn>()
     let evs = Vec.with_capacity<std.sys.PollEvent>(64u64)
     let tick_now = now_ms()
@@ -173,14 +195,9 @@ priv fn serve_poll_loop(
             if !serve_event(mut db, mut cache, mut p, mut idle, ev, listener, db_path, repo_dir) { return true }
         }
         tick_now = now_ms()
-        for raw in idle_expired(idle.view_of(), tick_now) {
-            let send_408 = match idle_index(idle.view_of(), raw) {
-                .Some(idx) => idle[idx].rd.reading
-                .None => false
-            }
-            drop_idle(mut p, mut idle, raw)
+        for raw in reap_idle(mut p, mut idle, tick_now) {
             let conn = std.os.from_raw(raw)
-            if send_408 { let _ = conn_send_reply(conn, http_error(408u16, "Request read timed out"), false) }
+            let _ = conn_send_reply(conn, http_error(408u16, "Request read timed out"), false)
             std.sys.Net.close_quiet(move conn)
         }
         routine_tick_at(mut db, mut cache, db_path, tick_now)

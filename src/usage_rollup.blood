@@ -1,0 +1,197 @@
+namespace bloodbot
+
+// Trigger-maintained usage rollups so summarize_usage reads O(providers +
+// agents) rows instead of scanning and grouping every bb_usage_events row.
+//
+// Exactness invariant: in every committed state where bb_usage_dirty has
+// row id=1 with dirty=0, the rollup rows with n > 0 equal the GROUP BY over
+// bb_usage_events. Triggers only UPDATE / DELETE rollup rows, never insert:
+// bsqlite rejects subqueries in trigger INSERT ... SELECT, and the outer
+// statement's conflict policy (record_usage is INSERT OR REPLACE) overrides
+// a trigger's INSERT OR IGNORE, which would zero an existing row. Key rows
+// are created up front by usage_roll_keys (record_usage). Any write whose
+// keys are missing, and any REPLACE of an existing id (delete triggers do not
+// fire for REPLACE), marks the rollups dirty in the same statement; readers
+// then use the exact GROUP BY query until record_usage or the next schema
+// init rebuilds them.
+
+priv const USAGE_ROLL_DDL: str = """
+    CREATE TABLE IF NOT EXISTS bb_usage_roll_provider (
+        provider TEXT PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, turns INTEGER NOT NULL DEFAULT 0,
+        input_tokens INTEGER NOT NULL DEFAULT 0, cached_tokens INTEGER NOT NULL DEFAULT 0,
+        output_tokens INTEGER NOT NULL DEFAULT 0, duration_ms INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE IF NOT EXISTS bb_usage_roll_agent (
+        agent_id TEXT PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, turns INTEGER NOT NULL DEFAULT 0,
+        input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0,
+        duration_ms INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE IF NOT EXISTS bb_usage_dirty (id INTEGER PRIMARY KEY, dirty INTEGER NOT NULL DEFAULT 1);
+    CREATE TRIGGER IF NOT EXISTS bb_usage_roll_bi BEFORE INSERT ON bb_usage_events
+        WHEN EXISTS (SELECT 1 FROM bb_usage_events WHERE id = NEW.id)
+            OR NOT EXISTS (SELECT 1 FROM bb_usage_roll_provider WHERE provider = NEW.provider)
+            OR NOT EXISTS (SELECT 1 FROM bb_usage_roll_agent WHERE agent_id = NEW.agent_id) BEGIN
+        UPDATE bb_usage_dirty SET dirty = 1 WHERE id = 1;
+    END;
+    CREATE TRIGGER IF NOT EXISTS bb_usage_roll_bu BEFORE UPDATE ON bb_usage_events
+        WHEN NOT EXISTS (SELECT 1 FROM bb_usage_roll_provider WHERE provider = NEW.provider)
+            OR NOT EXISTS (SELECT 1 FROM bb_usage_roll_agent WHERE agent_id = NEW.agent_id) BEGIN
+        UPDATE bb_usage_dirty SET dirty = 1 WHERE id = 1;
+    END;
+    CREATE TRIGGER IF NOT EXISTS bb_usage_roll_ai AFTER INSERT ON bb_usage_events BEGIN
+        UPDATE bb_usage_roll_provider SET n = n + 1, turns = turns + NEW.turns,
+            input_tokens = input_tokens + NEW.input_tokens, cached_tokens = cached_tokens + NEW.cached_tokens,
+            output_tokens = output_tokens + NEW.output_tokens, duration_ms = duration_ms + NEW.duration_ms
+            WHERE provider = NEW.provider;
+        UPDATE bb_usage_roll_agent SET n = n + 1, turns = turns + NEW.turns,
+            input_tokens = input_tokens + NEW.input_tokens, output_tokens = output_tokens + NEW.output_tokens,
+            duration_ms = duration_ms + NEW.duration_ms
+            WHERE agent_id = NEW.agent_id;
+    END;
+    CREATE TRIGGER IF NOT EXISTS bb_usage_roll_ad AFTER DELETE ON bb_usage_events BEGIN
+        UPDATE bb_usage_roll_provider SET n = n - 1, turns = turns - OLD.turns,
+            input_tokens = input_tokens - OLD.input_tokens, cached_tokens = cached_tokens - OLD.cached_tokens,
+            output_tokens = output_tokens - OLD.output_tokens, duration_ms = duration_ms - OLD.duration_ms
+            WHERE provider = OLD.provider;
+        UPDATE bb_usage_roll_agent SET n = n - 1, turns = turns - OLD.turns,
+            input_tokens = input_tokens - OLD.input_tokens, output_tokens = output_tokens - OLD.output_tokens,
+            duration_ms = duration_ms - OLD.duration_ms
+            WHERE agent_id = OLD.agent_id;
+    END;
+    CREATE TRIGGER IF NOT EXISTS bb_usage_roll_au AFTER UPDATE ON bb_usage_events BEGIN
+        UPDATE bb_usage_roll_provider SET n = n + 1, turns = turns + NEW.turns,
+            input_tokens = input_tokens + NEW.input_tokens, cached_tokens = cached_tokens + NEW.cached_tokens,
+            output_tokens = output_tokens + NEW.output_tokens, duration_ms = duration_ms + NEW.duration_ms
+            WHERE provider = NEW.provider;
+        UPDATE bb_usage_roll_agent SET n = n + 1, turns = turns + NEW.turns,
+            input_tokens = input_tokens + NEW.input_tokens, output_tokens = output_tokens + NEW.output_tokens,
+            duration_ms = duration_ms + NEW.duration_ms
+            WHERE agent_id = NEW.agent_id;
+        UPDATE bb_usage_roll_provider SET n = n - 1, turns = turns - OLD.turns,
+            input_tokens = input_tokens - OLD.input_tokens, cached_tokens = cached_tokens - OLD.cached_tokens,
+            output_tokens = output_tokens - OLD.output_tokens, duration_ms = duration_ms - OLD.duration_ms
+            WHERE provider = OLD.provider;
+        UPDATE bb_usage_roll_agent SET n = n - 1, turns = turns - OLD.turns,
+            input_tokens = input_tokens - OLD.input_tokens, output_tokens = output_tokens - OLD.output_tokens,
+            duration_ms = duration_ms - OLD.duration_ms
+            WHERE agent_id = OLD.agent_id;
+    END;
+"""
+
+priv const USAGE_ROLL_REBUILD: str = """
+    DELETE FROM bb_usage_roll_provider;
+    DELETE FROM bb_usage_roll_agent;
+    INSERT INTO bb_usage_roll_provider (provider, n, turns, input_tokens, cached_tokens, output_tokens, duration_ms)
+        SELECT provider, COUNT(*), COALESCE(SUM(turns), 0), COALESCE(SUM(input_tokens), 0), COALESCE(SUM(cached_tokens), 0),
+            COALESCE(SUM(output_tokens), 0), COALESCE(SUM(duration_ms), 0) FROM bb_usage_events GROUP BY provider;
+    INSERT INTO bb_usage_roll_agent (agent_id, n, turns, input_tokens, output_tokens, duration_ms)
+        SELECT agent_id, COUNT(*), COALESCE(SUM(turns), 0), COALESCE(SUM(input_tokens), 0),
+            COALESCE(SUM(output_tokens), 0), COALESCE(SUM(duration_ms), 0) FROM bb_usage_events GROUP BY agent_id;
+    INSERT OR REPLACE INTO bb_usage_dirty (id, dirty) VALUES (1, 0);
+"""
+
+// True only when the rollups are known exact (row present, dirty = 0).
+priv fn usage_roll_clean(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } {
+    let rs = try db.query("SELECT dirty FROM bb_usage_dirty WHERE id = 1")
+    if rs is .Ok(r) && !r.rows.is_empty() { row_i64(r.rows[0u64], 0u64) == 0i64 } else { false }
+}
+
+// Recompute the rollups from bb_usage_events atomically. Runs inside the
+// caller's transaction when there is one; otherwise opens its own, and
+// leaves the dirty flag set (exact fallback reads) if it cannot.
+priv fn usage_roll_rebuild(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if db.is_in_transaction() {
+        let _ = db.exec(USAGE_ROLL_REBUILD)?
+        return
+    }
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    let res = try db.exec(USAGE_ROLL_REBUILD)
+    let _end = try db.exec(if res.is_ok() { "COMMIT" } else { "ROLLBACK" })
+    let _ = res?
+}
+
+priv fn init_usage_rollups(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec(USAGE_ROLL_DDL)?
+    if !usage_roll_clean(mut db) { usage_roll_rebuild(mut db)? }
+}
+
+// Creates the rollup key rows for one event before it is written (a normal
+// statement, so its OR IGNORE is its own). Keys with n = 0 are never read.
+priv fn usage_roll_keys(mut db: bsqlite.Database, provider: str, agent_id: str) needs { std.sys.Fs, std.sys.Clock } {
+    // Best effort: a missing key only marks the rollups dirty (exact reads).
+    let _p = try db_exec_params_retry(mut db, "INSERT OR IGNORE INTO bb_usage_roll_provider (provider) VALUES (?)", [sql_text(provider)])
+    let _a = try db_exec_params_retry(mut db, "INSERT OR IGNORE INTO bb_usage_roll_agent (agent_id) VALUES (?)", [sql_text(agent_id)])
+}
+
+// Called after record_usage writes: an INSERT OR REPLACE of an existing id
+// marks the rollups dirty, so rebuild them right away. Best effort; reads
+// stay exact through the fallback either way.
+priv fn usage_roll_heal(mut db: bsqlite.Database) needs { std.sys.Fs } {
+    let dirty = try db.query("SELECT dirty FROM bb_usage_dirty WHERE id = 1")
+    if dirty is .Ok(r) && !r.rows.is_empty() && row_i64(r.rows[0u64], 0u64) != 0i64 {
+        let _r = try usage_roll_rebuild(mut db)
+    }
+}
+
+priv fn usage_summary_from_rows(p_rows: [bsqlite.OutRow], a_rows: [bsqlite.OutRow]) -> UsageSummary {
+    let total_turns: i64 = 0i64
+    let total_in: i64 = 0i64
+    let total_cached: i64 = 0i64
+    let total_out: i64 = 0i64
+    let total_dur: i64 = 0i64
+    let by_provider: Vec<ProviderUsage> = []
+    for row in p_rows {
+        let pu = ProviderUsage {
+            provider: row_str(row, 0u64), turns: row_i64(row, 1u64),
+            input_tokens: row_i64(row, 2u64), cached_tokens: row_i64(row, 3u64),
+            output_tokens: row_i64(row, 4u64), duration_ms: row_i64(row, 5u64),
+        }
+        total_turns += pu.turns
+        total_in += pu.input_tokens
+        total_cached += pu.cached_tokens
+        total_out += pu.output_tokens
+        total_dur += pu.duration_ms
+        by_provider.push(pu)
+    }
+    let by_agent: Vec<AgentUsage> = []
+    for row in a_rows {
+        by_agent.push(AgentUsage {
+            agent_id: row_str(row, 0u64), agent_name: row_str(row, 1u64),
+            turns: row_i64(row, 2u64), input_tokens: row_i64(row, 3u64),
+            output_tokens: row_i64(row, 4u64), duration_ms: row_i64(row, 5u64),
+        })
+    }
+    UsageSummary {
+        total_turns: total_turns, total_input_tokens: total_in,
+        total_cached_tokens: total_cached, total_output_tokens: total_out,
+        total_duration_ms: total_dur, by_provider: by_provider, by_agent: by_agent,
+    }
+}
+
+priv fn usage_summary_rollup_read(mut db: bsqlite.Database) -> Option<UsageSummary> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !usage_roll_clean(mut db) { return .None }
+    let p_rs = db.query("SELECT provider, turns, input_tokens, cached_tokens, output_tokens, duration_ms FROM bb_usage_roll_provider WHERE n > 0 ORDER BY provider ASC")?
+    let a_rs = db.query("SELECT r.agent_id, COALESCE(a.name, ''), r.turns, r.input_tokens, r.output_tokens, r.duration_ms FROM bb_usage_roll_agent r LEFT JOIN bb_agents a ON a.id = r.agent_id WHERE r.n > 0 ORDER BY r.agent_id ASC")?
+    if !usage_roll_clean(mut db) { return .None }
+    .Some(usage_summary_from_rows(p_rs.rows.view_of(), a_rs.rows.view_of()))
+}
+
+// Fast path for summarize_usage. Reads the dirty flag and both rollups in
+// one read transaction (one snapshot), so a concurrent REPLACE can never
+// pair a clean flag with stale sums. .None means "use the exact query".
+priv fn usage_summary_fast(mut db: bsqlite.Database) -> Option<UsageSummary> needs { std.sys.Fs } {
+    if db.is_in_transaction() {
+        return match try usage_summary_rollup_read(mut db) {
+            .Ok(s) => s
+            .Err(_) => .None
+        }
+    }
+    let began = try db.exec("BEGIN")
+    if began is .Err(_) { return .None }
+    let res = try usage_summary_rollup_read(mut db)
+    let _end = try db.exec("COMMIT")
+    match res {
+        .Ok(s) => s
+        .Err(_) => .None
+    }
+}

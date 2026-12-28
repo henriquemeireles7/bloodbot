@@ -1,0 +1,205 @@
+namespace bloodbot
+
+// Non-blocking companion accept loop. The companion used to read each
+// connection with a blocking 5 s deadline and serve sockets one at a time, so
+// one slow (or silent) client stalled every other caller. It now reuses the
+// main server's single-threaded Poll design (server_accept.blood /
+// server_conn.blood): per-socket ConnReadBuf, partial requests parked in
+// std.sys.Poller, idle and read-deadline expiry, and optional HTTP/1.1
+// keep-alive. Requests are still parsed by comp_parse_request, as before.
+
+priv enum CompReadStep {
+    NeedMore
+    Ready(CompHttpRequest, bool)
+    Error(CompHttpResponse)
+    Closed
+}
+
+priv fn comp_format_response_ka(res: CompHttpResponse, ka: bool) -> str {
+    if !ka { return comp_format_response(res) }
+    let clen = res.body.len()
+    "HTTP/1.1 ${res.status} ${res.status_text}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: ${clen}\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n${res.body}"
+}
+
+/// Sends `res`; without keep-alive also half-closes like the old path.
+/// Returns true only when the socket should stay open for another request.
+priv fn comp_send_reply(conn: std.os.Fd, res: CompHttpResponse, ka: bool) -> bool needs { std.sys.Net } {
+    let wire = std.bytes.of_str(comp_format_response_ka(res, ka))
+    let ok: bool = try {
+        std.sys.Net.send(conn, wire.view_of())?
+        if !ka { std.sys.Net.shutdown_write(conn)? }
+        true
+    } catch { std.sys.IoError { .. } => false }
+    ok && ka
+}
+
+priv fn comp_try_headers(fd: std.os.Fd, mut st: ConnReadBuf, prev_len: u64) -> Option<CompHttpResponse> needs { std.sys.Net } {
+    let scan_from = if prev_len >= 3u64 { prev_len - 3u64 } else { 0u64 }
+    if find_crlf_crlf_from(st.buf.view_of(), scan_from) is .Some(pos) {
+        let meta = parse_headers_meta(std.text.from_utf8_lossy(st.buf.view_of()[0u64..pos]))
+        if meta.bad || meta.too_large { return .Some(comp_resp_err(400u16, "malformed HTTP request")) }
+        if meta.clen > COMP_MAX_BODY_BYTES { return .Some(comp_resp_err(413u16, "request too large")) }
+        st.have_headers = true
+        st.hdr_end = pos + 4u64
+        s04_send_continue_if(fd, meta.expect_100, st.buf.len() < st.hdr_end + meta.clen)
+        st.meta = meta
+        return .None
+    }
+    if st.buf.len() >= COMP_MAX_HEADER_BYTES { return .Some(comp_resp_err(400u16, "malformed HTTP request")) }
+    .None
+}
+
+priv fn comp_finish_ready(mut st: ConnReadBuf, now: i64) -> CompReadStep {
+    let req_len = st.hdr_end + st.meta.clen
+    let view = st.buf.view_of()
+    let raw = std.text.from_utf8_lossy(view[0u64..req_len])
+    let ka = st.meta.keep_alive
+    let tail_len = view.len() - req_len
+    let leftover = std.bytes.Bytes.with_capacity(tail_len)
+    for i in req_len..view.len() { leftover.push_byte(view[i]) }
+    conn_read_reset(mut st, leftover.view_of(), now)
+    match comp_parse_request(raw) {
+        .Some(req) => .Ready(move req, ka)
+        .None => .Error(comp_resp_err(400u16, "malformed HTTP request"))
+    }
+}
+
+priv fn comp_read_once(fd: std.os.Fd, mut st: ConnReadBuf, now: i64) -> Option<CompReadStep> needs { std.sys.Net } {
+    let max_total = COMP_MAX_HEADER_BYTES + COMP_MAX_BODY_BYTES
+    if st.buf.len() >= max_total { return .Some(.Error(comp_resp_err(413u16, "request too large"))) }
+    let prev_len = st.buf.len()
+    let want = std.num.min(16_384u64, max_total - prev_len)
+    let got: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.recv_upto(fd, mut st.buf, want)?) } catch { e => .Err(e) }
+    match got {
+        .Ok(0u64) => {
+            if st.buf.is_empty() { return .Some(.Closed) }
+            return .Some(.Error(comp_resp_err(400u16, "malformed HTTP request")))
+        }
+        .Ok(_) => {
+            if !st.reading { st.reading = true; st.deadline_ms = now + HTTP_READ_TIMEOUT_MS }
+            if !st.have_headers {
+                if comp_try_headers(fd, mut st, prev_len) is .Some(err) { return .Some(.Error(err)) }
+            }
+            if st.have_headers && st.buf.len() >= st.hdr_end + st.meta.clen {
+                return .Some(comp_finish_ready(mut st, now))
+            }
+            .None
+        }
+        .Err(std.sys.IoError { kind, .. }) => {
+            if kind is .WouldBlock {
+                if st.reading && now >= st.deadline_ms {
+                    return .Some(.Error(comp_resp_err(408u16, "request read timed out")))
+                }
+                return .Some(.NeedMore)
+            }
+            .Some(.Closed)
+        }
+    }
+}
+
+priv fn comp_read_step(fd: std.os.Fd, mut st: ConnReadBuf, now: i64) -> CompReadStep needs { std.sys.Net } {
+    if !st.have_headers && !st.buf.is_empty() {
+        if comp_try_headers(fd, mut st, 0u64) is .Some(err) { return .Error(err) }
+    }
+    if st.have_headers && st.buf.len() >= st.hdr_end + st.meta.clen {
+        return comp_finish_ready(mut st, now)
+    }
+    let chunks = 0i64
+    while chunks < CONN_READ_MAX_CHUNKS {
+        if comp_read_once(fd, mut st, now) is .Some(done) { return done }
+        chunks += 1i64
+    }
+    .NeedMore
+}
+
+priv struct CompServeCfg {
+    token: str = ""
+    workspace: str = ""
+    allow_cu: bool = false
+}
+
+priv fn comp_respond(req: CompHttpRequest, cfg: CompServeCfg) -> CompHttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if cfg.allow_cu { comp_handle_request_opts(req, cfg.token, cfg.workspace, true) } else { comp_handle_request(req, cfg.token, cfg.workspace) }
+}
+
+/// Drives reads and replies on `conn`. True: keep it parked in the poller.
+priv fn comp_drive_nb(conn: std.os.Fd, mut st: ConnReadBuf, cfg: CompServeCfg) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock } {
+    let bursts = 0i64
+    while bursts < 16i64 {
+        match move comp_read_step(conn, mut st, now_ms()) {
+            .NeedMore => return true
+            .Closed => return false
+            .Error(res) => {
+                let _ = comp_send_reply(conn, res, false)
+                return false
+            }
+            .Ready(req, ka) => {
+                let res = comp_respond(req, cfg)
+                if !comp_send_reply(conn, res, ka) { return false }
+                bursts += 1i64
+                if !st.buf.is_empty() { continue }
+                let more = try { std.sys.Net.readable(conn)? } catch { std.sys.IoError { .. } => 0u64 }
+                if more == 0u64 { return true }
+            }
+        }
+    }
+    true
+}
+
+priv fn comp_take_conn(mut p: std.sys.Poller, mut idle: Vec<IdleConn>, move conn: std.os.Fd, cfg: CompServeCfg) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    let _nb = try std.sys.Net.set_nonblocking(conn, true)
+    let rd = ConnReadBuf {}
+    if !comp_drive_nb(conn, mut rd, cfg) {
+        std.sys.Net.close_quiet(move conn)
+        return
+    }
+    park_conn_state(mut p, mut idle, move conn, move rd)
+}
+
+priv fn comp_serve_ready(mut p: std.sys.Poller, mut idle: Vec<IdleConn>, raw: i32, cfg: CompServeCfg) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    let .Some(idx) = idle_index(idle.view_of(), raw) else { return }
+    let conn = std.os.from_raw(raw)
+    if !comp_drive_nb(conn, mut idle[idx].rd, cfg) {
+        drop_idle(mut p, mut idle, raw)
+        std.sys.Net.close_quiet(move conn)
+        return
+    }
+    let _keep_raw = std.os.into_raw(move conn)
+    idle[idx].since_ms = now_ms()
+}
+
+priv fn comp_expire_idle(mut p: std.sys.Poller, mut idle: Vec<IdleConn>, now: i64) needs { std.sys.Net, std.sys.Poll } {
+    for raw in reap_idle(mut p, mut idle, now) {
+        let conn = std.os.from_raw(raw)
+        let _ = comp_send_reply(conn, comp_resp_err(408u16, "request read timed out"), false)
+        std.sys.Net.close_quiet(move conn)
+    }
+}
+
+/// Serves until the listener is closed. False if the poller cannot start.
+priv fn comp_poll_loop(listener: std.os.Fd, cfg: CompServeCfg) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    let .Some(p) = open_listener_poller(listener) else { return false }
+    defer { try { std.sys.Poll.close(mut p)? } catch { std.sys.IoError { .. } => () } }
+    let idle = Vec.new<IdleConn>()
+    let evs = Vec.with_capacity<std.sys.PollEvent>(64u64)
+    loop {
+        let now = now_ms()
+        let budget = wait_budget_ns(idle.view_of(), now, now)
+        let _n = try { std.sys.Poll.wait(mut p, mut evs, .Some(budget))? } catch { std.sys.IoError { .. } => 0u64 }
+        let i = 0u64
+        while i < evs.len() {
+            let ev = evs[i]
+            i = i + 1u64
+            if ev.token.raw != LISTEN_TOKEN {
+                comp_serve_ready(mut p, mut idle, (ev.token.raw - 1u64).to_i32(), cfg)
+                continue
+            }
+            let got: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch {
+                std.sys.IoError { kind, .. } => { if kind is .Invalid { return true }; .None }
+            }
+            match move got { .Some(conn) => comp_take_conn(mut p, mut idle, move conn, cfg), .None => {} }
+        }
+        comp_expire_idle(mut p, mut idle, now_ms())
+    }
+    true
+}

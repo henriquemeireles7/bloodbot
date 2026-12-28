@@ -1,0 +1,206 @@
+namespace bloodbot
+
+// cl-684f regression tests: schema v7 (module DDL moved to init), usage
+// rollups and per-thread history seeks. Each read path is checked against
+// the query it replaced, including tie order.
+
+priv fn r5_count(mut db: bsqlite.Database, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query(sql)?
+    if rs.rows.is_empty() { 0i64 } else { row_i64(rs.rows[0u64], 0u64) }
+}
+
+priv fn r5_version_and_v7(mut db: bsqlite.Database) -> (i64, bool) needs { std.sys.Fs } fails { bsqlite.Error } {
+    (store_user_version(mut db)?, store_has_v7_objects(mut db))
+}
+
+test "r5: schema v7 creates module tables at init and upgrades v6 DBs missing them" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bb-r5-schema")?
+        let db_path = "${dir.path()}/r5.db"
+        defer std.test.TempDir.close_quiet(move dir)
+        {
+            let db = open_store(db_path)?
+            defer bsqlite.Database.close(move db)
+            let (v, ok) = r5_version_and_v7(mut db)?
+            assert v == STORE_SCHEMA_VERSION && v == 7i64 && ok
+            // Simulate a v6 DB: module tables, module indexes and rollups absent.
+            let _ = db.exec("DROP TRIGGER bb_usage_roll_bi; DROP TRIGGER bb_usage_roll_ai; DROP TRIGGER bb_usage_roll_ad; DROP TRIGGER bb_usage_roll_au; DROP TRIGGER bb_usage_roll_bu; DROP TABLE bb_usage_dirty; DROP TABLE bb_usage_roll_provider; DROP TABLE bb_usage_roll_agent; DROP INDEX idx_bb_login_meta_dom_prof; DROP INDEX idx_bb_approval_rules_space_scope; DROP TABLE bb_channel_lead; DROP TABLE bb_run_leases; PRAGMA user_version = 6")?
+            let (v6, ok6) = r5_version_and_v7(mut db)?
+            assert v6 == 6i64 && !ok6
+            // v6 rows written before the upgrade must land in the rollups.
+            record_usage_raw_v6(mut db)?
+        }
+        {
+            let db_ro = open_store_ro(db_path)?
+            defer bsqlite.Database.close(move db_ro)
+            let (v, ok) = r5_version_and_v7(mut db_ro)?
+            assert v == 7i64 && ok
+            assert r5_count(mut db_ro, "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('bb_channel_lead', 'bb_run_leases', 'idx_bb_login_meta_dom_prof', 'idx_bb_approval_rules_space_scope')")? == 4i64
+            assert summarize_usage(mut db_ro)? == summarize_usage_exact(mut db_ro)?
+            assert summarize_usage(mut db_ro)?.total_turns == 3i64
+            assert usage_roll_clean(mut db_ro)
+            // A v7-stamped DB that lost one object is repaired by the fast guard.
+            let _ = db_ro.exec("DROP INDEX idx_bb_memory_archive_topic")?
+        }
+        {
+            let db = open_store(db_path)?
+            defer bsqlite.Database.close(move db)
+            assert r5_count(mut db, "SELECT COUNT(*) FROM sqlite_master WHERE name = 'idx_bb_memory_archive_topic'")? == 1i64
+            // The lazy per-module ensure still works if a table vanishes later.
+            let _ = db.exec("DROP TABLE bb_channel_lead")?
+            ensure_channel_lead_table(mut db)?
+            assert r5_count(mut db, "SELECT COUNT(*) FROM sqlite_master WHERE name = 'bb_channel_lead'")? == 1i64
+            // And a guarded ensure on a complete DB is a no-op that keeps data.
+            ensure_side_chats_schema(mut db)?
+            ensure_living_pages_schema(mut db)?
+            assert store_has_v7_objects(mut db)
+        }
+    }
+}
+
+priv fn record_usage_raw_v6(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("INSERT INTO bb_usage_events (id, agent_id, thread_id, provider, input_tokens, turns) VALUES ('u_v6a', 'ag_a', 't', 'claude', 10, 1), ('u_v6b', 'ag_b', 't', 'codex', 20, 2)")?
+}
+
+priv fn r5_usage(id: str, agent: str, provider: str, input: i64, turns: i64) -> UsageEvent {
+    UsageEvent {
+        id: id.clone(), agent_id: agent.clone(), thread_id: "t", provider: provider.clone(),
+        input_tokens: input, cached_tokens: input / 2i64, output_tokens: input * 3i64,
+        duration_ms: input * 7i64, turns: turns, created_ms: input,
+    }
+}
+
+test "r5: usage rollups stay exact across insert, replace, update and delete" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        upsert_agent(mut db, Agent { id: "ag_a", name: "Alpha", provider: "claude" })?
+        assert summarize_usage(mut db)? == summarize_usage_exact(mut db)?
+        record_usage(mut db, r5_usage("u1", "ag_a", "claude", 100i64, 1i64))?
+        record_usage(mut db, r5_usage("u2", "ag_b", "codex", 50i64, 2i64))?
+        record_usage(mut db, r5_usage("u3", "ag_a", "codex", 7i64, 1i64))?
+        assert usage_roll_clean(mut db)
+        let s1 = summarize_usage(mut db)?
+        assert s1 == summarize_usage_exact(mut db)?
+        assert s1.total_input_tokens == 157i64 && s1.by_provider.len() == 2u64 && s1.by_agent.len() == 2u64
+        assert s1.by_agent[0].agent_name == "Alpha" && s1.by_agent[1].agent_name == ""
+
+        // REPLACE of an existing id: the BEFORE INSERT trigger marks dirty in
+        // the same statement, so the read falls back to the exact query.
+        let _ = db.exec("INSERT OR REPLACE INTO bb_usage_events (id, agent_id, thread_id, provider, input_tokens, turns) VALUES ('u1', 'ag_c', 't', 'gemini', 1, 5)")?
+        assert !usage_roll_clean(mut db)
+        assert usage_summary_fast(mut db) is .None
+        let s2 = summarize_usage(mut db)?
+        assert s2 == summarize_usage_exact(mut db)?
+        assert s2.total_turns == 8i64
+        // record_usage (also a REPLACE) heals the rollups right away.
+        record_usage(mut db, r5_usage("u2", "ag_b", "codex", 60i64, 2i64))?
+        assert usage_roll_clean(mut db)
+        assert summarize_usage(mut db)? == summarize_usage_exact(mut db)?
+
+        // Plain UPDATE moves sums between groups; DELETE empties groups (n = 0 rows are not read).
+        let _ = db.exec("UPDATE bb_usage_events SET provider = 'claude', agent_id = 'ag_a', input_tokens = input_tokens + 9 WHERE id = 'u3'")?
+        // (claude has no key row since the last rebuild, so this marks dirty.)
+        assert summarize_usage(mut db)? == summarize_usage_exact(mut db)?
+        usage_roll_heal(mut db)
+        assert usage_roll_clean(mut db)
+        assert summarize_usage(mut db)? == summarize_usage_exact(mut db)?
+        let _ = db.exec("DELETE FROM bb_usage_events WHERE id = 'u1'")?
+        let s3 = summarize_usage(mut db)?
+        assert s3 == summarize_usage_exact(mut db)?
+        assert s3.by_provider.len() == 2u64
+        let _ = db.exec("DELETE FROM bb_usage_events")?
+        let s4 = summarize_usage(mut db)?
+        assert s4 == summarize_usage_exact(mut db)?
+        assert s4.by_provider.is_empty() && s4.by_agent.is_empty() && s4.total_turns == 0i64
+        assert r5_count(mut db, "SELECT COUNT(*) FROM bb_usage_roll_provider WHERE n <> 0")? == 0i64
+        // A writer that skips record_usage: a new id under existing keys stays
+        // exact under an outer OR REPLACE; an unknown key marks the rollups dirty.
+        record_usage(mut db, r5_usage("u5", "ag_a", "claude", 3i64, 1i64))?
+        let _ = db.exec("INSERT OR REPLACE INTO bb_usage_events (id, agent_id, thread_id, provider, input_tokens, turns) VALUES ('u6', 'ag_a', 't', 'claude', 4, 2)")?
+        assert usage_roll_clean(mut db)
+        assert summarize_usage(mut db)? == summarize_usage_exact(mut db)?
+        assert summarize_usage(mut db)?.total_turns == 3i64
+        let _ = db.exec("INSERT INTO bb_usage_events (id, agent_id, thread_id, provider, turns) VALUES ('u7', 'ag_new', 't', 'newprov', 1)")?
+        assert !usage_roll_clean(mut db)
+        assert summarize_usage(mut db)? == summarize_usage_exact(mut db)?
+        let _ = db.exec("UPDATE bb_usage_events SET provider = 'other' WHERE id = 'u5'")?
+        assert summarize_usage(mut db)? == summarize_usage_exact(mut db)?
+        usage_roll_heal(mut db)
+        assert usage_roll_clean(mut db)
+        assert summarize_usage(mut db)? == summarize_usage_exact(mut db)?
+        assert summarize_usage(mut db)?.by_provider.len() == 3u64
+    }
+}
+
+test "r5: per-thread task map and message stats match the old IN-list queries" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        ensure_agent_tasks_table(mut db)?
+        let tids: Vec<str> = ["th_a", "th_b", "th_c", "th_none", "th_a"]
+        // Several tasks per thread; ids sort opposite to rowid order.
+        let tasks: Vec<(str, str)> = [("tk_9", "th_a"), ("tk_1", "th_b"), ("tk_5", "th_a"), ("tk_3", "th_c"), ("tk_2", "th_a"), ("tk_0", "th_b")]
+        for (id, tid) in tasks {
+            let _ = db.exec_params("INSERT INTO bb_agent_tasks (id, thread_id, target_agent_id) VALUES (?, ?, 'ag')", [sql_text(id), sql_text(tid)])?
+        }
+        // Messages with created_ms ties at the max.
+        let msgs: Vec<(str, str, i64)> = [("m9", "th_a", 5i64), ("m1", "th_a", 9i64), ("m7", "th_a", 9i64), ("m3", "th_b", 2i64), ("m2", "th_c", 4i64), ("m0", "th_c", 4i64), ("m8", "th_c", 1i64)]
+        for (id, tid, ts) in msgs {
+            add_message(mut db, Message { id: id.clone(), thread_id: tid.clone(), agent_id: "ag", role: "user", content: "body of ${id}", created_ms: ts })?
+        }
+        let (in_ph, params) = th_in_clause(tids.view_of())
+        let old_tasks = db.query_params("SELECT thread_id, id FROM bb_agent_tasks WHERE thread_id IN (${in_ph})", params)? // clot-ok: placeholders only, from th_in_clause
+        let want_tasks: std.Map<str, str> = std.Map.new()
+        for row in old_tasks.rows { want_tasks.insert(row_str(row, 0u64), row_str(row, 1u64)) }
+        let got_tasks = th_task_ids_map(mut db, tids.view_of())?
+        let (in_ph2, params2) = th_in_clause(tids.view_of())
+        let old_stats = db.query_params("SELECT m.thread_id, s.cnt, substr(m.content, 1, 240), m.created_ms FROM (SELECT thread_id, COUNT(*) AS cnt, MAX(created_ms) AS max_ms FROM bb_messages WHERE thread_id IN (${in_ph2}) GROUP BY thread_id) s JOIN bb_messages m ON m.thread_id = s.thread_id AND m.created_ms = s.max_ms ORDER BY m.rowid DESC", params2)? // clot-ok: placeholders only, from th_in_clause
+        let want_stats: std.Map<str, ThreadMsgStats> = std.Map.new()
+        for row in old_stats.rows {
+            let tid = row_str(row, 0u64)
+            if want_stats.contains_str(tid) { continue }
+            want_stats.insert(tid, ThreadMsgStats { count: row_i64(row, 1u64), last_ms: row_i64(row, 3u64), last_preview: truncate_preview(row_str(row, 2u64), 160u64) })
+        }
+        let got_stats = th_thread_stats_map(mut db, tids.view_of())?
+        for tid in tids {
+            assert got_tasks.get_cloned_str(tid) == want_tasks.get_cloned_str(tid)
+            assert got_stats.contains_str(tid) == want_stats.contains_str(tid)
+            let g = got_stats.get_cloned_str(tid).unwrap_or(ThreadMsgStats {})
+            let w = want_stats.get_cloned_str(tid).unwrap_or(ThreadMsgStats {})
+            assert g.count == w.count && g.last_ms == w.last_ms && g.last_preview == w.last_preview
+        }
+        assert got_tasks.get_cloned_str("th_a") == .Some("tk_2")
+        assert got_stats.get_cloned_str("th_a").unwrap_or(ThreadMsgStats {}).last_preview == "body of m7"
+        assert !got_stats.contains_str("th_none")
+    }
+}
+
+test "r5: guarded module ensures on a v7 DB never need the writer lock" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bb-r5-lock")?
+        let db_path = "${dir.path()}/r5lock.db"
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = open_store(db_path)?
+        defer bsqlite.Database.close(move db)
+        let other = open_store(db_path)?
+        defer bsqlite.Database.close(move other)
+        // Another connection holds the WAL writer lock (a running turn).
+        let _ = other.exec("BEGIN IMMEDIATE")?
+        let _w = other.exec("INSERT OR REPLACE INTO bb_settings (key, value) VALUES ('r5_lock', '1')")?
+        ensure_side_chats_schema(mut db)?
+        ensure_computer_control_schema(mut db)?
+        ensure_routine_filters_schema(mut db)?
+        ensure_living_pages_schema(mut db)?
+        ensure_approval_policy_schema(mut db)?
+        ensure_memory_hygiene_schema(mut db)?
+        ensure_run_reliability_schema(mut db)?
+        ensure_mcp_oauth_table(mut db)?
+        ensure_logins_table(mut db)?
+        ensure_channel_meta_table(mut db)?
+        ensure_channel_wakes_table(mut db)?
+        ensure_channel_lead_table(mut db)?
+        let _ = other.exec("ROLLBACK")?
+        assert store_has_v7_objects(mut db)
+    }
+}

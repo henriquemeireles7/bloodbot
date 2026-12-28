@@ -442,6 +442,20 @@ pub fn start_companion_server_opts(
     let cu_note = if allow_computer_use { ", computer_use: enabled" } else { "" }
     write_stdout("BloodBot Companion v${VERSION} listening on http://${display_host}:${port} (workspace: ${eff_ws}${cu_note})\n")
 
+    // Poll loop (src/companion_conn.blood): a slow client no longer blocks others.
+    let cfg = CompServeCfg { token: clean_token.clone(), workspace: eff_ws.clone(), allow_cu: allow_computer_use }
+    let polled = provide { std.sys.Poll.Live } { comp_poll_loop(listener, cfg) }
+    if !polled {
+        write_stderr("bloodbot companion: event poller unavailable; serving one connection at a time")
+        comp_serve_blocking(listener, clean_token, eff_ws, allow_computer_use)
+    }
+    0u8
+}
+
+/// Fallback when no poller can start: the original one-at-a-time accept loop.
+priv fn comp_serve_blocking(
+    listener: std.os.Fd, token: str, workspace: str, allow_cu: bool,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock } {
     let running = true
     while running {
         let accepted: Option<std.os.Fd> = try {
@@ -453,11 +467,10 @@ pub fn start_companion_server_opts(
             }
         }
         match move accepted {
-            .Some(conn) => comp_serve_conn_opts(move conn, clean_token, eff_ws, allow_computer_use)
+            .Some(conn) => comp_serve_conn_opts(move conn, token, workspace, allow_cu)
             .None => {}
         }
     }
-    0u8
 }
 
 // ---------------------------------------------------------------------------

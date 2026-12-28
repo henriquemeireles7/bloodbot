@@ -78,6 +78,7 @@ pub struct LivingPageRefreshResp {
 // ---------------------------------------------------------------------------
 
 pub fn ensure_living_pages_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if schema_objects_present(mut db, "name IN ('bb_living_pages', 'idx_bb_living_pages_updated', 'bb_living_page_revisions', 'idx_bb_living_page_revs', 'bb_living_page_comments', 'idx_bb_living_page_comments', 'bb_living_page_notes')", 7i64) { return }
     let ddl = """
         CREATE TABLE IF NOT EXISTS bb_living_pages (
             id TEXT PRIMARY KEY, slug TEXT NOT NULL UNIQUE, title TEXT NOT NULL,

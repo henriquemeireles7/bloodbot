@@ -85,6 +85,7 @@ pub struct SkillEditDecision {
 // ---------------------------------------------------------------------------
 
 pub fn ensure_memory_hygiene_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if schema_objects_present(mut db, "name IN ('bb_memory_notes', 'idx_bb_memory_notes_agent', 'idx_bb_memory_notes_space', 'bb_memory_archive', 'idx_bb_memory_archive_lookup', 'idx_bb_memory_archive_topic')", 6i64) { return }
     let ddl = """
         CREATE TABLE IF NOT EXISTS bb_memory_notes (
             id TEXT PRIMARY KEY,

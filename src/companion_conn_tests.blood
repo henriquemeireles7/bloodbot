@@ -1,0 +1,169 @@
+namespace bloodbot
+
+// cl-684f: the companion's non-blocking connection driver. A partial
+// (slowloris) request parks instead of blocking, a second client is served
+// meanwhile, a dropped body or an expired read deadline is answered, and
+// HTTP/1.1 keep-alive serves pipelined requests on one socket.
+
+priv fn cct_loopback(port: u16) -> Option<std.os.Fd> needs { std.sys.Net } {
+    try {
+        .Some(std.sys.Net.connect(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: port },
+            .Some(std.os.Timespec { sec: 2, nsec: 0 }),
+        )?)
+    } catch { _ => .None }
+}
+
+priv fn cct_count(hay: str, needle: str) -> u64 {
+    let n = 0u64
+    let rest = hay.clone()
+    loop {
+        let at: Option<u64> = try { .Some(rest.find(needle)?) } catch { NotFound { .. } => .None }
+        match at {
+            .Some(p) => {
+                n += 1u64
+                rest = rest[p + needle.len()..rest.len()].clone()
+            }
+            .None => return n
+        }
+    }
+    n
+}
+
+// Reads until the peer closes (or 3 s pass) and returns the raw bytes.
+priv fn cct_read_all(fd: std.os.Fd) -> str needs { std.sys.Net, std.sys.Clock } {
+    let _nb = try std.sys.Net.set_nonblocking(fd, true)
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let deadline = now_ms() + 3_000i64
+    loop {
+        if comp_recv_chunk_deadline(fd, mut buf, 16_384u64, deadline) <= 0i64 { break }
+    }
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+test "companion conn: slowloris parks, a second client is served, deadline answers 408" {
+    provide { std.sys.Host } {
+        let lis = std.sys.Net.listen(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0u16 }, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move lis)
+        let port = std.sys.Net.local_port(lis)?
+        let cfg = CompServeCfg { token: "tok", workspace: ".", allow_cu: false }
+
+        // Client A sends one byte and stalls.
+        let .Some(cli_a) = cct_loopback(port) else { assert false; return }
+        defer std.sys.Net.close_quiet(move cli_a)
+        std.sys.Net.send(cli_a, std.bytes.of_str("G").view_of())?
+        let srv_a = std.sys.Net.accept(lis)?
+        defer std.sys.Net.close_quiet(move srv_a)
+        let _nb = try std.sys.Net.set_nonblocking(srv_a, true)
+        let rd_a = ConnReadBuf {}
+        let t0 = now_ms()
+        assert comp_drive_nb(srv_a, mut rd_a, cfg)
+        assert now_ms() - t0 < 1_000i64
+        assert rd_a.reading && rd_a.buf.len() == 1u64 && !rd_a.have_headers
+
+        // Client B is served while A is parked.
+        let .Some(cli_b) = cct_loopback(port) else { assert false; return }
+        defer std.sys.Net.close_quiet(move cli_b)
+        std.sys.Net.send(cli_b, std.bytes.of_str("GET /health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").view_of())?
+        let srv_b = std.sys.Net.accept(lis)?
+        let _nb = try std.sys.Net.set_nonblocking(srv_b, true)
+        let rd_b = ConnReadBuf {}
+        assert !comp_drive_nb(srv_b, mut rd_b, cfg)
+        std.sys.Net.close_quiet(move srv_b)
+        let resp_b = cct_read_all(cli_b)
+        assert resp_b.starts_with("HTTP/1.1 200 ") && resp_b.contains("Connection: close") && resp_b.contains("\"role\":\"companion\"")
+
+        // A trickles more bytes (still incomplete), then its deadline passes.
+        std.sys.Net.send(cli_a, std.bytes.of_str("ET /hea").view_of())?
+        assert comp_drive_nb(srv_a, mut rd_a, cfg)
+        assert rd_a.buf.len() == 8u64
+        rd_a.deadline_ms = now_ms() - 1i64
+        assert !comp_drive_nb(srv_a, mut rd_a, cfg)
+        let _ = try std.sys.Net.shutdown_write(srv_a)
+        assert cct_read_all(cli_a).starts_with("HTTP/1.1 408 ")
+    }
+}
+
+test "companion conn: a body dropped mid-way is answered 400 and never dispatched" {
+    provide { std.sys.Host } {
+        let lis = std.sys.Net.listen(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0u16 }, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move lis)
+        let port = std.sys.Net.local_port(lis)?
+        let .Some(cli) = cct_loopback(port) else { assert false; return }
+        defer std.sys.Net.close_quiet(move cli)
+        let _sent = try std.sys.Net.send(cli, std.bytes.of_str("POST /read HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer tok\r\nContent-Length: 100\r\n\r\n{\"path\":").view_of())
+        let _sh = try std.sys.Net.shutdown_write(cli)
+        let srv = std.sys.Net.accept(lis)?
+        defer std.sys.Net.close_quiet(move srv)
+        let _nb = try std.sys.Net.set_nonblocking(srv, true)
+        let rd = ConnReadBuf {}
+        let step = comp_read_step(srv, mut rd, now_ms())
+        let status = match step {
+            .Error(res) => res.status
+            .Ready(_, _) => 1u16
+            .NeedMore => 2u16
+            .Closed => 3u16
+        }
+        assert status == 400u16
+        // An idle socket that closes with nothing sent is just closed.
+        let .Some(cli2) = cct_loopback(port) else { assert false; return }
+        std.sys.Net.close_quiet(move cli2)
+        let srv2 = std.sys.Net.accept(lis)?
+        defer std.sys.Net.close_quiet(move srv2)
+        let _nb = try std.sys.Net.set_nonblocking(srv2, true)
+        let rd2 = ConnReadBuf {}
+        let t0 = now_ms()
+        let closed = false
+        let waiting = true
+        while waiting {
+            match comp_read_step(srv2, mut rd2, now_ms()) {
+                .Closed => { closed = true; waiting = false }
+                .NeedMore => { if now_ms() - t0 > 2_000i64 { waiting = false } }
+                _ => { waiting = false }
+            }
+        }
+        assert closed
+    }
+}
+
+test "companion conn: keep-alive serves pipelined requests; Connection: close keeps the old wire format" {
+    provide { std.sys.Host } {
+        let lis = std.sys.Net.listen(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0u16 }, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move lis)
+        let port = std.sys.Net.local_port(lis)?
+        let cfg = CompServeCfg { token: "tok", workspace: ".", allow_cu: false }
+        let .Some(cli) = cct_loopback(port) else { assert false; return }
+        defer std.sys.Net.close_quiet(move cli)
+        let one = "GET /health HTTP/1.1\r\nHost: x\r\n\r\n"
+        let _sent = try std.sys.Net.send(cli, std.bytes.of_str("${one}${one}POST /list HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\n{}").view_of())
+        let srv = std.sys.Net.accept(lis)?
+        let _nb = try std.sys.Net.set_nonblocking(srv, true)
+        let rd = ConnReadBuf {}
+        assert comp_drive_nb(srv, mut rd, cfg)
+        assert rd.buf.is_empty() && !rd.reading
+        std.sys.Net.close_quiet(move srv)
+        let wire = cct_read_all(cli)
+        assert cct_count(wire, "HTTP/1.1 200 ") == 2u64
+        assert cct_count(wire, "HTTP/1.1 401 ") == 1u64
+        assert cct_count(wire, "Connection: keep-alive\r\n") == 3u64
+
+        // A Connection: close reply is byte-identical to the old format.
+        let res = comp_resp_err(404u16, "not found")
+        assert comp_format_response_ka(res, false) == comp_format_response(res)
+        let ka = comp_format_response_ka(res, true)
+        assert ka.contains("Connection: keep-alive\r\n") && ka.ends_with(res.body)
+        // Oversized declared bodies are refused before they are read (400, as before).
+        let .Some(cli2) = cct_loopback(port) else { assert false; return }
+        defer std.sys.Net.close_quiet(move cli2)
+        std.sys.Net.send(cli2, std.bytes.of_str("POST /run HTTP/1.1\r\nHost: x\r\nContent-Length: 99999999\r\n\r\n").view_of())?
+        let srv2 = std.sys.Net.accept(lis)?
+        defer std.sys.Net.close_quiet(move srv2)
+        let _nb = try std.sys.Net.set_nonblocking(srv2, true)
+        let rd2 = ConnReadBuf {}
+        let st2 = match comp_read_step(srv2, mut rd2, now_ms()) {
+            .Error(r) => r.status
+            _ => 0u16
+        }
+        assert st2 == 400u16
+    }
+}

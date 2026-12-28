@@ -58,6 +58,7 @@ priv fn login_try_add_totp_col(mut db: bsqlite.Database) -> bool needs { std.sys
 }
 
 pub fn ensure_logins_table(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if schema_objects_present(mut db, "name IN ('idx_bb_login_meta_domain', 'idx_bb_login_meta_dom_prof') OR (name = 'bb_login_meta' AND sql LIKE '%has_totp%')", 3i64) { return }
     let _ = db.exec(
         "CREATE TABLE IF NOT EXISTS bb_login_meta (id TEXT PRIMARY KEY, vault_id TEXT NOT NULL, name TEXT NOT NULL, domain TEXT NOT NULL, url TEXT NOT NULL DEFAULT '', username TEXT NOT NULL DEFAULT '', profile TEXT NOT NULL DEFAULT 'shared', has_totp INTEGER NOT NULL DEFAULT 0, created_ms INTEGER NOT NULL DEFAULT 0, updated_ms INTEGER NOT NULL DEFAULT 0); CREATE INDEX IF NOT EXISTS idx_bb_login_meta_domain ON bb_login_meta(domain); CREATE INDEX IF NOT EXISTS idx_bb_login_meta_dom_prof ON bb_login_meta(domain, profile)"
     )?

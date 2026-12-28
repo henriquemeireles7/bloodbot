@@ -1,0 +1,41 @@
+namespace bloodbot
+
+// Schema v7: module tables that used to be created lazily on every GET
+// (side chats, computer control, routine filters, living pages, approval
+// policy, memory hygiene, run reliability, MCP OAuth, saved logins, channel
+// meta) are now created once in init_schema_body. Every ensure_* keeps its
+// DDL as a lazy fallback, but first runs a read-only sqlite_master probe and
+// returns when all its objects already exist, so a GET never asks for the
+// WAL writer lock (CREATE ... IF NOT EXISTS does, even when it is a no-op).
+
+// Objects that must all exist before a DB may skip init_schema_body at v7.
+priv const STORE_V7_GUARD_NAMES: str = "'bb_side_chat_drafts', 'bb_browser_guard', 'bb_routine_scripts', 'bb_living_page_notes', 'idx_bb_approval_rules_space_scope', 'idx_bb_memory_archive_topic', 'bb_run_leases', 'bb_mcp_oauth_states', 'idx_bb_login_meta_dom_prof', 'bb_channel_wakes', 'bb_channel_lead', 'bb_usage_roll_provider', 'bb_usage_roll_agent', 'bb_usage_dirty', 'bb_usage_roll_bi', 'bb_usage_roll_ai', 'bb_usage_roll_ad', 'bb_usage_roll_au', 'bb_usage_roll_bu'"
+priv const STORE_V7_GUARD_COUNT: i64 = 19i64
+
+// Read-only probe: true when COUNT(*) of sqlite_master rows matching
+// `where_sql` reaches `want`. Any error means "not sure", so the caller
+// falls back to its idempotent DDL.
+priv fn schema_objects_present(mut db: bsqlite.Database, where_sql: str, want: i64) -> bool needs { std.sys.Fs } {
+    let rs = try db.query("SELECT COUNT(*) FROM sqlite_master WHERE ${where_sql}") // clot-ok: where_sql is always a string literal at the call site (module ensure guards, STORE_V7_GUARD_NAMES const); no user input
+    if rs is .Ok(r) && !r.rows.is_empty() { row_i64(r.rows[0u64], 0u64) >= want } else { false }
+}
+
+priv fn store_has_v7_objects(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } {
+    schema_objects_present(mut db, "name IN (${STORE_V7_GUARD_NAMES})", STORE_V7_GUARD_COUNT)
+}
+
+priv fn init_schema_v7(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    ensure_side_chats_schema(mut db)?
+    ensure_computer_control_schema(mut db)?
+    ensure_routine_filters_schema(mut db)?
+    ensure_living_pages_schema(mut db)?
+    ensure_approval_policy_schema(mut db)?
+    ensure_memory_hygiene_schema(mut db)?
+    ensure_run_reliability_schema(mut db)?
+    ensure_mcp_oauth_table(mut db)?
+    ensure_logins_table(mut db)?
+    ensure_channel_meta_table(mut db)?
+    ensure_channel_wakes_table(mut db)?
+    ensure_channel_lead_table(mut db)?
+    init_usage_rollups(mut db)?
+}

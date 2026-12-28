@@ -77,6 +77,7 @@ pub struct ActivityItem {
 // ---------------------------------------------------------------------------
 
 pub fn ensure_side_chats_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if schema_objects_present(mut db, "name IN ('bb_side_chats', 'idx_bb_side_chats_thread', 'bb_side_chat_messages', 'idx_bb_side_chat_msgs', 'bb_side_chat_drafts')", 5i64) { return }
     let ddl = """
         CREATE TABLE IF NOT EXISTS bb_side_chats (
             id TEXT PRIMARY KEY,

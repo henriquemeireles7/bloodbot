@@ -66,6 +66,7 @@ pub struct CoalesceTickResult {
 // ---------------------------------------------------------------------------
 
 pub fn ensure_routine_filters_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if schema_objects_present(mut db, "name IN ('bb_routine_meta', 'idx_bb_routine_meta_pending', 'bb_routine_scripts')", 3i64) { return }
     let ddl = """
         CREATE TABLE IF NOT EXISTS bb_routine_meta (
             routine_id TEXT PRIMARY KEY,

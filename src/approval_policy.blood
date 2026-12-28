@@ -90,6 +90,7 @@ pub struct ApprovalExpireResult {
 // ---------------------------------------------------------------------------
 
 pub fn ensure_approval_policy_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if schema_objects_present(mut db, "name IN ('bb_approval_policy', 'bb_approval_rules', 'idx_bb_approval_rules_space_scope')", 3i64) { return }
     let ddl = """
         CREATE TABLE IF NOT EXISTS bb_approval_policy (
             space_id TEXT PRIMARY KEY,
