@@ -1,0 +1,537 @@
+namespace bloodbot
+
+// In-App Provider Sign-In & Install Actions Engine.
+// Runs whitelisted install/login commands in a detached worker
+// (`bloodbot _provider-action <login|install> <id>`), streaming sanitized,
+// secret-redacted output + extracted OAuth URL / device-code hints to
+// `${data_dir}/cache/action-${kind}-${id}.json` (0600).
+// Explicit states: "idle", "running", "waiting_browser", "succeeded", "failed", "cancelled".
+
+const ACTION_TIMEOUT_MS: i64 = 300_000
+const ACTION_READ_SLICE_NS: u64 = 125_000_000u64
+const ACTION_TAIL_MAX_BYTES: u64 = 1800u64
+const ACTION_RAW_CAP_BYTES: u64 = 32_768u64
+
+@derive(std.Json, Eq, Show)
+pub struct ProviderActionState {
+    pub provider: str = ""
+    pub kind: str = ""
+    pub state: str = "idle"
+    pub pid: i64 = 0
+    pub url: str = ""
+    pub code: str = ""
+    pub command_label: str = ""
+    pub output_tail: str = ""
+    pub error: str = ""
+    pub started_ms: i64 = 0
+    pub updated_ms: i64 = 0
+    pub done_ms: i64 = 0
+}
+
+priv fn pa_valid_kind(kind: str) -> bool { kind == "login" || kind == "install" }
+priv fn pa_is_active(state: str) -> bool { state == "running" || state == "waiting_browser" }
+priv fn pa_is_alnum(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') }
+priv fn pa_in_bytes(b: u8, chars: str) -> bool {
+    for i in 0u64..chars.len() { if chars.byte(i) == b { return true } }
+    false
+}
+priv fn pa_is_word_boundary(low: str, pos: u64) -> bool {
+    pos == 0u64 || (!pa_is_alnum(low.byte(pos - 1u64)) && low.byte(pos - 1u64) != '_')
+}
+priv fn pa_match_at(low: str, pos: u64, pat: str) -> bool {
+    if pos + pat.len() > low.len() { return false }
+    for j in 0u64..pat.len() { if low.byte(pos + j) != pat.byte(j) { return false } }
+    true
+}
+priv fn pa_scan_tok_end(s: str, start: u64) -> u64 {
+    let i = start
+    while i < s.len() && (pa_is_alnum(s.byte(i)) || pa_in_bytes(s.byte(i), "-_./+=:~")) { i += 1u64 }
+    i
+}
+
+// ---------------------------------------------------------------------------
+// ANSI Stripping, Progress Normalization & Secret Redaction
+// ---------------------------------------------------------------------------
+
+priv fn pa_skip_csi(s: str, start: u64) -> u64 {
+    let i = start
+    while i < s.len() { let b = s.byte(i); i += 1u64; if b >= 0x40u8 && b <= 0x7Eu8 { return i } }
+    i
+}
+priv fn pa_skip_osc(s: str, start: u64) -> u64 {
+    let i = start
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 0x07u8 { return i + 1u64 }
+        if b == 0x1Bu8 && i + 1u64 < s.len() && s.byte(i + 1u64) == 0x5Cu8 { return i + 2u64 }
+        i += 1u64
+    }
+    i
+}
+priv fn pa_skip_esc(s: str, esc_pos: u64) -> u64 {
+    let next = esc_pos + 1u64
+    if next >= s.len() { return s.len() }
+    let b = s.byte(next)
+    if b == '[' { pa_skip_csi(s, next + 1u64) } else if b == ']' { pa_skip_osc(s, next + 1u64) } else { next + 1u64 }
+}
+priv fn pa_strip_ansi(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == 0x1Bu8 { i = pa_skip_esc(raw, i); continue }
+        if b >= 0x20u8 || pa_in_bytes(b, "\n\r\t") { out.push_byte(b) }
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+priv fn pa_last_cr_segment(line: str) -> str {
+    if !line.contains("\r") { return line.clone() }
+    let best = ""
+    for part in line.split("\r") { if !part.is_empty() { best = part.clone() } }
+    best
+}
+priv fn pa_normalize_cr(s: str) -> str {
+    let lf = s.replace("\r\n", "\n")
+    if !lf.contains("\r") { return lf }
+    let lines: Vec<str> = []
+    for line in lf.split("\n") { lines.push(pa_last_cr_segment(line)) }
+    std.text.join(lines, "\n")
+}
+
+priv fn pa_try_redact_auth_hdr(low: str, pos: u64) -> Option<(u64, str)> {
+    if !pa_match_at(low, pos, "authorization:") { return .None }
+    let i = pos + 14u64
+    while i < low.len() && pa_in_bytes(low.byte(i), " \t") { i += 1u64 }
+    let end = i
+    while end < low.len() && !pa_in_bytes(low.byte(end), "\n\r\"'},") { end += 1u64 }
+    if end <= i { .None } else { .Some((end, "Authorization: [REDACTED]")) }
+}
+priv fn pa_try_redact_bearer(low: str, pos: u64) -> Option<(u64, str)> {
+    if !pa_match_at(low, pos, "bearer ") && !pa_match_at(low, pos, "bearer\t") { return .None }
+    let i = pos + 6u64
+    while i < low.len() && pa_in_bytes(low.byte(i), " \t") { i += 1u64 }
+    let end = pa_scan_tok_end(low, i)
+    if end - i < 4u64 { .None } else { .Some((end, "[REDACTED]")) }
+}
+priv fn pa_try_redact_prefix(low: str, pos: u64) -> Option<(u64, str)> {
+    let specs: Vec<(str, u64)> = [("sk-ant-", 4u64), ("sk-", 8u64), ("aiza", 8u64), ("ghp_", 8u64), ("gho_", 8u64)]
+    for sp in specs {
+        if !pa_match_at(low, pos, sp.0) { continue }
+        let start = pos + sp.0.len()
+        let end = pa_scan_tok_end(low, start)
+        if end - start >= sp.1 { return .Some((end, "[REDACTED]")) }
+    }
+    .None
+}
+priv fn pa_redact_kv_val(orig: str, low: str, pos: u64, sep: u64) -> Option<(u64, str)> {
+    let vs = sep + 1u64
+    while vs < low.len() && pa_in_bytes(low.byte(vs), " \t") { vs += 1u64 }
+    let q: u8 = if vs < low.len() && pa_in_bytes(low.byte(vs), "\"'") { low.byte(vs) } else { 0u8 }
+    if q != 0u8 { vs += 1u64 }
+    let ve = pa_scan_tok_end(low, vs)
+    if ve <= vs { return .None }
+    let after = if q != 0u8 && ve < low.len() && low.byte(ve) == q { ve + 1u64 } else { ve }
+    .Some((after, "${orig[pos..(sep + 1u64)]}[REDACTED]"))
+}
+priv fn pa_try_redact_kv(orig: str, low: str, pos: u64) -> Option<(u64, str)> {
+    for key in ["access_token", "refresh_token", "api_key", "password", "token"] {
+        if !pa_match_at(low, pos, key) { continue }
+        let sep = pos + key.len()
+        if sep < low.len() && pa_in_bytes(low.byte(sep), "=:") {
+            if pa_redact_kv_val(orig, low, pos, sep) is .Some(m) { return .Some(m) }
+        }
+    }
+    .None
+}
+priv fn pa_try_redact(orig: str, low: str, pos: u64) -> Option<(u64, str)> {
+    if !pa_is_word_boundary(low, pos) { return .None }
+    if pa_try_redact_auth_hdr(low, pos) is .Some(m) { return .Some(m) }
+    if pa_try_redact_bearer(low, pos) is .Some(m) { return .Some(m) }
+    if pa_try_redact_prefix(low, pos) is .Some(m) { return .Some(m) }
+    pa_try_redact_kv(orig, low, pos)
+}
+priv fn pa_redact_secrets(s: str) -> str {
+    let low = std.text.ascii_lower_str(s)
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        if pa_try_redact(s, low, i) is .Some((next_i, repl)) { out.push_str(repl); i = next_i; continue }
+        out.push_byte(s.byte(i))
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+priv fn pa_ceil_boundary(s: str, pos: u64) -> u64 {
+    let i = pos
+    while i < s.len() && (s.byte(i) & 0xC0u8) == 0x80u8 { i += 1u64 }
+    i
+}
+
+pub fn sanitize_action_output(raw: str, max_bytes: u64) -> str {
+    let clean = pa_redact_secrets(pa_normalize_cr(pa_strip_ansi(raw)))
+    if clean.len() <= max_bytes { return clean }
+    let start = pa_ceil_boundary(clean, clean.len() - max_bytes)
+    clean[start..clean.len()].clone()
+}
+
+// ---------------------------------------------------------------------------
+// Pure URL & Device Verification Code Extractor
+// ---------------------------------------------------------------------------
+
+priv fn pa_trim_url_trail(u: str) -> str {
+    let end = u.len()
+    while end > 0u64 && pa_in_bytes(u.byte(end - 1u64), ".,;:)]'\"") { end -= 1u64 }
+    u[0u64..end].clone()
+}
+priv fn pa_allowed_url_start(low: str, pos: u64) -> bool {
+    pa_is_word_boundary(low, pos)
+        && (pa_match_at(low, pos, "https://") || pa_match_at(low, pos, "http://127.0.0.1") || pa_match_at(low, pos, "http://localhost"))
+}
+priv fn pa_url_score(u: str) -> i64 {
+    let low = std.text.ascii_lower_str(u)
+    for kw in ["oauth", "device", "authorize", "accounts.google.com", "auth.openai.com", "/login", "/auth", "signin", "sign-in", "activate", "verify"] {
+        if low.contains(kw) { return if low.starts_with("https://") { 3 } else { 2 } }
+    }
+    for doc_kw in ["https://docs.", "/docs/", "github.com/"] { if low.contains(doc_kw) { return 1 } }
+    2
+}
+priv fn pa_extract_best_url(clean: str) -> str {
+    let low = std.text.ascii_lower_str(clean)
+    let best = ""
+    let best_score: i64 = 0
+    let i: u64 = 0u64
+    while i < clean.len() {
+        if !pa_allowed_url_start(low, i) { i += 1u64; continue }
+        let end = i
+        while end < clean.len() && clean.byte(end) > 0x20u8 && !pa_in_bytes(clean.byte(end), "\"'<>)]}") { end += 1u64 }
+        let cand = pa_trim_url_trail(clean[i..end].clone())
+        if cand.len() > 10u64 {
+            let sc = pa_url_score(cand)
+            if sc > best_score { best = cand; best_score = sc }
+        }
+        i = end
+    }
+    best
+}
+priv fn pa_is_code_token(tok: str) -> bool {
+    if tok.len() < 6u64 || tok.len() > 12u64 || tok.byte(0u64) == '-' || tok.byte(tok.len() - 1u64) == '-' { return false }
+    let has_digit = false
+    let hyphens: i64 = 0
+    for i in 0u64..tok.len() {
+        let b = tok.byte(i)
+        if b >= '0' && b <= '9' { has_digit = true; continue }
+        if b >= 'A' && b <= 'Z' { continue }
+        if b == '-' { hyphens += 1; continue }
+        return false
+    }
+    hyphens <= 1 && (has_digit || hyphens == 1)
+}
+priv fn pa_is_standalone_code(line: str) -> bool {
+    let t = line.trim()
+    if !pa_is_code_token(t) { return false }
+    let dash = try { t.find("-")? } catch { NotFound { .. } => return false }
+    let rlen = t.len() - dash - 1u64
+    dash == 4u64 && (rlen == 4u64 || rlen == 5u64)
+}
+priv fn pa_first_code_in_text(text: str) -> str {
+    let i: u64 = 0u64
+    while i < text.len() {
+        if !pa_is_alnum(text.byte(i)) && text.byte(i) != '-' { i += 1u64; continue }
+        let end = i
+        while end < text.len() && (pa_is_alnum(text.byte(end)) || pa_in_bytes(text.byte(end), "-_")) { end += 1u64 }
+        let url_part = i > 0u64 && pa_in_bytes(text.byte(i - 1u64), "/=?&#")
+        if !url_part && pa_is_code_token(text[i..end].clone()) { return text[i..end].clone() }
+        i = end
+    }
+    ""
+}
+priv fn pa_keyword_offset(low_line: str) -> Option<u64> {
+    for kw in ["verification code", "one-time code", "user code", "enter code", "code:"] {
+        let f = try low_line.find(kw)
+        if f is .Ok(idx) { return .Some(idx + kw.len()) }
+    }
+    .None
+}
+priv fn pa_code_from_keyword_line(lines: [str], idx: u64) -> str {
+    let line = lines[idx]
+    let .Some(off) = pa_keyword_offset(std.text.ascii_lower_str(line)) else { return "" }
+    let c = pa_first_code_in_text(line[off..line.len()].clone())
+    if !c.is_empty() { return c }
+    if idx + 1u64 < lines.len() { pa_first_code_in_text(lines[idx + 1u64]) } else { "" }
+}
+priv fn pa_extract_code(clean: str) -> str {
+    let lines: Vec<str> = []
+    for l in clean.lines() { lines.push(l.clone()) }
+    for idx in 0u64..lines.len() {
+        let c = pa_code_from_keyword_line(lines.view_of(), idx)
+        if !c.is_empty() { return c }
+    }
+    for line in lines { if pa_is_standalone_code(line) { return line.trim() } }
+    ""
+}
+
+pub fn parse_login_hints(raw: str) -> (str, str) {
+    let clean = pa_normalize_cr(pa_strip_ansi(raw))
+    (pa_extract_best_url(clean), pa_extract_code(clean))
+}
+
+// ---------------------------------------------------------------------------
+// Whitelisted Install & Login Command Builders (Zero Shell Injection)
+// ---------------------------------------------------------------------------
+
+priv fn pa_install_mac_brew(id: str) -> Result<(str, str, Vec<str>), str> {
+    match id {
+        "claude" => .Ok(("brew install --cask claude-code", "brew", ["install", "--cask", "claude-code"]))
+        "codex" => .Ok(("brew install --cask codex", "brew", ["install", "--cask", "codex"]))
+        "gemini" => .Ok(("brew install gemini-cli", "brew", ["install", "gemini-cli"]))
+        "opencode" => .Ok(("brew install opencode", "brew", ["install", "opencode"]))
+        _ => .Err("unknown provider: ${id}")
+    }
+}
+priv fn pa_install_unix(id: str, mac: bool, has_npm: bool, has_curl: bool) -> Result<(str, str, Vec<str>), str> {
+    let h = if mac { " (or brew)" } else { "" }
+    match id {
+        "claude" => if has_curl { .Ok(("curl -fsSL https://claude.ai/install.sh | bash", "sh", ["-c", "curl -fsSL https://claude.ai/install.sh | bash"])) } else { .Err("curl${h} is required to install claude") }
+        "codex" => if has_npm { .Ok(("npm install -g @openai/codex", "npm", ["install", "-g", "@openai/codex"])) } else { .Err("npm${h} is required to install codex") }
+        "gemini" => if has_npm { .Ok(("npm install -g @google/gemini-cli", "npm", ["install", "-g", "@google/gemini-cli"])) } else { .Err("npm${h} is required to install gemini") }
+        "opencode" => if has_curl { .Ok(("curl -fsSL https://opencode.ai/install | bash", "sh", ["-c", "curl -fsSL https://opencode.ai/install | bash"])) } else { .Err("curl${h} is required to install opencode") }
+        _ => .Err("unknown provider: ${id}")
+    }
+}
+pub fn install_spec_for(id: str, mac: bool, has_brew: bool, has_npm: bool, has_curl: bool) -> Result<(str, str, Vec<str>), str> {
+    if !known_provider(id) { return .Err("unknown provider: ${id}") }
+    if mac && has_brew { pa_install_mac_brew(id) } else { pa_install_unix(id, mac, has_npm, has_curl) }
+}
+pub fn login_spec_for(id: str, bin: str) -> Result<(str, str, Vec<str>), str> {
+    if !known_provider(id) { return .Err("unknown provider: ${id}") }
+    let b = bin.trim()
+    if b.is_empty() { return .Err("${id} cli is not installed") }
+    match id {
+        "claude" => .Ok(("claude auth login", b.clone(), ["auth", "login"]))
+        "codex" => .Ok(("codex login --device-auth", b.clone(), ["login", "--device-auth"]))
+        "gemini" => .Ok(("gemini", b.clone(), []))
+        "opencode" => .Ok(("opencode auth login", b.clone(), ["auth", "login"]))
+        _ => .Err("unknown provider: ${id}")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// State File Storage (0600, atomic rename) & Stale Timeout Settlement
+// ---------------------------------------------------------------------------
+
+priv fn pa_state_path(data_dir: str, kind: str, id: str) -> str { std.path.join(data_dir, "cache/action-${kind}-${id}.json") }
+priv fn pa_write_state(data_dir: str, st: ProviderActionState) needs { std.sys.Fs } {
+    try { std.sys.Fs.make_dir_all(std.path.join(data_dir, "cache"))? } catch { std.sys.IoError { .. } => {} }
+    let path = pa_state_path(data_dir, st.kind, st.provider)
+    let body = std.json.encode(st)
+    let seed = std.sys.Fs.temp_seed("pa")
+    let tmp = "${path}.tmp.${seed.0}.${seed.1}"
+    if br_write_private_file(tmp, body) {
+        if (try { std.sys.Fs.rename(tmp, path)?; true } catch { std.sys.IoError { .. } => false }) { return }
+        let _rm = try std.sys.Fs.remove(tmp)
+    }
+    let _w = br_write_private_file(path, body)
+}
+pub fn settle_action_state(src: ProviderActionState, now: i64) -> ProviderActionState {
+    let st = src.clone()
+    if !pa_is_active(st.state) { return st }
+    let ref_ms = if st.updated_ms > 0 { st.updated_ms } else { st.started_ms }
+    if ref_ms > 0 && now - ref_ms > ACTION_TIMEOUT_MS {
+        st.state = "failed"; st.error = "action timed out after 5 minutes"; st.done_ms = now; st.updated_ms = now
+    }
+    st
+}
+pub fn read_provider_action_in(data_dir: str, kind: str, id: str, now: i64) -> ProviderActionState needs { std.sys.Fs } {
+    let idle = ProviderActionState { provider: id.clone(), kind: kind.clone(), state: "idle" }
+    if !pa_valid_kind(kind) || !known_provider(id) { return idle }
+    let text = try { std.sys.Fs.read_text(pa_state_path(data_dir, kind, id))? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return idle }
+    match move try std.json.decode<ProviderActionState>(text) { .Ok(st) => settle_action_state(st, now), .Err(_) => idle }
+}
+pub fn read_provider_action(kind: str, id: str, now: i64) -> ProviderActionState needs { std.sys.Fs, std.sys.Env } {
+    read_provider_action_in(default_data_dir(), kind, id, now)
+}
+
+// ---------------------------------------------------------------------------
+// Worker Execution, Live Output Polling, Start & Cancel
+// ---------------------------------------------------------------------------
+
+priv fn pa_provider_bin(id: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    match id { "claude" => find_claude_bin(), "codex" => find_codex_bin(), "gemini" => find_gemini_bin(), "opencode" => find_opencode_bin(), _ => "" }
+}
+priv fn pa_resolve_spec(kind: str, id: str) -> Result<(str, str, Vec<str>), str> needs { std.sys.Fs, std.sys.Env } {
+    if !pa_valid_kind(kind) { return .Err("unknown action kind: ${kind}") }
+    if !known_provider(id) { return .Err("unknown provider: ${id}") }
+    if kind == "login" { return login_spec_for(id, pa_provider_bin(id)) }
+    match install_spec_for(id, is_macos(), !find_cli("brew").is_empty(), !find_cli("npm").is_empty(), !find_cli("curl").is_empty()) {
+        .Err(e) => .Err(e)
+        .Ok((label, prog, args)) => {
+            let p = if prog == "sh" { "/bin/sh" } else { find_cli(prog) }
+            .Ok((label, if p.is_empty() { prog } else { p }, args))
+        }
+    }
+}
+priv fn pa_set_env(mut cmd: std.sys.Command, key: str, val: str) {
+    let prefix = "${key}="
+    let kept: Vec<str> = []
+    if cmd.env is .Some(vars) { for v in vars { if !v.starts_with(prefix) { kept.push(v.clone()) } } }
+    kept.push("${prefix}${val}")
+    cmd.env = .Some(kept)
+}
+priv fn pa_build_cmd(kind: str, id: str, prog: str, args: [str]) -> std.sys.Command needs { std.sys.Env } {
+    let cmd = std.sys.command(prog)
+    scrub_child_env(mut cmd)
+    pa_set_env(mut cmd, "PATH", service_path_env(std.sys.Env.var("PATH") ?? "", default_home_dir()))
+    if kind == "login" && id == "gemini" { pa_set_env(mut cmd, "NO_BROWSER", "true") }
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd
+}
+priv fn pa_append_capped(mut buf: std.bytes.Bytes, chunk: std.bytes.Bytes) {
+    if chunk.is_empty() { return }
+    buf.push_bytes(chunk.view_of())
+    if buf.len() <= ACTION_RAW_CAP_BYTES { return }
+    let start = buf.len() - ACTION_RAW_CAP_BYTES
+    let tail = std.bytes.Bytes.with_capacity(ACTION_RAW_CAP_BYTES)
+    tail.push_bytes(buf.view_of()[start..buf.len()])
+    buf = tail
+}
+priv fn pa_apply_output(mut st: ProviderActionState, raw: str, now: i64) {
+    st.output_tail = sanitize_action_output(raw, ACTION_TAIL_MAX_BYTES)
+    let (u, c) = parse_login_hints(raw)
+    if !u.is_empty() { st.url = u }
+    if !c.is_empty() { st.code = c }
+    if st.state == "running" && (!st.url.is_empty() || !st.code.is_empty()) { st.state = "waiting_browser" }
+    st.updated_ms = now
+}
+priv fn pa_cancelled_on_disk(data_dir: str, kind: str, id: str) -> Option<ProviderActionState> needs { std.sys.Fs } {
+    let cur = read_provider_action_in(data_dir, kind, id, 0)
+    if cur.state == "cancelled" { .Some(cur) } else { .None }
+}
+priv fn pa_read_pipe(mut child: std.sys.IoChild, mut chunk: std.bytes.Bytes, is_err: bool) -> bool {
+    let res = if is_err { try child.read_stderr_within(mut chunk, ACTION_READ_SLICE_NS) }
+        else { try child.read_stdout_within(mut chunk, ACTION_READ_SLICE_NS) }
+    match res { .Ok(n) => n == 0u64, .Err(std.sys.IoError { kind, .. }) => !(kind is std.sys.IoKind.TimedOut) }
+}
+priv fn pa_fail_state(data_dir: str, mut st: ProviderActionState, err: str) -> ProviderActionState needs { std.sys.Fs, std.sys.Clock } {
+    let now = now_ms()
+    st.state = "failed"; st.error = err.clone(); st.done_ms = now; st.updated_ms = now
+    pa_write_state(data_dir, st.clone())
+    st.clone()
+}
+priv fn pa_finalize_child(data_dir: str, mut st: ProviderActionState, mut raw: std.bytes.Bytes, move child: std.sys.IoChild, prior: Option<std.sys.Exit>) -> ProviderActionState needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let status = match try std.sys.IoChild.close(move child) {
+        .Ok(out) => {
+            if !out.stdout.is_empty() { raw.push_str(out.stdout) }
+            if !out.stderr.is_empty() { raw.push_str(out.stderr) }
+            match out.status { .Unknown => prior ?? std.sys.Exit.Unknown, _ => out.status }
+        }
+        .Err(_) => prior ?? std.sys.Exit.Unknown
+    }
+    if pa_cancelled_on_disk(data_dir, st.kind, st.provider) is .Some(c) { return c }
+    let now = now_ms()
+    pa_apply_output(mut st, std.text.from_utf8_lossy(raw.view_of()), now)
+    if exit_ok(status) { st.state = "succeeded"; st.error = "" }
+    else { st.state = "failed"; st.error = "${st.command_label} exited with status ${exit_code_i64(status)}" }
+    st.done_ms = now; st.updated_ms = now
+    pa_write_state(data_dir, st.clone())
+    st.clone()
+}
+priv fn pa_poll_slice(data_dir: str, mut child: std.sys.IoChild, mut out_eof: bool, mut err_eof: bool, mut raw: std.bytes.Bytes, mut st: ProviderActionState) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let chunk = std.bytes.Bytes.with_capacity(1024u64)
+    if !out_eof && pa_read_pipe(mut child, mut chunk, false) { out_eof = true }
+    if !err_eof && pa_read_pipe(mut child, mut chunk, true) { err_eof = true }
+    if chunk.is_empty() { return false }
+    pa_append_capped(mut raw, chunk)
+    pa_apply_output(mut st, std.text.from_utf8_lossy(raw.view_of()), now_ms())
+    if pa_cancelled_on_disk(data_dir, st.kind, st.provider) is .Some(_) { return true }
+    pa_write_state(data_dir, st.clone())
+    false
+}
+pub fn run_action_command_in(data_dir: str, kind: str, id: str, display: str, prog: str, args: [str], timeout_ms: i64) -> ProviderActionState needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let start = now_ms()
+    let eff_timeout = if timeout_ms > 0 { timeout_ms } else { ACTION_TIMEOUT_MS }
+    let st = ProviderActionState { provider: id.clone(), kind: kind.clone(), state: "running", pid: std.sys.Process.pid().to_i64(), command_label: display.clone(), started_ms: start, updated_ms: start }
+    pa_write_state(data_dir, st.clone())
+    let opts = std.sys.SpawnOptions { stdin: std.sys.StdinMode.Null, stdout: std.sys.Stream.Capture, stderr: std.sys.Stream.Capture, own_group: false, reset_sigpipe: true, detached: false }
+    let child = match try std.sys.spawn_io(pa_build_cmd(kind, id, prog, args), opts) {
+        .Ok(c) => c
+        .Err(std.sys.IoError { kind: k, .. }) => return pa_fail_state(data_dir, mut st, "failed to start ${display} (${k})")
+    }
+    let raw = std.bytes.Bytes.with_capacity(4096u64)
+    let out_eof = false
+    let err_eof = false
+    let exited: Option<std.sys.Exit> = .None
+    loop {
+        if pa_cancelled_on_disk(data_dir, kind, id) is .Some(c) { std.sys.IoChild.abort(move child); return c }
+        if pa_poll_slice(data_dir, mut child, mut out_eof, mut err_eof, mut raw, mut st) {
+            std.sys.IoChild.abort(move child)
+            return read_provider_action_in(data_dir, kind, id, now_ms())
+        }
+        exited = try { child.try_wait()? } catch { std.sys.IoError { .. } => .None }
+        if exited is .Some(_) || (out_eof && err_eof) { break }
+        if now_ms() - start >= eff_timeout {
+            std.sys.IoChild.abort(move child)
+            if pa_cancelled_on_disk(data_dir, kind, id) is .Some(c) { return c }
+            return pa_fail_state(data_dir, mut st, "${display} timed out")
+        }
+    }
+    pa_finalize_child(data_dir, mut st, mut raw, move child, exited)
+}
+priv fn pa_spawn_detached_worker(kind: str, id: str) -> str needs { std.sys.Env, std.sys.Process } {
+    let cmd = std.sys.command(wrk_self_bin(""))
+    std.sys.arg(mut cmd, "_provider-action"); std.sys.arg(mut cmd, kind); std.sys.arg(mut cmd, id)
+    let opts = std.sys.SpawnOptions { stdin: std.sys.StdinMode.Null, stdout: std.sys.Stream.Null, stderr: std.sys.Stream.Null, own_group: true, reset_sigpipe: true, detached: true }
+    try {
+        let child = std.sys.spawn_io(cmd, opts)?
+        match move std.sys.IoChild.detach(move child) {
+            .Ok(_) => ""
+            .Err(std.sys.IoDetachError { child: c, error: e }) => { std.sys.IoChild.abort(move c); "failed to detach action worker (${e.kind})" }
+        }
+    } catch { std.sys.IoError { kind: k, .. } => "failed to start action worker (${k})" }
+}
+pub fn start_provider_action(kind: str, id: str) -> ProviderActionState needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let now = now_ms()
+    let data_dir = default_data_dir()
+    if !pa_valid_kind(kind) || !known_provider(id) {
+        return ProviderActionState { provider: id.clone(), kind: kind.clone(), state: "failed", error: "invalid provider action: ${kind}/${id}", updated_ms: now, done_ms: now }
+    }
+    let cur = read_provider_action_in(data_dir, kind, id, now)
+    if pa_is_active(cur.state) { return cur }
+    let display = match pa_resolve_spec(kind, id) {
+        .Ok((label, _, _)) => label
+        .Err(msg) => { let st = ProviderActionState { provider: id.clone(), kind: kind.clone(), started_ms: now }; return pa_fail_state(data_dir, mut st, msg) }
+    }
+    let running = ProviderActionState { provider: id.clone(), kind: kind.clone(), state: "running", command_label: display.clone(), started_ms: now, updated_ms: now }
+    pa_write_state(data_dir, running.clone())
+    let err = pa_spawn_detached_worker(kind, id)
+    if err.is_empty() { running } else { pa_fail_state(data_dir, mut running, err) }
+}
+pub fn cancel_provider_action_in(data_dir: str, kind: str, id: str) -> ProviderActionState needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let now = now_ms()
+    let st = read_provider_action_in(data_dir, kind, id, now)
+    if !pa_is_active(st.state) { return st }
+    let pid = st.pid
+    st.state = "cancelled"; st.pid = 0; st.error = "cancelled by user"; st.done_ms = now; st.updated_ms = now
+    pa_write_state(data_dir, st.clone())
+    if pid > 0 { wrk_terminate(pid) }
+    st
+}
+pub fn cancel_provider_action(kind: str, id: str) -> ProviderActionState needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    cancel_provider_action_in(default_data_dir(), kind, id)
+}
+pub fn run_provider_action_worker(kind: str, id: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if !pa_valid_kind(kind) || !known_provider(id) { return 2u8 }
+    let data_dir = default_data_dir()
+    match pa_resolve_spec(kind, id) {
+        .Err(msg) => { let st = ProviderActionState { provider: id.clone(), kind: kind.clone(), started_ms: now_ms() }; let _ = pa_fail_state(data_dir, mut st, msg); 1u8 }
+        .Ok((display, prog, args)) => if run_action_command_in(data_dir, kind, id, display, prog, args.view_of(), ACTION_TIMEOUT_MS).state == "succeeded" { 0u8 } else { 1u8 }
+    }
+}
+pub fn cli_provider_action(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let pos = positional_args(opts.rest, 1u64)
+    if pos.len() < 2u64 || !pa_valid_kind(pos[0u64]) || !known_provider(pos[1u64]) {
+        write_stderr("usage: bloodbot _provider-action <login|install> <claude|codex|gemini|opencode>")
+        return 2u8
+    }
+    run_provider_action_worker(pos[0u64], pos[1u64])
+}

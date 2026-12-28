@@ -1,0 +1,205 @@
+namespace bloodbot
+
+test "parse_login_hints extracts claude, codex, and ansi-wrapped gemini hints" {
+    let claude_out = "See docs at https://docs.anthropic.com/en/docs/claude-code\nOpen this URL to sign in: (https://claude.ai/oauth/authorize?client_id=abc&state=123).\n"
+    let (cu, cc) = parse_login_hints(claude_out)
+    assert cu == "https://claude.ai/oauth/authorize?client_id=abc&state=123"
+    assert cc.is_empty()
+
+    let codex_out = "Docs: https://github.com/openai/codex\nVisit https://auth.openai.com/codex/device\nEnter this one-time code:\n  ABCD-1234  \n"
+    let (xu, xc) = parse_login_hints(codex_out)
+    assert xu == "https://auth.openai.com/codex/device"
+    assert xc == "ABCD-1234"
+
+    let codex_inline = "Open https://auth.openai.com/codex/device and enter code: WXYZ-56789\n"
+    let (xu2, xc2) = parse_login_hints(codex_inline)
+    assert xu2 == "https://auth.openai.com/codex/device"
+    assert xc2 == "WXYZ-56789"
+
+    let gemini_out = "\u{1b}[36mPlease visit:\u{1b}[0m \u{1b}[4mhttps://accounts.google.com/o/oauth2/v2/auth?client_id=g1&scope=email\u{1b}[0m.\n"
+    let (gu, gc) = parse_login_hints(gemini_out)
+    assert gu == "https://accounts.google.com/o/oauth2/v2/auth?client_id=g1&scope=email"
+    assert gc.is_empty()
+}
+
+test "parse_login_hints rejects unsafe urls and ignores uuids or url fragments" {
+    let bad = "Click javascript:alert(1) or http://evil.example.com/login\nSession: 550e8400-e29b-41d4-a716-446655440000\n"
+    let (u, c) = parse_login_hints(bad)
+    assert u.is_empty()
+    assert c.is_empty()
+
+    let frag = "Callback http://127.0.0.1:4312/oauth/ABCD-1234\n"
+    let (lu, lc) = parse_login_hints(frag)
+    assert lu == "http://127.0.0.1:4312/oauth/ABCD-1234"
+    assert lc.is_empty()
+
+    let standalone = "Open https://auth.openai.com/device\n\n  9876-5432  \n"
+    let (su, sc) = parse_login_hints(standalone)
+    assert su == "https://auth.openai.com/device"
+    assert sc == "9876-5432"
+}
+
+test "sanitize_action_output strips ansi, collapses cr, redacts secrets, and caps utf8" {
+    let raw = "\u{1b}[32mInstalling 10%\rInstalling 100%\u{1b}[0m\n\u{1b}]0;Title\u{07}Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.secret\nBearer mytok_99887766\nsk-ant-api03-supersecretvalue\nsk-proj-anothersecret1234\nAIzaSyDemoSecretKey123456789\nghp_1234567890abcdef1234\ngho_abcdef1234567890abcd\naccess_token=acc_secret_1&ok=1\nrefresh_token=ref_secret_2\ntoken=tok_secret_3\napi_key=key_secret_4\npassword=pw_secret_5\ndisk-usage ok\n"
+    let clean = sanitize_action_output(raw, 4096u64)
+    assert !clean.contains("\u{1b}")
+    assert !clean.contains("Installing 10%")
+    assert clean.contains("Installing 100%")
+    assert clean.contains("disk-usage ok")
+    assert clean.contains("[REDACTED]")
+    assert !clean.contains("eyJhbGciOiJIUzI1NiJ9")
+    assert !clean.contains("mytok_99887766")
+    assert !clean.contains("supersecretvalue")
+    assert !clean.contains("anothersecret1234")
+    assert !clean.contains("AIzaSyDemoSecretKey")
+    assert !clean.contains("ghp_1234567890")
+    assert !clean.contains("gho_abcdef1234")
+    assert !clean.contains("acc_secret_1")
+    assert !clean.contains("ref_secret_2")
+    assert !clean.contains("tok_secret_3")
+    assert !clean.contains("key_secret_4")
+    assert !clean.contains("pw_secret_5")
+    assert clean.contains("&ok=1")
+
+    // Multi-byte UTF-8 tail truncation must stay valid UTF-8 and <= max_bytes.
+    let utf8_raw = "prefix-éééé-日本語-tail"
+    let capped = sanitize_action_output(utf8_raw, 10u64)
+    assert capped.len() <= 10u64
+    assert capped.ends_with("-tail")
+}
+
+test "install_spec_for and login_spec_for whitelist commands by platform and tools" {
+    match install_spec_for("claude", true, true, true, true) {
+        .Ok((lbl, prog, args)) => {
+            assert lbl == "brew install --cask claude-code"
+            assert prog == "brew"
+            assert args.len() == 3u64 && args[2u64] == "claude-code"
+        }
+        .Err(_) => assert false
+    }
+    match install_spec_for("gemini", true, true, false, false) {
+        .Ok((lbl, prog, _)) => { assert lbl == "brew install gemini-cli"; assert prog == "brew" }
+        .Err(_) => assert false
+    }
+    match install_spec_for("claude", false, false, false, true) {
+        .Ok((lbl, prog, args)) => {
+            assert lbl.contains("claude.ai/install.sh")
+            assert prog == "sh"
+            assert args.len() == 2u64 && args[0u64] == "-c"
+        }
+        .Err(_) => assert false
+    }
+    match install_spec_for("codex", false, false, true, false) {
+        .Ok((lbl, prog, args)) => {
+            assert lbl == "npm install -g @openai/codex"
+            assert prog == "npm"
+            assert args[2u64] == "@openai/codex"
+        }
+        .Err(_) => assert false
+    }
+    match install_spec_for("opencode", false, false, false, true) {
+        .Ok((lbl, prog, _)) => { assert lbl.contains("opencode.ai/install"); assert prog == "sh" }
+        .Err(_) => assert false
+    }
+    assert install_spec_for("codex", false, false, false, true) is .Err(_)
+    assert install_spec_for("claude", false, false, true, false) is .Err(_)
+    assert install_spec_for("evil; rm -rf /", false, true, true, true) is .Err(_)
+
+    match login_spec_for("codex", "/usr/bin/codex") {
+        .Ok((lbl, prog, args)) => {
+            assert lbl == "codex login --device-auth"
+            assert prog == "/usr/bin/codex"
+            assert args.len() == 2u64 && args[1u64] == "--device-auth"
+        }
+        .Err(_) => assert false
+    }
+    match login_spec_for("gemini", "/usr/bin/gemini") {
+        .Ok((lbl, _, args)) => { assert lbl == "gemini"; assert args.is_empty() }
+        .Err(_) => assert false
+    }
+    assert login_spec_for("claude", "") is .Err(_)
+    assert login_spec_for("unknown", "/bin/true") is .Err(_)
+}
+
+test "settle_action_state expires stale active actions and preserves fresh or terminal ones" {
+    let fresh_run = settle_action_state(ProviderActionState { provider: "claude", kind: "login", state: "running", started_ms: 1000, updated_ms: 50_000 }, 200_000)
+    assert fresh_run.state == "running"
+    assert fresh_run.error.is_empty()
+
+    let stale_run = settle_action_state(ProviderActionState { provider: "claude", kind: "login", state: "running", started_ms: 1000, updated_ms: 50_000 }, 400_000)
+    assert stale_run.state == "failed"
+    assert stale_run.error.contains("timed out")
+    assert stale_run.done_ms == 400_000
+
+    let stale_wait = settle_action_state(ProviderActionState { provider: "codex", kind: "login", state: "waiting_browser", started_ms: 1000, updated_ms: 10_000 }, 350_000)
+    assert stale_wait.state == "failed"
+    assert stale_wait.done_ms == 350_000
+
+    let done = settle_action_state(ProviderActionState { provider: "codex", kind: "install", state: "succeeded", started_ms: 1000, updated_ms: 2000, done_ms: 2000 }, 999_000)
+    assert done.state == "succeeded"
+
+    let cancelled = settle_action_state(ProviderActionState { provider: "gemini", kind: "login", state: "cancelled", started_ms: 1000, updated_ms: 2000, done_ms: 2000 }, 999_000)
+    assert cancelled.state == "cancelled"
+}
+
+test "run_action_command_in captures auth hints, redacts secrets, and persists terminal states" {
+    provide { std.sys.Host } {
+        let seed = std.sys.Fs.temp_seed("pa_test")
+        let tmp = "/tmp/bloodbot_pa_test_${seed.0}_${seed.1}"
+        std.sys.Fs.make_dir_all(tmp)?
+        defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+
+        // 1. Successful mock login script emitting ANSI URL, device code, and secrets.
+        let ok_script = "printf '\\033[32mVisit https://auth.openai.com/codex/device\\033[0m\\nEnter code: ABCD-9876\\nBearer leaked_secret_999\\naccess_token=topsecret_abc\\n'\n"
+        let res = run_action_command_in(tmp, "login", "codex", "codex login --device-auth", "/bin/sh", ["-c", ok_script], 10_000)
+        assert res.state == "succeeded"
+        assert res.url == "https://auth.openai.com/codex/device"
+        assert res.code == "ABCD-9876"
+        assert res.done_ms > 0
+        assert res.output_tail.contains("[REDACTED]")
+        assert !res.output_tail.contains("leaked_secret_999")
+        assert !res.output_tail.contains("topsecret_abc")
+        assert !res.output_tail.contains("\u{1b}")
+
+        let persisted = read_provider_action_in(tmp, "login", "codex", now_ms())
+        assert persisted.state == "succeeded"
+        assert persisted.url == "https://auth.openai.com/codex/device"
+        assert persisted.code == "ABCD-9876"
+
+        // Verify waiting_browser transition on live output before completion.
+        let live_st = ProviderActionState { provider: "codex", kind: "login", state: "running" }
+        pa_apply_output(mut live_st, "Visit https://auth.openai.com/codex/device\nOne-time code: QWER-1234\n", 5000)
+        assert live_st.state == "waiting_browser"
+        assert live_st.url == "https://auth.openai.com/codex/device"
+        assert live_st.code == "QWER-1234"
+
+        // 2. Failing mock script emitting stderr secret -> failed + redacted tail.
+        let fail_script = "echo 'error: api_key=secret_key_xyz99 failed' >&2; exit 2"
+        let fres = run_action_command_in(tmp, "install", "claude", "curl install", "/bin/sh", ["-c", fail_script], 10_000)
+        assert fres.state == "failed"
+        assert fres.error.contains("status 2")
+        assert fres.output_tail.contains("[REDACTED]")
+        assert !fres.output_tail.contains("secret_key_xyz99")
+
+        // 3. Cancel active state in temp dir.
+        let active = ProviderActionState { provider: "gemini", kind: "login", state: "waiting_browser", pid: 0, started_ms: now_ms(), updated_ms: now_ms() }
+        pa_write_state(tmp, active)
+        let canc = cancel_provider_action_in(tmp, "login", "gemini")
+        assert canc.state == "cancelled"
+        assert canc.done_ms > 0
+        assert read_provider_action_in(tmp, "login", "gemini", now_ms()).state == "cancelled"
+    }
+}
+
+test "public provider action entrypoints reject invalid inputs cleanly" {
+    provide { std.sys.Host } {
+        assert read_provider_action("login", "nope", now_ms()).state == "idle"
+        assert cancel_provider_action("login", "nope").state == "idle"
+        let bad_start = start_provider_action("login", "nope")
+        assert bad_start.state == "failed"
+        assert bad_start.error.contains("invalid provider action")
+        assert run_provider_action_worker("badkind", "claude") == 2u8
+        let opts = CliOpts { db_path: "", json: false, dry_run: false, host: "", port: 0u16, repo_dir: "", rest: ["_provider-action", "badkind", "claude"] }
+        assert cli_provider_action(opts) == 2u8
+    }
+}
