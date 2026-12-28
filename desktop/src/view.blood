@@ -20,6 +20,29 @@ priv fn btn(kind: ui.kit.ButtonKind) -> ui.kit.ButtonStyle {
     ui.kit.ButtonStyle { kind: kind, size: .Sm }
 }
 
+// The stock dark status chips fall below 4.5:1 on the shell's card backgrounds.
+priv fn shell_badge(mut v: ui.View<Msg>, key: str, label: str, tone: ui.kit.BadgeTone, tk: ui.tokens.Theme) {
+    if tk is .Light || tone is .Neutral {
+        ui.kit.badge(mut v, key, label, tone, tk)
+        return
+    }
+    let ink = match tone {
+        .Ok => 0x86efacu32
+        .Warn => 0xfde68au32
+        .Link => 0x93c5fdu32
+        .Accent | .Danger | .Neutral => 0xfda4afu32
+    }
+    let fg = ui.Color.from_rgb(ink, 1.0)
+    let st = v.style(ui.Style {
+        font: ui.Font.sized(11.0, ui.FACE_MEDIUM)
+        color: .Some(fg)
+        bg: .Some(fg.with_alpha(0.10))
+        pad: ui.Insets.xy(6.0, 2.0)
+        radius: 4.0
+    })
+    v.text(key, label, st)
+}
+
 priv fn status_badge_tone(status: str) -> ui.kit.BadgeTone {
     if status == "working" || status == "running" { return .Ok }
     if status == "paused" { return .Warn }
@@ -58,9 +81,9 @@ priv fn draw_header(s: AppState, t: ui.Theme, mut v: ui.View<Msg>) {
     let theme_lbl = if tk is .Dark { "Light" } else { "Dark" }
     v.row("hdr", ui.Box { gap: 8.0, align: .Center }) { mut v =>
         v.text("brand", "BloodBot", title_st)
-        ui.kit.badge(mut v, "conn_badge", conn_label, conn_tone, tk)
-        ui.kit.badge(mut v, "dock_badge", "Queue ${badge_total}", badge_tone, tk)
-        ui.kit.badge(mut v, "voice_badge", voice_state_label(s.voice.state), .Neutral, tk)
+        shell_badge(mut v, "conn_badge", conn_label, conn_tone, tk)
+        shell_badge(mut v, "dock_badge", "Queue ${badge_total}", badge_tone, tk)
+        shell_badge(mut v, "voice_badge", voice_state_label(s.voice.state), .Neutral, tk)
         ui.kit.button(mut v, "cmd_k", "Cmd+K", btn(.Secondary), tk, Msg.TogglePalette)
         ui.kit.button(mut v, "sidebar_sw", sidebar_lbl, btn(.Secondary), tk, Msg.ToggleSidebar)
         ui.kit.button(mut v, "theme_sw", theme_lbl, btn(.Ghost), tk, Msg.ToggleTheme)
@@ -78,6 +101,10 @@ priv fn draw_palette(s: AppState, t: ui.Theme, mut v: ui.View<Msg>) {
     v.field("pal_q", "Search chats, actions, settings", s.palette.query, ui.FieldSpec { style: row_st }) { move q =>
         Msg.PaletteQuery { q: q }
     }
+    // A focused field owns editing chords before window-wide shortcuts.
+    v.on_key(.Char { ch: 'k' }, ui.Mods { ctrl: true }, Msg.TogglePalette)
+    v.on_key(.Up, ui.Mods {}, Msg.PaletteUp)
+    v.on_key(.Down, ui.Mods {}, Msg.PaletteDown)
     let hint = if s.palette.results.is_empty() { "No matches" } else { "Up/Down to move, Enter to run, Esc to close" }
     ui.kit.card_titled(mut v, "palette_card", "Command Palette", hint, .Elevated, tk) { mut v =>
         let shown = std.num.min<u64>(s.palette.results.len(), 8u64)
@@ -85,7 +112,7 @@ priv fn draw_palette(s: AppState, t: ui.Theme, mut v: ui.View<Msg>) {
             let item = s.palette.results[i].item
             let tone: ui.kit.BadgeTone = if i == s.palette.selected_idx { .Accent } else { .Neutral }
             v.row_at("pal", i, ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                ui.kit.badge(mut v, "k", palette_kind_label(item.kind), tone, tk)
+                shell_badge(mut v, "k", palette_kind_label(item.kind), tone, tk)
                 v.text("t", item.title, row_st)
                 v.text("s", item.subtitle, sub_st)
             }
@@ -112,7 +139,7 @@ priv fn draw_chats_sidebar(s: AppState, t: ui.Theme, mut v: ui.View<Msg>) {
             let kind: ui.kit.ButtonKind = if is_active { .Secondary } else { .Ghost }
             v.row_at("th", i, ui.Box { gap: 8.0, align: .Center }) { mut v =>
                 ui.kit.button(mut v, "open", th.title, btn(kind), tk, Msg.OpenThread { id: th.id.clone() })
-                if th.unread > 0 { ui.kit.badge(mut v, "unread", "${th.unread}", .Accent, tk) }
+                if th.unread > 0 { shell_badge(mut v, "unread", "${th.unread}", .Accent, tk) }
             }
         }
     }
@@ -129,7 +156,7 @@ priv fn draw_activity_sidebar(s: AppState, t: ui.Theme, mut v: ui.View<Msg>) {
             let top = s.shell.approvals[0u64]
             let who = friendly_display_name(top.agent_id, "Fleet")
             v.row("act_apr", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                ui.kit.badge(mut v, "apr_risk", top.risk, .Warn, tk)
+                shell_badge(mut v, "apr_risk", top.risk, .Warn, tk)
                 v.text("apr_t", "${who}: ${top.title}", row_st)
                 ui.kit.button(mut v, "apr_ok", "Approve", btn(.Primary), tk, Msg.DecideApproval { id: top.id.clone(), approve: true })
                 ui.kit.button(mut v, "apr_no", "Deny", btn(.Danger), tk, Msg.DecideApproval { id: top.id.clone(), approve: false })
@@ -139,7 +166,7 @@ priv fn draw_activity_sidebar(s: AppState, t: ui.Theme, mut v: ui.View<Msg>) {
         for i in 0u64..shown {
             let ag = f.agents[i]
             v.row_at("ag", i, ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                ui.kit.badge(mut v, "st", ag.status, status_badge_tone(ag.status), tk)
+                shell_badge(mut v, "st", ag.status, status_badge_tone(ag.status), tk)
                 v.text("name", friendly_display_name(ag.name, "Assistant"), row_st)
                 v.text("meta", "${ag.provider} · ${ag.open_waits} waits", meta_st)
             }
@@ -148,7 +175,7 @@ priv fn draw_activity_sidebar(s: AppState, t: ui.Theme, mut v: ui.View<Msg>) {
         for i in feed_start..s.shell.feed.len() {
             let ev = s.shell.feed[i]
             v.row_at("ev", i, ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                ui.kit.badge(mut v, "kind", ev.kind, .Link, tk)
+                shell_badge(mut v, "kind", ev.kind, .Link, tk)
                 v.text("sum", ev.summary, meta_st)
             }
         }
@@ -168,7 +195,7 @@ priv fn draw_side_chat(s: AppState, t: ui.Theme, mut v: ui.View<Msg>) {
         for i in 0u64..d.lines.len() {
             let ln = d.lines[i]
             v.row_at("sl", i, ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                ui.kit.badge(mut v, "r", if ln.role == "user" { "You" } else { "Assistant" }, .Neutral, tk)
+                shell_badge(mut v, "r", if ln.role == "user" { "You" } else { "Assistant" }, .Neutral, tk)
                 v.text("c", ln.content, row_st)
             }
         }
@@ -178,6 +205,7 @@ priv fn draw_side_chat(s: AppState, t: ui.Theme, mut v: ui.View<Msg>) {
         v.field("sc_draft", "Ask on the side", d.draft, ui.FieldSpec { style: row_st }) { move text =>
             Msg.SideDraft { text: text }
         }
+        v.on_key(.Char { ch: 'k' }, ui.Mods { ctrl: true }, Msg.TogglePalette)
         v.row("sc_bar", ui.Box { gap: 6.0, align: .Center }) { mut v =>
             if !d.waiting_reply {
                 ui.kit.button(mut v, "sc_send", "Send", btn(.Primary), tk, Msg.SendSideChat)
@@ -232,7 +260,7 @@ priv fn draw_conversation(s: AppState, t: ui.Theme, mut v: ui.View<Msg>) {
             let m = s.active_messages[i]
             let who = if m.role == "user" { "You" } else { "Assistant" }
             v.row_at("m", i, ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                ui.kit.badge(mut v, "r", who, if m.role == "user" { .Neutral } else { .Ok }, tk)
+                shell_badge(mut v, "r", who, if m.role == "user" { .Neutral } else { .Ok }, tk)
                 v.text("c", m.content, row_st)
             }
         }
@@ -240,6 +268,7 @@ priv fn draw_conversation(s: AppState, t: ui.Theme, mut v: ui.View<Msg>) {
         v.field("composer", "Message (draft is kept per chat)", s.composer_draft, ui.FieldSpec { style: row_st }) { move text =>
             Msg.ComposerDraft { text: text }
         }
+        v.on_key(.Char { ch: 'k' }, ui.Mods { ctrl: true }, Msg.TogglePalette)
         draw_voice_controls(s, t, mut v)
         if s.show_model_picker {
             v.text("mdl_lbl", active_agent_label(s), meta_st)

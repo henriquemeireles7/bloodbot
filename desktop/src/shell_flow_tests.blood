@@ -257,6 +257,12 @@ priv fn verify_theme_states(theme: ui.tokens.Theme) {
     assert has_rect(w, palette_field_id()) && has_rect(w, root.child("palette_card"))
     assert w.focused() == palette_field_id()
     assert low_contrast_count(w, theme) == 0u64
+    w.input_with(mut s, .Key { key: .Down, mods: ui.Mods {} }, draw, flow_on)
+    let _ = w.step_with(s, mut sh, text, draw)
+    assert s.palette.selected_idx == 1u64
+    w.input_with(mut s, .Key { key: .Up, mods: ui.Mods {} }, draw, flow_on)
+    let _ = w.step_with(s, mut sh, text, draw)
+    assert s.palette.selected_idx == 0u64 && w.focused() == palette_field_id()
     w.input_with(mut s, .Key { key: .Char { ch: 'k' }, mods: ui.Mods { ctrl: true } }, draw, flow_on)
     let _ = w.step_with(s, mut sh, text, draw)
     assert !s.palette.open
