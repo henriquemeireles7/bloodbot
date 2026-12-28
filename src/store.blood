@@ -39,11 +39,16 @@ pub fn open_store(db_path: str) -> bsqlite.Database needs { std.sys.Fs } fails {
 // live in src/store_concurrency.blood.
 
 priv fn enable_wal(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
-    // Setting the mode takes the write lock; reading it does not. Once a file
-    // is in WAL mode it stays there, so most opens skip the locking statement.
+    // Setting journal_mode takes the write lock; reading it does not. Once a
+    // file is in WAL mode it stays there, so most opens skip the locking write.
     let cur = db.query("PRAGMA journal_mode")?
-    if !cur.rows.is_empty() && ascii_lower_str(row_str(cur.rows[0u64], 0u64)) == "wal" { return }
-    let _ = db.exec("PRAGMA journal_mode=WAL")?
+    if cur.rows.is_empty() || ascii_lower_str(row_str(cur.rows[0u64], 0u64)) != "wal" {
+        let _ = db.exec("PRAGMA journal_mode=WAL")?
+    }
+    // In WAL mode, synchronous=NORMAL is crash-safe (no DB corruption on crash
+    // or power loss) while avoiding an fdatasync on every single WAL commit.
+    let _s = try db.exec("PRAGMA synchronous=NORMAL")
+    let _t = try db.exec("PRAGMA temp_store=MEMORY")
 }
 
 pub fn open_store_ro(db_path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -51,10 +56,10 @@ pub fn open_store_ro(db_path: str) -> bsqlite.Database needs { std.sys.Fs } fail
     if exists {
         match move try bsqlite.Database.open(db_path) {
             .Ok(db) => {
-                // An older file (no extra_json on bb_agents) falls through to
-                // open_store, which migrates it once.
-                let probe = try db.query("SELECT COUNT(*) FROM sqlite_master WHERE (type = 'table' AND name IN ('bb_reactions', 'bb_waits', 'bb_dashboards', 'bb_sites', 'bb_agent_skills', 'bb_agent_tasks')) OR (type = 'index' AND name = 'idx_bb_active_runs_started') OR (type = 'table' AND name = 'bb_agents' AND sql LIKE '%extra_json%')")
-                if probe is .Ok(rs) && !rs.rows.is_empty() && row_i64(rs.rows[0u64], 0u64) >= 8i64 {
+                // An older file (missing newest tables/indexes/FTS5) falls
+                // through to open_store, which migrates it once.
+                let probe = try db.query("SELECT COUNT(*) FROM sqlite_master WHERE (type = 'table' AND name IN ('bb_reactions', 'bb_waits', 'bb_dashboards', 'bb_sites', 'bb_agent_skills', 'bb_agent_tasks', 'bb_messages_fts')) OR (type = 'index' AND name = 'idx_bb_active_runs_started') OR (type = 'table' AND name = 'bb_agents' AND sql LIKE '%extra_json%')")
+                if probe is .Ok(rs) && !rs.rows.is_empty() && row_i64(rs.rows[0u64], 0u64) >= 9i64 {
                     return db
                 }
                 bsqlite.Database.close(move db)
@@ -65,13 +70,46 @@ pub fn open_store_ro(db_path: str) -> bsqlite.Database needs { std.sys.Fs } fail
     open_store(db_path)?
 }
 
+priv fn init_messages_fts(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let existed = db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bb_messages_fts' LIMIT 1")?
+    let fts_ddl = """
+        CREATE VIRTUAL TABLE IF NOT EXISTS bb_messages_fts USING fts5(content, content='bb_messages', content_rowid='rowid');
+        CREATE TRIGGER IF NOT EXISTS bb_messages_ai AFTER INSERT ON bb_messages BEGIN
+            INSERT INTO bb_messages_fts(rowid, content) VALUES (new.rowid, new.content);
+        END;
+        CREATE TRIGGER IF NOT EXISTS bb_messages_ad AFTER DELETE ON bb_messages BEGIN
+            INSERT INTO bb_messages_fts(bb_messages_fts, rowid, content) VALUES('delete', old.rowid, old.content);
+        END;
+        CREATE TRIGGER IF NOT EXISTS bb_messages_au AFTER UPDATE ON bb_messages BEGIN
+            INSERT INTO bb_messages_fts(bb_messages_fts, rowid, content) VALUES('delete', old.rowid, old.content);
+            INSERT INTO bb_messages_fts(rowid, content) VALUES (new.rowid, new.content);
+        END;
+    """
+    let _ = db.exec(fts_ddl)?
+    if existed.rows.is_empty() {
+        let has_rows = db.query("SELECT 1 FROM bb_messages LIMIT 1")?
+        if !has_rows.rows.is_empty() {
+            let _ = db.exec("INSERT INTO bb_messages_fts(rowid, content) SELECT rowid, content FROM bb_messages")?
+        }
+    }
+}
+
 pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
-    // Probe the newest tables and the newest index: an older database missing
-    // any of them gets the whole (IF NOT EXISTS) schema pass again.
-    let probe = db.query("SELECT COUNT(*) FROM sqlite_master WHERE (type = 'table' AND name IN ('bb_reactions', 'bb_library', 'bb_library_folders', 'bb_sections', 'bb_settings', 'bb_waits', 'bb_dashboards', 'bb_sites', 'bb_agent_skills', 'bb_agent_tasks')) OR (type = 'index' AND name = 'idx_bb_active_runs_started') OR (type = 'table' AND name = 'bb_agents' AND sql LIKE '%extra_json%')")?
-    if !probe.rows.is_empty() && row_i64(probe.rows[0u64], 0u64) >= 12i64 {
+    // Probe the newest tables, FTS5 index, and secondary index: an older
+    // database missing any of them gets the whole (IF NOT EXISTS) schema pass.
+    let probe = db.query("SELECT COUNT(*) FROM sqlite_master WHERE (type = 'table' AND name IN ('bb_reactions', 'bb_library', 'bb_library_folders', 'bb_sections', 'bb_settings', 'bb_waits', 'bb_dashboards', 'bb_sites', 'bb_agent_skills', 'bb_agent_tasks', 'bb_messages_fts')) OR (type = 'index' AND name = 'idx_bb_active_runs_started') OR (type = 'table' AND name = 'bb_agents' AND sql LIKE '%extra_json%')")?
+    if !probe.rows.is_empty() && row_i64(probe.rows[0u64], 0u64) >= 13i64 {
         return
     }
+    let own_tx = !db.is_in_transaction() && (try { let _ = db.exec("BEGIN IMMEDIATE")?; true } catch { _ => false })
+    let res = try init_schema_body(mut db)
+    if own_tx {
+        let _end = try db.exec(if res.is_ok() { "COMMIT" } else { "ROLLBACK" })
+    }
+    res?
+}
+
+priv fn init_schema_body(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
     let ddl = """
         CREATE TABLE IF NOT EXISTS bb_agents (
             id TEXT PRIMARY KEY, name TEXT NOT NULL, title TEXT NOT NULL DEFAULT '',
@@ -92,6 +130,7 @@ pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlit
             created_ms INTEGER NOT NULL DEFAULT 0, updated_ms INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS idx_bb_threads_agent ON bb_threads(agent_id, updated_ms);
+        CREATE INDEX IF NOT EXISTS idx_bb_threads_updated ON bb_threads(updated_ms DESC, created_ms DESC);
 
         CREATE TABLE IF NOT EXISTS bb_messages (
             id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, agent_id TEXT NOT NULL,
@@ -229,9 +268,17 @@ pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlit
         CREATE INDEX IF NOT EXISTS idx_bb_usage_agent ON bb_usage_events(agent_id);
         CREATE INDEX IF NOT EXISTS idx_bb_active_runs_started ON bb_active_runs(started_ms DESC, updated_ms DESC, id DESC);
     """
+    let has_ag = db.query("SELECT sql FROM sqlite_master WHERE type = 'table' AND name IN ('bb_approvals', 'bb_agents')")?
+    let need_opts = false
+    let need_extra = false
+    for row in has_ag.rows {
+        let s = row_str(row, 0u64)
+        if s.contains("bb_approvals") && !s.contains("options_json") { need_opts = true }
+        if s.contains("bb_agents") && !s.contains("extra_json") { need_extra = true }
+    }
     let _ = db.exec(ddl)?
-    let _alter_opts = try db.exec("ALTER TABLE bb_approvals ADD COLUMN options_json TEXT NOT NULL DEFAULT '[]'")
-    let _alter_extra = try db.exec("ALTER TABLE bb_agents ADD COLUMN extra_json TEXT NOT NULL DEFAULT '{}'")
+    if need_opts { let _alter_opts = try db.exec("ALTER TABLE bb_approvals ADD COLUMN options_json TEXT NOT NULL DEFAULT '[]'") }
+    if need_extra { let _alter_extra = try db.exec("ALTER TABLE bb_agents ADD COLUMN extra_json TEXT NOT NULL DEFAULT '{}'") }
     ensure_reactions_table(mut db)?
     ensure_library_tables(mut db)?
     ensure_sections_table(mut db)?
@@ -240,6 +287,7 @@ pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlit
     ensure_outputs_tables(mut db)?
     ensure_agent_skills_table(mut db)?
     ensure_agent_tasks_table(mut db)?
+    init_messages_fts(mut db)?
 }
 
 // ---------------------------------------------------------------------------

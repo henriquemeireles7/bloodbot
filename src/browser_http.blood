@@ -13,6 +13,8 @@ pub struct BrCookie {
     pub value: str = ""
     pub domain: str = ""
     pub path: str = "/"
+    pub secure: bool = false
+    pub http_only: bool = false
 }
 
 @derive(std.Json, Eq, Show)
@@ -107,6 +109,104 @@ priv fn brh_save_session(profile_dir: str, s: BrHttpSession) needs { std.sys.Fs 
 }
 
 // ---------------------------------------------------------------------------
+// URL & SSRF Security Guardrails
+// ---------------------------------------------------------------------------
+
+priv fn br_ascii_lo(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn br_scheme_len(u: str) -> u64 {
+    if u.len() < 8u64 { return 0u64 }
+    if br_ascii_lo(u.byte(0u64)) != 'h' || br_ascii_lo(u.byte(1u64)) != 't' || br_ascii_lo(u.byte(2u64)) != 't' || br_ascii_lo(u.byte(3u64)) != 'p' {
+        return 0u64
+    }
+    if u.byte(4u64) == ':' && u.byte(5u64) == '/' && u.byte(6u64) == '/' { return 7u64 }
+    if u.len() >= 9u64 && br_ascii_lo(u.byte(4u64)) == 's' && u.byte(5u64) == ':' && u.byte(6u64) == '/' && u.byte(7u64) == '/' { return 8u64 }
+    0u64
+}
+
+pub fn extract_url_host(url: str) -> str {
+    let u = url.trim()
+    let start = br_scheme_len(u)
+    if start == 0u64 { return "" }
+    let end = u.len()
+    for i in start..u.len() {
+        let b = u.byte(i)
+        if b == '/' || b == '?' || b == '#' { end = i; break }
+    }
+    let auth = u[start..end].clone()
+    let at_opt: Option<u64> = try { .Some(auth.find("@")?) } catch { NotFound { .. } => .None }
+    if at_opt is .Some(ai) { auth = auth[(ai + 1u64)..auth.len()].clone() }
+    if auth.starts_with("[") {
+        let rb: Option<u64> = try { .Some(auth.find("]")?) } catch { NotFound { .. } => .None }
+        return match rb { .Some(r) => std.text.ascii_lower_str(auth[1u64..r].clone()), .None => "" }
+    }
+    let col: Option<u64> = try { .Some(auth.find(":")?) } catch { NotFound { .. } => .None }
+    let host = if col is .Some(ci) { auth[0u64..ci].clone() } else { auth }
+    std.text.ascii_lower_str(host)
+}
+
+priv fn br_is_all_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+priv fn br_is_nonstandard_ip(h: str) -> bool {
+    // Reject pure-integer IPs (2852039166), hex IPs (0xa9fea9fe), and octal/short dotted IPs (0251.0376.0251.0376, 169.254.43518).
+    if br_is_all_digits(h) || h.starts_with("0x") { return true }
+    let parts = h.split(".")
+    let all_num = true
+    let has_octal_or_hex = false
+    for p in parts {
+        if p.is_empty() { return true }
+        if p.starts_with("0x") { has_octal_or_hex = true; continue }
+        if !br_is_all_digits(p) { all_num = false; break }
+        if p.len() > 1u64 && p.byte(0u64) == '0' { has_octal_or_hex = true }
+    }
+    if all_num && (has_octal_or_hex || parts.len() != 4u64) { return true }
+    false
+}
+
+priv fn br_is_blocked_ipv6(h: str) -> bool {
+    if !h.contains(":") { return false }
+    if h == "::" || h == "0:0:0:0:0:0:0:0" || h == "fd00:ec2::254" { return true }
+    if h.starts_with("::ffff:") || h.starts_with("0:0:0:0:0:ffff:") { return true }
+    h.starts_with("fe8") || h.starts_with("fe9") || h.starts_with("fea") || h.starts_with("feb")
+}
+
+priv fn br_is_blocked_host(host: str) -> bool {
+    let h = std.text.ascii_lower_str(host.trim())
+    while h.ends_with(".") && h.len() > 1u64 { h = h[0u64..(h.len() - 1u64)].clone() }
+    if h.is_empty() { return true }
+    if br_is_blocked_ipv6(h) || br_is_nonstandard_ip(h) { return true }
+    if h == "169.254.169.254" || h.starts_with("169.254.") || h == "100.100.100.200" { return true }
+    if h == "metadata.google.internal" || h == "metadata.goog" { return true }
+    h == "0.0.0.0" || h.starts_with("0.")
+}
+
+pub fn validate_browser_url(raw: str) -> Result<str, str> {
+    let u = raw.trim()
+    if u.is_empty() { return .Err("URL is required") }
+    if u.len() > 4096u64 { return .Err("URL exceeds 4096 bytes") }
+    if br_scheme_len(u) == 0u64 {
+        return .Err("Blocked URL scheme: only http:// and https:// are allowed")
+    }
+    for i in 0u64..u.len() {
+        if u.byte(i) < 0x20u8 { return .Err("URL contains control characters") }
+    }
+    let host = extract_url_host(u)
+    if br_is_blocked_host(host) {
+        return .Err("Blocked target host: ${host}")
+    }
+    .Ok(u)
+}
+
+// ---------------------------------------------------------------------------
 // URL Parsing & Cookie Jar
 // ---------------------------------------------------------------------------
 
@@ -150,7 +250,9 @@ priv fn brh_resolve_rel_url(base_url: str, href: str) -> str {
     "${parsed.scheme}://${parsed.host}${port_part}${p}"
 }
 
-priv fn brh_cookie_matches(c: BrCookie, host: str, path: str) -> bool {
+priv fn brh_cookie_matches(c: BrCookie, host: str, path: str, is_https: bool, for_script: bool) -> bool {
+    if c.secure && !is_https { return false }
+    if for_script && c.http_only { return false }
     let h = std.text.ascii_lower_str(host)
     let d = std.text.ascii_lower_str(c.domain)
     let host_ok = h == d || h.ends_with(".${d}")
@@ -158,11 +260,11 @@ priv fn brh_cookie_matches(c: BrCookie, host: str, path: str) -> bool {
     host_ok && path_ok
 }
 
-priv fn brh_cookie_header(cookies: [BrCookie], host: str, path: str) -> str {
+priv fn brh_cookie_header(cookies: [BrCookie], host: str, path: str, is_https: bool, for_script: bool) -> str {
     let b = std.text.Builder.new()
     let first = true
     for c in cookies {
-        if !brh_cookie_matches(c, host, path) { continue }
+        if !brh_cookie_matches(c, host, path, is_https, for_script) { continue }
         if !first { b.push_str("; ") }
         b.push_str(c.name)
         b.push_str("=")
@@ -183,10 +285,14 @@ priv fn brh_upsert_cookie(mut cookies: Vec<BrCookie>, raw_hdr: str, host: str) {
     if name.is_empty() { return }
     let cpath = "/"
     let cdom = std.text.ascii_lower_str(host)
+    let csec = false
+    let chonly = false
     for i in 1u64..parts.len() {
         let low = std.text.ascii_lower_str(parts[i])
-        if low.starts_with("path=") { cpath = parts[i][5u64..parts[i].len()].trim() }
-        if low.starts_with("domain=") {
+        if low == "secure" { csec = true }
+        else if low == "httponly" { chonly = true }
+        else if low.starts_with("path=") { cpath = parts[i][5u64..parts[i].len()].trim() }
+        else if low.starts_with("domain=") {
             let d = std.text.ascii_lower_str(parts[i][7u64..parts[i].len()].trim())
             if d.starts_with(".") && d.len() > 1u64 { d = d[1u64..d.len()].clone() }
             if !d.is_empty() && login_domain_matches(host, d) { cdom = d }
@@ -197,7 +303,7 @@ priv fn brh_upsert_cookie(mut cookies: Vec<BrCookie>, raw_hdr: str, host: str) {
         if c.name == name && c.domain == cdom && c.path == cpath { continue }
         next.push(c.clone())
     }
-    next.push(BrCookie { name: name, value: val, domain: cdom, path: cpath })
+    next.push(BrCookie { name: name, value: val, domain: cdom, path: cpath, secure: csec, http_only: chonly })
     cookies = next
 }
 
@@ -228,10 +334,26 @@ priv struct BrhWireResp {
 }
 
 priv const BRH_FETCH_PY: str = """
-import http.client, json, sys
+import http.client, ipaddress, json, socket, sys
 req = json.loads(sys.stdin.read())
+host = req["host"]; port = int(req["port"])
+def bad_ip(s):
+    try:
+        ip = ipaddress.ip_address(s)
+        if getattr(ip, "ipv4_mapped", None) is not None: ip = ip.ipv4_mapped
+        return ip.is_link_local or ip.is_unspecified or str(ip) in ("100.100.100.200", "fd00:ec2::254")
+    except Exception:
+        return True
+try:
+    infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    if not infos or any(bad_ip(i[4][0]) for i in infos):
+        print(json.dumps({"ok": False, "error": "Blocked resolved target IP"}))
+        sys.exit(0)
+except Exception as e:
+    print(json.dumps({"ok": False, "error": str(e)}))
+    sys.exit(0)
 cls = http.client.HTTPSConnection if req.get("scheme") == "https" else http.client.HTTPConnection
-conn = cls(req["host"], int(req["port"]), timeout=10)
+conn = cls(host, port, timeout=10)
 hdrs = {"User-Agent": "BloodBot/0.5", "Connection": "close"}
 if req.get("cookie"): hdrs["Cookie"] = req["cookie"]
 body = (req.get("body") or "").encode("utf-8")
@@ -286,7 +408,7 @@ priv fn brh_fetch(profile_dir: str, start_url: str, method: str, body: str, ctyp
     while hops <= BRH_MAX_REDIRECTS {
         match validate_browser_url(cur_url) { .Ok(_) => {}, .Err(e) => return .Err(e) }
         let parsed = match brh_parse_url(cur_url) { .Ok(p) => p, .Err(e) => return .Err(e) }
-        let ck = brh_cookie_header(cookies.view_of(), parsed.host, parsed.path)
+        let ck = brh_cookie_header(cookies.view_of(), parsed.host, parsed.path, parsed.scheme == "https", false)
         let rep = match brh_send_once(parsed, cur_method, ck, cur_body, ctype, secret) { .Ok(r) => r, .Err(e) => return .Err(e) }
         for sc in rep.set_cookies { brh_upsert_cookie(mut cookies, sc, parsed.host) }
         brh_save_cookies(profile_dir, cookies.clone())
@@ -508,7 +630,7 @@ priv fn brh_eval_script(profile_dir: str, s: BrHttpSession, script: str) -> str 
     if sc.contains("location.href") || sc.contains("window.location") { return s.url.clone() }
     if sc.contains("document.cookie") {
         let parsed = match brh_parse_url(s.url) { .Ok(p) => p, .Err(_) => return "" }
-        return brh_cookie_header(brh_load_cookies(profile_dir).view_of(), parsed.host, parsed.path)
+        return brh_cookie_header(brh_load_cookies(profile_dir).view_of(), parsed.host, parsed.path, parsed.scheme == "https", true)
     }
     if sc.contains("innerText") || sc.contains("textContent") { return brh_strip_tags(s.html) }
     ""

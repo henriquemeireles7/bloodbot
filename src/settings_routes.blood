@@ -44,7 +44,7 @@ priv fn st_server_or(mut db: bsqlite.Database, key: str) -> Result<McpServerConf
     }
 }
 
-priv fn st_test(mut db: bsqlite.Database, key: str) -> Result<McpTestResult, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { bsqlite.Error } {
+priv fn st_test(mut db: bsqlite.Database, key: str) -> Result<McpTestResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { bsqlite.Error } {
     match move st_server_or(mut db, key)? {
         .Ok(s) => .Ok(test_mcp_server(s))
         .Err(m) => .Err(m)

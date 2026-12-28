@@ -58,12 +58,67 @@ priv fn drop_idle(mut p: std.sys.Poller, mut idle: Vec<IdleConn>, raw: i32) need
     }
 }
 
+priv fn park_conn(
+    mut p: std.sys.Poller, mut idle: Vec<IdleConn>, move conn: std.os.Fd,
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let raw = std.os.into_raw(move conn)
+    let tok = std.sys.Token { raw: raw.to_u64() + 1u64 }
+    let parked = try {
+        std.sys.Poll.register(mut p, raw, tok, std.sys.Interest.of(.Readable))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if parked {
+        idle.push(IdleConn { raw: raw, since_ms: now_ms() })
+        return
+    }
+    std.sys.Net.close_quiet(std.os.from_raw(raw))
+}
+
+priv fn serve_conn_ka(
+    mut db: bsqlite.Database, mut cache: ServerCache, mut p: std.sys.Poller, mut idle: Vec<IdleConn>,
+    move conn: std.os.Fd, db_path: str, repo_dir: str,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Poll } {
+    let bursts = 0i64
+    loop {
+        let keep = handle_connection_step(mut db, mut cache, conn, db_path, repo_dir, true)
+        if !keep {
+            std.sys.Net.close_quiet(move conn)
+            return
+        }
+        bursts += 1i64
+        let more = try { std.sys.Net.readable(conn)? } catch { std.sys.IoError { .. } => 0u64 }
+        if more == 0u64 || bursts >= 16i64 {
+            park_conn(mut p, mut idle, move conn)
+            return
+        }
+    }
+}
+
 priv fn serve_ready(
     mut db: bsqlite.Database, mut cache: ServerCache, mut p: std.sys.Poller, mut idle: Vec<IdleConn>,
     raw: i32, db_path: str, repo_dir: str,
 ) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Poll } {
-    drop_idle(mut p, mut idle, raw)
-    handle_connection(mut db, mut cache, std.os.from_raw(raw), db_path, repo_dir)
+    // Keep the fd registered in Poller across keep-alive turns (0 epoll_ctl
+    // syscalls on the hot reuse path); only deregister when the socket closes.
+    let conn = std.os.from_raw(raw)
+    let bursts = 0i64
+    loop {
+        let keep = handle_connection_step(mut db, mut cache, conn, db_path, repo_dir, true)
+        if !keep {
+            drop_idle(mut p, mut idle, raw)
+            std.sys.Net.close_quiet(move conn)
+            return
+        }
+        bursts += 1i64
+        let more = try { std.sys.Net.readable(conn)? } catch { std.sys.IoError { .. } => 0u64 }
+        if more == 0u64 || bursts >= 16i64 {
+            let _keep_raw = std.os.into_raw(move conn)
+            if idle_index(idle.view_of(), raw) is .Some(idx) {
+                idle[idx].since_ms = now_ms()
+            }
+            return
+        }
+    }
 }
 
 /// Takes a new socket: answers at once when its request is already here,
@@ -73,16 +128,11 @@ priv fn take_conn(
     move conn: std.os.Fd, db_path: str, repo_dir: str,
 ) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Poll } {
     let ready = try { std.sys.Net.readable(conn)? } catch { std.sys.IoError { .. } => 1u64 }
-    if ready > 0u64 { handle_connection(mut db, mut cache, move conn, db_path, repo_dir); return }
-    let raw = std.os.into_raw(move conn)
-    let tok = std.sys.Token { raw: raw.to_u64() + 1u64 }
-    let parked = try {
-        std.sys.Poll.register(mut p, raw, tok, std.sys.Interest.of(.Readable))?
-        true
-    } catch { std.sys.IoError { .. } => false }
-    if parked { idle.push(IdleConn { raw: raw, since_ms: now_ms() }); return }
-    // Could not watch it: fall back to the old blocking read.
-    handle_connection(mut db, mut cache, std.os.from_raw(raw), db_path, repo_dir)
+    if ready > 0u64 {
+        serve_conn_ka(mut db, mut cache, mut p, mut idle, move conn, db_path, repo_dir)
+        return
+    }
+    park_conn(mut p, mut idle, move conn)
 }
 
 priv fn routine_tick(mut db: bsqlite.Database, mut cache: ServerCache, db_path: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random } {

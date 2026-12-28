@@ -110,22 +110,49 @@ pub fn agt_resolve(mut db: bsqlite.Database, key: str) -> Option<Agent> needs { 
     find_agent_by_name(mut db, key)?
 }
 
-priv fn agt_patch_text(mut a: Agent, c: std.json.Cursor) fails { std.json.Bad } {
+priv fn agt_check_workspace(old_ws: str, new_ws: str, by_agent: bool, is_new: bool) -> Result<str, str> {
+    let ws = if new_ws.trim().is_empty() { "." } else { new_ws.trim() }
+    if ws.len() > AGS_TEXT_MAX { return .Err("workspace path is too long") }
+    for i in 0u64..ws.len() {
+        if ws.byte(i) < 0x20u8 { return .Err("workspace may not hold control characters") }
+    }
+    if ws.contains(",") { return .Err("workspace may not contain ','") }
+    if ws == ".." || ws.starts_with("../") || ws.contains("/../") || ws.ends_with("/..") {
+        return .Err("workspace may not contain '..' path traversal")
+    }
+    if by_agent {
+        if fs_is_blocked_folder(ws) { return .Err("Agents cannot set workspace to a restricted system or secret path") }
+        let cur = if old_ws.trim().is_empty() { "." } else { old_ws.trim() }
+        if !is_new && ws != cur && !is_path_within_workspace(cur, ws) {
+            return .Err("Only the user can widen an agent's workspace; ask them in the agent settings")
+        }
+    }
+    .Ok(ws)
+}
+
+priv fn agt_patch_text(mut a: Agent, c: std.json.Cursor, by_agent: bool, is_new: bool) -> Result<bool, str> fails { std.json.Bad } {
     if c.opt_str("title")? is .Some(v) { a.title = v.trim() }
     if c.opt_str("description")? is .Some(v) { a.description = v.trim() }
     if c.opt_str("model")? is .Some(v) { a.model = v.trim() }
-    if c.opt_str("workspace")? is .Some(v) { a.workspace = if v.trim().is_empty() { "." } else { v.trim() } }
+    if c.opt_str("workspace")? is .Some(v) {
+        match agt_check_workspace(a.workspace, v, by_agent, is_new) {
+            .Ok(clean_ws) => { a.workspace = clean_ws }
+            .Err(m) => return .Err(m)
+        }
+    }
     if c.opt_str("instructions")? is .Some(v) { a.instructions = v }
     if c.opt_str("skills_csv")? is .Some(v) { a.skills_csv = v.trim() }
     if c.opt_bool("paused")? is .Some(b) { a.paused = b }
     if c.opt_bool("browser_enabled")? is .Some(b) { a.browser_enabled = b }
+    .Ok(true)
 }
 
 /// Apply only the fields present in `c` to `a`, checking name, provider and
 /// section.
 pub fn agt_patch(move a: Agent, c: std.json.Cursor, by_agent: bool) -> Result<Agent, str> fails { std.json.Bad } {
+    let is_new = a.name.is_empty()
     let out = a
-    agt_patch_text(mut out, c)?
+    match agt_patch_text(mut out, c, by_agent, is_new)? { .Err(m) => return .Err(m), .Ok(_) => {} }
     match agt_patch_extra(mut out, c, by_agent)? { .Err(m) => return .Err(m), .Ok(_) => {} }
     if c.opt_str("name")? is .Some(v) {
         match agt_clean_name(v, AGT_NAME_MAX, "Name") { .Err(m) => return .Err(m), .Ok(n) => out.name = n }

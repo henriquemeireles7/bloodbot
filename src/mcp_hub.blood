@@ -451,7 +451,7 @@ pub fn hub_disconnect(mut db: bsqlite.Database, id_or_all: str) -> HubActionResu
     res
 }
 
-priv fn hub_probe_one(spec: HubSpec, srv: McpServerConfig) -> HubHealthItem needs { std.sys.Process, std.sys.Clock } {
+priv fn hub_probe_one(spec: HubSpec, srv: McpServerConfig) -> HubHealthItem needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
     let tr = test_mcp_server(srv)
     HubHealthItem {
         id: spec.id.clone(),
@@ -479,7 +479,7 @@ priv fn hub_get_server_by_id(mut db: bsqlite.Database, srv_id: str) -> Option<Mc
 pub fn hub_health(
     mut db: bsqlite.Database,
     id_or_all: str,
-) -> Vec<HubHealthItem> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { bsqlite.Error } {
+) -> Vec<HubHealthItem> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { bsqlite.Error } {
     let key = std.text.ascii_lower_str(id_or_all.trim())
     let is_all = key.is_empty() || key == "all"
     let out: Vec<HubHealthItem> = []
@@ -634,7 +634,7 @@ priv fn cli_hub_disconnect(mut db: bsqlite.Database, pos: Vec<str>, opts: CliOpt
     if r.ok { 0u8 } else { 1u8 }
 }
 
-priv fn cli_hub_health(mut db: bsqlite.Database, pos: Vec<str>, opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+priv fn cli_hub_health(mut db: bsqlite.Database, pos: Vec<str>, opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
     let target = if pos.is_empty() { "all" } else { pos[0u64].clone() }
     let rows = try { hub_health(mut db, target)? } catch { e => { return cliv4_db_err(e) } }
     if opts.json { write_stdout("${std.json.encode(rows)}\n"); return 0u8 }

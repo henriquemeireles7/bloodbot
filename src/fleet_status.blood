@@ -144,6 +144,8 @@ priv fn fs_bump_max(mut m: std.Map<str, i64>, key: str, ts: i64) {
 }
 
 priv fn fs_load_runs_agg(mut db: bsqlite.Database, mut agg: FleetAgg) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let has_runs = db.query("SELECT 1 FROM bb_active_runs LIMIT 1")?
+    if has_runs.rows.is_empty() { return }
     let live = db.query("SELECT agent_id, id, status, started_ms FROM bb_active_runs WHERE status IN ('running', 'queued') ORDER BY started_ms DESC, rowid DESC")?
     for row in live.rows {
         let aid = row_str(row, 0u64)
@@ -165,11 +167,26 @@ priv fn fs_load_runs_agg(mut db: bsqlite.Database, mut agg: FleetAgg) needs { st
     }
 }
 
-priv fn fs_load_queues_agg(mut db: bsqlite.Database, mut agg: FleetAgg) needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn fs_load_msg_activity(mut db: bsqlite.Database, agents: [Agent], mut agg: FleetAgg) needs { std.sys.Fs } fails { bsqlite.Error } {
+    // O(log N) per-agent index seek on idx_bb_messages_agent_created(agent_id,
+    // created_ms DESC) instead of a full-table GROUP BY scan over all messages.
+    if agents.len() <= 64u64 {
+        for a in agents {
+            let rs = db.query_params("SELECT created_ms FROM bb_messages WHERE agent_id = ? ORDER BY created_ms DESC LIMIT 1", [sql_text(a.id)])?
+            if !rs.rows.is_empty() {
+                fs_bump_max(mut agg.last_act, a.id, row_i64(rs.rows[0u64], 0u64))
+            }
+        }
+        return
+    }
     let msgs = db.query("SELECT agent_id, COALESCE(MAX(created_ms), 0) FROM bb_messages GROUP BY agent_id")?
     for row in msgs.rows {
         fs_bump_max(mut agg.last_act, row_str(row, 0u64), row_i64(row, 1u64))
     }
+}
+
+priv fn fs_load_queues_agg(mut db: bsqlite.Database, agents: [Agent], mut agg: FleetAgg) needs { std.sys.Fs } fails { bsqlite.Error } {
+    fs_load_msg_activity(mut db, agents, mut agg)?
     let mail = db.query("SELECT lower(to_agent), COUNT(*) FROM bb_mailbox WHERE status = 'unread' GROUP BY lower(to_agent)")?
     for row in mail.rows {
         fs_bump_map(mut agg.unread_mail, row_str(row, 0u64), row_i64(row, 1u64))
@@ -194,8 +211,6 @@ priv fn fs_load_waits_agg(mut db: bsqlite.Database, mut agg: FleetAgg) needs { s
     for row in aprs.rows {
         fs_bump_map(mut agg.open_waits, row_str(row, 0u64), row_i64(row, 1u64))
     }
-    let has_waits = db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bb_waits' LIMIT 1")?
-    if has_waits.rows.is_empty() { return }
     let w_res = try db.query("SELECT agent_id, COUNT(*) FROM bb_waits WHERE status IN ('open', 'waiting', 'pending') GROUP BY agent_id")
     if w_res is .Ok(rs) {
         for row in rs.rows {
@@ -261,7 +276,7 @@ pub fn list_agents_live_status(mut db: bsqlite.Database) -> Vec<AgentLiveStatus>
         last_act: std.Map.new(), open_waits: std.Map.new(),
     }
     fs_load_runs_agg(mut db, mut agg)?
-    fs_load_queues_agg(mut db, mut agg)?
+    fs_load_queues_agg(mut db, agents.view_of(), mut agg)?
     fs_load_waits_agg(mut db, mut agg)?
     let out: Vec<AgentLiveStatus> = []
     for a in move agents {
@@ -321,6 +336,15 @@ pub fn start_new_chat(
 // 3. Approval-Gated add_agent_folders + Approval Decision Hook
 // ---------------------------------------------------------------------------
 
+pub fn fs_is_blocked_folder(path: str) -> bool {
+    let norm = std.path.normalize(path.trim())
+    if norm == "/" { return true }
+    let low = std.text.ascii_lower_str(norm)
+    if low == "/etc" || low.starts_with("/etc/") || low == "/proc" || low == "/sys" { return true }
+    let with_slash = if low.ends_with("/") { low.clone() } else { "${low}/" }
+    att_secret_dir(with_slash)
+}
+
 pub fn fs_validate_folders(raw: [str]) -> Result<Vec<str>, str> {
     let clean = match ags_clean_list(raw, AGS_MAX_FOLDERS, "folders") {
         .Err(m) => return .Err(m)
@@ -329,8 +353,12 @@ pub fn fs_validate_folders(raw: [str]) -> Result<Vec<str>, str> {
     if clean.is_empty() { return .Err("folders must contain at least one absolute path") }
     for f in clean {
         if !f.starts_with("/") { return .Err("Folder ${f} is not an absolute path") }
+        if f.contains(",") { return .Err("Folder ${f} may not contain ','") }
         if f == "/.." || f.contains("/../") || f.ends_with("/..") {
             return .Err("Folder ${f} may not contain '..' path traversal")
+        }
+        if fs_is_blocked_folder(f) {
+            return .Err("Folder ${f} is a restricted system or secret directory")
         }
     }
     .Ok(clean)
@@ -410,8 +438,14 @@ pub fn fs_apply_approved_folders(mut db: bsqlite.Database, item: ApprovalItem, d
         .Ok(v) => v
         .Err(_) => return
     }
+    let safe_resolved: Vec<str> = []
+    for f in valid {
+        let target = try { std.sys.Fs.resolve(f)? } catch { std.sys.IoError { .. } => f.clone() }
+        if !fs_is_blocked_folder(target) { safe_resolved.push(f.clone()) }
+    }
+    if safe_resolved.is_empty() { return }
     let updated = agent
-    updated.folders = fs_merge_folders(updated.folders.view_of(), valid.view_of())
+    updated.folders = fs_merge_folders(updated.folders.view_of(), safe_resolved.view_of())
     updated.updated_ms = decided_ms
     upsert_agent(mut db, updated)?
 }

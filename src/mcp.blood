@@ -470,11 +470,12 @@ pub struct McpBridge {
     db_path: str
     raw_schemas: std.Map<str, str>
     schemas: std.Map<str, std.json.Value>
+    no_required: Set<str>
 }
 
 // Every tool in `mcp_tools_list_result`, as catalog entries + raw schema strings
-// (parsed lazily into std.json.Value on first call to each tool).
-priv fn mcp_catalog_tools(mut raw_schemas: std.Map<str, str>) -> Vec<mcp.Tool> fails { mcp.Error } {
+// (parsed lazily into std.json.Value on first call to each tool) + zero-arg fast-path set.
+priv fn mcp_catalog_tools(mut raw_schemas: std.Map<str, str>, mut no_required: Set<str>) -> Vec<mcp.Tool> fails { mcp.Error } {
     let out: Vec<mcp.Tool> = []
     let raw = mcp_tools_list_result()
     let bytes: [u8] = raw
@@ -485,6 +486,7 @@ priv fn mcp_catalog_tools(mut raw_schemas: std.Map<str, str>) -> Vec<mcp.Tool> f
             let desc = t.str_or("description", "")?
             let schema = std.text.from_utf8_lossy(t.field("inputSchema")?.raw()?)
             raw_schemas.insert(name.clone(), schema.clone())
+            if !schema.contains("\"required\"") { let _ = no_required.insert(name.clone()) }
             out.push(mcp.Tool.new(name, desc, mcp.Schema.parse(schema)?))
         }
         true
@@ -498,12 +500,14 @@ priv fn mcp_catalog_tools(mut raw_schemas: std.Map<str, str>) -> Vec<mcp.Tool> f
 
 pub fn mcp_bridge_new(db_path: str) -> McpBridge fails { mcp.Error } {
     let raw_schemas: std.Map<str, str> = std.Map.new()
-    let catalog = mcp.Catalog.new(tools: mcp_catalog_tools(mut raw_schemas)?)?
+    let no_required: Set<str> = Set.new()
+    let catalog = mcp.Catalog.new(tools: mcp_catalog_tools(mut raw_schemas, mut no_required)?)?
     McpBridge {
         session: mcp.Session.new(mcp.Session.Config.new("bloodbot", VERSION.clone()), move catalog)?,
         db_path: db_path.clone(),
         raw_schemas,
         schemas: std.Map.new(),
+        no_required,
     }
 }
 
@@ -563,9 +567,13 @@ pub fn mcp_bridge_on_call(
     mut db: bsqlite.Database,
     move call: mcp.Tool.Call,
 ) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
-    if mcp_validate_tool_args(mut br, call.name, call.arguments_raw) is .Err(err_msg) {
-        let _ = br.session.reply_tool(call.id, mcp.Tool.Result.error(err_msg))
-        return
+    let trimmed_args = call.arguments_raw.trim()
+    let fast_empty = (trimmed_args.is_empty() || trimmed_args == "{}") && br.no_required.contains(call.name)
+    if !fast_empty {
+        if mcp_validate_tool_args(mut br, call.name, call.arguments_raw) is .Err(err_msg) {
+            let _ = br.session.reply_tool(call.id, mcp.Tool.Result.error(err_msg))
+            return
+        }
     }
     let raw: [u8] = call.arguments_raw
     let args: Option<std.json.Cursor> = if raw.is_empty() { .None } else { .Some(std.json.Cursor.new(raw)) }

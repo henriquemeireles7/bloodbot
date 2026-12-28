@@ -337,10 +337,22 @@ priv fn th_clamp(v: i64, lo: i64, hi: i64, def: i64) -> i64 {
     if v < lo { lo } else if v > hi { hi } else { v }
 }
 
+priv fn th_in_clause(tids: [str]) -> (str, Vec<bsqlite.OwnedVal>) {
+    let ph = std.text.Builder.new()
+    let params: Vec<bsqlite.OwnedVal> = []
+    for i in 0u64..tids.len() {
+        if i > 0u64 { ph.push_str(",") }
+        ph.push_str("?")
+        params.push(sql_text(tids[i]))
+    }
+    (ph.finish(), params)
+}
+
 priv fn th_task_ids_map(mut db: bsqlite.Database, tids: [str]) -> std.Map<str, str> needs { std.sys.Fs } fails { bsqlite.Error } {
     let out: std.Map<str, str> = std.Map.new()
     if tids.is_empty() { return out }
-    let rs = db.query("SELECT thread_id, id FROM bb_agent_tasks")?
+    let (in_ph, params) = th_in_clause(tids)
+    let rs = db.query_params("SELECT thread_id, id FROM bb_agent_tasks WHERE thread_id IN (${in_ph})", params)?
     for row in rs.rows {
         out.insert(row_str(row, 0u64), row_str(row, 1u64))
     }
@@ -356,35 +368,25 @@ priv struct ThreadMsgStats {
 priv fn th_thread_stats_map(mut db: bsqlite.Database, tids: [str]) -> std.Map<str, ThreadMsgStats> needs { std.sys.Fs } fails { bsqlite.Error } {
     let out: std.Map<str, ThreadMsgStats> = std.Map.new()
     if tids.is_empty() { return out }
-    let wanted: Set<str> = Set.new()
-    for t in tids { let _ = wanted.insert(t.clone()) }
-    // Batched 2-query aggregate: 0-param GROUP BY + single IN lookup for only
-    // the latest rowid per visible thread (never loads older message bodies).
-    let rs = db.query("SELECT thread_id, COUNT(*), MAX(rowid) FROM bb_messages GROUP BY thread_id")?
-    let ph = std.text.Builder.new()
-    let rid_params: Vec<bsqlite.OwnedVal> = []
-    for row in rs.rows {
-        let tid = row_str(row, 0u64)
-        if !wanted.contains(tid) { continue }
-        let cnt = row_i64(row, 1u64)
-        let max_rid = row_i64(row, 2u64)
-        out.insert(tid, ThreadMsgStats { count: cnt })
-        if max_rid > 0i64 {
-            if !rid_params.is_empty() { ph.push_str(",") }
-            ph.push_str("?")
-            rid_params.push(sql_int(max_rid))
+    // Indexed per-thread lookup on idx_bb_messages_thread(thread_id, created_ms):
+    // COUNT(*) + reverse-index LIMIT 1 avoids full-table scans and IN-clause scans.
+    for tid in tids {
+        let c_rs = db.query_params("SELECT COUNT(*) FROM bb_messages WHERE thread_id = ?", [sql_text(tid)])?
+        let cnt = if c_rs.rows.is_empty() { 0i64 } else { row_i64(c_rs.rows[0u64], 0u64) }
+        if cnt <= 0i64 {
+            out.insert(tid.clone(), ThreadMsgStats { count: 0i64 })
+            continue
         }
-    }
-    if rid_params.is_empty() { return out }
-    let sql_last = "SELECT thread_id, content, created_ms FROM bb_messages WHERE rowid IN (${ph.finish()})"
-    for row in db.query_params(sql_last, rid_params)?.rows {
-        let tid = row_str(row, 0u64)
-        let cur = out.get_cloned_str(tid).unwrap_or(ThreadMsgStats {})
-        out.insert(tid, ThreadMsgStats {
-            count: cur.count,
-            last_ms: row_i64(row, 2u64),
-            last_preview: truncate_preview(row_str(row, 1u64), 160u64),
-        })
+        let l_rs = db.query_params("SELECT content, created_ms FROM bb_messages WHERE thread_id = ? ORDER BY created_ms DESC, rowid DESC LIMIT 1", [sql_text(tid)])?
+        if l_rs.rows.is_empty() {
+            out.insert(tid.clone(), ThreadMsgStats { count: cnt })
+        } else {
+            out.insert(tid.clone(), ThreadMsgStats {
+                count: cnt,
+                last_ms: row_i64(l_rs.rows[0u64], 1u64),
+                last_preview: truncate_preview(row_str(l_rs.rows[0u64], 0u64), 160u64),
+            })
+        }
     }
     out
 }
@@ -446,18 +448,72 @@ priv struct MatchAcc {
     snippet: str = ""
 }
 
-priv fn th_collect_matches(
+priv fn th_is_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+// Build a safe FTS5 prefix MATCH expression from alphanumeric runs (>= 2 bytes),
+// returning "" when the query has no FTS-indexable tokens or non-ASCII text.
+pub fn th_fts_query(raw: str) -> str {
+    let b = std.text.Builder.new()
+    let toks = 0i64
+    let i = 0u64
+    let n = raw.len()
+    while i < n {
+        let c = raw.byte(i)
+        if c >= 128u8 { return "" }
+        if !th_is_alnum(c) { i += 1u64; continue }
+        let start = i
+        while i < n && th_is_alnum(raw.byte(i)) { i += 1u64 }
+        if i - start >= 2u64 {
+            if toks > 0i64 { b.push_str(" ") }
+            b.push_str("\"")
+            b.push_str(raw[start..i].clone())
+            b.push_str("\"*")
+            toks += 1i64
+            if toks >= 8i64 { break }
+        }
+    }
+    b.finish()
+}
+
+priv fn th_query_msg_matches(
     mut db: bsqlite.Database,
     agent_id: str,
+    query: str,
     pat: str,
-) -> (Vec<str>, std.Map<str, MatchAcc>) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let order: Vec<str> = []
-    let acc: std.Map<str, MatchAcc> = std.Map.new()
-    let m_rs = if agent_id.is_empty() {
+) -> bsqlite.RowSet needs { std.sys.Fs } fails { bsqlite.Error } {
+    let fts_q = th_fts_query(query)
+    if !fts_q.is_empty() {
+        let fts_res = if agent_id.is_empty() {
+            try db.query_params(
+                "SELECT m.thread_id, m.content, m.created_ms FROM bb_messages_fts f JOIN bb_messages m ON m.rowid = f.rowid WHERE bb_messages_fts MATCH ? AND m.content LIKE ? ESCAPE '\\' ORDER BY m.created_ms DESC, m.rowid DESC",
+                [sql_text(fts_q), sql_text(pat)],
+            )
+        } else {
+            try db.query_params(
+                "SELECT m.thread_id, m.content, m.created_ms FROM bb_messages_fts f JOIN bb_messages m ON m.rowid = f.rowid WHERE bb_messages_fts MATCH ? AND m.agent_id = ? AND m.content LIKE ? ESCAPE '\\' ORDER BY m.created_ms DESC, m.rowid DESC",
+                [sql_text(fts_q), sql_text(agent_id), sql_text(pat)],
+            )
+        }
+        if fts_res is .Ok(rs) { return rs }
+    }
+    if agent_id.is_empty() {
         db.query_params("SELECT thread_id, content, created_ms FROM bb_messages WHERE content LIKE ? ESCAPE '\\' ORDER BY created_ms DESC, rowid DESC", [sql_text(pat)])?
     } else {
         db.query_params("SELECT thread_id, content, created_ms FROM bb_messages WHERE agent_id = ? AND content LIKE ? ESCAPE '\\' ORDER BY created_ms DESC, rowid DESC", [sql_text(agent_id), sql_text(pat)])?
     }
+}
+
+priv fn th_collect_matches(
+    mut db: bsqlite.Database,
+    agent_id: str,
+    query: str,
+    pat: str,
+) -> (Vec<str>, std.Map<str, MatchAcc>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let order: Vec<str> = []
+    let acc: std.Map<str, MatchAcc> = std.Map.new()
+    let m_rs = th_query_msg_matches(mut db, agent_id, query, pat)?
     for row in m_rs.rows {
         let tid = row_str(row, 0u64)
         match acc.get_cloned_str(tid) {
@@ -508,14 +564,8 @@ priv fn th_collect_matches(
 priv fn th_load_threads_by_ids(mut db: bsqlite.Database, tids: [str]) -> std.Map<str, Thread> needs { std.sys.Fs } fails { bsqlite.Error } {
     let out: std.Map<str, Thread> = std.Map.new()
     if tids.is_empty() { return out }
-    let ph = std.text.Builder.new()
-    let params: Vec<bsqlite.OwnedVal> = []
-    for i in 0u64..tids.len() {
-        if i > 0u64 { ph.push_str(",") }
-        ph.push_str("?")
-        params.push(sql_text(tids[i]))
-    }
-    let sql = "SELECT ${STORE_THREAD_COLS} FROM bb_threads WHERE id IN (${ph.finish()})"
+    let (in_ph, params) = th_in_clause(tids)
+    let sql = "SELECT ${STORE_THREAD_COLS} FROM bb_threads WHERE id IN (${in_ph})"
     for row in db.query_params(sql, params)?.rows {
         let t = store_decode_thread(row)
         out.insert(t.id.clone(), t)
@@ -546,7 +596,7 @@ pub fn history_search(
         query = query[0u64..query.floor_char_boundary(512u64)].clone()
     }
     let pat = "%${th_escape_like(query)}%"
-    let (order, acc) = th_collect_matches(mut db, agent_id, pat)?
+    let (order, acc) = th_collect_matches(mut db, agent_id, query, pat)?
     let total = order.len().to_i64()
     let page_ids: Vec<str> = []
     let start = offset.to_u64()

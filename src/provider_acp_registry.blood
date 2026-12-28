@@ -114,6 +114,9 @@ priv fn acp_validate_command(command: str) -> Result<bool, str> {
     if command.is_empty() || command.len() > ACP_MAX_CMD_LEN {
         return .Err("acp provider command must be 1..256 bytes")
     }
+    if command.starts_with("-") || command.contains("..") {
+        return .Err("acp provider command must not start with '-' or contain '..'")
+    }
     if acp_has_shell_meta(command) {
         return .Err("acp provider command must not contain spaces, control chars, or shell metacharacters")
     }

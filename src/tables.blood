@@ -194,7 +194,7 @@ priv fn tbl_has_forbidden_exec_kw(tokens: Vec<str>) -> Option<str> {
         }
     }
     for tok in tokens {
-        if tok == "pragma" || tok == "attach" || tok == "detach" || tok == "vacuum" || tok == "reindex" || tok == "begin" || tok == "commit" || tok == "rollback" || tok == "savepoint" || tok == "release" || tok == "trigger" {
+        if tok == "pragma" || tok.starts_with("pragma_") || tok == "load_extension" || tok == "attach" || tok == "detach" || tok == "vacuum" || tok == "reindex" || tok == "begin" || tok == "commit" || tok == "rollback" || tok == "savepoint" || tok == "release" || tok == "trigger" {
             return .Some("blocked: ${tbl_ascii_upper(tok)} is not allowed in execute_data")
         }
     }
@@ -268,7 +268,7 @@ priv fn tbl_validate_query_tokens(tokens: Vec<str>) -> Result<bool, str> {
         }
     }
     for tok in tokens {
-        if tbl_is_mutating_kw(tok) {
+        if tbl_is_mutating_kw(tok) || tok.starts_with("pragma_") || tok == "load_extension" {
             return .Err("read-only query rejects ${tbl_ascii_upper(tok)}")
         }
         if first == "pragma" && tok == "=" {

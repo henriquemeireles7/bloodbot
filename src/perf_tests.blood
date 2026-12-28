@@ -230,7 +230,6 @@ test "worker launch script omits set -m so PTY servers never deadlock on SIGTTOU
     assert !WRK_LAUNCH_SH.contains("set -m")
 }
 
-
 test "speed rounds: lazy MCP schemas, batched ACP deltas, exact redact and sanitize fast-paths" {
     provide { std.sys.Host } {
         // Round 1: McpBridge parses JSON schemas lazily on first tool call
@@ -274,5 +273,31 @@ test "speed rounds: lazy MCP schemas, batched ACP deltas, exact redact and sanit
         assert out_has_unsafe_html("Click JAVASCRIPT:void(0)")
         assert out_has_unsafe_html("<img OnError=alert(1)>")
         assert out_has_unsafe_html("javascript&#58;alert(1)")
+    }
+}
+
+test "perf: FTS5 message index stays synced on insert/update/delete and HTTP/1.1 keep-alive parses cleanly" {
+    assert th_fts_query("quantum_needle_777") == "\"quantum\"* \"needle\"* \"777\"*"
+    assert th_fts_query("100%") == "\"100\"*"
+    assert th_fts_query("___") == ""
+    assert th_fts_query("café") == ""
+
+    assert parse_http_request("GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:7777\r\n\r\n") is .Some(r1) && r1.keep_alive
+    assert parse_http_request("GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:7777\r\nConnection: close\r\n\r\n") is .Some(r2) && !r2.keep_alive
+    assert parse_http_request("GET /api/health HTTP/1.0\r\nHost: 127.0.0.1:7777\r\n\r\n") is .Some(r3) && !r3.keep_alive
+    assert parse_http_request("GET /api/health HTTP/1.0\r\nHost: 127.0.0.1:7777\r\nConnection: keep-alive\r\n\r\n") is .Some(r4) && r4.keep_alive
+
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        upsert_agent(mut db, perf_mock_agent("ag_fts"))?
+        create_thread(mut db, Thread { id: "th_fts", agent_id: "ag_fts", title: "FTS test", created_ms: 100, updated_ms: 100 })?
+        add_message(mut db, Message { id: "m_fts1", thread_id: "th_fts", agent_id: "ag_fts", role: "user", content: "alpha_omega_999 launch", created_ms: 101 })?
+        assert history_search(mut db, "alpha_omega_999", "", 10, 0)?.total == 1i64
+        let _ = db.exec("UPDATE bb_messages SET content = 'beta_sigma_888 updated' WHERE id = 'm_fts1'")?
+        assert history_search(mut db, "alpha_omega_999", "", 10, 0)?.total == 0i64
+        assert history_search(mut db, "beta_sigma_888", "", 10, 0)?.total == 1i64
+        let _ = db.exec("DELETE FROM bb_messages WHERE id = 'm_fts1'")?
+        assert history_search(mut db, "beta_sigma_888", "", 10, 0)?.total == 0i64
     }
 }

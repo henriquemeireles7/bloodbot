@@ -98,6 +98,10 @@ priv fn ags_folders(mut a: Agent, raw: [str], by_agent: bool) -> Result<bool, st
     let clean = match ags_clean_list(raw, AGS_MAX_FOLDERS, "folders") { .Err(m) => return .Err(m), .Ok(v) => v }
     for f in clean {
         if !f.starts_with("/") { return .Err("Folder ${f} is not an absolute path") }
+        if f.contains(",") || f == "/.." || f.contains("/../") || f.ends_with("/..") {
+            return .Err("Folder ${f} contains disallowed path characters")
+        }
+        if fs_is_blocked_folder(f) { return .Err("Folder ${f} is a restricted system or secret directory") }
         if by_agent && !ags_has(a.folders.view_of(), f) { return .Err("Only the user can add folder ${f}; ask them in the agent settings") }
     }
     a.folders = clean

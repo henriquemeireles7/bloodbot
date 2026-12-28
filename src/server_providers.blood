@@ -226,6 +226,7 @@ priv fn probe_opencode_models() -> str needs { std.sys.Fs, std.sys.Env, std.sys.
     let bin = find_opencode_bin()
     if bin.is_empty() { return "" }
     let cmd = std.sys.command(bin)
+    scrub_child_env(mut cmd)
     std.sys.arg(mut cmd, "models")
     std.sys.timeout(mut cmd, MODELS_PROBE_TIMEOUT_NS)
     try {

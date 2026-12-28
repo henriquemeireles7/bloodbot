@@ -574,11 +574,16 @@ priv fn s04_vault_post(mut db: bsqlite.Database, body: str) -> HttpResponse need
 
 priv fn s04_mcp_post(mut db: bsqlite.Database, body: str) -> HttpResponse needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
     let name = s04_json_str(body, "name", "")
-    let cmd = s04_json_str(body, "command", "")
-    if name.is_empty() || cmd.is_empty() { return http_error(400u16, "name and command are required") }
+    let raw_cmd = s04_json_str(body, "command", "")
+    if name.is_empty() || raw_cmd.is_empty() { return http_error(400u16, "name and command are required") }
+    let cmd = match hub_validate_cmd(raw_cmd) { .Ok(v) => v, .Err(e) => return http_error(400u16, e) }
+    let raw_args = mcp04_parse_str_array(s04_json_str(body, "args_json", "[]"))
+    let valid_args = match hub_validate_args(raw_args.view_of()) { .Ok(v) => v, .Err(e) => return http_error(400u16, e) }
+    let raw_env = mcp04_parse_str_array(s04_json_str(body, "env_keys_json", "[]"))
+    let valid_env = match hub_validate_env_keys(raw_env.view_of()) { .Ok(v) => v, .Err(e) => return http_error(400u16, e) }
     let cfg = McpServerConfig {
         id: s04_id_or_new(s04_json_str(body, "id", ""), "mcp"), name: name, command: cmd,
-        args_json: s04_json_str(body, "args_json", "[]"), env_keys_json: s04_json_str(body, "env_keys_json", "[]"),
+        args_json: std.json.encode(valid_args), env_keys_json: std.json.encode(valid_env),
         enabled: s04_json_bool(body, "enabled", true), scope: s04_json_str(body, "scope", "global"), created_ms: now_ms(),
     }
     upsert_mcp_server(mut db, cfg)?

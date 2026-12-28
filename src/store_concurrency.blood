@@ -15,15 +15,15 @@ pub fn store_busy_delay_us(attempt: i64, clock_ns: i64) -> i64 {
     let base_us = if att < 4i64 {
         200i64 << att
     } else if att < 10i64 {
-        1000i64 << (att - 4i64)
+        500i64 << (att - 4i64)
     } else {
-        25_000i64
+        15_000i64
     }
-    let span_us = if att < 4i64 { base_us } else { 25_000i64 }
+    let span_us = if att < 4i64 { base_us } else { 15_000i64 }
     let mixed = (clock_ns / 1009i64) ^ (att * 37i64 + 13i64)
     let pos = if mixed < 0i64 { -(mixed + 1i64) } else { mixed }
     let us = base_us + (pos % span_us)
-    if us > 60_000i64 { 60_000i64 } else if us < 200i64 { 200i64 } else { us }
+    if us > 40_000i64 { 40_000i64 } else if us < 200i64 { 200i64 } else { us }
 }
 
 pub fn store_busy_backoff(attempt: i64) needs { std.sys.Clock } {

@@ -10,9 +10,11 @@ pub struct HttpRequest {
     pub auth_header: str = ""
     pub host_header: str = ""
     pub origin_header: str = ""
+    pub referer_header: str = ""
     pub fetch_site: str = ""
     pub if_none_match: str = ""
     pub accept_gzip: bool = false
+    pub keep_alive: bool = false
     pub content_length: u64 = 0
     pub body: str = ""
 }
@@ -26,6 +28,7 @@ pub struct HttpResponse {
     pub etag: str = ""
     pub extra_headers: str = ""
     pub sandbox_csp: bool = false
+    pub custom_sec: bool = false
     pub is_sse: bool = false
     /// Cache-Control value; empty means no-cache.
     pub cache: str = ""
@@ -71,8 +74,8 @@ priv fn http_sse(event_name: str, data_json: str) -> HttpResponse {
 const SEC_HEADERS: str = "X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'\r\n"
 const SANDBOX_SEC_HEADERS: str = "X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'; sandbox\r\n"
 
-priv fn send_http_response(conn: std.os.Fd, res: HttpResponse) needs { std.sys.Net } fails { std.sys.IoError } {
-    let sec = if res.sandbox_csp { SANDBOX_SEC_HEADERS } else { SEC_HEADERS }
+priv fn send_http_response(conn: std.os.Fd, res: HttpResponse, keep_alive: bool) needs { std.sys.Net } fails { std.sys.IoError } {
+    let sec = if res.custom_sec { "" } else if res.sandbox_csp { SANDBOX_SEC_HEADERS } else { SEC_HEADERS }
     if res.is_sse {
         let hdr = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\n${sec}Connection: close\r\n\r\n")
         let body = std.bytes.of_str(res.body)
@@ -81,7 +84,8 @@ priv fn send_http_response(conn: std.os.Fd, res: HttpResponse) needs { std.sys.N
     }
     let use_bin = !res.body_bytes.is_empty()
     let clen = if use_bin { res.body_bytes.len() } else { res.body.len() }
-    let hdr = std.bytes.of_str("HTTP/1.1 ${res.status} ${res.status_text}\r\nContent-Type: ${res.content_type}\r\nContent-Length: ${clen}\r\n${etag_header(res.etag)}${res.extra_headers}${sec}Cache-Control: ${if res.cache.is_empty() { "no-cache" } else { res.cache.clone() }}\r\nConnection: close\r\n\r\n")
+    let conn_hdr = if keep_alive { "Connection: keep-alive\r\nKeep-Alive: timeout=15, max=1000\r\n" } else { "Connection: close\r\n" }
+    let hdr = std.bytes.of_str("HTTP/1.1 ${res.status} ${res.status_text}\r\nContent-Type: ${res.content_type}\r\nContent-Length: ${clen}\r\n${etag_header(res.etag)}${res.extra_headers}${sec}Cache-Control: ${if res.cache.is_empty() { "no-cache" } else { res.cache.clone() }}\r\n${conn_hdr}\r\n")
     if use_bin {
         let _ = std.sys.Net.send_vectored2(conn, hdr.view_of(), res.body_bytes.view_of())?
     } else {
@@ -161,7 +165,9 @@ priv fn build_http_request(hdr_block: str, move meta: HeaderMeta, body: str) -> 
     let q_opt: Option<u64> = try { .Some(target.find("?")?) } catch { NotFound { .. } => .None }
     let raw_path = if q_opt is .Some(qi) { target[0u64..qi].clone() } else { target.clone() }
     let query = if q_opt is .Some(qi) { target[(qi + 1u64)..target.len()].clone() } else { "" }
-    .Some(HttpRequest { method: parts[0u64].trim(), path: url_decode(raw_path), query: query, auth_header: meta.auth, host_header: meta.host, origin_header: meta.origin, fetch_site: meta.fetch_site, if_none_match: meta.inm, accept_gzip: meta.gzip, content_length: meta.clen, body: body.clone() })
+    let is_http11 = parts.len() >= 3u64 && parts[2u64].trim() == "HTTP/1.1"
+    let ka = if meta.conn_close { false } else if is_http11 { true } else { meta.conn_keep }
+    .Some(HttpRequest { method: parts[0u64].trim(), path: url_decode(raw_path), query: query, auth_header: meta.auth, host_header: meta.host, origin_header: meta.origin, referer_header: meta.referer, fetch_site: meta.fetch_site, if_none_match: meta.inm, accept_gzip: meta.gzip, keep_alive: ka, content_length: meta.clen, body: body.clone() })
 }
 
 pub fn parse_http_request(raw: str) -> Option<HttpRequest> {
@@ -199,7 +205,13 @@ priv fn extract_http_body(buf: std.bytes.Bytes, hdr_end: u64, clen: u64) -> str 
     std.text.from_utf8_lossy(buf.view_of()[hdr_end..(hdr_end + take)])
 }
 
-priv fn read_http_request(fd: std.os.Fd, cache: ServerCache) -> Result<HttpRequest, HttpResponse> needs { std.sys.Net, std.sys.Clock } {
+priv enum ReadReqOutcome {
+    Req(HttpRequest)
+    Err(HttpResponse)
+    Closed
+}
+
+priv fn read_http_request(fd: std.os.Fd, cache: ServerCache) -> ReadReqOutcome needs { std.sys.Net, std.sys.Clock } {
     let _nb = try std.sys.Net.set_nonblocking(fd, true)
     let deadline = now_ms() + HTTP_READ_TIMEOUT_MS
     let buf = std.bytes.Bytes.with_capacity(4096)
@@ -224,9 +236,10 @@ priv fn read_http_request(fd: std.os.Fd, cache: ServerCache) -> Result<HttpReque
         }
         if have_headers && buf.len() >= hdr_end + meta.clen { break }
     }
-    if buf.is_empty() || !have_headers { return .Err(http_error(400u16, "Malformed HTTP request")) }
+    if buf.is_empty() { return .Closed }
+    if !have_headers { return .Err(http_error(400u16, "Malformed HTTP request")) }
     let body = extract_http_body(buf, hdr_end, meta.clen)
-    match move build_http_request(hdr_block, move meta, body) { .Some(req) => .Ok(req), .None => .Err(http_error(400u16, "Malformed HTTP request")) }
+    match move build_http_request(hdr_block, move meta, body) { .Some(req) => .Req(req), .None => .Err(http_error(400u16, "Malformed HTTP request")) }
 }
 
 // ---------------------------------------------------------------------------
@@ -549,182 +562,7 @@ pub fn route_api(
     try { route_api_inner(mut db, req, db_path, repo_dir)? } catch { e => http_error(500u16, "Database error: ${e}") }
 }
 
-// Browser-origin guard. Without it, any web page the user visits could POST to
-// the loopback API (CSRF: start tool-using agent turns, run companion commands),
-// and a DNS-rebinding page could also read the replies. A request is trusted when
-// it carries the API token, or when its Host names this server and any Origin /
-// Sec-Fetch-Site header says it came from this server's own page.
-pub fn api_host_allowed(host_header: str, port: u16, bind_host: str, extra_csv: str) -> bool {
-    let h = host_header.trim()
-    if h.is_empty() { return false }
-    for n in srv_allowed_host_names(bind_host, extra_csv) {
-        if h == n || h == "${n}:${port}" { return true }
-    }
-    false
-}
-
-pub fn api_request_trusted(req: HttpRequest, port: u16, bind_host: str, api_tok: str, extra_hosts_csv: str) -> bool {
-    if !api_tok.is_empty() && comp_check_bearer(req.auth_header, api_tok) { return true }
-    if !api_host_allowed(req.host_header, port, bind_host, extra_hosts_csv) { return false }
-    if req.fetch_site == "cross-site" || req.fetch_site == "same-site" { return false }
-    if req.origin_header.is_empty() { return true }
-    api_origin_allowed(req.origin_header, port, bind_host, extra_hosts_csv)
-}
-
-priv struct ServerCache {
-    port: u16 = 0u16
-    bind_host: str = ""
-    self_bin: str = ""
-    api_tok: str = ""
-    extra_hosts: str = ""
-    assets: Vec<StaticAsset> = []
-    doctor_json: str = ""
-    doctor_at_ms: i64 = 0
-    tables_user_json: str = ""
-    tables_all_json: str = ""
-    tables_at_ms: i64 = 0
-    skills_json: str = ""
-    skills_at_ms: i64 = 0
-    skills_list_sig: str = ""
-    skill_heads_json: str = ""
-    skill_heads_sig: str = ""
-    skill_heads_at_ms: i64 = 0
-    skill_headers: Vec<SkillInfo> = []
-    skill_sig: str = ""
-    skill_headers_at_ms: i64 = 0
-    agents_json: str = ""
-    agents_at_ms: i64 = 0
-    agents_lite_json: str = ""
-    agents_lite_at_ms: i64 = 0
-    pulse_json: str = ""
-    pulse_at_ms: i64 = 0
-    usage_json: str = ""
-    usage_at_ms: i64 = 0
-    traces_json: str = ""
-    traces_at_ms: i64 = 0
-    last_routine_check_ms: i64 = 0
-}
-
-priv fn srv_invalidate_caches(mut cache: ServerCache, req: HttpRequest) {
-    if req.method == "GET" || req.method == "OPTIONS" { return }
-    cache.pulse_json = ""; cache.pulse_at_ms = 0
-    cache.usage_json = ""; cache.usage_at_ms = 0
-    cache.traces_json = ""; cache.traces_at_ms = 0
-    if req.path == "/api/tables/exec" || req.path.starts_with("/api/tables/") || req.path == "/api/migrate-openbot" {
-        cache.tables_user_json = ""; cache.tables_all_json = ""; cache.tables_at_ms = 0
-    }
-    if req.path == "/api/migrate-openbot" || req.path.starts_with("/api/skills") { cache.skills_json = ""; cache.skill_heads_json = ""; cache.skills_at_ms = 0; cache.skill_headers_at_ms = 0 }
-    if req.path.starts_with("/api/agents") || req.path.starts_with("/api/approvals") || req.path == "/api/templates/apply" || req.path == "/api/migrate-openbot" {
-        cache.agents_json = ""; cache.agents_at_ms = 0; cache.agents_lite_json = ""; cache.agents_lite_at_ms = 0; cache.doctor_at_ms = 0
-    }
-}
-
-// Bearer-token and browser-origin guard for /api/* requests.
-priv fn srv_guard(req: HttpRequest, cache: ServerCache) -> Option<HttpResponse> {
-    if !req.path.starts_with("/api/") { return .None }
-    let needs_auth = !cache.api_tok.is_empty() && !(req.method == "GET" && req.path == "/api/health")
-    if needs_auth && !comp_check_bearer(req.auth_header, cache.api_tok) { return .Some(http_error(401u16, "Unauthorized: valid Bearer token required")) }
-    if !api_request_trusted(req, cache.port, cache.bind_host, cache.api_tok, cache.extra_hosts) {
-        return .Some(http_error(403u16, "Forbidden: cross-origin request to the bloodbot API"))
-    }
-    .None
-}
-
-priv struct SrvCached {
-    res: HttpResponse
-    fresh: bool
-    at_ms: i64
-}
-
-// Serve a GET from a short-lived cache, else route it and cache a 200 body.
-priv fn srv_cached_route(
-    mut db: bsqlite.Database, req: HttpRequest, db_path: str, repo_dir: str, cached: str, at_ms: i64, ttl_ms: i64,
-) -> SrvCached needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
-    let now = now_ms()
-    if !cached.is_empty() && (now - at_ms) <= ttl_ms {
-        return SrvCached { res: http_json(200u16, "OK", cached.clone()), fresh: false, at_ms: at_ms }
-    }
-    let out = route_api(mut db, req, db_path, repo_dir)
-    let ok = out.status == 200u16
-    SrvCached { res: out, fresh: ok, at_ms: now }
-}
-
-priv fn srv_cached_doctor(mut db: bsqlite.Database, mut cache: ServerCache, db_path: str, repo_dir: str) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
-    let now = now_ms()
-    if cache.doctor_json.is_empty() || (now - cache.doctor_at_ms) > 60_000 {
-        cache.doctor_json = std.json.encode(build_doctor_report(mut db, db_path, repo_dir))
-        cache.doctor_at_ms = now
-    }
-    http_json(200u16, "OK", cache.doctor_json.clone())
-}
-
-priv fn srv_cached_skills(mut cache: ServerCache, repo_dir: str, heads: bool) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
-    let now = now_ms()
-    // A skill added, removed or switched by an agent (another process)
-    // changes the folder signature, so the list refreshes at once.
-    let sig = skill_roots_signature(repo_dir)
-    if heads {
-        if cache.skill_heads_json.is_empty() || cache.skill_heads_sig != sig || (now - cache.skill_heads_at_ms) > 30_000 {
-            cache.skill_heads_json = std.json.encode(discover_skill_headers(repo_dir))
-            cache.skill_heads_at_ms = now
-            cache.skill_heads_sig = sig
-        }
-        return http_json(200u16, "OK", cache.skill_heads_json.clone())
-    }
-    if cache.skills_json.is_empty() || cache.skills_list_sig != sig || (now - cache.skills_at_ms) > 30_000 {
-        cache.skills_json = std.json.encode(discover_skills(repo_dir))
-        cache.skills_at_ms = now
-        cache.skills_list_sig = sig
-    }
-    http_json(200u16, "OK", cache.skills_json.clone())
-}
-
-priv fn srv_cached_tables(mut db: bsqlite.Database, mut cache: ServerCache, req: HttpRequest, db_path: str, repo_dir: str) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
-    let sq = query_param(req.query, "system")
-    if sq == "1" || sq == "true" {
-        let c = srv_cached_route(mut db, req, db_path, repo_dir, cache.tables_all_json, cache.tables_at_ms, 15_000)
-        if c.fresh { cache.tables_all_json = c.res.body.clone(); cache.tables_at_ms = c.at_ms }
-        return c.res
-    }
-    let c = srv_cached_route(mut db, req, db_path, repo_dir, cache.tables_user_json, cache.tables_at_ms, 15_000)
-    if c.fresh { cache.tables_user_json = c.res.body.clone(); cache.tables_at_ms = c.at_ms }
-    c.res
-}
-
-// Cached read-mostly GET endpoints.
-priv fn srv_cached_get(mut db: bsqlite.Database, mut cache: ServerCache, req: HttpRequest, db_path: str, repo_dir: str) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
-    if req.method != "GET" { return .None }
-    let refresh = query_param(req.query, "refresh") == "1"
-    if req.path == "/api/doctor" && !refresh { return .Some(srv_cached_doctor(mut db, mut cache, db_path, repo_dir)) }
-    if req.path == "/api/skills" && !refresh { return .Some(srv_cached_skills(mut cache, repo_dir, query_param(req.query, "heads") == "1")) }
-    if req.path == "/api/agents" && query_param(req.query, "lite") == "1" {
-        let c = srv_cached_route(mut db, req, db_path, repo_dir, cache.agents_lite_json, cache.agents_lite_at_ms, 3_000)
-        if c.fresh { cache.agents_lite_json = c.res.body.clone(); cache.agents_lite_at_ms = c.at_ms }
-        return .Some(c.res)
-    }
-    if req.path == "/api/agents" && query_param(req.query, "lite") != "1" && query_param(req.query, "status") != "1" {
-        let c = srv_cached_route(mut db, req, db_path, repo_dir, cache.agents_json, cache.agents_at_ms, 3_000)
-        if c.fresh { cache.agents_json = c.res.body.clone(); cache.agents_at_ms = c.at_ms }
-        return .Some(c.res)
-    }
-    if req.path == "/api/pulse" {
-        let c = srv_cached_route(mut db, req, db_path, repo_dir, cache.pulse_json, cache.pulse_at_ms, 1_500)
-        if c.fresh { cache.pulse_json = c.res.body.clone(); cache.pulse_at_ms = c.at_ms }
-        return .Some(c.res)
-    }
-    if req.path == "/api/usage" {
-        let c = srv_cached_route(mut db, req, db_path, repo_dir, cache.usage_json, cache.usage_at_ms, 2_000)
-        if c.fresh { cache.usage_json = c.res.body.clone(); cache.usage_at_ms = c.at_ms }
-        return .Some(c.res)
-    }
-    if req.path == "/api/traces" && req.query.is_empty() {
-        let c = srv_cached_route(mut db, req, db_path, repo_dir, cache.traces_json, cache.traces_at_ms, 1_500)
-        if c.fresh { cache.traces_json = c.res.body.clone(); cache.traces_at_ms = c.at_ms }
-        return .Some(c.res)
-    }
-    if req.path == "/api/tables" { return .Some(srv_cached_tables(mut db, mut cache, req, db_path, repo_dir)) }
-    .None
-}
+// Origin/Host guards and ServerCache GET caches live in src/server_static.blood.
 
 priv fn srv_respond(mut db: bsqlite.Database, mut cache: ServerCache, req: HttpRequest, db_path: str, repo_dir: str) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
     match move srv_guard(req, cache) { .Some(r) => return r, .None => {} }
@@ -735,15 +573,34 @@ priv fn srv_respond(mut db: bsqlite.Database, mut cache: ServerCache, req: HttpR
     route_api(mut db, req, db_path, repo_dir)
 }
 
+// Serve one HTTP request on `conn`. Returns true when the socket should stay
+// open for HTTP/1.1 keep-alive reuse, false when the caller must close it.
+priv fn handle_connection_step(
+    mut db: bsqlite.Database, mut cache: ServerCache, conn: std.os.Fd, db_path: str, repo_dir: str, allow_ka: bool,
+) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
+    let (res, ka) = match move read_http_request(conn, cache) {
+        .Closed => return false
+        .Req(req) => {
+            let want_ka = allow_ka && req.keep_alive
+            let out = srv_respond(mut db, mut cache, req, db_path, repo_dir)
+            let can_ka = want_ka && !out.is_sse && out.status != 400u16 && out.status != 408u16 && out.status != 413u16
+            (out, can_ka)
+        }
+        .Err(err_res) => (err_res, false)
+    }
+    let sent_ok: bool = try {
+        send_http_response(conn, res, ka)?
+        if !ka { std.sys.Net.shutdown_write(conn)? }
+        true
+    } catch { std.sys.IoError { .. } => false }
+    sent_ok && ka
+}
+
 priv fn handle_connection(
     mut db: bsqlite.Database, mut cache: ServerCache, move conn: std.os.Fd, db_path: str, repo_dir: str,
 ) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
     defer std.sys.Net.close_quiet(move conn)
-    let res = match move read_http_request(conn, cache) {
-        .Ok(req) => srv_respond(mut db, mut cache, req, db_path, repo_dir)
-        .Err(err_res) => err_res
-    }
-    try { send_http_response(conn, res)?; std.sys.Net.shutdown_write(conn)? } catch { std.sys.IoError { .. } => () }
+    let _ = handle_connection_step(mut db, mut cache, conn, db_path, repo_dir, false)
 }
 
 pub fn start_http_server(

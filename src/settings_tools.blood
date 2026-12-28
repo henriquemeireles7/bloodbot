@@ -149,10 +149,23 @@ pub fn save_mcp_server(mut db: bsqlite.Database, args: Option<std.json.Cursor>, 
     }
     let out = base
     out.name = name
-    out.command = arg_str(args, "command", out.command).trim()
-    if out.command.is_empty() { return .Err("missing required argument: command") }
-    if st_has(args, "args") || st_has(args, "args_json") { out.args_json = std.json.encode(st_arg_list(args, "args", "args_json")) }
-    if st_has(args, "env_keys") || st_has(args, "env_keys_json") { out.env_keys_json = std.json.encode(st_arg_list(args, "env_keys", "env_keys_json")) }
+    let cmd = arg_str(args, "command", out.command).trim()
+    if cmd.is_empty() { return .Err("missing required argument: command") }
+    match hub_validate_cmd(cmd) { .Ok(v) => { out.command = v }, .Err(e) => return .Err(e) }
+    if st_has(args, "args") || st_has(args, "args_json") {
+        let raw_args = st_arg_list(args, "args", "args_json")
+        match hub_validate_args(raw_args.view_of()) {
+            .Ok(valid_args) => { out.args_json = std.json.encode(valid_args) }
+            .Err(e) => return .Err(e)
+        }
+    }
+    if st_has(args, "env_keys") || st_has(args, "env_keys_json") {
+        let raw_env = st_arg_list(args, "env_keys", "env_keys_json")
+        match hub_validate_env_keys(raw_env.view_of()) {
+            .Ok(valid_env) => { out.env_keys_json = std.json.encode(valid_env) }
+            .Err(e) => return .Err(e)
+        }
+    }
     out.enabled = arg_bool(args, "enabled", out.enabled)
     upsert_mcp_server(mut db, out.clone())?
     .Ok(out)
@@ -198,8 +211,9 @@ pub fn mcp_take_replies(mut res: McpTestResult, text: str) -> bool {
     false
 }
 
-priv fn st_spawn(srv: McpServerConfig) -> Result<std.sys.IoChild, str> needs { std.sys.Process } {
+priv fn st_spawn(srv: McpServerConfig) -> Result<std.sys.IoChild, str> needs { std.sys.Env, std.sys.Process } {
     let cmd = std.sys.command(srv.command.trim())
+    scrub_child_env(mut cmd)
     for a in mcp04_parse_str_array(srv.args_json) { std.sys.arg(mut cmd, a) }
     let opts = std.sys.SpawnOptions {
         stdin: std.sys.StdinMode.Pipe, stdout: std.sys.Stream.Capture, stderr: std.sys.Stream.Capture,
@@ -248,7 +262,7 @@ priv fn st_read_replies(mut child: std.sys.IoChild, mut res: McpTestResult) need
 }
 
 /// Start the server, ask for its tools, then stop it.
-pub fn test_mcp_server(srv: McpServerConfig) -> McpTestResult needs { std.sys.Process, std.sys.Clock } {
+pub fn test_mcp_server(srv: McpServerConfig) -> McpTestResult needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
     let t0 = now_ms()
     let res = McpTestResult { name: srv.name.clone() }
     let child = match move st_spawn(srv) {

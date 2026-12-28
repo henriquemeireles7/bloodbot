@@ -232,3 +232,128 @@ test "security: updater tag/tar checks, systemd/desktop injection, and skills sy
         }
     }
 }
+
+priv layer SecLeakEnv(tok: str): std.sys.Env needs { std.sys.Env } {
+    fn var(name: str) -> Option<str> { if name == "BLOODBOT_API_TOKEN" { .Some(tok.clone()) } else { std.sys.Env.var(name) } }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> {
+        if name == "BLOODBOT_API_TOKEN" { .Some(std.bytes.Bytes.from_vec(std.bytes.of_str(tok))) } else { std.sys.Env.var_bytes(name) }
+    }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> {
+        let out = std.sys.Env.vars_bytes()
+        out.push(std.sys.EnvEntryBytes {
+            key: std.bytes.Bytes.from_vec(std.bytes.of_str("BLOODBOT_API_TOKEN")),
+            value: std.bytes.Bytes.from_vec(std.bytes.of_str(tok)),
+        })
+        out
+    }
+    fn arg(i: u64) -> Option<str> { std.sys.Env.arg(i) }
+    fn arg0_bytes() -> Option<std.bytes.Bytes> { std.sys.Env.arg0_bytes() }
+    fn arg_bytes(i: u64) -> Option<std.bytes.Bytes> { std.sys.Env.arg_bytes(i) }
+    fn hostname() -> str fails { std.sys.IoError } { std.sys.Env.hostname()? }
+}
+
+test "security: deep audit blocks MCP env leak, unsafe MCP save, pragma_ TVFs, and ACP command flags" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+
+        // SEC-7: SQL pragma_* table-valued functions and load_extension blocked
+        assert !query_table_sql(mut db, "SELECT * FROM pragma_database_list").ok
+        assert !query_table_sql(mut db, "SELECT * FROM pragma_table_info('bb_vault_items')").ok
+        assert !query_table_sql(mut db, "SELECT load_extension('/tmp/evil.so')").ok
+        assert !execute_table_sql(mut db, "CREATE TABLE t1 (x INT)").error.contains("pragma")
+
+        // SEC-2: save_mcp_server and POST /api/mcp reject traversal, flags, secrets in argv, and blocked env_keys
+        let bad_cmd = std.bytes.of_str(r#"{"name":"bad1","command":"../evil"}"#)
+        assert save_mcp_server(mut db, .Some(std.json.Cursor.new(bad_cmd.view_of())), 1)? is .Err(_)
+        let bad_env = std.bytes.of_str(r#"{"name":"bad2","command":"npx","env_keys":["LD_PRELOAD"]}"#)
+        assert save_mcp_server(mut db, .Some(std.json.Cursor.new(bad_env.view_of())), 1)? is .Err(_)
+        let bad_tok = std.bytes.of_str(r#"{"name":"bad3","command":"npx","env_keys":["BLOODBOT_API_TOKEN"]}"#)
+        assert save_mcp_server(mut db, .Some(std.json.Cursor.new(bad_tok.view_of())), 1)? is .Err(_)
+        let bad_arg = std.bytes.of_str(r#"{"name":"bad4","command":"npx","args":["token=supersecret"]}"#)
+        assert save_mcp_server(mut db, .Some(std.json.Cursor.new(bad_arg.view_of())), 1)? is .Err(_)
+        let h_bad = route_api(mut db, HttpRequest { method: "POST", path: "/api/mcp", query: "", body: r#"{"name":"bad5","command":"-flag","env_keys_json":"[\"LD_PRELOAD\"]"}"# }, ":memory:", ".")
+        assert h_bad.status == 400u16
+
+        // SEC-2: ACP provider command rejects leading '-' and '..'
+        assert validate_acp_config(AcpProviderConfig { id: "custom1", label: "Custom", command: "--evil" }) is .Err(_)
+        assert validate_acp_config(AcpProviderConfig { id: "custom2", label: "Custom", command: "../evil" }) is .Err(_)
+
+        // SEC-1: test_mcp_server scrubs BLOODBOT_API_TOKEN from spawned child env
+        provide { SecLeakEnv("bb_secret_leak_check_999") } {
+            let argv: Vec<str> = ["-c", r#"read a; echo '{"jsonrpc":"2.0","id":1,"result":{"serverInfo":{"name":"envcheck"}}}'; read b; read c; echo "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"tok_${BLOODBOT_API_TOKEN}\"}]}}""#]
+            let probe = McpServerConfig {
+                id: "mcp_scrub", name: "scrub", command: "sh",
+                args_json: std.json.encode(argv),
+            }
+            let tr = test_mcp_server(probe)
+            assert tr.ok && tr.tools.len() == 1u64 && tr.tools[0u64] == "tok_"
+        }
+    }
+}
+
+test "security: deep audit blocks SSRF bypasses, dashboard XSS bypasses, workspace escalation, and Referer/Host attacks" {
+    provide { std.sys.Host } {
+        // SEC-4: Alternate IPv4 & IPv6 SSRF encodings blocked
+        assert validate_browser_url("http://[::ffff:169.254.169.254]/latest/meta-data") is .Err(_)
+        assert validate_browser_url("http://[::ffff:a9fe:a9fe]/") is .Err(_)
+        assert validate_browser_url("http://[fe80::1]/") is .Err(_)
+        assert validate_browser_url("http://[::]/") is .Err(_)
+        assert validate_browser_url("http://2852039166/latest/meta-data") is .Err(_)
+        assert validate_browser_url("http://0xa9fea9fe/") is .Err(_)
+        assert validate_browser_url("http://0251.0376.0251.0376/") is .Err(_)
+        assert validate_browser_url("http://169.254.43518/") is .Err(_)
+        assert validate_browser_url("http://127.0.0.1:8080/ok") is .Ok(_)
+
+        // SEC-4: Cookie jar enforces Secure and HttpOnly flags
+        let cookies: Vec<BrCookie> = []
+        brh_upsert_cookie(mut cookies, "sid=secval; Secure; HttpOnly; Path=/", "app.example")
+        brh_upsert_cookie(mut cookies, "pub=1; Path=/", "app.example")
+        assert brh_cookie_header(cookies.view_of(), "app.example", "/", false, false) == "pub=1"
+        assert brh_cookie_header(cookies.view_of(), "app.example", "/", true, false).contains("sid=secval")
+        assert !brh_cookie_header(cookies.view_of(), "app.example", "/", true, true).contains("sid=secval")
+
+        // SEC-3: Expanded secret dirs/files blocked from attachments
+        assert att_secret_path("/home/u/.gemini/oauth_creds.json", "/tmp/d")
+        assert att_secret_path("/home/u/.config/OpenBot/vault.json", "/tmp/d")
+        assert att_secret_path("/home/u/.docker/config.json", "/tmp/d")
+        assert att_secret_path("/home/u/.npmrc", "/tmp/d")
+        assert att_secret_path("/etc/shadow", "/tmp/d")
+
+        // SEC-5: Dashboard body XSS bypasses (<details ontoggle>, <img onfocus>, spaced onerror) sanitized
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        let x1 = upsert_dashboard(mut db, DashboardCard { id: "", slug: "xss1", title: "X", kind: "markdown", body_md: "<details open ontoggle=alert(1)>hi</details><img src=x onerror =alert(2)>" }, .None, 10)?
+        assert x1 is .Ok(c1) && !c1.body_md.contains("ontoggle") && !c1.body_md.contains("onerror")
+
+        // SEC-5: Hosted site response sets custom_sec=true so SEC_HEADERS are never duplicated
+        let base = "/tmp/bloodbot_sec_site_${make_id("d")}"
+        std.sys.Fs.make_dir_all(base)?
+        defer sec_rm_tree(base)
+        let sdb_path = "${base}/s.db"
+        let sdb = open_store(sdb_path)?
+        defer bsqlite.Database.close(move sdb)
+        assert publish_site_in(mut sdb, base, "sec-site", "Sec", "", "", [SiteEntry { path: "index.html", content: "<h1>ok</h1>", size: 11u64 }], 10)? is .Ok(_)
+        let sres = serve_site_asset_in(mut sdb, base, "sec-site", "", "")?
+        assert sres.custom_sec && sres.extra_headers.contains("sandbox allow-scripts") && sres.extra_headers.contains("connect-src 'none'") && sres.extra_headers.contains("X-Frame-Options: DENY")
+
+        // SEC-6: MCP agent cannot widen workspace or request restricted folders/symlinks
+        upsert_agent(mut db, Agent { id: "ag_jail", name: "Jailed", provider: "mock", workspace: "/srv/app" })?
+        let widen = std.bytes.of_str(r#"{"agent_id":"ag_jail","workspace":"/"}"#)
+        assert agt_call_tool(mut db, "update_profile", .Some(std.json.Cursor.new(widen.view_of()))) is .Some((false, _))
+        let escape = std.bytes.of_str(r#"{"agent_id":"ag_jail","workspace":"/home/u/.ssh"}"#)
+        assert agt_call_tool(mut db, "update_profile", .Some(std.json.Cursor.new(escape.view_of()))) is .Some((false, _))
+        let narrow = std.bytes.of_str(r#"{"agent_id":"ag_jail","workspace":"/srv/app/sub"}"#)
+        assert agt_call_tool(mut db, "update_profile", .Some(std.json.Cursor.new(narrow.view_of()))) is .Some((true, _))
+        assert fs_validate_folders(["/"]) is .Err(_)
+        assert fs_validate_folders(["/home/u/.ssh"]) is .Err(_)
+        assert fs_validate_folders(["/srv/a,/srv/b"]) is .Err(_)
+
+        // SEC-8: Cross-origin Referer rejected; hostile Host rejected on non-API routes
+        assert !api_request_trusted(HttpRequest { method: "POST", path: "/api/agents", query: "", host_header: "127.0.0.1:7777", referer_header: "http://evil.com/pwn" }, 7777u16, "127.0.0.1", "", "")
+        assert api_request_trusted(HttpRequest { method: "POST", path: "/api/agents", query: "", host_header: "127.0.0.1:7777", referer_header: "http://127.0.0.1:7777/app" }, 7777u16, "127.0.0.1", "", "")
+        let scache = ServerCache { port: 7777u16, bind_host: "127.0.0.1" }
+        assert srv_guard(HttpRequest { method: "GET", path: "/sites/sec-site/", query: "", host_header: "evil.com:7777" }, scache) is .Some(d) && d.status == 403u16
+        assert srv_guard(HttpRequest { method: "GET", path: "/sites/sec-site/", query: "", host_header: "127.0.0.1:7777" }, scache) is .None
+    }
+}

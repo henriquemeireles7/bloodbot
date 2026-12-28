@@ -282,6 +282,7 @@ pub fn run_clot_check(repo_dir: str) -> (bool, str) needs { std.sys.Fs, std.sys.
         return (false, "invalid repository path: ${base}")
     }
     let cmd = std.sys.command(found.1)
+    scrub_child_env(mut cmd)
     cmd.args.push("check")
     cmd.args.push(base.clone())
     cmd.args.push("--format")

@@ -365,8 +365,8 @@ pub fn serve_site_asset_in(
     let ctype = site_content_type(safe_rel)
     let tag = "\"s-${slug}-v${version}-${sz}\""
     if etag_matches(if_none_match, tag) {
-        return HttpResponse { status: 304u16, status_text: "Not Modified", content_type: ctype, etag: tag, extra_headers: OUT_SITE_SEC_HEADERS.clone() }
+        return HttpResponse { status: 304u16, status_text: "Not Modified", content_type: ctype, etag: tag, extra_headers: OUT_SITE_SEC_HEADERS.clone(), custom_sec: true }
     }
     let data = try { std.sys.Fs.read(real_file)? } catch { std.sys.IoError { .. } => return http_error(404u16, "Failed to read site file") }
-    HttpResponse { status: 200u16, status_text: "OK", content_type: ctype, body_bytes: data, etag: tag, extra_headers: OUT_SITE_SEC_HEADERS.clone() }
+    HttpResponse { status: 200u16, status_text: "OK", content_type: ctype, body_bytes: data, etag: tag, extra_headers: OUT_SITE_SEC_HEADERS.clone(), custom_sec: true }
 }

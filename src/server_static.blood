@@ -166,9 +166,12 @@ priv struct HeaderMeta {
     auth: str = ""
     host: str = ""
     origin: str = ""
+    referer: str = ""
     fetch_site: str = ""
     inm: str = ""
     gzip: bool = false
+    conn_close: bool = false
+    conn_keep: bool = false
     bad: bool = false
     too_large: bool = false
 }
@@ -178,6 +181,7 @@ priv struct HeaderSeen {
     host: bool = false
     auth: bool = false
     orig: bool = false
+    ref_hdr: bool = false
     fs: bool = false
 }
 
@@ -198,9 +202,15 @@ priv fn parse_header_line(mut m: HeaderMeta, mut seen: HeaderSeen, line: str) {
     if lower.starts_with("authorization:") { if seen.auth { m.bad = true }; seen.auth = true; m.auth = line[14u64..line.len()].trim(); return }
     if lower.starts_with("host:") { if seen.host { m.bad = true }; seen.host = true; m.host = lower[5u64..lower.len()].trim(); return }
     if lower.starts_with("origin:") { if seen.orig { m.bad = true }; seen.orig = true; m.origin = lower[7u64..lower.len()].trim(); return }
+    if lower.starts_with("referer:") { if seen.ref_hdr { m.bad = true }; seen.ref_hdr = true; m.referer = lower[8u64..lower.len()].trim(); return }
     if lower.starts_with("sec-fetch-site:") { if seen.fs { m.bad = true }; seen.fs = true; m.fetch_site = lower[15u64..lower.len()].trim(); return }
     if lower.starts_with("if-none-match:") { m.inm = line[14u64..line.len()].trim(); return }
-    if lower.starts_with("accept-encoding:") { m.gzip = accepts_gzip(lower[16u64..lower.len()].trim()) }
+    if lower.starts_with("accept-encoding:") { m.gzip = accepts_gzip(lower[16u64..lower.len()].trim()); return }
+    if lower.starts_with("connection:") {
+        let cv = lower[11u64..lower.len()].trim()
+        if cv.contains("close") { m.conn_close = true }
+        else if cv.contains("keep-alive") { m.conn_keep = true }
+    }
 }
 
 priv fn parse_headers_meta(hdr_block: str) -> HeaderMeta {
@@ -219,6 +229,7 @@ priv fn parse_headers_meta(hdr_block: str) -> HeaderMeta {
 priv fn recv_upto_deadline(
     fd: std.os.Fd, mut buf: std.bytes.Bytes, chunk: u64, deadline_ms: i64,
 ) -> i64 needs { std.sys.Net, std.sys.Clock } {
+    let spins = 0i64
     loop {
         let got: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.recv_upto(fd, mut buf, chunk)?) } catch { e => .Err(e) }
         match got {
@@ -226,7 +237,9 @@ priv fn recv_upto_deadline(
             .Err(std.sys.IoError { kind, .. }) => {
                 if kind is .WouldBlock {
                     if now_ms() >= deadline_ms { return -1 }
-                    std.time.sleep(std.time.millis(2))
+                    let ns = if spins < 10i64 { 100_000i64 } else { 1_000_000i64 }
+                    spins += 1i64
+                    std.time.sleep(std.time.Duration { ns: ns })
                     continue
                 }
                 return 0
@@ -257,11 +270,240 @@ priv fn api_origin_allowed(origin: str, port: u16, bind_host: str, extra_csv: st
     false
 }
 
+priv fn api_referer_allowed(referer: str, port: u16, bind_host: str, extra_csv: str) -> bool {
+    let r = referer.trim()
+    if !r.starts_with("http://") { return false }
+    let rest = r[7u64..r.len()]
+    let cut: u64 = try { rest.find("/")? } catch { NotFound { .. } => rest.len() }
+    let q_cut: u64 = try { rest.find("?")? } catch { NotFound { .. } => rest.len() }
+    let end = if q_cut < cut { q_cut } else { cut }
+    api_origin_allowed("http://${rest[0u64..end]}", port, bind_host, extra_csv)
+}
+
 priv fn find_crlf_crlf(bs: [u8]) -> Option<u64> {
     if bs.len() < 4u64 { return .None }
     let lim = bs.len() - 3u64
     for i in 0u64..lim {
         if bs[i] == 13u8 && bs[i + 1u64] == 10u8 && bs[i + 2u64] == 13u8 && bs[i + 3u64] == 10u8 { return .Some(i) }
     }
+    .None
+}
+
+// Browser-origin guard + Host allowlist (stops CSRF and DNS rebinding).
+pub fn api_host_allowed(host_header: str, port: u16, bind_host: str, extra_csv: str) -> bool {
+    let h = host_header.trim()
+    if h.is_empty() { return false }
+    for n in srv_allowed_host_names(bind_host, extra_csv) {
+        if h == n || h == "${n}:${port}" { return true }
+    }
+    false
+}
+
+pub fn api_request_trusted(req: HttpRequest, port: u16, bind_host: str, api_tok: str, extra_hosts_csv: str) -> bool {
+    if !api_tok.is_empty() && comp_check_bearer(req.auth_header, api_tok) { return true }
+    if !api_host_allowed(req.host_header, port, bind_host, extra_hosts_csv) { return false }
+    if req.fetch_site == "cross-site" || req.fetch_site == "same-site" { return false }
+    if !req.origin_header.is_empty() && !api_origin_allowed(req.origin_header, port, bind_host, extra_hosts_csv) { return false }
+    if !req.referer_header.is_empty() && !api_referer_allowed(req.referer_header, port, bind_host, extra_hosts_csv) { return false }
+    true
+}
+
+priv struct ServerCache {
+    port: u16 = 0u16
+    bind_host: str = ""
+    self_bin: str = ""
+    api_tok: str = ""
+    extra_hosts: str = ""
+    assets: Vec<StaticAsset> = []
+    doctor_json: str = ""
+    doctor_at_ms: i64 = 0
+    tables_user_json: str = ""
+    tables_all_json: str = ""
+    tables_at_ms: i64 = 0
+    skills_json: str = ""
+    skills_at_ms: i64 = 0
+    skills_list_sig: str = ""
+    skill_heads_json: str = ""
+    skill_heads_sig: str = ""
+    skill_heads_at_ms: i64 = 0
+    skill_headers: Vec<SkillInfo> = []
+    skill_sig: str = ""
+    skill_headers_at_ms: i64 = 0
+    agents_json: str = ""
+    agents_at_ms: i64 = 0
+    agents_lite_json: str = ""
+    agents_lite_at_ms: i64 = 0
+    agents_status_json: str = ""
+    agents_status_at_ms: i64 = 0
+    hub_json: str = ""
+    hub_at_ms: i64 = 0
+    dashboards_json: str = ""
+    dashboards_at_ms: i64 = 0
+    pulse_json: str = ""
+    pulse_at_ms: i64 = 0
+    usage_json: str = ""
+    usage_at_ms: i64 = 0
+    traces_json: str = ""
+    traces_at_ms: i64 = 0
+    last_routine_check_ms: i64 = 0
+}
+
+priv fn srv_invalidate_caches(mut cache: ServerCache, req: HttpRequest) {
+    if req.method == "GET" || req.method == "OPTIONS" { return }
+    cache.pulse_json = ""; cache.pulse_at_ms = 0
+    cache.usage_json = ""; cache.usage_at_ms = 0
+    cache.traces_json = ""; cache.traces_at_ms = 0
+    cache.agents_status_json = ""; cache.agents_status_at_ms = 0
+    if req.path.starts_with("/api/dashboards") { cache.dashboards_json = ""; cache.dashboards_at_ms = 0 }
+    if req.path.starts_with("/api/hub") || req.path.starts_with("/api/mcp") { cache.hub_json = ""; cache.hub_at_ms = 0 }
+    if req.path == "/api/tables/exec" || req.path.starts_with("/api/tables/") || req.path == "/api/migrate-openbot" {
+        cache.tables_user_json = ""; cache.tables_all_json = ""; cache.tables_at_ms = 0
+    }
+    if req.path == "/api/migrate-openbot" || req.path.starts_with("/api/skills") { cache.skills_json = ""; cache.skill_heads_json = ""; cache.skills_at_ms = 0; cache.skill_headers_at_ms = 0 }
+    if req.path.starts_with("/api/agents") || req.path.starts_with("/api/approvals") || req.path == "/api/templates/apply" || req.path == "/api/migrate-openbot" {
+        cache.agents_json = ""; cache.agents_at_ms = 0; cache.agents_lite_json = ""; cache.agents_lite_at_ms = 0; cache.doctor_at_ms = 0
+    }
+}
+
+// Bearer-token and browser-origin guard for /api/* requests, plus Host
+// allowlist on non-API routes to stop DNS rebinding against `/` and `/sites/*`.
+priv fn srv_guard(req: HttpRequest, cache: ServerCache) -> Option<HttpResponse> {
+    if !req.path.starts_with("/api/") {
+        if !req.host_header.is_empty() && !api_host_allowed(req.host_header, cache.port, cache.bind_host, cache.extra_hosts) {
+            return .Some(http_error(403u16, "Forbidden: disallowed Host header"))
+        }
+        return .None
+    }
+    let needs_auth = !cache.api_tok.is_empty() && !(req.method == "GET" && req.path == "/api/health")
+    if needs_auth && !comp_check_bearer(req.auth_header, cache.api_tok) { return .Some(http_error(401u16, "Unauthorized: valid Bearer token required")) }
+    if !api_request_trusted(req, cache.port, cache.bind_host, cache.api_tok, cache.extra_hosts) {
+        return .Some(http_error(403u16, "Forbidden: cross-origin request to the bloodbot API"))
+    }
+    .None
+}
+
+priv struct SrvCached {
+    res: HttpResponse
+    fresh: bool
+    at_ms: i64
+}
+
+priv fn srv_cached_route(
+    mut db: bsqlite.Database, req: HttpRequest, db_path: str, repo_dir: str, cached: str, at_ms: i64, ttl_ms: i64,
+) -> SrvCached needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
+    let now = now_ms()
+    if !cached.is_empty() && (now - at_ms) <= ttl_ms {
+        return SrvCached { res: http_json(200u16, "OK", cached.clone()), fresh: false, at_ms: at_ms }
+    }
+    let out = route_api(mut db, req, db_path, repo_dir)
+    let ok = out.status == 200u16
+    SrvCached { res: out, fresh: ok, at_ms: now }
+}
+
+priv fn srv_cached_doctor(mut db: bsqlite.Database, mut cache: ServerCache, db_path: str, repo_dir: str) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
+    let now = now_ms()
+    if cache.doctor_json.is_empty() || (now - cache.doctor_at_ms) > 60_000 {
+        cache.doctor_json = std.json.encode(build_doctor_report(mut db, db_path, repo_dir))
+        cache.doctor_at_ms = now
+    }
+    http_json(200u16, "OK", cache.doctor_json.clone())
+}
+
+priv fn srv_cached_skills(mut cache: ServerCache, repo_dir: str, heads: bool) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let now = now_ms()
+    let sig = skill_roots_signature(repo_dir)
+    if heads {
+        if cache.skill_heads_json.is_empty() || cache.skill_heads_sig != sig || (now - cache.skill_heads_at_ms) > 30_000 {
+            cache.skill_heads_json = std.json.encode(discover_skill_headers(repo_dir))
+            cache.skill_heads_at_ms = now
+            cache.skill_heads_sig = sig
+        }
+        return http_json(200u16, "OK", cache.skill_heads_json.clone())
+    }
+    if cache.skills_json.is_empty() || cache.skills_list_sig != sig || (now - cache.skills_at_ms) > 30_000 {
+        cache.skills_json = std.json.encode(discover_skills(repo_dir))
+        cache.skills_at_ms = now
+        cache.skills_list_sig = sig
+    }
+    http_json(200u16, "OK", cache.skills_json.clone())
+}
+
+priv fn srv_cached_tables(mut db: bsqlite.Database, mut cache: ServerCache, req: HttpRequest, db_path: str, repo_dir: str) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
+    let sq = query_param(req.query, "system")
+    if sq == "1" || sq == "true" {
+        let c = srv_cached_route(mut db, req, db_path, repo_dir, cache.tables_all_json, cache.tables_at_ms, 15_000)
+        if c.fresh { cache.tables_all_json = c.res.body.clone(); cache.tables_at_ms = c.at_ms }
+        return c.res
+    }
+    let c = srv_cached_route(mut db, req, db_path, repo_dir, cache.tables_user_json, cache.tables_at_ms, 15_000)
+    if c.fresh { cache.tables_user_json = c.res.body.clone(); cache.tables_at_ms = c.at_ms }
+    c.res
+}
+
+priv fn srv_cached_get_ext(mut db: bsqlite.Database, mut cache: ServerCache, req: HttpRequest, db_path: str, repo_dir: str) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
+    if req.path == "/api/agents/status" || (req.path == "/api/agents" && query_param(req.query, "status") == "1") {
+        let c = srv_cached_route(mut db, req, db_path, repo_dir, cache.agents_status_json, cache.agents_status_at_ms, 1_000)
+        if c.fresh { cache.agents_status_json = c.res.body.clone(); cache.agents_status_at_ms = c.at_ms }
+        return .Some(c.res)
+    }
+    if req.path == "/api/hub" && req.query.is_empty() {
+        let c = srv_cached_route(mut db, req, db_path, repo_dir, cache.hub_json, cache.hub_at_ms, 5_000)
+        if c.fresh { cache.hub_json = c.res.body.clone(); cache.hub_at_ms = c.at_ms }
+        return .Some(c.res)
+    }
+    if req.path == "/api/dashboards" && req.query.is_empty() {
+        let c = srv_cached_route(mut db, req, db_path, repo_dir, cache.dashboards_json, cache.dashboards_at_ms, 2_000)
+        if c.fresh { cache.dashboards_json = c.res.body.clone(); cache.dashboards_at_ms = c.at_ms }
+        return .Some(c.res)
+    }
+    if req.path == "/api/events" {
+        let now = now_ms()
+        if !cache.pulse_json.is_empty() && (now - cache.pulse_at_ms) <= 1_500 {
+            return .Some(http_sse("pulse", cache.pulse_json.clone()))
+        }
+        let pulse_req = HttpRequest { method: "GET", path: "/api/pulse", query: "" }
+        let out = route_api(mut db, pulse_req, db_path, repo_dir)
+        if out.status == 200u16 {
+            cache.pulse_json = out.body.clone()
+            cache.pulse_at_ms = now
+            return .Some(http_sse("pulse", out.body))
+        }
+        return .Some(out)
+    }
+    .None
+}
+
+priv fn srv_cached_get(mut db: bsqlite.Database, mut cache: ServerCache, req: HttpRequest, db_path: str, repo_dir: str) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
+    if req.method != "GET" { return .None }
+    let refresh = query_param(req.query, "refresh") == "1"
+    if req.path == "/api/doctor" && !refresh { return .Some(srv_cached_doctor(mut db, mut cache, db_path, repo_dir)) }
+    if req.path == "/api/skills" && !refresh { return .Some(srv_cached_skills(mut cache, repo_dir, query_param(req.query, "heads") == "1")) }
+    if req.path == "/api/agents" && query_param(req.query, "lite") == "1" {
+        let c = srv_cached_route(mut db, req, db_path, repo_dir, cache.agents_lite_json, cache.agents_lite_at_ms, 3_000)
+        if c.fresh { cache.agents_lite_json = c.res.body.clone(); cache.agents_lite_at_ms = c.at_ms }
+        return .Some(c.res)
+    }
+    if req.path == "/api/agents" && query_param(req.query, "lite") != "1" && query_param(req.query, "status") != "1" {
+        let c = srv_cached_route(mut db, req, db_path, repo_dir, cache.agents_json, cache.agents_at_ms, 3_000)
+        if c.fresh { cache.agents_json = c.res.body.clone(); cache.agents_at_ms = c.at_ms }
+        return .Some(c.res)
+    }
+    if req.path == "/api/pulse" {
+        let c = srv_cached_route(mut db, req, db_path, repo_dir, cache.pulse_json, cache.pulse_at_ms, 1_500)
+        if c.fresh { cache.pulse_json = c.res.body.clone(); cache.pulse_at_ms = c.at_ms }
+        return .Some(c.res)
+    }
+    if req.path == "/api/usage" {
+        let c = srv_cached_route(mut db, req, db_path, repo_dir, cache.usage_json, cache.usage_at_ms, 2_000)
+        if c.fresh { cache.usage_json = c.res.body.clone(); cache.usage_at_ms = c.at_ms }
+        return .Some(c.res)
+    }
+    if req.path == "/api/traces" && req.query.is_empty() {
+        let c = srv_cached_route(mut db, req, db_path, repo_dir, cache.traces_json, cache.traces_at_ms, 1_500)
+        if c.fresh { cache.traces_json = c.res.body.clone(); cache.traces_at_ms = c.at_ms }
+        return .Some(c.res)
+    }
+    if req.path == "/api/tables" { return .Some(srv_cached_tables(mut db, mut cache, req, db_path, repo_dir)) }
+    if !refresh { return srv_cached_get_ext(mut db, mut cache, req, db_path, repo_dir) }
     .None
 }

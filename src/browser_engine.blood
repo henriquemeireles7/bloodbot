@@ -168,69 +168,8 @@ pub fn ensure_browser_profile_dir(data_dir: str, agent_id: str, profile: str) ->
 }
 
 // ---------------------------------------------------------------------------
-// URL & Secret Security Guardrails
+// Secret Scrubbing & Output Cap (URL/host SSRF checks live in browser_http.blood)
 // ---------------------------------------------------------------------------
-
-priv fn br_ascii_lo(b: u8) -> u8 {
-    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
-}
-
-priv fn br_scheme_len(u: str) -> u64 {
-    if u.len() < 8u64 { return 0u64 }
-    if br_ascii_lo(u.byte(0u64)) != 'h' || br_ascii_lo(u.byte(1u64)) != 't' || br_ascii_lo(u.byte(2u64)) != 't' || br_ascii_lo(u.byte(3u64)) != 'p' {
-        return 0u64
-    }
-    if u.byte(4u64) == ':' && u.byte(5u64) == '/' && u.byte(6u64) == '/' { return 7u64 }
-    if u.len() >= 9u64 && br_ascii_lo(u.byte(4u64)) == 's' && u.byte(5u64) == ':' && u.byte(6u64) == '/' && u.byte(7u64) == '/' { return 8u64 }
-    0u64
-}
-
-pub fn extract_url_host(url: str) -> str {
-    let u = url.trim()
-    let start = br_scheme_len(u)
-    if start == 0u64 { return "" }
-    let end = u.len()
-    for i in start..u.len() {
-        let b = u.byte(i)
-        if b == '/' || b == '?' || b == '#' { end = i; break }
-    }
-    let auth = u[start..end].clone()
-    let at_opt: Option<u64> = try { .Some(auth.find("@")?) } catch { NotFound { .. } => .None }
-    if at_opt is .Some(ai) { auth = auth[(ai + 1u64)..auth.len()].clone() }
-    if auth.starts_with("[") {
-        let rb: Option<u64> = try { .Some(auth.find("]")?) } catch { NotFound { .. } => .None }
-        return match rb { .Some(r) => std.text.ascii_lower_str(auth[1u64..r].clone()), .None => "" }
-    }
-    let col: Option<u64> = try { .Some(auth.find(":")?) } catch { NotFound { .. } => .None }
-    let host = if col is .Some(ci) { auth[0u64..ci].clone() } else { auth }
-    std.text.ascii_lower_str(host)
-}
-
-priv fn br_is_blocked_host(host: str) -> bool {
-    let h = host.trim()
-    while h.ends_with(".") && h.len() > 1u64 { h = h[0u64..(h.len() - 1u64)].clone() }
-    if h.is_empty() { return true }
-    if h == "169.254.169.254" || h.starts_with("169.254.") || h == "100.100.100.200" { return true }
-    if h == "metadata.google.internal" || h == "metadata.goog" || h == "fd00:ec2::254" { return true }
-    h == "0.0.0.0" || h.starts_with("0.")
-}
-
-pub fn validate_browser_url(raw: str) -> Result<str, str> {
-    let u = raw.trim()
-    if u.is_empty() { return .Err("URL is required") }
-    if u.len() > 4096u64 { return .Err("URL exceeds 4096 bytes") }
-    if br_scheme_len(u) == 0u64 {
-        return .Err("Blocked URL scheme: only http:// and https:// are allowed")
-    }
-    for i in 0u64..u.len() {
-        if u.byte(i) < 0x20u8 { return .Err("URL contains control characters") }
-    }
-    let host = extract_url_host(u)
-    if br_is_blocked_host(host) {
-        return .Err("Blocked target host: ${host}")
-    }
-    .Ok(u)
-}
 
 pub fn scrub_secret_text(text: str, secret: str) -> str {
     if secret.is_empty() || !text.contains(secret) { return text.clone() }
@@ -457,7 +396,7 @@ try:
     snap_js = "(() => ({url:location.href,title:document.title,text:(document.body?document.body.innerText:'').slice(0,16384),elements:Array.from(document.querySelectorAll('a,button,input,textarea,select')).slice(0,80).map(e=>({tag:e.tagName.toLowerCase(),selector:e.id?'#'+e.id:(e.name?e.tagName.toLowerCase()+'[name=\"'+e.name+'\"]':e.tagName.toLowerCase()),text:(e.innerText||e.value||'').trim().slice(0,120),input_type:(e.getAttribute('type')||'').toLowerCase(),name:e.getAttribute('name')||'',href:e.getAttribute('href')||''}))}))()"
     out = eval_js(snap_js) or {}
     fu = urlparse(out.get("url") or ""); fh = (fu.hostname or "").lower().strip(".")
-    if fu.scheme not in ("http", "https") or not fh or fh.startswith("169.254.") or fh in ("100.100.100.200", "metadata.google.internal", "metadata.goog", "0.0.0.0"):
+    if fu.scheme not in ("http", "https") or not fh or fh.startswith("169.254.") or fh.startswith("0.") or fh.startswith("::ffff:") or fh.startswith("fe80:") or fh in ("100.100.100.200", "metadata.google.internal", "metadata.goog", "0.0.0.0", "::", "fd00:ec2::254"):
         raise RuntimeError("Blocked redirected URL host: " + fh)
     save_priv(ck_path, wait_id(send("Network.getAllCookies", {}, sid)).get("cookies", []))
     save_priv(sess_path, {"url": out.get("url",""), "title": out.get("title","")})
