@@ -441,3 +441,20 @@ test "approval policy: HTTP routes and MCP tools end-to-end roundtrip" {
         assert exp.status == 200u16 && exp.body.contains("\"expired_count\":1")
     }
 }
+
+test "rule editor preview normalizes targets and rejects broad allows without changing stored rules" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        let path = "/api/approvals/suggest"
+        let site = aptest_req("POST", path, "", r#"{"scope":"site","target":"docs.example.com","action":"block"}"#)
+        let card = route_api(mut db, site, ":memory:", ".")
+        assert card.status == 200u16 && card.body.contains("\"target\":\"example.com\"")
+        assert card.body.contains("\"current_decision\":\"ask\"") && card.body.contains("\"projected_decision\":\"block\"")
+        assert card.body.contains("\"requires_human_confirmation\":true")
+        let broad = aptest_req("POST", path, "", r#"{"scope":"command","target":"bash","action":"allow"}"#)
+        let refusal = route_api(mut db, broad, ":memory:", ".")
+        assert refusal.body.contains("\"valid\":false") && refusal.body.contains("broad shell wrapper")
+        assert list_approval_rules(mut db, "default", "")?.is_empty()
+    }
+}

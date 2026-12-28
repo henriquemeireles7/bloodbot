@@ -539,19 +539,23 @@ pub fn ap_specs(mut w: Vec<ToolSpec>) {
     push_tool_spec(mut w, "preview_approval_decision", "Dry-run the 3-mode approval policy engine to preview whether a tool, site, or shell command would be allowed, asked, or blocked", r#"{"type":"object","properties":{"space_id":{"type":"string"},"tool":{"type":"string"},"site":{"type":"string"},"command":{"type":"string"},"args_json":{"type":"string"},"is_away":{"type":"boolean"}},"required":[]}"#)
 }
 
+priv fn ap_suggestion_from_args(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> ApprovalRuleSuggestion needs { std.sys.Fs, std.sys.Env } fails { bsqlite.Error } {
+    suggest_approval_rule_preview(
+        mut db,
+        arg_str(args, "space_id", "default"),
+        arg_str(args, "scope", ""),
+        arg_str(args, "target", ""),
+        arg_str(args, "action", ""),
+        arg_str(args, "reason", ""),
+        arg_bool(args, "is_away", false),
+    )?
+}
+
 pub fn ap_call_tool(mut db: bsqlite.Database, tool_name: str, args: Option<std.json.Cursor>) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Env } {
     if tool_name != "suggest_approval_rule" && tool_name != "preview_approval_decision" { return .None }
     let r: (bool, str) = try {
         if tool_name == "suggest_approval_rule" {
-            let card = suggest_approval_rule_preview(
-                mut db,
-                arg_str(args, "space_id", "default"),
-                arg_str(args, "scope", ""),
-                arg_str(args, "target", ""),
-                arg_str(args, "action", ""),
-                arg_str(args, "reason", ""),
-                arg_bool(args, "is_away", false),
-            )?
+            let card = ap_suggestion_from_args(mut db, args)?
             (card.valid, std.json.encode(card))
         } else {
             let dec = ap_preview_from_args(mut db, args)?
@@ -584,6 +588,9 @@ priv fn ap_post_route(mut db: bsqlite.Database, req: HttpRequest) -> Option<Http
             .Ok(rule) => .Some(http_json(200u16, "OK", std.json.encode(rule)))
             .Err(msg) => .Some(http_error(400u16, msg))
         }
+    }
+    if req.path == "/api/approvals/suggest" {
+        return .Some(http_json(200u16, "OK", std.json.encode(ap_suggestion_from_args(mut db, args)?)))
     }
     if req.path == "/api/approvals/preview" {
         return .Some(http_json(200u16, "OK", std.json.encode(ap_preview_from_args(mut db, args)?)))

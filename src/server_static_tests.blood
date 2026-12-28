@@ -117,3 +117,16 @@ test "the gzip copy is made on the first gzip request, once, and only for that f
     let again = srv_static(mut cache, HttpRequest { method: "GET", path: "/", query: "", accept_gzip: true }) ?? HttpResponse {}
     assert again.body_bytes.len() == gz.body_bytes.len() && again.etag == gz.etag
 }
+
+test "installed Mission Control serves cached settings and chat extensions without web directory" {
+    provide { std.sys.Host } {
+        let assets = load_static_assets("/nonexistent-bloodbot-dir")
+        let sw = embedded_web_asset("web/sw.js")
+        let paths: Vec<str> = ["/settings.js", "/rakazo_ux.js", "/rakazo_ux.css"]
+        for path in paths {
+            let r = find_static_slice(assets.view_of(), "", "GET", path, "", false) ?? HttpResponse {}
+            assert !r.body.is_empty() && r.body == embedded_web_asset("web${path}")
+            assert sw.contains("'${path}'")
+        }
+    }
+}

@@ -85,6 +85,7 @@ function stHubAppRow(a) {
 function stWire() {
   if (ST.wired) return;
   ST.wired = true;
+  wireApprovals();
   el('v-vault').addEventListener('click', (e) => {
     const b = e.target.closest('[data-act]');
     if (!b) return;
@@ -406,4 +407,146 @@ async function runCompanion(id) {
     } catch {}
   }
   out.textContent = (r && r.ok ? '' : '[error] ') + text;
+}
+
+// No policy requests until the editor is opened. Wildcard rules are read-only.
+function wireApprovals() {
+  const panel = el('ap-card'), controls = el('ap-controls'), status = el('ap-status');
+  const mode = el('ap-mode'), away = el('ap-away'), save = el('ap-save');
+  const editor = el('ap-editor'), scope = el('ap-scope'), action = el('ap-action');
+  const target = el('ap-target'), review = el('ap-review'), rules = el('ap-rules');
+  const modes = { ask: 'Ask except for safe local reads', auto: 'Auto for low-risk actions', never_ask: 'Never ask by default' };
+  const hints = {
+    site: ['Domain', 'example.com', 'Includes subdomains of the site shown here.'],
+    command: ['Command prefix', 'git status', 'Includes additional arguments and ignores the executable path.'],
+    tool: ['Tool name', 'web_fetch', 'Matches this tool name regardless of case.'],
+  };
+  let policy, rows, busy = false;
+
+  function syncModes() {
+    for (const opt of away.options) opt.disabled = opt.index > mode.selectedIndex;
+    if (away.selectedIndex > mode.selectedIndex) away.value = mode.value;
+    save.disabled = mode.value === policy.mode && away.value === policy.away_mode;
+  }
+
+  function resetReview() {
+    review.replaceChildren();
+    [el('ap-label').textContent, target.placeholder] = hints[scope.value];
+  }
+
+  async function request(path, body, method = body ? 'POST' : 'GET') {
+    const r = await api('/api/approvals/' + path, { method, body: JSON.stringify(body) });
+    if (!r || r.ok === false || r.valid === false) throw new Error(r?.error || 'Request failed');
+    return r;
+  }
+
+  async function run(task) {
+    if (busy) return;
+    busy = controls.disabled = el('ap-reload').disabled = true;
+    status.textContent = 'Checking approvals…';
+    try {
+      status.textContent = await task();
+    } catch (e) {
+      status.textContent = e.message || 'Check the connection and refresh.';
+    } finally {
+      busy = el('ap-reload').disabled = false;
+      controls.disabled = !policy || !rows;
+    }
+  }
+
+  function renderRules() {
+    rules.innerHTML = rows.map((r, i) => {
+      const buttons = r.space_id === 'default'
+        ? `<button class="xs" data-edit="${i}">Edit</button><button class="xs bad" data-remove="${i}">Remove</button>`
+        : '<span class="badge">All spaces</span>';
+      return `<div class="item"><div class="row sp"><strong>${esc(r.action)} · ${esc(r.scope)}</strong><div class="row">${buttons}</div></div><bdi class="mono">${esc(r.target)}</bdi></div>`;
+    }).join('') || '<span class="muted">No standing rules yet.</span>';
+  }
+
+  async function load() {
+    policy = rows = null;
+    resetReview();
+    const [p, list] = await Promise.all([request('policy'), request('rules')]);
+    if (p.space_id !== 'default' || !Object.hasOwn(modes, p.mode) || !Object.hasOwn(modes, p.away_mode) || !Array.isArray(list)) {
+      throw new Error('Could not read the default approval policy. Refresh to retry.');
+    }
+    policy = p;
+    rows = list;
+    mode.value = p.mode;
+    away.value = p.away_mode;
+    syncModes();
+    renderRules();
+    return 'Review each change before applying it.';
+  }
+
+  async function saveModes() {
+    const next = { mode: mode.value, away_mode: away.value };
+    if (!confirm(`Change approval modes?\nIn chat: ${modes[next.mode]}\nWhen away: ${modes[next.away_mode]}`)) return 'Modes unchanged.';
+    const saved = await request('policy', next);
+    if (saved.mode !== next.mode || saved.away_mode !== next.away_mode) throw new Error('Refresh to verify the saved modes.');
+    policy = saved;
+    syncModes();
+    resetReview();
+    return 'Modes saved.';
+  }
+
+  async function preview() {
+    resetReview();
+    const draft = { scope: scope.value, target: target.value.trim(), action: action.value };
+    const card = await request('suggest', draft);
+    if (!card.valid || !card.preview_only || !card.requires_human_confirmation || card.space_id !== 'default' ||
+        !card.target || card.scope !== draft.scope || card.action !== draft.action) throw new Error('Could not verify the rule. Nothing saved.');
+    const prev = rows.find(r => r.space_id === 'default' && r.scope === card.scope && r.target === card.target);
+    review.innerHTML = `<div class="item"><strong>${prev ? 'Replace ' + esc(prev.action) + ' with' : 'Apply'} ${esc(card.action)} · ${esc(card.scope)}</strong>
+      <bdi class="mono">${esc(card.target)}</bdi><span>${hints[card.scope][2]}</span>
+      <span class="muted">Example in chat · ${esc(card.current_decision)} → ${esc(card.projected_decision)}</span>
+      <div class="row"><button class="sm pri" type="button">Save rule</button><button class="sm" type="button">Cancel</button></div></div>`;
+    const [apply, cancel] = review.querySelectorAll('button');
+    cancel.onclick = resetReview;
+    apply.onclick = () => run(async () => {
+      resetReview();
+      const saved = await request('rules', draft);
+      if (!saved.id || saved.target !== card.target || saved.action !== draft.action) throw new Error('Refresh to verify the saved rule.');
+      rows = [saved, ...rows.filter(r => r.id !== saved.id)];
+      renderRules();
+      editor.reset();
+      resetReview();
+      return 'Rule saved.';
+    });
+    return 'Review the exact target below. Nothing saved yet.';
+  }
+
+  rules.onclick = e => {
+    const button = e.target.closest('button');
+    if (!button || busy) return;
+    const { edit, remove } = button.dataset;
+    const r = rows[edit ?? remove];
+    if (r?.space_id !== 'default') return;
+    resetReview();
+    if (edit !== undefined) {
+      scope.value = r.scope;
+      action.value = r.action;
+      target.value = r.scope === 'command' ? r.target.replace(/^shell:/, '') : r.target;
+      resetReview();
+      target.focus();
+      status.textContent = 'Changing the target adds a separate rule.';
+    } else if (confirm(`Remove this rule?\n${r.action} · ${r.scope} · ${r.target}\nOther rules and mode defaults will apply.`)) {
+      run(async () => {
+        const res = await request('rules/' + encodeURIComponent(r.id), undefined, 'DELETE');
+        if (!res.deleted) throw new Error('Rule no longer available. Refresh to check.');
+        rows = rows.filter(item => item.id !== r.id);
+        renderRules();
+        return 'Rule removed.';
+      });
+    }
+  };
+  for (const select of [mode, away]) {
+    for (const [value, label] of Object.entries(modes)) select.add(new Option(label, value));
+    select.onchange = syncModes;
+  }
+  editor.oninput = resetReview;
+  editor.onsubmit = e => { e.preventDefault(); run(preview); };
+  el('ap-modes').onsubmit = e => { e.preventDefault(); run(saveModes); };
+  el('ap-reload').onclick = () => run(load);
+  panel.ontoggle = () => { if (panel.open) run(load); };
 }

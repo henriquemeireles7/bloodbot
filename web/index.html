@@ -278,6 +278,33 @@
             <button class="sm" onclick="go('chat')">← Back to Agents</button>
           </div>
         </div>
+        <details class="card" id="ap-card">
+          <summary>Approvals <span class="muted">Modes and rules for the default space</span></summary>
+          <div class="row sp"><span id="ap-status" role="status" class="muted"></span><button class="xs" id="ap-reload">Refresh</button></div>
+          <fieldset id="ap-controls" class="grid g2" disabled>
+            <form class="col" id="ap-modes">
+              <strong>When to ask</strong>
+              <label class="col">In chat<select id="ap-mode"></select></label>
+              <label class="col">When away<select id="ap-away"></select></label>
+              <p class="muted">Away mode applies to unattended work and can only be stricter or the same. Sensitive actions such as payments still require approval unless blocked.</p>
+              <div><button class="sm pri" id="ap-save" disabled>Save modes</button></div>
+            </form>
+            <div class="col">
+              <strong>Standing rules</strong>
+              <div class="muted">Rules apply in both modes. Block wins over Ask, then Allow. Never enter secrets here.</div>
+              <form class="col" id="ap-editor">
+                <div class="row nw">
+                  <label class="col">Match<select id="ap-scope"><option value="site">Site</option><option value="command">Command</option><option value="tool">Tool</option></select></label>
+                  <label class="col">Action<select id="ap-action"><option value="ask">Ask</option><option value="block">Block</option><option value="allow">Allow</option></select></label>
+                </div>
+                <label class="col"><span id="ap-label">Domain</span><input id="ap-target" required autocomplete="off" spellcheck="false" maxlength="256" dir="ltr"></label>
+                <div><button class="sm">Review rule</button></div>
+              </form>
+              <div id="ap-review" aria-live="polite"></div>
+              <div class="col" id="ap-rules"></div>
+            </div>
+          </fieldset>
+        </details>
         <div class="grid g2">
           <div class="card">
             <h3><span>Commit co-author</span><span class="badge in">agents</span></h3>
