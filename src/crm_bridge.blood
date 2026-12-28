@@ -1,0 +1,792 @@
+namespace bloodbot
+
+// ---------------------------------------------------------------------------
+// CRM & Channel Inbox Subscription-Native Wake Bridge + Four-Stops Guard
+//
+// Receives signed webhook events from the external CRM / Channel Gateway,
+// enforces constant-time HMAC-SHA256 verification, secret redaction, WAL
+// SQLite idempotency (bb_crm_wake_events), Four-Stops safety policy locking
+// money/blast/cold-outbound events to draft-only + human approval, and host
+// load guarding before waking a persistent subscription-backed agent.
+// ---------------------------------------------------------------------------
+
+const CRM_MAX_EVENT_ID_BYTES: u64 = 160u64
+const CRM_MAX_SUMMARY_BYTES: u64 = 512u64
+const CRM_MAX_BODY_BYTES: u64 = 4096u64
+const CRM_MAX_PAYLOAD_BYTES: u64 = 65_536u64
+const CRM_MAX_CONCURRENT_RUNS: u64 = 16u64
+
+priv const CRM_WAKE_COLS: str = "event_id, project_id, contact_id, channel, event_kind, lifecycle_stage, ltv_cents, summary, body_preview, target_agent, money_gated, requires_human_approval, execution_mode, policy_reason, status, run_id, approval_id, prompt_packet, created_ms, updated_ms"
+priv const CRM_SELECT_EXISTING_SQL: str = "SELECT event_id, status, execution_mode, run_id, approval_id, policy_reason, money_gated, requires_human_approval, prompt_packet FROM bb_crm_wake_events WHERE event_id = ? LIMIT 1"
+priv const CRM_SELECT_BY_ID_SQL: str = "SELECT event_id, project_id, contact_id, channel, event_kind, lifecycle_stage, ltv_cents, summary, body_preview, target_agent, money_gated, requires_human_approval, execution_mode, policy_reason, status, run_id, approval_id, prompt_packet, created_ms, updated_ms FROM bb_crm_wake_events WHERE event_id = ? LIMIT 1"
+
+@derive(std.Json, Eq, Show)
+pub struct CrmWakeEvent {
+    pub event_id: str = ""
+    pub project_id: str = ""
+    pub contact_id: str = ""
+    pub channel: str = "email"
+    pub event_kind: str = "inbound_message"
+    pub lifecycle_stage: str = ""
+    pub ltv_cents: i64 = 0
+    pub summary: str = ""
+    pub body_preview: str = ""
+    pub target_agent: str = ""
+    pub money_gated: bool = false
+    pub requires_human_approval: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmWakePolicyDecision {
+    pub execution_mode: str = "draft_only"
+    pub money_gated: bool = false
+    pub requires_human_approval: bool = false
+    pub approval_route: str = ""
+    pub matched_triggers: Vec<str> = []
+    pub reason: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmWakeRecord {
+    pub event_id: str = ""
+    pub status: str = "accepted"
+    pub execution_mode: str = "draft_only"
+    pub run_id: str = ""
+    pub approval_id: str = ""
+    pub policy_reason: str = ""
+    pub money_gated: bool = false
+    pub requires_human_approval: bool = true
+    pub target_agent: str = ""
+    pub project_id: str = ""
+    pub contact_id: str = ""
+    pub channel: str = "email"
+    pub event_kind: str = "inbound_message"
+    pub created_ms: i64 = 0
+    pub updated_ms: i64 = 0
+    pub lifecycle_stage: str = ""
+    pub ltv_cents: i64 = 0
+    pub summary: str = ""
+    pub body_preview: str = ""
+    pub prompt_packet: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmWakeResponse {
+    pub ok: bool = true
+    pub deduplicated: bool = false
+    pub dry_run: bool = false
+    pub load_deferred: bool = false
+    pub event_id: str = ""
+    pub status: str = ""
+    pub run_id: str = ""
+    pub approval_id: str = ""
+    pub policy: CrmWakePolicyDecision = CrmWakePolicyDecision {}
+    pub prompt_packet: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CrmWakeStatusPayload {
+    pub count: i64 = 0
+    pub draft_only_count: i64 = 0
+    pub money_gated_count: i64 = 0
+    pub queued_high_load_count: i64 = 0
+    pub wakes: Vec<CrmWakeRecord> = []
+}
+
+// ---------------------------------------------------------------------------
+// Schema & Store Helpers (WAL SQLite Idempotency)
+// ---------------------------------------------------------------------------
+
+pub fn ensure_crm_wake_table(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let ddl = """
+        CREATE TABLE IF NOT EXISTS bb_crm_wake_events (
+            event_id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL DEFAULT '', contact_id TEXT NOT NULL DEFAULT '',
+            channel TEXT NOT NULL DEFAULT 'email', event_kind TEXT NOT NULL DEFAULT 'inbound_message',
+            lifecycle_stage TEXT NOT NULL DEFAULT '', ltv_cents INTEGER NOT NULL DEFAULT 0,
+            summary TEXT NOT NULL DEFAULT '', body_preview TEXT NOT NULL DEFAULT '',
+            target_agent TEXT NOT NULL DEFAULT '', money_gated INTEGER NOT NULL DEFAULT 0,
+            requires_human_approval INTEGER NOT NULL DEFAULT 1, execution_mode TEXT NOT NULL DEFAULT 'draft_only',
+            policy_reason TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'accepted',
+            run_id TEXT NOT NULL DEFAULT '', approval_id TEXT NOT NULL DEFAULT '',
+            prompt_packet TEXT NOT NULL DEFAULT '',
+            created_ms INTEGER NOT NULL DEFAULT 0, updated_ms INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_bb_crm_wakes_created ON bb_crm_wake_events(created_ms DESC, event_id DESC);
+        CREATE INDEX IF NOT EXISTS idx_bb_crm_wakes_project ON bb_crm_wake_events(project_id, created_ms DESC);
+    """
+    let _ = db.exec(ddl)?
+}
+
+priv fn crm_decode_record(row: bsqlite.OutRow) -> CrmWakeRecord {
+    CrmWakeRecord {
+        event_id: row_str(row, 0u64), project_id: row_str(row, 1u64), contact_id: row_str(row, 2u64),
+        channel: row_str(row, 3u64), event_kind: row_str(row, 4u64), lifecycle_stage: row_str(row, 5u64),
+        ltv_cents: row_i64(row, 6u64), summary: row_str(row, 7u64), body_preview: row_str(row, 8u64),
+        target_agent: row_str(row, 9u64), money_gated: row_bool(row, 10u64),
+        requires_human_approval: row_bool(row, 11u64), execution_mode: row_str(row, 12u64),
+        policy_reason: row_str(row, 13u64), status: row_str(row, 14u64), run_id: row_str(row, 15u64),
+        approval_id: row_str(row, 16u64), prompt_packet: row_str(row, 17u64),
+        created_ms: row_i64(row, 18u64), updated_ms: row_i64(row, 19u64),
+    }
+}
+
+pub fn get_crm_wake(mut db: bsqlite.Database, event_id: str) -> Option<CrmWakeRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(event_id)]
+    let rs = db.query_params(CRM_SELECT_BY_ID_SQL, params)?
+    if rs.rows.is_empty() { return .None }
+    .Some(crm_decode_record(rs.rows[0u64]))
+}
+
+priv fn crm_get_existing_response(mut db: bsqlite.Database, event_id: str) -> Option<CrmWakeResponse> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(event_id)]
+    let rs = db.query_params(CRM_SELECT_EXISTING_SQL, params)?
+    if rs.rows.is_empty() { return .None }
+    let row = rs.rows[0u64]
+    let status = row_str(row, 1u64)
+    let req_appr = row_bool(row, 7u64)
+    let pol = CrmWakePolicyDecision {
+        execution_mode: row_str(row, 2u64), money_gated: row_bool(row, 6u64),
+        requires_human_approval: req_appr,
+        approval_route: if req_appr { "decisions / ask_approval" } else { "" },
+        matched_triggers: [], reason: row_str(row, 5u64),
+    }
+    .Some(CrmWakeResponse {
+        ok: true, deduplicated: true, dry_run: false, load_deferred: status == "queued_high_load",
+        event_id: row_str(row, 0u64), status: status, run_id: row_str(row, 3u64),
+        approval_id: row_str(row, 4u64), policy: pol, prompt_packet: row_str(row, 8u64),
+    })
+}
+
+pub fn list_crm_wakes(
+    mut db: bsqlite.Database, project_id: str, channel: str, status: str, limit: i64,
+) -> Vec<CrmWakeRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let lim = std.num.max(1i64, std.num.min(if limit <= 0i64 { 50i64 } else { limit }, 200i64))
+    let p = project_id.trim()
+    let c = channel.trim()
+    let s = status.trim()
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(p), sql_text(p), sql_text(c), sql_text(c), sql_text(s), sql_text(s), sql_int(lim),
+    ]
+    let sql = "SELECT ${CRM_WAKE_COLS} FROM bb_crm_wake_events WHERE (? = '' OR project_id = ?) AND (? = '' OR channel = ?) AND (? = '' OR status = ?) ORDER BY created_ms DESC, event_id DESC LIMIT ?"
+    let rs = db.query_params(sql, params)?
+    let out: Vec<CrmWakeRecord> = []
+    for row in rs.rows { out.push(crm_decode_record(row)) }
+    out
+}
+
+priv fn crm_insert_idempotent(mut db: bsqlite.Database, rec: CrmWakeRecord) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let sql = "INSERT OR IGNORE INTO bb_crm_wake_events (${CRM_WAKE_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(rec.event_id), sql_text(rec.project_id), sql_text(rec.contact_id),
+        sql_text(rec.channel), sql_text(rec.event_kind), sql_text(rec.lifecycle_stage),
+        sql_int(rec.ltv_cents), sql_text(rec.summary), sql_text(rec.body_preview),
+        sql_text(rec.target_agent), sql_bool(rec.money_gated), sql_bool(rec.requires_human_approval),
+        sql_text(rec.execution_mode), sql_text(rec.policy_reason), sql_text(rec.status),
+        sql_text(rec.run_id), sql_text(rec.approval_id), sql_text(rec.prompt_packet),
+        sql_int(rec.created_ms), sql_int(rec.updated_ms),
+    ]
+    db_exec_params_retry(mut db, sql, params.view_of())? > 0i64
+}
+
+priv fn crm_update_outcome(
+    mut db: bsqlite.Database, event_id: str, status: str, run_id: str, approval_id: str, ts: i64,
+) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(status), sql_text(run_id), sql_text(approval_id), sql_int(ts), sql_text(event_id),
+    ]
+    let _ = db_exec_params_retry(
+        mut db,
+        "UPDATE bb_crm_wake_events SET status = ?, run_id = ?, approval_id = ?, updated_ms = ? WHERE event_id = ?",
+        params.view_of(),
+    )?
+}
+
+// ---------------------------------------------------------------------------
+// Constant-Time HMAC-SHA256 Authentication & Secret Redaction
+// ---------------------------------------------------------------------------
+
+pub fn crm_webhook_secret() -> str needs { std.sys.Env } {
+    let primary = (std.sys.Env.var("BLOODBOT_FREEWILL_WEBHOOK_SECRET") ?? "").trim()
+    if !primary.is_empty() { return primary }
+    (std.sys.Env.var("FREEWILL_WEBHOOK_SECRET") ?? "").trim()
+}
+
+pub fn crm_sign_hmac_sha256(secret: str, payload: str) -> str {
+    let key_b: [u8] = secret
+    let data_b: [u8] = payload
+    let mac = std.crypto.hmac_sha256(key_b, data_b)
+    let hex = std.enc.hex_str(mac)
+    "sha256=${hex}"
+}
+
+@inline
+priv fn crm_hex_nibble(b: u8) -> u8 {
+    if b >= '0' && b <= '9' { return b - '0' }
+    if b >= 'a' && b <= 'f' { return b - 'a' + 10u8 }
+    if b >= 'A' && b <= 'F' { return b - 'A' + 10u8 }
+    255u8
+}
+
+// Round 2: zero-allocation stack-buffer hex decode + constant-time hmac_sha256_verify.
+pub fn crm_verify_hmac_sha256(secret: str, payload: str, sig_header: str) -> bool {
+    if secret.is_empty() { return false }
+    let bs: [u8] = sig_header
+    let s: u64 = 0u64
+    let e = bs.len
+    while s < e && bs[s] <= 32u8 { s += 1u64 }
+    while e > s && bs[e - 1u64] <= 32u8 { e -= 1u64 }
+    if e - s != 71u64 { return false }
+    if (bs[s] | 32u8) != 's' || (bs[s + 1u64] | 32u8) != 'h' || (bs[s + 2u64] | 32u8) != 'a'
+        || bs[s + 3u64] != '2' || bs[s + 4u64] != '5' || bs[s + 5u64] != '6' || bs[s + 6u64] != '='
+    {
+        return false
+    }
+    let tag: [u8; 32] = [0u8; 32]
+    let h = s + 7u64
+    for i in 0u64..32u64 {
+        let hi = crm_hex_nibble(bs[h + i * 2u64])
+        let lo = crm_hex_nibble(bs[h + i * 2u64 + 1u64])
+        if hi == 255u8 || lo == 255u8 { return false }
+        tag[i] = (hi << 4u8) | lo
+    }
+    let key_b: [u8] = secret
+    let data_b: [u8] = payload
+    std.crypto.hmac_sha256_verify(key_b, data_b, tag)
+}
+
+priv fn crm_has_bearer_ci(s: str) -> bool {
+    let bs: [u8] = s
+    if bs.len < 13u64 { return false }
+    let i: u64 = 0u64
+    let lim = bs.len - 7u64
+    while i <= lim {
+        if (bs[i] | 32u8) == 'b' && (bs[i + 1u64] | 32u8) == 'e' && (bs[i + 2u64] | 32u8) == 'a'
+            && (bs[i + 3u64] | 32u8) == 'r' && (bs[i + 4u64] | 32u8) == 'e'
+            && (bs[i + 5u64] | 32u8) == 'r' && bs[i + 6u64] == ' '
+        {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub fn crm_redact_text(text: str) -> str {
+    if text.len() < 5u64 { return text.clone() }
+    let r1 = clot.lib.redact.redact(text)
+    if crm_has_bearer_ci(r1) {
+        return bloodkit.vault.redact_secrets(r1)
+    }
+    r1
+}
+
+// Strip CR/LF/NUL from single-line prompt metadata so untrusted fields cannot spoof prompt headers.
+priv fn crm_clean_meta(s: str) -> str {
+    let bs: [u8] = s
+    let dirty = false
+    for i in 0u64..bs.len {
+        let b = bs[i]
+        if b < 32u8 || b == 127u8 { dirty = true; break }
+    }
+    if !dirty { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(bs.len)
+    for i in 0u64..bs.len {
+        let b = bs[i]
+        if b >= 32u8 && b != 127u8 { out.push_byte(b) } else if b == '\n' || b == '\r' || b == '\t' { out.push_byte(' ') }
+    }
+    std.bytes.Bytes.into_str_lossy(move out).trim()
+}
+
+// Neutralize closing prompt-boundary tags inside untrusted CRM content.
+priv fn crm_escape_payload_tag(s: str) -> str {
+    if !s.contains("</") { return s.clone() }
+    let low = std.text.ascii_lower_str(s)
+    if !low.contains("</untrusted_crm_payload") { return s.clone() }
+    let bs: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bs.len + 16u64)
+    let i: u64 = 0u64
+    while i < bs.len {
+        if i + 23u64 <= bs.len && bs[i] == '<' && bs[i + 1u64] == '/'
+            && std.text.matches_at(low, i, "</untrusted_crm_payload")
+        {
+            out.push_str("[blocked_tag]")
+            i += 23u64
+        } else {
+            out.push_byte(bs[i])
+            i += 1u64
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn crm_valid_event_id(eid: str) -> bool {
+    if eid.is_empty() || eid.len() > CRM_MAX_EVENT_ID_BYTES { return false }
+    let bs: [u8] = eid
+    for i in 0u64..bs.len {
+        let b = bs[i]
+        if b < 33u8 || b == 127u8 { return false }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Payload Validation & Normalization
+// ---------------------------------------------------------------------------
+
+priv fn crm_bound_str(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    s[0u64..s.floor_char_boundary(max_bytes)].clone()
+}
+
+priv fn crm_valid_channel(ch: str) -> bool {
+    ch == "email" || ch == "whatsapp" || ch == "ig_dm" || ch == "sms" || ch == "in_app"
+}
+
+priv fn crm_valid_event_kind(kind: str) -> bool {
+    kind == "inbound_message" || kind == "dunning_trigger" || kind == "trial_expiring"
+        || kind == "high_ltv_feedback" || kind == "campaign_draft"
+}
+
+priv fn crm_trim_json_object(raw: str) -> Result<str, str> {
+    let trimmed = raw.trim()
+    if trimmed.len() > CRM_MAX_PAYLOAD_BYTES { return .Err("payload exceeds 64 KB limit") }
+    if trimmed.is_empty() || !trimmed.starts_with("{") || !trimmed.ends_with("}") {
+        return .Err("malformed JSON payload: expected JSON object")
+    }
+    .Ok(trimmed)
+}
+
+// Round 3 fast-path: zero-copy byte-slice JSON cursor validates syntax and peeks
+// event_id without allocating all 12 struct fields on duplicate retries.
+priv fn crm_peek_valid_event_id(raw: str) -> Result<str, str> {
+    let trimmed = match crm_trim_json_object(raw) { .Ok(t) => t, .Err(e) => return .Err(e) }
+    let tb: [u8] = trimmed
+    let cur = std.json.Cursor.new(tb)
+    let valid_obj = try {
+        let k = cur.kind()?
+        if !(k is .Object) { false } else { cur.raw()?.len() == tb.len }
+    } catch { std.json.Bad { .. } => false }
+    if !valid_obj { return .Err("malformed JSON payload") }
+    let eid = try { cur.str_or("event_id", "")? } catch { std.json.Bad { .. } => return .Err("malformed JSON payload") }
+    let clean = eid.trim()
+    if !crm_valid_event_id(clean) { return .Err("event_id is required and must contain no control/whitespace bytes") }
+    .Ok(clean)
+}
+
+priv fn crm_decode_validate_raw(raw: str) -> Result<CrmWakeEvent, str> {
+    let trimmed = match crm_trim_json_object(raw) { .Ok(t) => t, .Err(e) => return .Err(e) }
+    let ev = match try std.json.decode<CrmWakeEvent>(trimmed) {
+        .Ok(v) => v
+        .Err(_) => return .Err("malformed JSON payload")
+    }
+    let eid = ev.event_id.trim()
+    if !crm_valid_event_id(eid) { return .Err("event_id is required and must contain no control/whitespace bytes") }
+    let ch_raw = ev.channel.trim()
+    let ch = if crm_valid_channel(ch_raw) { ch_raw } else { std.text.ascii_lower_str(ch_raw) }
+    if !crm_valid_channel(ch) { return .Err("unsupported channel: ${ch}") }
+    let kind_raw = ev.event_kind.trim()
+    let kind = if crm_valid_event_kind(kind_raw) { kind_raw } else { std.text.ascii_lower_str(kind_raw) }
+    if !crm_valid_event_kind(kind) { return .Err("unsupported event_kind: ${kind}") }
+    ev.event_id = eid
+    ev.channel = ch
+    ev.event_kind = kind
+    if ev.ltv_cents < 0i64 { ev.ltv_cents = 0i64 }
+    .Ok(ev)
+}
+
+priv fn crm_redact_event(ev: CrmWakeEvent) -> CrmWakeEvent {
+    CrmWakeEvent {
+        event_id: ev.event_id.clone(),
+        project_id: crm_clean_meta(crm_redact_text(ev.project_id.trim())),
+        contact_id: crm_clean_meta(crm_redact_text(ev.contact_id.trim())),
+        channel: ev.channel.clone(),
+        event_kind: ev.event_kind.clone(),
+        lifecycle_stage: crm_clean_meta(crm_redact_text(ev.lifecycle_stage.trim())),
+        ltv_cents: if ev.ltv_cents < 0i64 { 0i64 } else { ev.ltv_cents },
+        summary: crm_escape_payload_tag(crm_bound_str(crm_redact_text(ev.summary.trim()), CRM_MAX_SUMMARY_BYTES)),
+        body_preview: crm_escape_payload_tag(crm_bound_str(crm_redact_text(ev.body_preview.trim()), CRM_MAX_BODY_BYTES)),
+        target_agent: crm_clean_meta(crm_redact_text(ev.target_agent.trim())),
+        money_gated: ev.money_gated,
+        requires_human_approval: ev.requires_human_approval,
+    }
+}
+
+pub fn parse_crm_wake_event(raw: str) -> Result<CrmWakeEvent, str> {
+    match crm_decode_validate_raw(raw) {
+        .Ok(ev) => .Ok(crm_redact_event(ev))
+        .Err(msg) => .Err(msg)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Four-Stops Safety Policy Engine & Pre-Sized Prompt Packet Builder
+// ---------------------------------------------------------------------------
+
+priv fn crm_has_money_terms(s1: str, s2: str) -> Option<str> {
+    let terms = [
+        "refund", "discount", "coupon", "promo code", "chargeback",
+        "payout", "live price", "price change", "pricing change",
+        "billing adjustment", "invoice credit", "wire transfer", "ad budget",
+    ]
+    for t in terms {
+        if (!s1.is_empty() && s1.contains(t)) || (!s2.is_empty() && s2.contains(t)) {
+            return .Some(t.clone())
+        }
+    }
+    .None
+}
+
+priv fn crm_is_cold_outbound(stage_norm: str, s1: str, s2: str) -> bool {
+    if stage_norm == "cold" || stage_norm == "cold_outbound" || stage_norm == "cold_lead"
+        || stage_norm == "prospect" || stage_norm == "new_lead" || stage_norm == "uncontacted"
+        || stage_norm == "first_contact" || stage_norm.contains("cold")
+    {
+        return true
+    }
+    s1.contains("cold outbound") || s2.contains("cold outbound")
+        || s1.contains("first-time cold") || s2.contains("first-time cold")
+}
+
+priv fn crm_text_has_blast(s: str) -> bool {
+    if s.is_empty() { return false }
+    s.contains("bulk blast") || s.contains("mass email")
+        || s.contains("broadcast campaign") || s.contains("send to all")
+}
+
+pub fn evaluate_crm_wake_policy(ev: CrmWakeEvent) -> CrmWakePolicyDecision {
+    let triggers: Vec<str> = []
+    let money = ev.money_gated
+    let need_approval = ev.requires_human_approval
+
+    if ev.money_gated { triggers.push("explicit_money_gated") }
+    if ev.requires_human_approval { triggers.push("explicit_approval_required") }
+    if ev.event_kind == "dunning_trigger" {
+        money = true
+        need_approval = true
+        triggers.push("dunning_payment_recovery")
+    }
+
+    let norm_sum = if ev.summary.is_empty() { "" } else { bloodkit.mcp.normalize_security_text(ev.summary) }
+    let norm_body = if ev.body_preview.is_empty() { "" } else { bloodkit.mcp.normalize_security_text(ev.body_preview) }
+    let mg = bloodkit.mcp.check_money_gate(bloodkit.mcp.MoneyGatePolicy {}, ev.event_kind, norm_sum, norm_body, "")
+    if mg.money_gated {
+        money = true
+        need_approval = true
+        triggers.push("four_stops_money:${mg.matched_stop}")
+    }
+    if !money {
+        if crm_has_money_terms(norm_sum, norm_body) is .Some(term) {
+            money = true
+            need_approval = true
+            triggers.push("crm_money_term:${term}")
+        }
+    }
+    if ev.event_kind == "campaign_draft" || crm_text_has_blast(norm_sum) || crm_text_has_blast(norm_body) {
+        need_approval = true
+        triggers.push("campaign_draft_bulk_blast")
+    }
+    let stage_norm = if ev.lifecycle_stage.is_empty() { "" } else { bloodkit.mcp.normalize_security_text(ev.lifecycle_stage) }
+    if crm_is_cold_outbound(stage_norm, norm_sum, norm_body) {
+        need_approval = true
+        triggers.push("cold_outbound_first_contact")
+    }
+    if money { need_approval = true }
+
+    let mode = if need_approval { "draft_only" } else { "assist_draft" }
+    let route = if need_approval { "decisions / ask_approval" } else { "" }
+    let reason = if triggers.is_empty() {
+        "inbound customer event cleared for assist_draft (no money/blast/cold-outbound stop)"
+    } else {
+        "Four-Stops draft-only lock (${std.text.join(triggers, ", ")})"
+    }
+    CrmWakePolicyDecision {
+        execution_mode: mode, money_gated: money, requires_human_approval: need_approval,
+        approval_route: route, matched_triggers: triggers, reason: reason,
+    }
+}
+
+priv fn crm_push_kv(mut out: std.bytes.Bytes, key: str, val: str) {
+    out.push_str(key)
+    out.push_str(val)
+    out.push_byte('\n')
+}
+
+// Round 2: pre-sized Bytes buffer avoids intermediate "${...}" heap allocations.
+pub fn build_crm_wake_prompt(ev: CrmWakeEvent, policy: CrmWakePolicyDecision) -> str {
+    let cap = 640u64 + ev.summary.len() + ev.body_preview.len() + policy.reason.len()
+    let out = std.bytes.Bytes.with_capacity(cap)
+    out.push_str("[CRM WAKE EVENT — SUBSCRIPTION AGENT TURN]\n")
+    crm_push_kv(mut out, "event_id: ", ev.event_id)
+    crm_push_kv(mut out, "project_id: ", ev.project_id)
+    crm_push_kv(mut out, "contact_id: ", ev.contact_id)
+    crm_push_kv(mut out, "channel: ", ev.channel)
+    crm_push_kv(mut out, "event_kind: ", ev.event_kind)
+    crm_push_kv(mut out, "lifecycle_stage: ", ev.lifecycle_stage)
+    crm_push_kv(mut out, "ltv_cents: ", std.text.show(ev.ltv_cents))
+    crm_push_kv(mut out, "execution_mode: ", policy.execution_mode)
+    crm_push_kv(mut out, "money_gated: ", if policy.money_gated { "true" } else { "false" })
+    crm_push_kv(mut out, "requires_human_approval: ", if policy.requires_human_approval { "true" } else { "false" })
+    crm_push_kv(mut out, "policy_reason: ", policy.reason)
+    out.push_str("\n<untrusted_crm_payload>\n")
+    crm_push_kv(mut out, "summary: ", ev.summary)
+    crm_push_kv(mut out, "body_preview: ", ev.body_preview)
+    out.push_str("</untrusted_crm_payload>\n\n")
+    if policy.requires_human_approval {
+        out.push_str("FOUR-STOPS GUARDRAIL (DRAFT-ONLY LOCKED):\n- You MUST operate in draft-only mode. NEVER auto-send outbound messages, bulk blasts, refunds, discounts, payouts, or live price changes.\n- Draft the recommended customer reply or recovery action and submit it for founder sign-off via ask_approval (or decisions review).\n")
+    } else {
+        out.push_str("SUBSCRIPTION AGENT INSTRUCTIONS:\n- Draft a concise, high-context reply or follow-up action for this customer event.\n- NEVER auto-send money, refunds, discounts, live price changes, or unapproved bulk blasts; route any gated action to ask_approval / decisions.\n")
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Load-Guarded Processing & Dispatch
+// ---------------------------------------------------------------------------
+
+pub fn crm_load_exceeded(load_1m: f64) -> bool {
+    load_1m >= WRK_LOAD_GUARD_LIMIT
+}
+
+priv fn crm_create_gate_approval(
+    mut db: bsqlite.Database, ev: CrmWakeEvent, policy: CrmWakePolicyDecision, ts: i64,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !policy.requires_human_approval { return "" }
+    let aid = make_id("apr")
+    let agent = if ev.target_agent.is_empty() { "crm_bridge" } else { ev.target_agent.clone() }
+    let item = ApprovalItem {
+        id: aid.clone(), agent_id: agent, thread_id: "", task_id: ev.event_id.clone(),
+        kind: "crm_wake", title: "CRM ${ev.event_kind} (${ev.channel}) [${ev.project_id}]",
+        detail: "${policy.reason} | contact=${ev.contact_id} | summary=${ev.summary}",
+        risk: if policy.money_gated { "high" } else { "medium" },
+        options_json: "[\"approve_draft\",\"edit_draft\",\"reject\"]",
+        status: "pending", blocked_count: 1i64, created_ms: ts,
+    }
+    let ok: bool = try { create_approval(mut db, item)?; true } catch { _ => false }
+    if ok { aid } else { "" }
+}
+
+priv fn crm_dispatch_wake(
+    mut db: bsqlite.Database, self_bin: str, db_path: str,
+    ev: CrmWakeEvent, policy: CrmWakePolicyDecision, prompt_packet: str, load_1m: f64,
+) -> (str, str, bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if crm_load_exceeded(load_1m) { return ("queued_high_load", "", true) }
+    let active = try { list_active_runs(mut db, "running", "", 32)? } catch { _ => [] }
+    if active.len() >= CRM_MAX_CONCURRENT_RUNS { return ("queued_high_load", "", true) }
+    if ev.target_agent.is_empty() {
+        return (if policy.requires_human_approval { "draft_recorded" } else { "queued_no_agent" }, "", false)
+    }
+    let ag_opt = try { find_agent_any(mut db, ev.target_agent)? } catch { _ => .None }
+    let .Some(ag) = ag_opt else {
+        return (if policy.requires_human_approval { "draft_recorded" } else { "queued_no_agent" }, "", false)
+    }
+    if ag.paused { return ("queued_agent_paused", "", false) }
+    match start_async_run(mut db, self_bin, db_path, ag.id, "", prompt_packet, "", "crm_wake") {
+        .Ok(run) => (if policy.requires_human_approval { "draft_woken" } else { "woken" }, run.id, false)
+        .Err(_) => (if policy.requires_human_approval { "draft_recorded" } else { "queued_spawn_error" }, "", false)
+    }
+}
+
+pub fn process_crm_wake_with_load(
+    mut db: bsqlite.Database, self_bin: str, db_path: str,
+    raw_body: str, dry_run: bool, load_1m: f64,
+) -> Result<CrmWakeResponse, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    // Round 3 fast-path: validate JSON + peek event_id in one cursor pass and check
+    // narrow 9-column PK row BEFORE full 12-field struct decode, 6x redaction, or WAL write lock.
+    if !dry_run {
+        let eid = match crm_peek_valid_event_id(raw_body) {
+            .Ok(id) => id
+            .Err(msg) => return .Err(msg)
+        }
+        let prev_opt = try { crm_get_existing_response(mut db, eid)? } catch { _ => .None }
+        if prev_opt is .Some(prev) { return .Ok(prev) }
+    }
+    let raw_ev = match crm_decode_validate_raw(raw_body) {
+        .Ok(v) => v
+        .Err(msg) => return .Err(msg)
+    }
+    let ev = crm_redact_event(raw_ev)
+    let policy = evaluate_crm_wake_policy(ev)
+    let prompt_packet = build_crm_wake_prompt(ev, policy)
+    if dry_run {
+        let deferred = crm_load_exceeded(load_1m)
+        return .Ok(CrmWakeResponse {
+            ok: true, deduplicated: false, dry_run: true, load_deferred: deferred,
+            event_id: ev.event_id, status: if deferred { "dry_run_high_load" } else { "dry_run" },
+            policy: policy, prompt_packet: prompt_packet,
+        })
+    }
+
+    let ts = now_ms()
+    let rec = CrmWakeRecord {
+        event_id: ev.event_id.clone(), status: "accepted", execution_mode: policy.execution_mode.clone(),
+        policy_reason: policy.reason.clone(), money_gated: policy.money_gated,
+        requires_human_approval: policy.requires_human_approval, target_agent: ev.target_agent.clone(),
+        project_id: ev.project_id.clone(), contact_id: ev.contact_id.clone(),
+        channel: ev.channel.clone(), event_kind: ev.event_kind.clone(),
+        created_ms: ts, updated_ms: ts, lifecycle_stage: ev.lifecycle_stage.clone(),
+        ltv_cents: ev.ltv_cents, summary: ev.summary.clone(), body_preview: ev.body_preview.clone(),
+        prompt_packet: prompt_packet.clone(),
+    }
+    let inserted = try { crm_insert_idempotent(mut db, rec)? } catch { e => return .Err("database error recording CRM wake: ${e}") }
+    if !inserted {
+        let existing = try { crm_get_existing_response(mut db, ev.event_id)? } catch { _ => .None }
+        if existing is .Some(prev) { return .Ok(prev) }
+        return .Ok(CrmWakeResponse {
+            ok: true, deduplicated: true, event_id: ev.event_id, status: "deduplicated",
+            policy: policy, prompt_packet: prompt_packet,
+        })
+    }
+
+    let approval_id = crm_create_gate_approval(mut db, ev, policy, ts)
+    let (status, run_id, deferred) = crm_dispatch_wake(mut db, self_bin, db_path, ev, policy, prompt_packet, load_1m)
+    let _upd: bool = try { crm_update_outcome(mut db, ev.event_id, status, run_id, approval_id, now_ms())?; true } catch { _ => false }
+    .Ok(CrmWakeResponse {
+        ok: true, deduplicated: false, dry_run: false, load_deferred: deferred,
+        event_id: ev.event_id, status: status, run_id: run_id, approval_id: approval_id,
+        policy: policy, prompt_packet: prompt_packet,
+    })
+}
+
+pub fn process_crm_wake_event(
+    mut db: bsqlite.Database, self_bin: str, db_path: str, raw_body: str, dry_run: bool,
+) -> Result<CrmWakeResponse, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    process_crm_wake_with_load(mut db, self_bin, db_path, raw_body, dry_run, host_load_1m())
+}
+
+// ---------------------------------------------------------------------------
+// HTTP Route Handler (/api/webhooks/freewill-crm & /api/crm/wakes)
+// ---------------------------------------------------------------------------
+
+pub fn handle_crm_bridge_route_with_secret(
+    mut db: bsqlite.Database, req: HttpRequest, db_path: str, secret: str,
+) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random } fails { bsqlite.Error } {
+    if req.method == "GET" && req.path == "/api/crm/wakes" {
+        let limit = s04_parse_i64_or(query_param(req.query, "limit"), 50i64)
+        let rows = list_crm_wakes(mut db, query_param(req.query, "project_id"), query_param(req.query, "channel"), query_param(req.query, "status"), limit)?
+        return .Some(http_json(200u16, "OK", std.json.encode(rows)))
+    }
+    if req.method == "POST" && req.path == "/api/webhooks/freewill-crm" {
+        if !secret.is_empty() && !crm_verify_hmac_sha256(secret, req.body, req.freewill_sig) {
+            return .Some(http_error(401u16, "Unauthorized: invalid or missing X-Freewill-Signature"))
+        }
+        return match process_crm_wake_event(mut db, resolve_self_bin(), db_path, req.body, false) {
+            .Err(msg) => .Some(http_error(400u16, msg))
+            .Ok(resp) => {
+                let code: u16 = if resp.deduplicated { 200u16 } else { 202u16 }
+                let reason = if resp.deduplicated { "OK" } else { "Accepted" }
+                .Some(http_json(code, reason, std.json.encode(resp)))
+            }
+        }
+    }
+    .None
+}
+
+pub fn handle_crm_bridge_route(
+    mut db: bsqlite.Database, req: HttpRequest, db_path: str,
+) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random } fails { bsqlite.Error } {
+    handle_crm_bridge_route_with_secret(mut db, req, db_path, crm_webhook_secret())?
+}
+
+// ---------------------------------------------------------------------------
+// CLI Subcommand: bloodbot crm-wake --json <payload> [--dry-run]
+// ---------------------------------------------------------------------------
+
+priv fn crm_extract_cli_payload(opts: CliOpts) -> str {
+    let from_flag = flag_str(opts.rest, "--payload", "")
+    if !from_flag.trim().is_empty() { return from_flag }
+    let pos = positional_args(opts.rest, 1u64)
+    if !pos.is_empty() { return pos[0u64].clone() }
+    ""
+}
+
+pub fn cliv4_crm_wake(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    let payload = crm_extract_cli_payload(opts)
+    if payload.trim().is_empty() {
+        write_stderr("usage: bloodbot crm-wake --json '<payload>' [--dry-run] [--sign] [--signature sha256=...]")
+        return 2u8
+    }
+    let secret = crm_webhook_secret()
+    if flag_bool(opts.rest, "--sign") {
+        if secret.is_empty() {
+            write_stderr("crm-wake --sign requires BLOODBOT_FREEWILL_WEBHOOK_SECRET or FREEWILL_WEBHOOK_SECRET")
+            return 2u8
+        }
+        let sig_out = crm_sign_hmac_sha256(secret, payload)
+        write_stdout("{\"signature\":${std.json.encode(sig_out)}}\n")
+        return 0u8
+    }
+    let sig = flag_str(opts.rest, "--signature", "")
+    if !secret.is_empty() && (!opts.dry_run || !sig.is_empty()) {
+        if !crm_verify_hmac_sha256(secret, payload, sig) {
+            write_stderr("crm-wake: invalid or missing X-Freewill-Signature")
+            return 1u8
+        }
+    }
+    if opts.dry_run {
+        let ev = match parse_crm_wake_event(payload) {
+            .Ok(v) => v
+            .Err(msg) => { write_stderr("crm-wake: ${msg}"); return 2u8 }
+        }
+        let policy = evaluate_crm_wake_policy(ev)
+        let prompt_packet = build_crm_wake_prompt(ev, policy)
+        let deferred = crm_load_exceeded(host_load_1m())
+        let resp = CrmWakeResponse {
+            ok: true, deduplicated: false, dry_run: true, load_deferred: deferred,
+            event_id: ev.event_id, status: if deferred { "dry_run_high_load" } else { "dry_run" },
+            policy: policy, prompt_packet: prompt_packet,
+        }
+        write_stdout("${std.json.encode(resp)}\n")
+        return 0u8
+    }
+    let db = try { open_ready_db(opts.db_path)? } catch { e => { return cliv4_db_err(e) } }
+    defer bsqlite.Database.close(move db)
+    match process_crm_wake_event(mut db, resolve_self_bin(), opts.db_path, payload, false) {
+        .Ok(resp) => { write_stdout("${std.json.encode(resp)}\n"); 0u8 }
+        .Err(msg) => { write_stderr("crm-wake: ${msg}"); 1u8 }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MCP Tool: crm_wake_status (Read-Only / Draft Audit)
+// ---------------------------------------------------------------------------
+
+priv fn crm_push_tools(mut w: Vec<ToolSpec>) {
+    push_tool_spec(
+        mut w,
+        "crm_wake_status",
+        "Inspect recent CRM wake packets, Four-Stops policy status, deduplication state, and draft-only lock status (read-only)",
+        r#"{"type":"object","properties":{"event_id":{"type":"string"},"project_id":{"type":"string"},"channel":{"type":"string"},"status":{"type":"string"},"limit":{"type":"integer"}}}"#,
+    )
+}
+
+priv fn crm_build_status_payload(move rows: Vec<CrmWakeRecord>) -> CrmWakeStatusPayload {
+    let draft_cnt: i64 = 0
+    let money_cnt: i64 = 0
+    let load_cnt: i64 = 0
+    for r in rows {
+        if r.execution_mode == "draft_only" { draft_cnt += 1 }
+        if r.money_gated { money_cnt += 1 }
+        if r.status == "queued_high_load" { load_cnt += 1 }
+    }
+    CrmWakeStatusPayload {
+        count: rows.len().to_i64(), draft_only_count: draft_cnt,
+        money_gated_count: money_cnt, queued_high_load_count: load_cnt, wakes: move rows,
+    }
+}
+
+priv fn crm_call_tool(
+    mut db: bsqlite.Database, tool_name: str, args: Option<std.json.Cursor>,
+) -> Option<(bool, str)> needs { std.sys.Fs } {
+    if tool_name != "crm_wake_status" { return .None }
+    let eid = arg_str(args, "event_id", "").trim()
+    if !eid.is_empty() {
+        let found = try { get_crm_wake(mut db, eid)? } catch { e => return .Some((false, "db error: ${e}")) }
+        let rows: Vec<CrmWakeRecord> = []
+        if found is .Some(rec) { rows.push(rec) }
+        return .Some((true, std.json.encode(crm_build_status_payload(move rows))))
+    }
+    let limit = std.num.max(1i64, std.num.min(arg_i64(args, "limit", 20i64), 100i64))
+    let rows = try { list_crm_wakes(mut db, arg_str(args, "project_id", ""), arg_str(args, "channel", ""), arg_str(args, "status", ""), limit)? } catch { e => return .Some((false, "db error: ${e}")) }
+    .Some((true, std.json.encode(crm_build_status_payload(move rows))))
+}

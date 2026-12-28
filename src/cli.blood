@@ -111,7 +111,7 @@ priv fn positional_args(args: [str], start: u64) -> Vec<str> {
     while i < args.len() {
         let a = args[i]
         if a.starts_with("--") {
-            if a == "--apply" || a == "--all" || a == "--unread" || a == "--system" || a == "--no-browser" || a == "--expects-reply" || a == "--dock" || a == "--menubar" || a == "--native" {
+            if a == "--apply" || a == "--all" || a == "--unread" || a == "--system" || a == "--no-browser" || a == "--expects-reply" || a == "--dock" || a == "--menubar" || a == "--native" || a == "--sign" {
                 i += 1u64
             } else {
                 i += 2u64
@@ -225,6 +225,7 @@ COMMANDS:
   mcp list|add|enable|disable|delete    Manage external MCP servers merged into mcp-config.json
   companion serve|list|add|delete|run   Remote companion node daemon and command runner
   template list|apply <name>            Apply starter team templates (solo-founder|app-studio|repo-maintainer)
+  crm-wake --json <payload> [--dry-run] Evaluate or process a CRM wake event with Four-Stops guard
   browser status|fetch <url>            Check blood-browser or fetch markdown
   mcp-bridge                            Run stdio JSON-RPC 2.0 MCP server
   migrate-openbot [--openbot-dir D] [--openbot-config C] [--apply]

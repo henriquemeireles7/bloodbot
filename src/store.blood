@@ -4,7 +4,7 @@ namespace bloodbot
 // Store Opening & Schema Initialization (all system tables prefixed bb_)
 // ---------------------------------------------------------------------------
 
-priv const STORE_SCHEMA_VERSION: i64 = 2i64
+priv const STORE_SCHEMA_VERSION: i64 = 3i64
 
 priv fn store_user_version(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
     let rs = db.query("PRAGMA user_version")?
@@ -12,8 +12,8 @@ priv fn store_user_version(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs }
 }
 
 priv fn store_has_fast_guard(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rs = db.query("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('bb_reactions', 'idx_bb_active_runs_started', 'idx_bb_mailbox_status')")?
-    !rs.rows.is_empty() && row_i64(rs.rows[0u64], 0u64) >= 3i64
+    let rs = db.query("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('bb_reactions', 'bb_crm_wake_events', 'idx_bb_active_runs_started', 'idx_bb_mailbox_status')")?
+    !rs.rows.is_empty() && row_i64(rs.rows[0u64], 0u64) >= 4i64
 }
 
 priv fn open_store_migrate(db_path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error } {
@@ -52,8 +52,8 @@ pub fn open_store_ro(db_path: str) -> bsqlite.Database needs { std.sys.Fs, std.s
                     return db
                 }
                 if ver == 0i64 {
-                    let probe = try db.query("SELECT COUNT(*) FROM sqlite_master WHERE (type = 'table' AND name IN ('bb_reactions', 'bb_waits', 'bb_dashboards', 'bb_sites', 'bb_agent_skills', 'bb_agent_tasks', 'bb_messages_fts')) OR (type = 'index' AND name IN ('idx_bb_active_runs_started', 'idx_bb_mailbox_status')) OR (type = 'table' AND name = 'bb_agents' AND sql LIKE '%extra_json%')")
-                    if probe is .Ok(rs) && !rs.rows.is_empty() && row_i64(rs.rows[0u64], 0u64) >= 10i64 {
+                    let probe = try db.query("SELECT COUNT(*) FROM sqlite_master WHERE (type = 'table' AND name IN ('bb_reactions', 'bb_waits', 'bb_dashboards', 'bb_sites', 'bb_agent_skills', 'bb_agent_tasks', 'bb_crm_wake_events', 'bb_messages_fts')) OR (type = 'index' AND name IN ('idx_bb_active_runs_started', 'idx_bb_mailbox_status')) OR (type = 'table' AND name = 'bb_agents' AND sql LIKE '%extra_json%')")
+                    if probe is .Ok(rs) && !rs.rows.is_empty() && row_i64(rs.rows[0u64], 0u64) >= 11i64 {
                         return db
                     }
                 }
@@ -96,7 +96,7 @@ priv fn init_schema_tx(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bs
     let own_tx = !db.is_in_transaction() && (try { let _ = db.exec("BEGIN IMMEDIATE")?; true } catch { _ => false })
     let res = try init_schema_body(mut db)
     if res.is_ok() {
-        let _v = try db.exec("PRAGMA user_version = 2")
+        let _v = try db.exec("PRAGMA user_version = 3")
     }
     if own_tx {
         let _end = try db.exec(if res.is_ok() { "COMMIT" } else { "ROLLBACK" })
@@ -110,9 +110,9 @@ pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlit
         return
     }
     // Legacy DBs (user_version == 0) fall back to the full sqlite_master probe.
-    let probe = db.query("SELECT COUNT(*) FROM sqlite_master WHERE (type = 'table' AND name IN ('bb_reactions', 'bb_library', 'bb_library_folders', 'bb_sections', 'bb_settings', 'bb_waits', 'bb_dashboards', 'bb_sites', 'bb_agent_skills', 'bb_agent_tasks', 'bb_messages_fts')) OR (type = 'index' AND name IN ('idx_bb_active_runs_started', 'idx_bb_mailbox_status')) OR (type = 'table' AND name = 'bb_agents' AND sql LIKE '%extra_json%')")?
-    if !probe.rows.is_empty() && row_i64(probe.rows[0u64], 0u64) >= 14i64 {
-        let _v = try db.exec("PRAGMA user_version = 2")
+    let probe = db.query("SELECT COUNT(*) FROM sqlite_master WHERE (type = 'table' AND name IN ('bb_reactions', 'bb_library', 'bb_library_folders', 'bb_sections', 'bb_settings', 'bb_waits', 'bb_dashboards', 'bb_sites', 'bb_agent_skills', 'bb_agent_tasks', 'bb_crm_wake_events', 'bb_messages_fts')) OR (type = 'index' AND name IN ('idx_bb_active_runs_started', 'idx_bb_mailbox_status')) OR (type = 'table' AND name = 'bb_agents' AND sql LIKE '%extra_json%')")?
+    if !probe.rows.is_empty() && row_i64(probe.rows[0u64], 0u64) >= 15i64 {
+        let _v = try db.exec("PRAGMA user_version = 3")
         return
     }
     init_schema_tx(mut db)?
@@ -297,6 +297,7 @@ priv fn init_schema_body(mut db: bsqlite.Database) needs { std.sys.Fs } fails { 
     ensure_outputs_tables(mut db)?
     ensure_agent_skills_table(mut db)?
     ensure_agent_tasks_table(mut db)?
+    ensure_crm_wake_table(mut db)?
     init_messages_fts(mut db)?
 }
 

@@ -247,6 +247,7 @@ priv fn mcp04_push_tools(mut w: Vec<ToolSpec>) {
     fs_push_tools(mut w)
     th_push_tools(mut w)
     hub_push_tools(mut w)
+    crm_push_tools(mut w)
     push_tool_spec(mut w, "channel_history", "Read recent messages from a shared group channel", r#"{"type":"object","properties":{"channel_id":{"type":"string"},"limit":{"type":"integer"}},"required":["channel_id"]}"#)
 }
 
@@ -423,7 +424,7 @@ priv fn mcp04_t_channel_history(mut db: bsqlite.Database, args: Option<std.json.
     (true, std.json.encode(rows))
 }
 
-priv fn mcp04_call_tool(
+priv fn mcp04_call_domain_tool(
     mut db: bsqlite.Database,
     db_path: str,
     tool_name: str,
@@ -442,6 +443,17 @@ priv fn mcp04_call_tool(
     if fs_call_tool(mut db, tool_name, args, ts) is .Some(fs_r) { return .Some(fs_r) }
     if th_call_tool(mut db, db_path, tool_name, args, ts) is .Some(th_r) { return .Some(th_r) }
     if hub_call_tool(mut db, tool_name, args, ts) is .Some(hub_r) { return .Some(hub_r) }
+    crm_call_tool(mut db, tool_name, args)
+}
+
+priv fn mcp04_call_tool(
+    mut db: bsqlite.Database,
+    db_path: str,
+    tool_name: str,
+    args: Option<std.json.Cursor>,
+    ts: i64,
+) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if mcp04_call_domain_tool(mut db, db_path, tool_name, args, ts) is .Some(dom_r) { return .Some(dom_r) }
     if tool_name == "attach_files_to_response" { return .Some(att_t_attach(mut db, args)) }
     if tool_name == "react_to_user_message" { return .Some(react_t_react(mut db, args)) }
     if tool_name == "spawn_subagent" { return .Some(mcp04_t_spawn(mut db, db_path, args)) }

@@ -188,6 +188,7 @@ priv struct HeaderMeta {
     referer: str = ""
     fetch_site: str = ""
     if_none_match: str = ""
+    freewill_sig: str = ""
     accept_gzip: bool = false
     expect_100: bool = false
     guarded: bool = false
@@ -195,7 +196,7 @@ priv struct HeaderMeta {
     too_large: bool = false
 }
 
-priv struct HeaderSeen { cl: bool = false, host: bool = false, auth: bool = false, orig: bool = false, ref_hdr: bool = false, fs: bool = false, conn_close: bool = false, conn_ka: bool = false }
+priv struct HeaderSeen { cl: bool = false, host: bool = false, auth: bool = false, orig: bool = false, ref_hdr: bool = false, fs: bool = false, fw_sig: bool = false, conn_close: bool = false, conn_ka: bool = false }
 
 @inline
 priv fn hdr_lower_b(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32u8 } else { b } }
@@ -304,6 +305,16 @@ priv fn parse_hdr_c_or_a(mut m: HeaderMeta, mut seen: HeaderSeen, raw: str, bs: 
     }
 }
 
+priv fn parse_hdr_misc(mut m: HeaderMeta, mut seen: HeaderSeen, raw: str, bs: [u8], ls: u64, colon: u64, vs: u64, ve: u64) {
+    let nlen = colon - ls
+    match hdr_lower_b(bs[ls]) {
+        'i' => if nlen == 13u64 && hdr_eq_ci(bs, ls, colon, "if-none-match") { m.if_none_match = raw[vs..ve].clone() }
+        'e' => if nlen == 6u64 && hdr_eq_ci(bs, ls, colon, "expect") && hdr_eq_ci(bs, vs, ve, "100-continue") { m.expect_100 = true }
+        'x' => if nlen == 20u64 && hdr_eq_ci(bs, ls, colon, "x-freewill-signature") { let v = raw[vs..ve].clone(); hdr_set_once(mut seen.fw_sig, mut m.bad, mut m.freewill_sig, move v) }
+        _ => {}
+    }
+}
+
 priv fn parse_header_line_bytes(mut m: HeaderMeta, mut seen: HeaderSeen, raw: str, bs: [u8], ls: u64, le: u64) {
     let colon = hdr_find_byte(bs, ls, le, ':')
     if colon <= ls || colon >= le || !hdr_valid_name(bs, ls, colon) { m.bad = true; return }
@@ -317,8 +328,7 @@ priv fn parse_header_line_bytes(mut m: HeaderMeta, mut seen: HeaderSeen, raw: st
         'o' => if nlen == 6u64 && hdr_eq_ci(bs, ls, colon, "origin") { let v = hdr_lower_str(bs, vs, ve); hdr_set_once(mut seen.orig, mut m.bad, mut m.origin, move v) }
         'r' => if nlen == 7u64 && hdr_eq_ci(bs, ls, colon, "referer") { let v = raw[vs..ve].clone(); hdr_set_once(mut seen.ref_hdr, mut m.bad, mut m.referer, move v) }
         's' => if nlen == 14u64 && hdr_eq_ci(bs, ls, colon, "sec-fetch-site") { let v = hdr_lower_str(bs, vs, ve); hdr_set_once(mut seen.fs, mut m.bad, mut m.fetch_site, move v) }
-        'i' => if nlen == 13u64 && hdr_eq_ci(bs, ls, colon, "if-none-match") { m.if_none_match = raw[vs..ve].clone() }
-        'e' => if nlen == 6u64 && hdr_eq_ci(bs, ls, colon, "expect") && hdr_eq_ci(bs, vs, ve, "100-continue") { m.expect_100 = true }
+        'i' | 'e' | 'x' => parse_hdr_misc(mut m, mut seen, raw, bs, ls, colon, vs, ve)
         _ => {}
     }
 }

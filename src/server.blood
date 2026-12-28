@@ -13,6 +13,7 @@ pub struct HttpRequest {
     pub referer_header: str = ""
     pub fetch_site: str = ""
     pub if_none_match: str = ""
+    pub freewill_sig: str = ""
     pub accept_gzip: bool = false
     pub keep_alive: bool = false
     pub content_length: u64 = 0
@@ -159,12 +160,13 @@ pub fn parse_http_request(raw: str) -> Option<HttpRequest> {
         .Err(_) => .None
         .Ok(r) => {
             let inm = bloodkit.http.get_header(r, "if-none-match")
+            let fw_sig = bloodkit.http.get_header(r, "x-freewill-signature")
             let ae = bloodkit.http.ascii_lower_str(bloodkit.http.get_header(r, "accept-encoding"))
             .Some(HttpRequest {
                 method: r.method, path: r.path, query: r.query,
                 auth_header: r.auth_header, host_header: r.host,
                 origin_header: r.origin, referer_header: r.referer, fetch_site: r.fetch_site,
-                if_none_match: inm, accept_gzip: !ae.is_empty() && accepts_gzip(ae),
+                if_none_match: inm, freewill_sig: fw_sig, accept_gzip: !ae.is_empty() && accepts_gzip(ae),
                 keep_alive: r.keep_alive, content_length: r.content_length, body: r.body,
             })
         }
@@ -206,7 +208,7 @@ priv fn finish_http_request(buf: std.bytes.Bytes, have_headers: bool, hdr_end: u
         method: meta.method, path: meta.path, query: meta.query,
         auth_header: meta.auth, host_header: meta.host,
         origin_header: meta.origin, referer_header: meta.referer, fetch_site: meta.fetch_site,
-        if_none_match: meta.if_none_match, accept_gzip: meta.accept_gzip,
+        if_none_match: meta.if_none_match, freewill_sig: meta.freewill_sig, accept_gzip: meta.accept_gzip,
         keep_alive: meta.keep_alive, content_length: meta.clen, body: move body,
     }, guarded)
 }
