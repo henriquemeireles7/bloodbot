@@ -237,7 +237,7 @@ pub fn list_user_tables(mut db: bsqlite.Database, include_system: bool) -> Vec<T
         }
 
         let row_count: i64 = 0i64
-        let cnt_res = try db.query("SELECT COUNT(*) FROM ${qname}")
+        let cnt_res = try db.query("SELECT COUNT(*) FROM ${qname}") // clot-ok: quoted SQLite table identifier via tbl_quote_ident
         if cnt_res is .Ok(cnt_rs) {
             if !cnt_rs.rows.is_empty() {
                 row_count = row_i64(cnt_rs.rows[0u64], 0u64)

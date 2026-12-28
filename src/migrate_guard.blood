@@ -242,7 +242,7 @@ priv fn mig_parse_roster_md(openbot_dir: str, real_ob_dir: str) -> (Vec<str>, Ve
 // ---------------------------------------------------------------------------
 
 priv fn mig_load_db_sections(mut src: bsqlite.Database, tname: str, mut meta: MigOpenbotMeta) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rs = src.query("SELECT * FROM ${tbl_quote_ident(tname)}")?
+    let rs = src.query("SELECT * FROM ${tbl_quote_ident(tname)}")? // clot-ok: quoted SQLite table identifier via tbl_quote_ident
     let cols: Vec<str> = []
     for c in rs.columns { cols.push(tbl_ascii_lower(c.name)) }
     let i_id = mig_col_idx(cols, ["id", "section_id"])
@@ -258,7 +258,7 @@ priv fn mig_load_db_sections(mut src: bsqlite.Database, tname: str, mut meta: Mi
 }
 
 priv fn mig_load_db_agents_table(mut src: bsqlite.Database, tname: str, mut meta: MigOpenbotMeta) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rs = src.query("SELECT * FROM ${tbl_quote_ident(tname)}")?
+    let rs = src.query("SELECT * FROM ${tbl_quote_ident(tname)}")? // clot-ok: quoted SQLite table identifier via tbl_quote_ident
     let cols: Vec<str> = []
     for c in rs.columns { cols.push(tbl_ascii_lower(c.name)) }
     let i_id = mig_col_idx(cols, ["id", "agent_id"])
@@ -304,7 +304,7 @@ priv fn mig_parse_projection_agent(id: str, col_model: str, raw_json: str) -> Op
 }
 
 priv fn mig_load_db_projection_agents(mut src: bsqlite.Database, tname: str, mut meta: MigOpenbotMeta) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rs = src.query("SELECT agent_id, COALESCE(model, ''), COALESCE(agent_json, '') FROM ${tbl_quote_ident(tname)}")?
+    let rs = src.query("SELECT agent_id, COALESCE(model, ''), COALESCE(agent_json, '') FROM ${tbl_quote_ident(tname)}")? // clot-ok: quoted SQLite table identifier via tbl_quote_ident
     for row in rs.rows {
         let id = row_str(row, 0u64).trim()
         let col_model = row_str(row, 1u64)

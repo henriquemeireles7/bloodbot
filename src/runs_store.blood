@@ -200,7 +200,7 @@ pub fn get_attachment(mut db: bsqlite.Database, id: str) -> Option<Attachment> n
 
 pub fn list_attachments(mut db: bsqlite.Database, thread_id: str) -> Vec<Attachment> needs { std.sys.Fs } fails { bsqlite.Error } {
     let rs = if thread_id.is_empty() {
-        db.query("SELECT ${RUNS_ATTACH_COLS} FROM bb_attachments ORDER BY created_ms DESC, id DESC")?
+        db.query("SELECT ${RUNS_ATTACH_COLS} FROM bb_attachments ORDER BY created_ms DESC, id DESC")? // clot-ok: compile-time const column list (RUNS_ATTACH_COLS)
     } else {
         let params: Vec<bsqlite.OwnedVal> = [sql_text(thread_id)]
         db.query_params("SELECT ${RUNS_ATTACH_COLS} FROM bb_attachments WHERE thread_id = ? ORDER BY created_ms DESC, id DESC", params)?

@@ -217,7 +217,7 @@ pub fn list_saved_logins(
             let p: Vec<bsqlite.OwnedVal> = [sql_text(prof)]
             db.query_params("SELECT ${LOGIN_META_COLS} FROM bb_login_meta WHERE profile = ? ORDER BY name ASC, id ASC", p)?
         } else {
-            db.query("SELECT ${LOGIN_META_COLS} FROM bb_login_meta ORDER BY name ASC, id ASC")?
+            db.query("SELECT ${LOGIN_META_COLS} FROM bb_login_meta ORDER BY name ASC, id ASC")? // clot-ok: compile-time const column list (LOGIN_META_COLS)
         }
     } catch { _ => return [] }
     let out: Vec<SavedLoginMeta> = []

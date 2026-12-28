@@ -417,7 +417,7 @@ pub fn find_agent_by_name(mut db: bsqlite.Database, name: str) -> Option<Agent> 
 }
 
 pub fn list_agents(mut db: bsqlite.Database) -> Vec<Agent> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rs = db.query("SELECT ${STORE_AGENT_COLS} FROM bb_agents ORDER BY section ASC, name ASC")?
+    let rs = db.query("SELECT ${STORE_AGENT_COLS} FROM bb_agents ORDER BY section ASC, name ASC")? // clot-ok: compile-time const column list (STORE_AGENT_COLS)
     let out: Vec<Agent> = []
     for row in rs.rows { out.push(store_decode_agent(row)) }
     out
@@ -462,7 +462,7 @@ pub fn get_thread(mut db: bsqlite.Database, id: str) -> Option<Thread> needs { s
 
 pub fn list_threads(mut db: bsqlite.Database, agent_id: str) -> Vec<Thread> needs { std.sys.Fs } fails { bsqlite.Error } {
     let rs = if agent_id.is_empty() {
-        db.query("SELECT ${STORE_THREAD_COLS} FROM bb_threads ORDER BY pinned DESC, updated_ms DESC")?
+        db.query("SELECT ${STORE_THREAD_COLS} FROM bb_threads ORDER BY pinned DESC, updated_ms DESC")? // clot-ok: compile-time const column list (STORE_THREAD_COLS)
     } else {
         let params: Vec<bsqlite.OwnedVal> = [sql_text(agent_id)]
         db.query_params("SELECT ${STORE_THREAD_COLS} FROM bb_threads WHERE agent_id = ? ORDER BY pinned DESC, updated_ms DESC", params)?
@@ -517,7 +517,7 @@ pub fn add_memory(mut db: bsqlite.Database, m: Memory) needs { std.sys.Fs } fail
 
 pub fn list_memories(mut db: bsqlite.Database, agent_id: str) -> Vec<Memory> needs { std.sys.Fs } fails { bsqlite.Error } {
     let rs = if agent_id.is_empty() {
-        db.query("SELECT ${STORE_MEMORY_COLS} FROM bb_memories ORDER BY updated_ms DESC")?
+        db.query("SELECT ${STORE_MEMORY_COLS} FROM bb_memories ORDER BY updated_ms DESC")? // clot-ok: compile-time const column list (STORE_MEMORY_COLS)
     } else {
         let params: Vec<bsqlite.OwnedVal> = [sql_text(agent_id)]
         db.query_params("SELECT ${STORE_MEMORY_COLS} FROM bb_memories WHERE agent_id = ? OR scope = 'shared' ORDER BY updated_ms DESC", params)?
@@ -670,7 +670,7 @@ pub fn create_approval(mut db: bsqlite.Database, a: ApprovalItem) needs { std.sy
 
 pub fn list_approvals(mut db: bsqlite.Database, status: str) -> Vec<ApprovalItem> needs { std.sys.Fs } fails { bsqlite.Error } {
     let rs = if status.is_empty() || status == "all" {
-        db.query("SELECT ${STORE_APPROVAL_COLS} FROM bb_approvals ORDER BY created_ms DESC")?
+        db.query("SELECT ${STORE_APPROVAL_COLS} FROM bb_approvals ORDER BY created_ms DESC")? // clot-ok: compile-time const column list (STORE_APPROVAL_COLS)
     } else {
         let params: Vec<bsqlite.OwnedVal> = [sql_text(status)]
         db.query_params("SELECT ${STORE_APPROVAL_COLS} FROM bb_approvals WHERE status = ? ORDER BY created_ms DESC", params)?
@@ -724,7 +724,7 @@ pub fn delete_routine(mut db: bsqlite.Database, id: str) -> bool needs { std.sys
 }
 
 pub fn list_routines(mut db: bsqlite.Database) -> Vec<Routine> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rs = db.query("SELECT ${STORE_ROUTINE_COLS} FROM bb_routines ORDER BY name ASC")?
+    let rs = db.query("SELECT ${STORE_ROUTINE_COLS} FROM bb_routines ORDER BY name ASC")? // clot-ok: compile-time const column list (STORE_ROUTINE_COLS)
     let out: Vec<Routine> = []
     for row in rs.rows { out.push(store_decode_routine(row)) }
     out
@@ -754,9 +754,9 @@ pub fn list_mailbox(mut db: bsqlite.Database, to_agent: str, only_unread: bool) 
         let params: Vec<bsqlite.OwnedVal> = [sql_text(to_agent)]
         db.query_params("SELECT ${STORE_MAILBOX_COLS} FROM bb_mailbox WHERE to_agent = ? ORDER BY created_ms DESC", params)?
     } else if only_unread {
-        db.query("SELECT ${STORE_MAILBOX_COLS} FROM bb_mailbox WHERE status = 'unread' ORDER BY created_ms DESC")?
+        db.query("SELECT ${STORE_MAILBOX_COLS} FROM bb_mailbox WHERE status = 'unread' ORDER BY created_ms DESC")? // clot-ok: compile-time const column list (STORE_MAILBOX_COLS)
     } else {
-        db.query("SELECT ${STORE_MAILBOX_COLS} FROM bb_mailbox ORDER BY created_ms DESC")?
+        db.query("SELECT ${STORE_MAILBOX_COLS} FROM bb_mailbox ORDER BY created_ms DESC")? // clot-ok: compile-time const column list (STORE_MAILBOX_COLS)
     }
     let out: Vec<MailboxMessage> = []
     for row in rs.rows { out.push(store_decode_mailbox(row)) }

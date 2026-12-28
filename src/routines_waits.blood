@@ -387,7 +387,7 @@ pub fn list_waits(mut db: bsqlite.Database, agent_id: str, status: str, now: i64
         let p: Vec<bsqlite.OwnedVal> = [sql_text(st)]
         db.query_params("SELECT ${RW_WAIT_COLS} FROM bb_waits WHERE status = ?", p)?
     } else {
-        db.query("SELECT ${RW_WAIT_COLS} FROM bb_waits")?
+        db.query("SELECT ${RW_WAIT_COLS} FROM bb_waits")? // clot-ok: compile-time const column list (RW_WAIT_COLS)
     }
     let out: Vec<EventWait> = []
     for row in rs.rows { out.push(rw_decode_wait(row)) }

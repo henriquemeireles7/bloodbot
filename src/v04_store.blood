@@ -245,7 +245,7 @@ pub fn upsert_companion(mut db: bsqlite.Database, c: CompanionNode, token: str) 
 }
 
 pub fn list_companions(mut db: bsqlite.Database) -> Vec<CompanionNode> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rs = db.query("SELECT ${V04_COMPANION_COLS} FROM bb_companions ORDER BY name ASC, id ASC")?
+    let rs = db.query("SELECT ${V04_COMPANION_COLS} FROM bb_companions ORDER BY name ASC, id ASC")? // clot-ok: compile-time const column list (V04_COMPANION_COLS)
     let out: Vec<CompanionNode> = []
     for row in rs.rows { out.push(v04_decode_companion(row)) }
     out
@@ -324,7 +324,7 @@ pub fn v04_read_vault_plaintext_internal(mut db: bsqlite.Database, vault_id: str
 
 pub fn list_vault_meta(mut db: bsqlite.Database, kind: str) -> Vec<VaultItemMeta> needs { std.sys.Fs } fails { bsqlite.Error } {
     let rs = if kind.is_empty() || kind == "all" {
-        db.query("SELECT ${V04_VAULT_META_COLS} FROM bb_vault_items ORDER BY name ASC")?
+        db.query("SELECT ${V04_VAULT_META_COLS} FROM bb_vault_items ORDER BY name ASC")? // clot-ok: compile-time const column list (V04_VAULT_META_COLS)
     } else {
         let params: Vec<bsqlite.OwnedVal> = [sql_text(kind)]
         db.query_params("SELECT ${V04_VAULT_META_COLS} FROM bb_vault_items WHERE kind = ? ORDER BY name ASC", params)?
@@ -361,9 +361,9 @@ pub fn upsert_mcp_server(mut db: bsqlite.Database, s: McpServerConfig) needs { s
 
 pub fn list_mcp_servers(mut db: bsqlite.Database, only_enabled: bool) -> Vec<McpServerConfig> needs { std.sys.Fs } fails { bsqlite.Error } {
     let rs = if only_enabled {
-        db.query("SELECT ${V04_MCP_COLS} FROM bb_mcp_servers WHERE enabled = 1 ORDER BY name ASC, id ASC")?
+        db.query("SELECT ${V04_MCP_COLS} FROM bb_mcp_servers WHERE enabled = 1 ORDER BY name ASC, id ASC")? // clot-ok: compile-time const column list (V04_MCP_COLS)
     } else {
-        db.query("SELECT ${V04_MCP_COLS} FROM bb_mcp_servers ORDER BY name ASC, id ASC")?
+        db.query("SELECT ${V04_MCP_COLS} FROM bb_mcp_servers ORDER BY name ASC, id ASC")? // clot-ok: compile-time const column list (V04_MCP_COLS)
     }
     let out: Vec<McpServerConfig> = []
     for row in rs.rows { out.push(v04_decode_mcp(row)) }
@@ -400,7 +400,7 @@ pub fn upsert_channel(mut db: bsqlite.Database, ch: Channel) needs { std.sys.Fs,
 }
 
 pub fn list_channels(mut db: bsqlite.Database) -> Vec<Channel> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rs = db.query("SELECT ${V04_CHANNEL_COLS} FROM bb_channels ORDER BY section ASC, name ASC")?
+    let rs = db.query("SELECT ${V04_CHANNEL_COLS} FROM bb_channels ORDER BY section ASC, name ASC")? // clot-ok: compile-time const column list (V04_CHANNEL_COLS)
     let out: Vec<Channel> = []
     for row in rs.rows { out.push(v04_decode_channel(row)) }
     out

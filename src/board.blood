@@ -151,7 +151,7 @@ pub fn board_list(mut db: bsqlite.Database, status: str, owner: str, tag: str) -
         let params: Vec<bsqlite.OwnedVal> = [sql_text(owner)]
         db.query_params("SELECT ${BOARD_TASK_COLS} FROM bb_board_tasks WHERE owner = ? ORDER BY priority DESC, created_ms DESC", params)?
     } else {
-        db.query("SELECT ${BOARD_TASK_COLS} FROM bb_board_tasks ORDER BY priority DESC, created_ms DESC")?
+        db.query("SELECT ${BOARD_TASK_COLS} FROM bb_board_tasks ORDER BY priority DESC, created_ms DESC")? // clot-ok: compile-time const column list (BOARD_TASK_COLS)
     }
     let has_tag = !tag.trim().is_empty()
     let out: Vec<BoardTask> = []
@@ -236,7 +236,7 @@ pub fn board_log_outcome(mut db: bsqlite.Database, o: BoardOutcome) needs { std.
 
 pub fn board_list_outcomes(mut db: bsqlite.Database, task_id: str) -> Vec<BoardOutcome> needs { std.sys.Fs } fails { bsqlite.Error } {
     let rs = if task_id.is_empty() {
-        db.query("SELECT ${BOARD_OUTCOME_COLS} FROM bb_board_outcomes ORDER BY created_ms DESC")?
+        db.query("SELECT ${BOARD_OUTCOME_COLS} FROM bb_board_outcomes ORDER BY created_ms DESC")? // clot-ok: compile-time const column list (BOARD_OUTCOME_COLS)
     } else {
         let params: Vec<bsqlite.OwnedVal> = [sql_text(task_id)]
         db.query_params("SELECT ${BOARD_OUTCOME_COLS} FROM bb_board_outcomes WHERE task_id = ? ORDER BY created_ms DESC", params)?
@@ -287,7 +287,7 @@ pub fn build_pulse(mut db: bsqlite.Database, ts: i64) -> PulsePacket needs { std
     let total_turns: i64 = if us_rs.rows.is_empty() { 0i64 } else { row_i64(us_rs.rows[0u64], 0u64) }
     let total_tokens: i64 = if us_rs.rows.is_empty() { 0i64 } else { row_i64(us_rs.rows[0u64], 1u64) }
 
-    let active_rs = db.query("SELECT ${BOARD_TASK_COLS} FROM bb_board_tasks WHERE status = 'open' OR status = 'in_progress' ORDER BY priority DESC, updated_ms DESC LIMIT 20")?
+    let active_rs = db.query("SELECT ${BOARD_TASK_COLS} FROM bb_board_tasks WHERE status = 'open' OR status = 'in_progress' ORDER BY priority DESC, updated_ms DESC LIMIT 20")? // clot-ok: compile-time const column list (BOARD_TASK_COLS)
     let active_tasks: Vec<BoardTask> = []
     for row in active_rs.rows {
         active_tasks.push(board_decode_task(row))

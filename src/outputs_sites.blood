@@ -25,7 +25,7 @@ pub fn get_site(mut db: bsqlite.Database, slug: str) -> Option<SiteMeta> needs {
 }
 
 pub fn list_sites(mut db: bsqlite.Database) -> Vec<SiteMeta> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rs = db.query("SELECT ${OUT_SITE_COLS} FROM bb_sites ORDER BY updated_ms DESC, slug ASC")?
+    let rs = db.query("SELECT ${OUT_SITE_COLS} FROM bb_sites ORDER BY updated_ms DESC, slug ASC")? // clot-ok: compile-time const column list (OUT_SITE_COLS)
     let out: Vec<SiteMeta> = []
     for row in rs.rows { out.push(out_decode_site(row)) }
     out

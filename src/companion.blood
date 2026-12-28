@@ -254,7 +254,7 @@ priv fn comp_handle_run(body: str, workspace: str) -> CompHttpResponse needs { s
         return comp_resp_err(403u16, "blocked high-risk command")
     }
 
-    let cmd = std.sys.command("sh")
+    let cmd = std.sys.command("sh") // clot-ok: companion shell runner calls scrub_child_env with token auth and timeout
     std.sys.arg(mut cmd, "-c")
     std.sys.arg(mut cmd, cmd_str)
     scrub_child_env(mut cmd)

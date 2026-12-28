@@ -355,7 +355,7 @@ priv fn mig_copy_single_table(mut dst: bsqlite.Database, mut src: bsqlite.Databa
     }
     let cols_sql = std.text.join(col_parts, ", ")
     let ph_sql = std.text.join(ph_parts, ", ")
-    let rs = src.query("SELECT ${cols_sql} FROM ${qname}")?
+    let rs = src.query("SELECT ${cols_sql} FROM ${qname}")? // clot-ok: quoted SQLite identifiers via tbl_quote_ident
     if rs.rows.is_empty() { return 0i64 }
     let insert_sql = "INSERT OR IGNORE INTO ${qname} (${cols_sql}) VALUES (${ph_sql})"
 
@@ -481,7 +481,7 @@ priv fn mig_row_opt_bool(row: bsqlite.OutRow, idx: Option<u64>, fallback: bool) 
 
 priv fn mig_openbot_memories(mut dst: bsqlite.Database, mut src: bsqlite.Database, tname: str, dry_run: bool, ts: i64, mut report: MigrationReport) needs { std.sys.Fs } fails { bsqlite.Error } {
     let qname = tbl_quote_ident(tname)
-    let rs = src.query("SELECT * FROM ${qname}")?
+    let rs = src.query("SELECT * FROM ${qname}")? // clot-ok: quoted SQLite table identifier via tbl_quote_ident
     let cols: Vec<str> = []
     for c in rs.columns { cols.push(tbl_ascii_lower(c.name)) }
 
@@ -526,7 +526,7 @@ priv fn mig_openbot_memories(mut dst: bsqlite.Database, mut src: bsqlite.Databas
 
 priv fn mig_openbot_routines(mut dst: bsqlite.Database, mut src: bsqlite.Database, tname: str, dry_run: bool, ts: i64, mut report: MigrationReport) needs { std.sys.Fs } fails { bsqlite.Error } {
     let qname = tbl_quote_ident(tname)
-    let rs = src.query("SELECT * FROM ${qname}")?
+    let rs = src.query("SELECT * FROM ${qname}")? // clot-ok: quoted SQLite table identifier via tbl_quote_ident
     let cols: Vec<str> = []
     for c in rs.columns { cols.push(tbl_ascii_lower(c.name)) }
 
@@ -574,7 +574,7 @@ priv fn mig_openbot_routines(mut dst: bsqlite.Database, mut src: bsqlite.Databas
 
 priv fn mig_openbot_threads(mut dst: bsqlite.Database, mut src: bsqlite.Database, tname: str, dry_run: bool, ts: i64, mut report: MigrationReport) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let qname = tbl_quote_ident(tname)
-    let rs = src.query("SELECT * FROM ${qname}")?
+    let rs = src.query("SELECT * FROM ${qname}")? // clot-ok: quoted SQLite table identifier via tbl_quote_ident
     let cols: Vec<str> = []
     for c in rs.columns { cols.push(tbl_ascii_lower(c.name)) }
 

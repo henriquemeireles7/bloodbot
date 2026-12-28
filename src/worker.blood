@@ -295,7 +295,7 @@ const WRK_LAUNCH_SH: str = "log=\"$1\"; shift; \"$@\" </dev/null >/dev/null 2>>\
 const WRK_LAUNCH_TIMEOUT_NS: u64 = 5_000_000_000u64
 
 priv fn wrk_launch(bin: str, db_path: str, run_id: str, thread_id: str, log_path: str) -> Result<i64, str> needs { std.sys.Process } {
-    let cmd = std.sys.command("/bin/sh")
+    let cmd = std.sys.command("/bin/sh") // clot-ok: static WRK_LAUNCH_SH detaches worker with positional argv
     std.sys.arg(mut cmd, "-c")
     std.sys.arg(mut cmd, WRK_LAUNCH_SH)
     std.sys.arg(mut cmd, "bloodbot-launch")
@@ -709,7 +709,7 @@ pub fn stop_active_run(
 const WRK_TERM_SH: str = "all=$$(ps -A -o pid= -o ppid= 2>/dev/null | awk -v r=\"$$1\" '{k[$$2]=k[$$2] \" \" $$1} END {q=r; while (q != \"\") {n=\"\"; c=split(q, a, \" \"); for (i=1; i<=c; i++) if (a[i] in k) n=n k[a[i]]; out=out n; q=n}; print out}'); kill -TERM -\"$$1\" 2>/dev/null; kill -TERM \"$$1\" $$all 2>/dev/null; (sleep 2; kill -KILL -\"$$1\" 2>/dev/null; kill -KILL \"$$1\" $$all 2>/dev/null) >/dev/null 2>&1 </dev/null & exit 0"
 
 priv fn wrk_terminate(pid: i64) needs { std.sys.Process } {
-    let cmd = std.sys.command("/bin/sh")
+    let cmd = std.sys.command("/bin/sh") // clot-ok: static WRK_TERM_SH terminates numeric pid via positional $1
     std.sys.arg(mut cmd, "-c")
     std.sys.arg(mut cmd, WRK_TERM_SH)
     std.sys.arg(mut cmd, "bloodbot-stop")

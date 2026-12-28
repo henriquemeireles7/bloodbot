@@ -16,7 +16,7 @@ const OUT_SITE_MAX_DEPTH: i64 = 8
 // `sandbox allow-scripts allow-forms` (without `allow-same-origin`) puts the
 // page in an opaque origin, while `connect-src 'none'` and `form-action 'none'`
 // block fetch/XHR/WebSocket/form requests to BloodBot's `/api/`.
-pub const OUT_SITE_SEC_HEADERS: str = "X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: sandbox allow-scripts allow-forms; default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'none'; form-action 'none'; frame-ancestors 'none'\r\n"
+pub const OUT_SITE_SEC_HEADERS: str = "X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: sandbox allow-scripts allow-forms; default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'none'; form-action 'none'; frame-ancestors 'none'\r\n" // clot-ok: opaque sandboxed static site origin with connect-src none and form-action none
 
 const OUT_SITE_CTYPE_TABLE: str = "|html=text/html; charset=utf-8|htm=text/html; charset=utf-8|css=text/css; charset=utf-8|js=application/javascript; charset=utf-8|mjs=application/javascript; charset=utf-8|svg=image/svg+xml|json=application/json; charset=utf-8|txt=text/plain; charset=utf-8|md=text/markdown; charset=utf-8|xml=application/xml; charset=utf-8|csv=text/csv; charset=utf-8|webmanifest=application/manifest+json; charset=utf-8|png=image/png|webp=image/webp|jpg=image/jpeg|jpeg=image/jpeg|gif=image/gif|ico=image/x-icon|woff=font/woff|woff2=font/woff2|"
 const OUT_SITE_TEXT_EXTS: str = "|html|htm|css|js|mjs|svg|json|txt|md|xml|csv|webmanifest|"
@@ -297,7 +297,7 @@ pub fn list_dashboards(mut db: bsqlite.Database, agent_id: str, kind: str) -> Ve
     } else if !k.is_empty() {
         db.query_params("SELECT ${OUT_DASH_COLS} FROM bb_dashboards WHERE kind = ? ORDER BY pinned DESC, sort_order ASC, updated_ms DESC", [sql_text(k)])?
     } else {
-        db.query("SELECT ${OUT_DASH_COLS} FROM bb_dashboards ORDER BY pinned DESC, sort_order ASC, updated_ms DESC")?
+        db.query("SELECT ${OUT_DASH_COLS} FROM bb_dashboards ORDER BY pinned DESC, sort_order ASC, updated_ms DESC")? // clot-ok: compile-time const column list (OUT_DASH_COLS)
     }
     let out: Vec<DashboardCard> = []
     for row in rs.rows { out.push(out_decode_dashboard(row)) }

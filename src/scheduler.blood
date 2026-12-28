@@ -204,7 +204,7 @@ pub fn cron_is_valid(expr: str) -> bool {
 }
 
 pub fn run_shell_gate_capture(gate_cmd: str) -> (bool, i64, str) needs { std.sys.Process, std.sys.Env } {
-    let cmd = std.sys.command("sh")
+    let cmd = std.sys.command("sh") // clot-ok: routine gate command calls scrub_child_env with timeout
     std.sys.arg(mut cmd, "-c")
     std.sys.arg(mut cmd, gate_cmd)
     cmd.stdout = std.sys.Stream.Capture
@@ -223,7 +223,7 @@ pub fn run_shell_gate_capture(gate_cmd: str) -> (bool, i64, str) needs { std.sys
 }
 
 priv fn run_shell_gate(gate_cmd: str) -> bool needs { std.sys.Process, std.sys.Env } {
-    let cmd = std.sys.command("sh")
+    let cmd = std.sys.command("sh") // clot-ok: routine gate command calls scrub_child_env with timeout
     std.sys.arg(mut cmd, "-c")
     std.sys.arg(mut cmd, gate_cmd)
     scrub_child_env(mut cmd)
