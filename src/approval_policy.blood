@@ -1,0 +1,606 @@
+namespace bloodbot
+
+// 3-Mode Approval Policy Engine + Away Mode, scoped allow/ask/block rules,
+// unattended approval card expiry, preview/suggestion cards, HTTP routes & MCP tools.
+
+pub const DEFAULT_UNATTENDED_APPROVAL_EXPIRE_MS: i64 = 1_800_000i64
+
+@derive(std.Json, Eq, Show)
+pub struct ApprovalPolicyConfig {
+    pub space_id: str = "default"
+    pub mode: str = "ask"
+    pub away_mode: str = "ask"
+    pub unattended_expire_ms: i64 = 1_800_000i64
+    pub updated_ms: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ApprovalPolicyResponse {
+    pub ok: bool = true
+    pub space_id: str = "default"
+    pub mode: str = "ask"
+    pub away_mode: str = "ask"
+    pub unattended_expire_ms: i64 = 1_800_000i64
+    pub updated_ms: i64 = 0i64
+    pub rules_count: i64 = 0i64
+    pub credential_proxy_configured: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ApprovalRule {
+    pub id: str = ""
+    pub space_id: str = "default"
+    pub scope: str = ""
+    pub target: str = ""
+    pub action: str = "ask"
+    pub created_ms: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ApprovalEvalRequest {
+    pub space_id: str = "default"
+    pub tool: str = ""
+    pub site: str = ""
+    pub command: str = ""
+    pub args_json: str = ""
+    pub is_away: bool = false
+    pub is_consequential: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ApprovalEvalDecision {
+    pub decision: str = "ask"
+    pub effective_mode: str = "ask"
+    pub consequential: bool = false
+    pub hard_ask_override: bool = false
+    pub reason: str = ""
+    pub matched_rule_id: str = ""
+    pub matched_scope: str = ""
+    pub matched_target: str = ""
+    pub normalized_site: str = ""
+    pub normalized_command: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ApprovalRuleSuggestion {
+    pub preview_only: bool = true
+    pub requires_human_confirmation: bool = true
+    pub valid: bool = true
+    pub error: str = ""
+    pub space_id: str = "default"
+    pub scope: str = ""
+    pub target: str = ""
+    pub action: str = ""
+    pub reason: str = ""
+    pub current_decision: str = ""
+    pub projected_decision: str = ""
+    pub diff_summary: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ApprovalExpireResult {
+    pub ok: bool = true
+    pub expired_count: i64 = 0i64
+    pub cutoff_ms: i64 = 0i64
+    pub ttl_ms: i64 = 1_800_000i64
+}
+
+// ---------------------------------------------------------------------------
+// Idempotent Schema
+// ---------------------------------------------------------------------------
+
+pub fn ensure_approval_policy_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let ddl = """
+        CREATE TABLE IF NOT EXISTS bb_approval_policy (
+            space_id TEXT PRIMARY KEY,
+            mode TEXT NOT NULL DEFAULT 'ask',
+            away_mode TEXT NOT NULL DEFAULT 'ask',
+            updated_ms INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS bb_approval_rules (
+            id TEXT PRIMARY KEY,
+            space_id TEXT NOT NULL DEFAULT 'default',
+            scope TEXT NOT NULL,
+            target TEXT NOT NULL,
+            action TEXT NOT NULL,
+            created_ms INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_bb_approval_rules_space_scope
+            ON bb_approval_rules(space_id, scope, target);
+    """
+    let _ = db.exec(ddl)?
+}
+
+// ---------------------------------------------------------------------------
+// Mode & Rule Normalization
+// ---------------------------------------------------------------------------
+
+priv fn ap_clean_space(space_id: str) -> str {
+    let s = space_id.trim()
+    if s.is_empty() { "default" } else { s }
+}
+
+pub fn approval_mode_rank(mode: str) -> i64 {
+    if mode == "ask" { 2i64 } else if mode == "auto" { 1i64 } else { 0i64 }
+}
+
+pub fn normalize_approval_mode(raw: str) -> Result<str, str> {
+    let m = std.text.ascii_lower_str(raw.trim())
+    if m == "ask" || m == "auto" || m == "never_ask" { return .Ok(m) }
+    .Err("invalid approval mode '${raw}' (expected ask, auto, or never_ask)")
+}
+
+priv fn ap_strictest_mode(a: str, b: str) -> str {
+    if approval_mode_rank(a) >= approval_mode_rank(b) { a.clone() } else { b.clone() }
+}
+
+pub fn effective_approval_mode(policy: ApprovalPolicyConfig, is_away: bool) -> str {
+    let main_m = match normalize_approval_mode(policy.mode) { .Ok(v) => v, .Err(_) => "ask" }
+    if !is_away { return main_m }
+    let away_m = match normalize_approval_mode(policy.away_mode) { .Ok(v) => v, .Err(_) => "ask" }
+    ap_strictest_mode(main_m, away_m)
+}
+
+pub fn approval_decision_rank(decision: str) -> i64 {
+    if decision == "block" { 3i64 } else if decision == "ask" { 2i64 } else if decision == "allow" { 1i64 } else { 0i64 }
+}
+
+priv fn ap_normalize_scope(raw: str) -> Result<str, str> {
+    let s = std.text.ascii_lower_str(raw.trim())
+    if s == "tool" || s == "site" || s == "command" { return .Ok(s) }
+    .Err("invalid approval rule scope '${raw}' (expected tool, site, or command)")
+}
+
+priv fn ap_normalize_action(raw: str) -> Result<str, str> {
+    let a = std.text.ascii_lower_str(raw.trim())
+    if a == "block" || a == "ask" || a == "allow" { return .Ok(a) }
+    .Err("invalid approval rule action '${raw}' (expected block, ask, or allow)")
+}
+
+priv fn ap_normalize_rule_target(scope: str, raw_target: str, action: str) -> Result<str, str> {
+    if scope == "site" { return normalize_site_rule_target(raw_target, action) }
+    if scope == "command" { return normalize_command_rule_target(raw_target, action) }
+    let t = std.text.ascii_lower_str(raw_target.trim())
+    if t.is_empty() || t.len() > 160u64 || ap_has_ctl_or_space(t) {
+        return .Err("invalid tool rule target")
+    }
+    .Ok(t)
+}
+
+pub fn unattended_approval_ttl_ms() -> i64 needs { std.sys.Env } {
+    let raw = std.sys.Env.var("BLOODBOT_UNATTENDED_APPROVAL_EXPIRE_MS") ?? ""
+    if raw.trim().is_empty() { return DEFAULT_UNATTENDED_APPROVAL_EXPIRE_MS }
+    let parsed: i64 = try { std.num.parse_i64(raw.trim())? } catch { std.Malformed { .. } | std.Overflow { .. } => 0i64 }
+    if parsed > 0i64 { parsed } else { DEFAULT_UNATTENDED_APPROVAL_EXPIRE_MS }
+}
+
+// ---------------------------------------------------------------------------
+// Policy & Rule Persistence
+// ---------------------------------------------------------------------------
+
+pub fn get_approval_policy(mut db: bsqlite.Database, space_id: str) -> ApprovalPolicyConfig needs { std.sys.Fs, std.sys.Env } fails { bsqlite.Error } {
+    ensure_approval_policy_schema(mut db)?
+    let sp = ap_clean_space(space_id)
+    let ttl = unattended_approval_ttl_ms()
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(sp)]
+    let rs = db.query_params("SELECT space_id, mode, away_mode, updated_ms FROM bb_approval_policy WHERE space_id = ? LIMIT 1", params)?
+    if rs.rows.is_empty() {
+        return ApprovalPolicyConfig { space_id: sp, mode: "ask", away_mode: "ask", unattended_expire_ms: ttl, updated_ms: 0i64 }
+    }
+    let row = rs.rows[0u64]
+    let m = match normalize_approval_mode(row_str(row, 1u64)) { .Ok(v) => v, .Err(_) => "ask" }
+    let am_raw = match normalize_approval_mode(row_str(row, 2u64)) { .Ok(v) => v, .Err(_) => "ask" }
+    ApprovalPolicyConfig {
+        space_id: row_str(row, 0u64),
+        mode: m.clone(),
+        away_mode: ap_strictest_mode(m, am_raw),
+        unattended_expire_ms: ttl,
+        updated_ms: row_i64(row, 3u64),
+    }
+}
+
+pub fn save_approval_policy(
+    mut db: bsqlite.Database, space_id: str, mode_raw: str, away_raw: str, has_away: bool, ts: i64,
+) -> Result<ApprovalPolicyConfig, str> needs { std.sys.Fs, std.sys.Env } fails { bsqlite.Error } {
+    let cur = get_approval_policy(mut db, space_id)?
+    let sp = ap_clean_space(space_id)
+    let next_mode = if mode_raw.trim().is_empty() {
+        cur.mode.clone()
+    } else {
+        match normalize_approval_mode(mode_raw) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    }
+    let next_away = if has_away && !away_raw.trim().is_empty() {
+        let parsed = match normalize_approval_mode(away_raw) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        if approval_mode_rank(parsed) < approval_mode_rank(next_mode) {
+            return .Err("away_mode '${parsed}' must be equal or stricter than mode '${next_mode}'")
+        }
+        parsed
+    } else {
+        ap_strictest_mode(next_mode, cur.away_mode)
+    }
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(sp), sql_text(next_mode), sql_text(next_away), sql_int(ts)]
+    let _ = db.exec_params("INSERT OR REPLACE INTO bb_approval_policy (space_id, mode, away_mode, updated_ms) VALUES (?, ?, ?, ?)", params)?
+    .Ok(ApprovalPolicyConfig {
+        space_id: sp, mode: next_mode, away_mode: next_away,
+        unattended_expire_ms: cur.unattended_expire_ms, updated_ms: ts,
+    })
+}
+
+priv fn ap_decode_rule(row: bsqlite.OutRow) -> ApprovalRule {
+    ApprovalRule {
+        id: row_str(row, 0u64), space_id: row_str(row, 1u64),
+        scope: row_str(row, 2u64), target: row_str(row, 3u64),
+        action: row_str(row, 4u64), created_ms: row_i64(row, 5u64),
+    }
+}
+
+pub fn list_approval_rules(mut db: bsqlite.Database, space_id: str, scope: str) -> Vec<ApprovalRule> needs { std.sys.Fs } fails { bsqlite.Error } {
+    ensure_approval_policy_schema(mut db)?
+    let sp = ap_clean_space(space_id)
+    let sc = std.text.ascii_lower_str(scope.trim())
+    let rs = if sc.is_empty() {
+        let params: Vec<bsqlite.OwnedVal> = [sql_text(sp)]
+        db.query_params("SELECT id, space_id, scope, target, action, created_ms FROM bb_approval_rules WHERE space_id = ? OR space_id = '*' ORDER BY created_ms DESC, id ASC", params)?
+    } else {
+        let params: Vec<bsqlite.OwnedVal> = [sql_text(sp), sql_text(sc)]
+        db.query_params("SELECT id, space_id, scope, target, action, created_ms FROM bb_approval_rules WHERE (space_id = ? OR space_id = '*') AND scope = ? ORDER BY created_ms DESC, id ASC", params)?
+    }
+    let out: Vec<ApprovalRule> = []
+    for row in rs.rows { out.push(ap_decode_rule(row)) }
+    out
+}
+
+pub fn save_approval_rule(
+    mut db: bsqlite.Database, space_id: str, scope_raw: str, target_raw: str, action_raw: str, ts: i64,
+) -> Result<ApprovalRule, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    ensure_approval_policy_schema(mut db)?
+    let sp = ap_clean_space(space_id)
+    let scope = match ap_normalize_scope(scope_raw) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let action = match ap_normalize_action(action_raw) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let target = match ap_normalize_rule_target(scope, target_raw, action) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let find_p: Vec<bsqlite.OwnedVal> = [sql_text(sp), sql_text(scope), sql_text(target)]
+    let existing = db.query_params("SELECT id FROM bb_approval_rules WHERE space_id = ? AND scope = ? AND target = ? LIMIT 1", find_p)?
+    let id = if existing.rows.is_empty() { make_id("apr_rule") } else { row_str(existing.rows[0u64], 0u64) }
+    let rule = ApprovalRule { id: id, space_id: sp, scope: scope, target: target, action: action, created_ms: ts }
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(rule.id), sql_text(rule.space_id), sql_text(rule.scope),
+        sql_text(rule.target), sql_text(rule.action), sql_int(rule.created_ms),
+    ]
+    let _ = db.exec_params("INSERT OR REPLACE INTO bb_approval_rules (id, space_id, scope, target, action, created_ms) VALUES (?, ?, ?, ?, ?, ?)", params)?
+    .Ok(rule)
+}
+
+pub fn delete_approval_rule(mut db: bsqlite.Database, id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    ensure_approval_policy_schema(mut db)?
+    let clean = id.trim()
+    if clean.is_empty() { return false }
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(clean)]
+    let n = db.exec_params("DELETE FROM bb_approval_rules WHERE id = ?", params)?
+    n > 0i64
+}
+
+// ---------------------------------------------------------------------------
+// 3-Mode Evaluation Engine (Precedence: block > ask > allow > mode_default)
+// ---------------------------------------------------------------------------
+
+priv fn ap_rule_matches_req(rule: ApprovalRule, req: ApprovalEvalRequest) -> bool {
+    if rule.scope == "tool" {
+        let t = std.text.ascii_lower_str(req.tool.trim())
+        return !t.is_empty() && t == std.text.ascii_lower_str(rule.target.trim())
+    }
+    if rule.scope == "site" {
+        return !req.site.trim().is_empty() && site_rule_matches(rule.target, rule.action, req.site)
+    }
+    if rule.scope == "command" {
+        return !req.command.trim().is_empty() && command_rule_matches(rule.target, rule.action, req.command)
+    }
+    false
+}
+
+priv fn ap_strictest_rule(rules: [ApprovalRule], req: ApprovalEvalRequest) -> Option<ApprovalRule> {
+    let best: Option<ApprovalRule> = .None
+    let best_rank: i64 = 0i64
+    for r in rules {
+        if !ap_rule_matches_req(r, req) { continue }
+        let rk = approval_decision_rank(r.action)
+        if rk > best_rank {
+            best_rank = rk
+            best = .Some(r.clone())
+        }
+    }
+    best
+}
+
+priv fn ap_mode_default(eff_mode: str, req: ApprovalEvalRequest, consequential: bool, cmd_risk: str) -> (str, str) {
+    if eff_mode == "never_ask" {
+        return ("allow", "mode default: never_ask")
+    }
+    if eff_mode == "auto" {
+        if consequential || cmd_risk == "high" || cmd_risk == "medium" {
+            return ("ask", "mode default: auto asks on consequential or medium/high-risk actions")
+        }
+        return ("allow", "mode default: auto allows routine low-risk action")
+    }
+    if consequential || !req.command.trim().is_empty() || !req.site.trim().is_empty() || !is_safe_local_read_tool(req.tool, req.args_json) {
+        return ("ask", "mode default: ask requires approval")
+    }
+    ("allow", "mode default: ask allows safe read-only query")
+}
+
+pub fn evaluate_approval_with(policy: ApprovalPolicyConfig, rules: [ApprovalRule], req: ApprovalEvalRequest) -> ApprovalEvalDecision {
+    let eff_mode = effective_approval_mode(policy, req.is_away)
+    let norm_site = if req.site.trim().is_empty() { "" } else { registrable_domain(req.site) }
+    let norm_cmd = if req.command.trim().is_empty() { "" } else { "shell:${normalize_shell_command(req.command)}" }
+    let cmd_risk = if req.command.trim().is_empty() { "low" } else { classify_command_risk(ap_strip_shell_prefix(req.command)) }
+    let (leak_conseq, leak_reason) = is_outbound_leak_action(req.tool, req.args_json)
+    let (is_hard, hard_reason) = detect_hard_ask_override(req.tool, req.args_json)
+    let consequential = req.is_consequential || leak_conseq || is_hard || cmd_risk != "low"
+    let matched = ap_strictest_rule(rules, req)
+    let out = ApprovalEvalDecision {
+        decision: "ask", effective_mode: eff_mode.clone(), consequential: consequential,
+        hard_ask_override: is_hard, normalized_site: norm_site, normalized_command: norm_cmd,
+    }
+    if matched is .Some(r) && r.action == "block" {
+        out.decision = "block"
+        out.matched_rule_id = r.id.clone()
+        out.matched_scope = r.scope.clone()
+        out.matched_target = r.target.clone()
+        out.reason = "blocked by ${r.scope} rule (${r.target})"
+        return out
+    }
+    if is_hard {
+        out.decision = "ask"
+        out.reason = hard_reason
+        return out
+    }
+    if matched is .Some(r) {
+        out.decision = r.action.clone()
+        out.matched_rule_id = r.id.clone()
+        out.matched_scope = r.scope.clone()
+        out.matched_target = r.target.clone()
+        out.reason = "matched ${r.scope} rule (${r.target}) -> ${r.action}"
+        return out
+    }
+    let (def_dec, def_reason) = ap_mode_default(eff_mode, req, consequential, cmd_risk)
+    out.decision = def_dec
+    out.reason = if leak_conseq && out.decision == "ask" { leak_reason } else { def_reason }
+    out
+}
+
+pub fn evaluate_approval_request(mut db: bsqlite.Database, req: ApprovalEvalRequest) -> ApprovalEvalDecision needs { std.sys.Fs, std.sys.Env } fails { bsqlite.Error } {
+    let policy = get_approval_policy(mut db, req.space_id)?
+    let rules = list_approval_rules(mut db, req.space_id, "")?
+    evaluate_approval_with(policy, rules.view_of(), req)
+}
+
+pub fn evaluate_approval_batch_with(policy: ApprovalPolicyConfig, rules: [ApprovalRule], reqs: [ApprovalEvalRequest]) -> ApprovalEvalDecision {
+    if reqs.is_empty() {
+        return ApprovalEvalDecision {
+            decision: "allow", effective_mode: effective_approval_mode(policy, false),
+            reason: "empty batch",
+        }
+    }
+    let strictest = evaluate_approval_with(policy, rules, reqs[0u64])
+    for i in 1u64..reqs.len {
+        let cur = evaluate_approval_with(policy, rules, reqs[i])
+        if approval_decision_rank(cur.decision) > approval_decision_rank(strictest.decision) {
+            strictest = cur
+        }
+    }
+    strictest
+}
+
+pub fn evaluate_approval_batch(mut db: bsqlite.Database, space_id: str, reqs: [ApprovalEvalRequest]) -> ApprovalEvalDecision needs { std.sys.Fs, std.sys.Env } fails { bsqlite.Error } {
+    let policy = get_approval_policy(mut db, space_id)?
+    let rules = list_approval_rules(mut db, space_id, "")?
+    evaluate_approval_batch_with(policy, rules.view_of(), reqs)
+}
+
+// ---------------------------------------------------------------------------
+// Non-Mutating Rule Suggestion Preview Card (MCP suggest_approval_rule)
+// ---------------------------------------------------------------------------
+
+pub fn suggest_approval_rule_preview(
+    mut db: bsqlite.Database, space_id: str, scope_raw: str, target_raw: str, action_raw: str, reason: str, is_away: bool,
+) -> ApprovalRuleSuggestion needs { std.sys.Fs, std.sys.Env } fails { bsqlite.Error } {
+    let sp = ap_clean_space(space_id)
+    let scope = match ap_normalize_scope(scope_raw) {
+        .Ok(v) => v
+        .Err(e) => return ApprovalRuleSuggestion { valid: false, error: e, space_id: sp, scope: scope_raw.clone(), target: target_raw.clone(), action: action_raw.clone(), reason: reason.clone() }
+    }
+    let action = match ap_normalize_action(action_raw) {
+        .Ok(v) => v
+        .Err(e) => return ApprovalRuleSuggestion { valid: false, error: e, space_id: sp, scope: scope, target: target_raw.clone(), action: action_raw.clone(), reason: reason.clone() }
+    }
+    let target = match ap_normalize_rule_target(scope, target_raw, action) {
+        .Ok(v) => v
+        .Err(e) => return ApprovalRuleSuggestion { valid: false, error: e, space_id: sp, scope: scope, target: target_raw.clone(), action: action, reason: reason.clone() }
+    }
+    let policy = get_approval_policy(mut db, sp)?
+    let rules = list_approval_rules(mut db, sp, "")?
+    let sample = ApprovalEvalRequest {
+        space_id: sp.clone(),
+        tool: if scope == "tool" { target.clone() } else { "" },
+        site: if scope == "site" { target.clone() } else { "" },
+        command: if scope == "command" { target.clone() } else { "" },
+        is_away: is_away,
+    }
+    let before = evaluate_approval_with(policy, rules.view_of(), sample)
+    let projected_rules: Vec<ApprovalRule> = []
+    for r in rules {
+        if !(r.space_id == sp && r.scope == scope && r.target == target) { projected_rules.push(r.clone()) }
+    }
+    projected_rules.push(ApprovalRule { id: "preview", space_id: sp.clone(), scope: scope.clone(), target: target.clone(), action: action.clone(), created_ms: 0i64 })
+    let after = evaluate_approval_with(policy, projected_rules.view_of(), sample)
+    ApprovalRuleSuggestion {
+        preview_only: true, requires_human_confirmation: true, valid: true,
+        space_id: sp, scope: scope.clone(), target: target.clone(), action: action.clone(),
+        reason: reason.clone(),
+        current_decision: before.decision.clone(),
+        projected_decision: after.decision.clone(),
+        diff_summary: "${scope} ${target}: ${before.decision} -> ${after.decision} (proposed rule: ${action})",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unattended Approval Card Expiry (Never Blocks Interactive Chats)
+// ---------------------------------------------------------------------------
+
+// Pending cards nobody is watching: no chat thread (routine/webhook/CRM runs)
+// or an explicit unattended thread/kind. Interactive chat cards never match.
+priv const AP_UNATTENDED_WHERE: str = "status = 'pending' AND created_ms > 0 AND created_ms <= ? AND (thread_id = '' OR thread_id LIKE 'routine:%' OR thread_id LIKE 'webhook:%' OR thread_id LIKE 'away:%' OR thread_id LIKE 'cron:%' OR kind IN ('routine', 'webhook', 'unattended', 'away', 'background', 'external'))"
+
+pub fn expire_unattended_approvals(mut db: bsqlite.Database, now_ts: i64) -> ApprovalExpireResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
+    let ttl = unattended_approval_ttl_ms()
+    let cutoff = now_ts - ttl
+    if cutoff <= 0i64 {
+        return ApprovalExpireResult { ok: true, expired_count: 0i64, cutoff_ms: cutoff, ttl_ms: ttl }
+    }
+    let note = "expired: unattended approval timed out"
+    let sel_p: Vec<bsqlite.OwnedVal> = [sql_int(cutoff)]
+    let rs = db.query_params("SELECT id FROM bb_approvals WHERE ${AP_UNATTENDED_WHERE}", sel_p)?
+    let ids: Vec<str> = []
+    for row in rs.rows { ids.push(row_str(row, 0u64)) }
+    if ids.is_empty() {
+        return ApprovalExpireResult { ok: true, expired_count: 0i64, cutoff_ms: cutoff, ttl_ms: ttl }
+    }
+    let upd_p: Vec<bsqlite.OwnedVal> = [sql_text(note), sql_int(now_ts), sql_int(cutoff)]
+    let upd_sql = "UPDATE bb_approvals SET status = 'expired', decision_note = ?, decided_ms = ? WHERE ${AP_UNATTENDED_WHERE}"
+    let n = db_exec_params_retry(mut db, upd_sql, upd_p.view_of())?
+    for aid in ids { rw_on_approval_decided(mut db, aid, "expired", note, now_ts) }
+    ApprovalExpireResult { ok: true, expired_count: n, cutoff_ms: cutoff, ttl_ms: ttl }
+}
+
+// ---------------------------------------------------------------------------
+// HTTP Routes & MCP Tools (wired via src/settings_routes.blood)
+// ---------------------------------------------------------------------------
+
+priv fn ap_policy_response(mut db: bsqlite.Database, cfg: ApprovalPolicyConfig) -> ApprovalPolicyResponse needs { std.sys.Fs, std.sys.Env } fails { bsqlite.Error } {
+    let rules = list_approval_rules(mut db, cfg.space_id, "")?
+    let proxy_set = !(std.sys.Env.var("BLOODBOT_CREDENTIAL_PROXY_URL") ?? "").trim().is_empty()
+    ApprovalPolicyResponse {
+        ok: true, space_id: cfg.space_id.clone(), mode: cfg.mode.clone(), away_mode: cfg.away_mode.clone(),
+        unattended_expire_ms: cfg.unattended_expire_ms, updated_ms: cfg.updated_ms,
+        rules_count: rules.len().to_i64(), credential_proxy_configured: proxy_set,
+    }
+}
+
+priv fn ap_parse_eval_item(c: std.json.Cursor, def_space: str, def_away: bool) -> ApprovalEvalRequest {
+    let opt: Option<std.json.Cursor> = .Some(c)
+    ApprovalEvalRequest {
+        space_id: arg_str(opt, "space_id", def_space),
+        tool: arg_str(opt, "tool", ""),
+        site: arg_str(opt, "site", ""),
+        command: arg_str(opt, "command", ""),
+        args_json: arg_str(opt, "args_json", ""),
+        is_away: arg_bool(opt, "is_away", def_away),
+        is_consequential: arg_bool(opt, "is_consequential", false),
+    }
+}
+
+priv fn ap_preview_from_args(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> ApprovalEvalDecision needs { std.sys.Fs, std.sys.Env } fails { bsqlite.Error } {
+    let sp = ap_clean_space(arg_str(args, "space_id", "default"))
+    let def_away = arg_bool(args, "is_away", false)
+    if args is .Some(c) {
+        let items: Vec<ApprovalEvalRequest> = try {
+            let out: Vec<ApprovalEvalRequest> = []
+            if c.get_field("items")? is .Some(arr) {
+                let it = arr
+                while it.next_elem()? is .Some(el) { out.push(ap_parse_eval_item(el, sp, def_away)) }
+            }
+            out
+        } catch { std.json.Bad { .. } => [] }
+        if !items.is_empty() {
+            return evaluate_approval_batch(mut db, sp, items.view_of())?
+        }
+    }
+    let single = ApprovalEvalRequest {
+        space_id: sp,
+        tool: arg_str(args, "tool", ""),
+        site: arg_str(args, "site", ""),
+        command: arg_str(args, "command", ""),
+        args_json: arg_str(args, "args_json", ""),
+        is_away: def_away,
+        is_consequential: arg_bool(args, "is_consequential", false),
+    }
+    evaluate_approval_request(mut db, single)?
+}
+
+pub fn ap_specs(mut w: Vec<ToolSpec>) {
+    push_tool_spec(mut w, "suggest_approval_rule", "Suggest an approval policy rule change as a structured preview diff card for human review; never modifies rules directly", r#"{"type":"object","properties":{"space_id":{"type":"string"},"scope":{"type":"string","enum":["tool","site","command"]},"target":{"type":"string"},"action":{"type":"string","enum":["block","ask","allow"]},"reason":{"type":"string"},"is_away":{"type":"boolean"}},"required":["scope","target","action"]}"#)
+    push_tool_spec(mut w, "preview_approval_decision", "Dry-run the 3-mode approval policy engine to preview whether a tool, site, or shell command would be allowed, asked, or blocked", r#"{"type":"object","properties":{"space_id":{"type":"string"},"tool":{"type":"string"},"site":{"type":"string"},"command":{"type":"string"},"args_json":{"type":"string"},"is_away":{"type":"boolean"}},"required":[]}"#)
+}
+
+pub fn ap_call_tool(mut db: bsqlite.Database, tool_name: str, args: Option<std.json.Cursor>) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Env } {
+    if tool_name != "suggest_approval_rule" && tool_name != "preview_approval_decision" { return .None }
+    let r: (bool, str) = try {
+        if tool_name == "suggest_approval_rule" {
+            let card = suggest_approval_rule_preview(
+                mut db,
+                arg_str(args, "space_id", "default"),
+                arg_str(args, "scope", ""),
+                arg_str(args, "target", ""),
+                arg_str(args, "action", ""),
+                arg_str(args, "reason", ""),
+                arg_bool(args, "is_away", false),
+            )?
+            (card.valid, std.json.encode(card))
+        } else {
+            let dec = ap_preview_from_args(mut db, args)?
+            (true, std.json.encode(dec))
+        }
+    } catch { e => mcp04_db_res(e) }
+    .Some(r)
+}
+
+priv fn ap_post_route(mut db: bsqlite.Database, req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let raw = std.bytes.of_str(if req.body.trim().is_empty() { "{}" } else { req.body })
+    let args: Option<std.json.Cursor> = .Some(std.json.Cursor.new(raw.view_of()))
+    if req.path == "/api/approvals/policy" {
+        let has_away = st_has(args, "away_mode")
+        let res = save_approval_policy(
+            mut db, arg_str(args, "space_id", "default"), arg_str(args, "mode", ""),
+            arg_str(args, "away_mode", ""), has_away, now_ms(),
+        )?
+        return match move res {
+            .Ok(cfg) => .Some(http_json(200u16, "OK", std.json.encode(ap_policy_response(mut db, cfg)?)))
+            .Err(msg) => .Some(http_error(400u16, msg))
+        }
+    }
+    if req.path == "/api/approvals/rules" {
+        let res = save_approval_rule(
+            mut db, arg_str(args, "space_id", "default"), arg_str(args, "scope", ""),
+            arg_str(args, "target", ""), arg_str(args, "action", ""), now_ms(),
+        )?
+        return match move res {
+            .Ok(rule) => .Some(http_json(200u16, "OK", std.json.encode(rule)))
+            .Err(msg) => .Some(http_error(400u16, msg))
+        }
+    }
+    if req.path == "/api/approvals/preview" {
+        return .Some(http_json(200u16, "OK", std.json.encode(ap_preview_from_args(mut db, args)?)))
+    }
+    if req.path == "/api/approvals/expire" {
+        return .Some(http_json(200u16, "OK", std.json.encode(expire_unattended_approvals(mut db, now_ms())?)))
+    }
+    .None
+}
+
+pub fn handle_approval_policy_route(mut db: bsqlite.Database, req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    if req.method == "GET" && req.path == "/api/approvals/policy" {
+        let cfg = get_approval_policy(mut db, query_param(req.query, "space_id"))?
+        return .Some(http_json(200u16, "OK", std.json.encode(ap_policy_response(mut db, cfg)?)))
+    }
+    if req.method == "GET" && req.path == "/api/approvals/rules" {
+        let rules = list_approval_rules(mut db, query_param(req.query, "space_id"), query_param(req.query, "scope"))?
+        return .Some(http_json(200u16, "OK", std.json.encode(rules)))
+    }
+    if req.method == "DELETE" {
+        if seg_after(req.path, "/api/approvals/rules/") is .Some(rid) {
+            return .Some(http_json(200u16, "OK", std.json.encode(DeletePayload { ok: true, deleted: delete_approval_rule(mut db, rid)? })))
+        }
+        return .None
+    }
+    if req.method == "POST" { return ap_post_route(mut db, req)? }
+    .None
+}

@@ -14,6 +14,7 @@ priv fn st_specs(mut w: Vec<ToolSpec>) {
     push_tool_spec(mut w, "save_api_key", "Save an API key encrypted at rest (replaces one with the same name). The answer holds only the name and a masked hint", r#"{"type":"object","properties":{"name":{"type":"string","description":"Letters, digits, _ . -"},"value":{"type":"string"},"scope":{"type":"string"}},"required":["name","value"]}"#)
     push_tool_spec(mut w, "remove_api_key", "Remove a saved API key by name or id. Needs confirm:true", r#"{"type":"object","properties":{"name":{"type":"string"},"confirm":{"type":"boolean"}},"required":["name","confirm"]}"#)
     push_tool_spec(mut w, "set_commit_co_author", "Set the co-author trailer agents add to git commits, as Name <email>; empty turns it off", r#"{"type":"object","properties":{"co_author":{"type":"string"}},"required":["co_author"]}"#)
+    ap_specs(mut w)
 }
 
 pub fn read_settings(mut db: bsqlite.Database) -> SettingsView needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -93,6 +94,7 @@ priv fn st_call_keys(mut db: bsqlite.Database, tool_name: str, args: Option<std.
 }
 
 priv fn st_call_tool(mut db: bsqlite.Database, tool_name: str, args: Option<std.json.Cursor>) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if ap_call_tool(mut db, tool_name, args) is .Some(ap_r) { return .Some(ap_r) }
     let key = arg_str(args, "id", arg_str(args, "name", ""))
     let r: (bool, str) = try {
         if tool_name == "list_mcp_servers" { (true, std.json.encode(list_mcp_servers(mut db, false)?)) }
@@ -110,8 +112,10 @@ priv fn st_http(r: (bool, str)) -> HttpResponse {
 }
 
 // GET /api/settings, POST /api/settings {commit_co_author},
-// POST /api/mcp/save, POST /api/mcp/<id>/test, POST /api/keys, POST /api/keys/delete.
+// POST /api/mcp/save, POST /api/mcp/<id>/test, POST /api/keys, POST /api/keys/delete,
+// plus /api/approvals/{policy,rules,rules/:id,preview,expire}.
 pub fn handle_settings_route(mut db: bsqlite.Database, req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    if handle_approval_policy_route(mut db, req)? is .Some(ap_res) { return .Some(ap_res) }
     if req.method == "GET" && req.path == "/api/settings" { return .Some(http_json(200u16, "OK", std.json.encode(read_settings(mut db)?))) }
     if req.method != "POST" { return .None }
     let raw = std.bytes.of_str(if req.body.trim().is_empty() { "{}" } else { req.body })

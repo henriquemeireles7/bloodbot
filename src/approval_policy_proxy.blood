@@ -1,0 +1,288 @@
+namespace bloodbot
+
+// Optional OneCLI-compatible Credential Proxy helper.
+// Gated by BLOODBOT_CREDENTIAL_PROXY_URL:
+// - Refuses non-HTTPS unless the host is strict loopback (localhost, 127.0.0.1, ::1).
+// - Validates `oc_agent_` token format and explicitly rejects `oc_key_` and `oc_auth_`.
+// - Sets HTTPS_PROXY / HTTP_PROXY / NO_PROXY without clobbering user-supplied ONECLI_* vars.
+// - Falls back safely (leaves cmd.env untouched) when proxy is unreachable.
+
+@derive(std.Json, Eq, Show)
+pub struct CredentialProxyStatus {
+    pub applied: bool = false
+    pub reason: str = ""
+    pub proxy_origin: str = ""
+    pub token_hint: str = ""
+}
+
+pub struct ParsedProxyUrl {
+    pub scheme: str = ""
+    pub userinfo: str = ""
+    pub host: str = ""
+    pub port: u16 = 0u16
+    pub is_ipv6: bool = false
+    pub host_port: str = ""
+}
+
+priv fn cpx_mask_token(tok: str) -> str {
+    if tok.len() < 12u64 { return "****" }
+    let tail = tok[(tok.len() - 4u64)..tok.len()].clone()
+    "oc_agent_****${tail}"
+}
+
+pub fn validate_credential_proxy_token(raw: str) -> Result<str, str> {
+    let t = raw.trim()
+    if t.is_empty() { return .Err("credential proxy token is empty") }
+    if t.starts_with("oc_key_") {
+        return .Err("refused credential proxy token: oc_key_ vault keys are forbidden (expected oc_agent_)")
+    }
+    if t.starts_with("oc_auth_") {
+        return .Err("refused credential proxy token: oc_auth_ session tokens are forbidden (expected oc_agent_)")
+    }
+    if !t.starts_with("oc_agent_") {
+        return .Err("invalid credential proxy token: must start with oc_agent_")
+    }
+    if t.len() < 12u64 || t.len() > 256u64 {
+        return .Err("invalid credential proxy token length")
+    }
+    for i in 0u64..t.len() {
+        let b = t.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9') || b == '_' || b == '-' || b == '.'
+        if !ok { return .Err("invalid character in credential proxy token") }
+    }
+    .Ok(t)
+}
+
+priv fn cpx_extract_userinfo_token(userinfo: str) -> str {
+    let col: Option<u64> = try { .Some(userinfo.find(":")?) } catch { NotFound { .. } => .None }
+    match col {
+        .Some(ci) => userinfo[(ci + 1u64)..userinfo.len()].clone()
+        .None => userinfo.clone()
+    }
+}
+
+priv fn cpx_is_loopback_host(h: str) -> bool {
+    h == "localhost" || h == "127.0.0.1" || h == "::1"
+}
+
+priv fn cpx_parse_port(port_s: str, default_port: u16) -> Result<u16, str> {
+    if port_s.is_empty() { return .Ok(default_port) }
+    let n: i64 = try { std.num.parse_i64(port_s)? } catch { std.Malformed { .. } | std.Overflow { .. } => -1i64 }
+    if n <= 0i64 || n > 65535i64 { return .Err("invalid credential proxy port") }
+    .Ok(n.to_u16())
+}
+
+priv fn cpx_split_host_port(hp: str, default_port: u16) -> Result<(str, u16, bool), str> {
+    if hp.is_empty() { return .Err("missing credential proxy host") }
+    if hp.starts_with("[") {
+        let rb: Option<u64> = try { .Some(hp.find("]")?) } catch { NotFound { .. } => .None }
+        let .Some(r) = rb else { return .Err("unclosed IPv6 literal in credential proxy URL") }
+        let host = std.text.ascii_lower_str(hp[1u64..r].clone())
+        let port = if r + 1u64 < hp.len() {
+            if hp.byte(r + 1u64) != ':' { return .Err("malformed IPv6 host:port") }
+            cpx_parse_port(hp[(r + 2u64)..hp.len()].clone(), default_port)?
+        } else { default_port }
+        return .Ok((host, port, true))
+    }
+    let col: Option<u64> = try { .Some(hp.find(":")?) } catch { NotFound { .. } => .None }
+    match col {
+        .Some(ci) => {
+            let host = std.text.ascii_lower_str(hp[0u64..ci].clone())
+            let port = cpx_parse_port(hp[(ci + 1u64)..hp.len()].clone(), default_port)?
+            .Ok((host, port, false))
+        }
+        .None => .Ok((std.text.ascii_lower_str(hp), default_port, false))
+    }
+}
+
+pub fn validate_credential_proxy_url(raw: str) -> Result<ParsedProxyUrl, str> {
+    let u = raw.trim()
+    if u.is_empty() || u.len() > 2048u64 { return .Err("invalid credential proxy URL") }
+    if ap_has_ctl_or_space(u) || u.contains("\\") {
+        return .Err("credential proxy URL contains forbidden characters")
+    }
+    let (scheme, rest, def_port) = if u.len() > 8u64 && std.text.ascii_lower_str(u[0u64..8u64].clone()) == "https://" {
+        ("https", u[8u64..u.len()].clone(), 443u16)
+    } else if u.len() > 7u64 && std.text.ascii_lower_str(u[0u64..7u64].clone()) == "http://" {
+        ("http", u[7u64..u.len()].clone(), 80u16)
+    } else {
+        return .Err("credential proxy URL must use https:// (or http:// on loopback only)")
+    }
+    let slash: Option<u64> = try { .Some(rest.find("/")?) } catch { NotFound { .. } => .None }
+    let auth = match slash { .Some(si) => rest[0u64..si].clone(), .None => rest }
+    if auth.is_empty() { return .Err("credential proxy URL missing authority") }
+    let at: Option<u64> = try { .Some(auth.find("@")?) } catch { NotFound { .. } => .None }
+    let (userinfo, hp) = match at {
+        .Some(ai) => (auth[0u64..ai].clone(), auth[(ai + 1u64)..auth.len()].clone())
+        .None => ("", auth)
+    }
+    if hp.contains("@") { return .Err("credential proxy URL has duplicate @ in authority") }
+    let (host, port, is_ipv6) = cpx_split_host_port(hp, def_port)?
+    if host.is_empty() || host == "0.0.0.0" || host == "::" || host == "169.254.169.254" || host.starts_with("169.254.") {
+        return .Err("credential proxy host is blocked: ${host}")
+    }
+    if scheme != "https" && !cpx_is_loopback_host(host) {
+        return .Err("refused non-HTTPS credential proxy URL for non-loopback host: ${host}")
+    }
+    if !userinfo.is_empty() {
+        let embedded = cpx_extract_userinfo_token(userinfo)
+        let _ = validate_credential_proxy_token(embedded)?
+    }
+    .Ok(ParsedProxyUrl {
+        scheme: scheme, userinfo: userinfo, host: host, port: port,
+        is_ipv6: is_ipv6, host_port: hp,
+    })
+}
+
+pub fn probe_credential_proxy(parsed: ParsedProxyUrl) -> bool needs { std.sys.Net } {
+    let timeout: Option<std.os.Timespec> = .Some(std.os.Timespec { sec: 0, nsec: 250_000_000 })
+    let addr_opt: Option<std.sys.SocketAddr> = if parsed.is_ipv6 && parsed.host == "::1" {
+        .Some(std.sys.SocketAddr.V6 { ip: std.sys.Ipv6Addr.LOCALHOST, port: parsed.port })
+    } else if parsed.host == "localhost" || parsed.host == "127.0.0.1" {
+        .Some(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: parsed.port })
+    } else if bloodkit.http.parse_ipv4_strict(parsed.host) is .Some(ip) {
+        .Some(std.sys.SocketAddr.V4 { ip: ip, port: parsed.port })
+    } else {
+        .None
+    }
+    let .Some(addr) = addr_opt else { return true }
+    let fd = try { std.sys.Net.connect(addr, timeout)? } catch { std.sys.IoError { .. } => return false }
+    std.sys.Net.close_quiet(move fd)
+    true
+}
+
+priv fn cpx_merge_no_proxy(existing: str) -> str {
+    let items: Vec<str> = []
+    let has_lh = false
+    let has_v4 = false
+    let has_v6 = false
+    for part in existing.split(",") {
+        let p = part.trim()
+        if p.is_empty() { continue }
+        let low = std.text.ascii_lower_str(p)
+        if low == "localhost" { has_lh = true }
+        if low == "127.0.0.1" { has_v4 = true }
+        if low == "::1" { has_v6 = true }
+        items.push(p)
+    }
+    if !has_lh { items.push("localhost") }
+    if !has_v4 { items.push("127.0.0.1") }
+    if !has_v6 { items.push("::1") }
+    let b = std.text.Builder.with_capacity(64u64)
+    for i in 0u64..items.len() {
+        if i > 0u64 { b.push_byte(',') }
+        b.push_str(items[i])
+    }
+    b.finish()
+}
+
+priv fn cpx_is_proxy_env_entry(entry: str) -> bool {
+    let eq: Option<u64> = try { .Some(entry.find("=")?) } catch { NotFound { .. } => .None }
+    let .Some(pos) = eq else { return false }
+    let k = std.text.ascii_upper_str(entry[0u64..pos].clone())
+    k == "HTTP_PROXY" || k == "HTTPS_PROXY" || k == "NO_PROXY"
+}
+
+priv fn cpx_existing_no_proxy(vars: [str], fallback: str) -> str {
+    for entry in vars {
+        let eq: Option<u64> = try { .Some(entry.find("=")?) } catch { NotFound { .. } => .None }
+        if eq is .Some(pos) {
+            let k = std.text.ascii_upper_str(entry[0u64..pos].clone())
+            if k == "NO_PROXY" { return entry[(pos + 1u64)..entry.len()].clone() }
+        }
+    }
+    fallback.clone()
+}
+
+/// Applies validated OneCLI-compatible proxy env vars onto `cmd` without
+/// touching any user-supplied `ONECLI_*` variables. Falls back safely on error
+/// or unreachable proxy.
+pub fn apply_credential_proxy_env_with(
+    mut cmd: std.sys.Command,
+    proxy_url: str,
+    proxy_token: str,
+    env_no_proxy: str,
+    probe_ok: bool,
+) -> CredentialProxyStatus {
+    let raw_url = proxy_url.trim()
+    if raw_url.is_empty() {
+        return CredentialProxyStatus { applied: false, reason: "credential proxy disabled" }
+    }
+    let parsed = match validate_credential_proxy_url(raw_url) {
+        .Ok(p) => p
+        .Err(e) => return CredentialProxyStatus { applied: false, reason: e }
+    }
+    let tok_in = proxy_token.trim()
+    let eff_token = if !tok_in.is_empty() {
+        match validate_credential_proxy_token(tok_in) {
+            .Ok(t) => t
+            .Err(e) => return CredentialProxyStatus { applied: false, reason: e }
+        }
+    } else if !parsed.userinfo.is_empty() {
+        cpx_extract_userinfo_token(parsed.userinfo)
+    } else {
+        ""
+    }
+    if !probe_ok {
+        return CredentialProxyStatus {
+            applied: false,
+            reason: "credential proxy unreachable (safe fallback)",
+            proxy_origin: "${parsed.scheme}://${parsed.host_port}",
+        }
+    }
+    let final_url = if !parsed.userinfo.is_empty() {
+        "${parsed.scheme}://${parsed.userinfo}@${parsed.host_port}"
+    } else if !eff_token.is_empty() {
+        "${parsed.scheme}://x:${eff_token}@${parsed.host_port}"
+    } else {
+        "${parsed.scheme}://${parsed.host_port}"
+    }
+    // An inherited env (None) would be replaced by only the proxy vars; callers
+    // must hand over an explicit, scrubbed env (see scrub_child_env).
+    let .Some(existing) = cmd.env else {
+        return CredentialProxyStatus { applied: false, reason: "credential proxy needs an explicit scrubbed env" }
+    }
+    let next: Vec<str> = []
+    let cur_no_proxy = cpx_existing_no_proxy(existing.view_of(), env_no_proxy)
+    for item in existing {
+        if !cpx_is_proxy_env_entry(item) { next.push(item.clone()) }
+    }
+    let merged_no_proxy = cpx_merge_no_proxy(cur_no_proxy)
+    next.push("HTTPS_PROXY=${final_url}")
+    next.push("HTTP_PROXY=${final_url}")
+    next.push("NO_PROXY=${merged_no_proxy}")
+    cmd.env = .Some(next)
+    CredentialProxyStatus {
+        applied: true,
+        reason: "applied",
+        proxy_origin: "${parsed.scheme}://${parsed.host_port}",
+        token_hint: if eff_token.is_empty() { "" } else { cpx_mask_token(eff_token) },
+    }
+}
+
+pub fn apply_credential_proxy_env(mut cmd: std.sys.Command) -> CredentialProxyStatus needs { std.sys.Env, std.sys.Net } {
+    let proxy_url = std.sys.Env.var("BLOODBOT_CREDENTIAL_PROXY_URL") ?? ""
+    if proxy_url.trim().is_empty() {
+        return CredentialProxyStatus { applied: false, reason: "credential proxy disabled" }
+    }
+    let proxy_token = std.sys.Env.var("BLOODBOT_CREDENTIAL_PROXY_TOKEN") ?? ""
+    if proxy_token.trim().is_empty() {
+        let onecli_tok = std.sys.Env.var("ONECLI_AGENT_TOKEN") ?? ""
+        if !onecli_tok.trim().is_empty() {
+            if validate_credential_proxy_token(onecli_tok) is .Err(e) {
+                return CredentialProxyStatus { applied: false, reason: e }
+            }
+            proxy_token = onecli_tok
+        }
+    }
+    let parsed = match validate_credential_proxy_url(proxy_url) {
+        .Ok(p) => p
+        .Err(e) => return CredentialProxyStatus { applied: false, reason: e }
+    }
+    let skip_probe = (std.sys.Env.var("BLOODBOT_CREDENTIAL_PROXY_SKIP_PROBE") ?? "") == "1"
+    let reachable = if skip_probe { true } else { probe_credential_proxy(parsed) }
+    let env_no_proxy = std.sys.Env.var("NO_PROXY") ?? (std.sys.Env.var("no_proxy") ?? "")
+    if cmd.env is .None { scrub_child_env(mut cmd) }
+    apply_credential_proxy_env_with(mut cmd, proxy_url, proxy_token, env_no_proxy, reachable)
+}

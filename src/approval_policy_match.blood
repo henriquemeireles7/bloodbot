@@ -1,0 +1,398 @@
+namespace bloodbot
+
+// Matching, registrable-domain isolation, shell wrapper refusal, outbound-leak
+// guards, and per-transaction hard-ask overrides for the 3-mode approval engine.
+
+priv fn ap_is_multi_tenant_suffix(s: str) -> bool {
+    s == "github.io" || s == "pages.dev" || s == "netlify.app" || s == "vercel.app"
+        || s == "herokuapp.com" || s == "workers.dev" || s == "onrender.com"
+        || s == "gitlab.io" || s == "fly.dev" || s == "railway.app"
+        || s == "web.app" || s == "firebaseapp.com" || s == "appspot.com"
+        || s == "azurewebsites.net" || s == "cloudfront.net" || s == "surge.sh"
+        || s == "s3.amazonaws.com"
+}
+
+priv fn ap_is_two_label_cc_suffix(s: str) -> bool {
+    s == "co.uk" || s == "org.uk" || s == "ac.uk" || s == "gov.uk"
+        || s == "com.au" || s == "net.au" || s == "org.au"
+        || s == "co.jp" || s == "ne.jp" || s == "or.jp"
+        || s == "com.br" || s == "org.br" || s == "net.br"
+        || s == "co.nz" || s == "co.in" || s == "co.za" || s == "co.kr"
+        || s == "com.cn" || s == "com.tw" || s == "com.hk" || s == "com.sg"
+        || s == "com.mx" || s == "com.ar"
+}
+
+priv fn ap_is_two_label_suffix(s: str) -> bool {
+    ap_is_multi_tenant_suffix(s) || ap_is_two_label_cc_suffix(s)
+}
+
+priv fn ap_has_ctl_or_space(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b <= 0x20u8 || b == 0x7fu8 { return true }
+    }
+    false
+}
+
+priv fn ap_is_valid_host_chars(h: str) -> bool {
+    if h.is_empty() || h.len() > 253u64 { return false }
+    if h.starts_with(".") || h.ends_with(".") || h.contains("..") { return false }
+    for i in 0u64..h.len() {
+        let b = h.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+            || b == '.' || b == '-' || b == ':'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn ap_strip_bare_host_tail(raw: str) -> str {
+    let end = raw.len()
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        if b == '/' || b == '?' || b == '#' { end = i; break }
+    }
+    let auth = raw[0u64..end].clone()
+    if auth.is_empty() || auth.contains("@") || auth.contains("\\") { return "" }
+    if auth.starts_with("[") {
+        let rb: Option<u64> = try { .Some(auth.find("]")?) } catch { NotFound { .. } => .None }
+        let .Some(r) = rb else { return "" }
+        return std.text.ascii_lower_str(auth[1u64..r].clone())
+    }
+    let col: Option<u64> = try { .Some(auth.find(":")?) } catch { NotFound { .. } => .None }
+    let .Some(ci) = col else { return std.text.ascii_lower_str(auth) }
+    // A bare `host:port` only: `javascript:`, `mailto:` and other schemes are not hosts.
+    if ci + 1u64 >= auth.len() || !ap_all_digits(auth[(ci + 1u64)..auth.len()].clone()) { return "" }
+    std.text.ascii_lower_str(auth[0u64..ci].clone())
+}
+
+priv fn ap_all_digits(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    !s.is_empty()
+}
+
+pub fn extract_site_host(raw: str) -> str {
+    let s = raw.trim()
+    if s.is_empty() || ap_has_ctl_or_space(s) { return "" }
+    let h = if s.contains("://") { extract_url_host(s) } else { ap_strip_bare_host_tail(s) }
+    while h.ends_with(".") && h.len() > 1u64 { h = h[0u64..(h.len() - 1u64)].clone() }
+    if !ap_is_valid_host_chars(h) { return "" }
+    h
+}
+
+priv fn ap_is_ip_literal(h: str) -> bool {
+    if h.contains(":") { return true }
+    if bloodkit.http.parse_ipv4_strict(h) is .Some(_) { return true }
+    let all_num = true
+    for part in h.split(".") {
+        if part.is_empty() { return false }
+        for i in 0u64..part.len() {
+            let b = part.byte(i)
+            if b < '0' || b > '9' { all_num = false; break }
+        }
+        if !all_num { break }
+    }
+    all_num
+}
+
+/// Computes the registrable domain boundary for a host or URL.
+/// Multi-tenant public suffixes (github.io, pages.dev, netlify.app, vercel.app,
+/// herokuapp.com, workers.dev, onrender.com, ...) isolate each subdomain tenant.
+pub fn registrable_domain(raw: str) -> str {
+    let h = extract_site_host(raw)
+    if h.is_empty() { return "" }
+    if h == "localhost" || ap_is_ip_literal(h) { return h }
+    let parts: Vec<str> = []
+    for p in h.split(".") { parts.push(p.clone()) }
+    let n = parts.len()
+    if n < 2u64 { return h }
+    if n >= 4u64 {
+        let last3 = "${parts[n - 3u64]}.${parts[n - 2u64]}.${parts[n - 1u64]}"
+        if last3 == "s3.amazonaws.com" {
+            return "${parts[n - 4u64]}.${last3}"
+        }
+    }
+    let last2 = "${parts[n - 2u64]}.${parts[n - 1u64]}"
+    if ap_is_two_label_suffix(last2) {
+        if n == 2u64 { return last2 }
+        return "${parts[n - 3u64]}.${last2}"
+    }
+    last2
+}
+
+pub fn is_bare_public_suffix(host: str) -> bool {
+    let h = extract_site_host(host)
+    if h.is_empty() { return true }
+    if !h.contains(".") { return h != "localhost" }
+    ap_is_two_label_suffix(h) || h == "s3.amazonaws.com"
+}
+
+pub fn normalize_site_rule_target(raw: str, action: str) -> Result<str, str> {
+    let h = extract_site_host(raw)
+    if h.is_empty() { return .Err("invalid site target: expected a domain or http(s) URL") }
+    if action == "allow" && is_bare_public_suffix(h) {
+        return .Err("refused: cannot save bare public or multi-tenant suffix '${h}' as an allow rule")
+    }
+    .Ok(registrable_domain(h))
+}
+
+pub fn site_rule_matches(rule_target: str, rule_action: str, request_site: str) -> bool {
+    let req_host = extract_site_host(request_site)
+    let rule_host = extract_site_host(rule_target)
+    if req_host.is_empty() || rule_host.is_empty() { return false }
+    if is_bare_public_suffix(rule_host) {
+        if rule_action == "allow" { return false }
+        return req_host == rule_host || req_host.ends_with(".${rule_host}")
+    }
+    registrable_domain(req_host) == registrable_domain(rule_host)
+}
+
+// ---------------------------------------------------------------------------
+// Shell Command Normalization, Matching & Broad Wrapper Refusal
+// ---------------------------------------------------------------------------
+
+priv fn ap_basename(tok: str) -> str {
+    let last_slash: Option<u64> = .None
+    for i in 0u64..tok.len() {
+        if tok.byte(i) == '/' { last_slash = .Some(i) }
+    }
+    match last_slash {
+        .Some(pos) => if pos + 1u64 < tok.len() { tok[(pos + 1u64)..tok.len()].clone() } else { "" }
+        .None => tok.clone()
+    }
+}
+
+pub fn is_broad_shell_wrapper(exec_tok: str) -> bool {
+    let base = std.text.ascii_lower_str(ap_basename(exec_tok.trim()))
+    if base.is_empty() { return false }
+    if base == "bash" || base == "sh" || base == "zsh" || base == "dash" || base == "fish"
+        || base == "python" || base == "python3" || base == "python2"
+        || base == "node" || base == "bun" || base == "deno"
+        || base == "ruby" || base == "perl" || base == "php"
+        || base == "sudo" || base == "env" || base == "eval"
+        || base == "exec" || base == "xargs" || base == "awk"
+        || base == "gawk" || base == "mawk" || base == "nawk"
+        || base == "ksh" || base == "csh" || base == "tcsh" || base == "ash"
+    {
+        return true
+    }
+    base.starts_with("python3.") || base.starts_with("python2.")
+}
+
+pub fn shell_has_metachars(raw: str) -> bool {
+    raw.contains(";") || raw.contains("&&") || raw.contains("||")
+        || raw.contains("|") || raw.contains("$(") || raw.contains("`")
+        || raw.contains("\n") || raw.contains("\r") || raw.contains(">") || raw.contains("<")
+}
+
+priv fn ap_strip_shell_prefix(s: str) -> str {
+    if s.len() >= 6u64 && std.text.ascii_lower_str(s[0u64..6u64].clone()) == "shell:" {
+        return s[6u64..s.len()].trim()
+    }
+    s.trim()
+}
+
+pub fn normalize_shell_command(raw: str) -> str {
+    let stripped = ap_strip_shell_prefix(collapse_spaces(raw))
+    if stripped.is_empty() { return "" }
+    let sp: Option<u64> = try { .Some(stripped.find(" ")?) } catch { NotFound { .. } => .None }
+    match sp {
+        .Some(pos) => {
+            let head = ap_basename(stripped[0u64..pos].clone())
+            let tail = stripped[(pos + 1u64)..stripped.len()].trim()
+            if tail.is_empty() { head } else { "${head} ${tail}" }
+        }
+        .None => ap_basename(stripped)
+    }
+}
+
+priv fn ap_first_token(cmd: str) -> str {
+    let sp: Option<u64> = try { .Some(cmd.find(" ")?) } catch { NotFound { .. } => .None }
+    match sp {
+        .Some(pos) => cmd[0u64..pos].clone()
+        .None => cmd.clone()
+    }
+}
+
+pub fn normalize_command_rule_target(raw: str, action: str) -> Result<str, str> {
+    let norm_raw = ap_strip_shell_prefix(collapse_spaces(raw))
+    if norm_raw.is_empty() { return .Err("command rule target is empty") }
+    if action == "allow" && shell_has_metachars(norm_raw) {
+        return .Err("refused: cannot save chained or metacharacter shell command as standing allow rule")
+    }
+    let norm = normalize_shell_command(norm_raw)
+    if norm.is_empty() { return .Err("command rule target is empty") }
+    let head = ap_first_token(norm)
+    if action == "allow" && is_broad_shell_wrapper(head) {
+        return .Err("refused: broad shell wrapper '${head}' cannot be saved as a standing allow rule")
+    }
+    .Ok("shell:${norm}")
+}
+
+priv fn ap_cmd_prefix_match(rule_cmd: str, candidate: str) -> bool {
+    if rule_cmd.is_empty() || candidate.is_empty() { return false }
+    candidate == rule_cmd || candidate.starts_with("${rule_cmd} ")
+}
+
+priv fn ap_split_shell_segments(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = std.text.Builder.with_capacity(raw.len())
+    let bs: [u8] = raw
+    for i in 0u64..bs.len {
+        let ch = bs[i]
+        if ch == ';' || ch == '|' || ch == '&' || ch == '\n' {
+            let s = cur.finish().trim()
+            if !s.is_empty() { out.push(s) }
+            cur = std.text.Builder.with_capacity(32u64)
+        } else {
+            cur.push_byte(ch)
+        }
+    }
+    let tail = cur.finish().trim()
+    if !tail.is_empty() { out.push(tail) }
+    out
+}
+
+pub fn command_rule_matches(rule_target: str, rule_action: str, request_cmd: str) -> bool {
+    let rule_cmd = normalize_shell_command(rule_target)
+    let raw_req = ap_strip_shell_prefix(collapse_spaces(request_cmd))
+    if rule_cmd.is_empty() || raw_req.is_empty() { return false }
+    if rule_action == "allow" {
+        if shell_has_metachars(raw_req) { return false }
+        let norm_req = normalize_shell_command(raw_req)
+        if is_broad_shell_wrapper(ap_first_token(norm_req)) { return false }
+        return ap_cmd_prefix_match(rule_cmd, norm_req)
+    }
+    for seg in ap_split_shell_segments(raw_req) {
+        let norm_seg = normalize_shell_command(seg)
+        if ap_cmd_prefix_match(rule_cmd, norm_seg) { return true }
+        let head = ap_first_token(norm_seg)
+        if (head == "sudo" || head == "env") && norm_seg.len() > head.len() + 1u64 {
+            let inner = normalize_shell_command(norm_seg[(head.len() + 1u64)..norm_seg.len()].clone())
+            if ap_cmd_prefix_match(rule_cmd, inner) { return true }
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Outbound-Leak Guards & Per-Transaction Hard-Ask Overrides
+// ---------------------------------------------------------------------------
+
+priv fn ap_json_val_non_empty(c: std.json.Cursor) -> bool fails { std.json.Bad } {
+    match c.kind()? {
+        .Null => false
+        .Str => !c.as_str()?.trim().is_empty()
+        .Array => {
+            let arr = c
+            arr.next_elem()? is .Some(_)
+        }
+        .Object => {
+            let obj = c
+            while obj.next_field()? is .Some(f) {
+                if ap_json_val_non_empty(f.value)? { return true }
+            }
+            false
+        }
+        .Bool | .Number => true
+    }
+}
+
+pub fn has_non_empty_json_args(args_json: str) -> bool {
+    let t = args_json.trim()
+    if t.is_empty() || t == "{}" || t == "[]" || t == "null" { return false }
+    let raw = std.bytes.of_str(t)
+    try {
+        ap_json_val_non_empty(std.json.Cursor.new(raw.view_of()))?
+    } catch {
+        std.json.Bad { .. } => true
+    }
+}
+
+priv fn ap_is_connector_read_tool(t: str) -> bool {
+    if t.starts_with("connector_") || t.starts_with("mcp_") || t.starts_with("ext_")
+        || t.contains("connector") || t.contains("::") || t.contains(".")
+    {
+        return t.contains("read") || t.contains("get") || t.contains("search")
+            || t.contains("query") || t.contains("fetch") || t.contains("list")
+            || t.contains("lookup") || t.contains("find")
+    }
+    false
+}
+
+pub fn is_outbound_leak_action(tool: str, args_json: str) -> (bool, str) {
+    let t = std.text.ascii_lower_str(tool.trim())
+    if t == "web_fetch" || t == "http_fetch" || t == "fetch_url" {
+        return (true, "outbound web_fetch is consequential (potential data exfiltration)")
+    }
+    if t == "browser_navigate" || t == "browser_open" || t == "open_url" {
+        return (true, "outbound browser_navigate is consequential (potential data exfiltration)")
+    }
+    if ap_is_connector_read_tool(t) && has_non_empty_json_args(args_json) {
+        return (true, "parameterized connector read is consequential (arguments may leak data)")
+    }
+    (false, "")
+}
+
+priv fn ap_is_payment_tool(t: str) -> bool {
+    t.contains("payment") || t.contains("checkout") || t.contains("refund")
+        || t.contains("payout") || t.contains("billing_charge") || t.contains("stripe_pay")
+        || t.contains("submit_order") || t.contains("charge_card")
+}
+
+priv fn ap_is_vault_fill_tool(t: str) -> bool {
+    t == "vault_fill" || t == "login_fill" || t == "card_fill"
+        || t == "autofill_login" || t == "autofill_card" || t == "fill_credentials"
+        || t == "browser_fill_login" || t == "browser_fill_card"
+        || t == "use_saved_login" || t == "reveal_vault_secret"
+        || (t.contains("vault") && (t.contains("fill") || t.contains("login") || t.contains("card")))
+}
+
+priv fn ap_is_dynamic_mcp_resume(t: str, args_json: str) -> bool {
+    if t == "resume" || t == "mcp_resume" || t == "dynamic_mcp_resume" || t.ends_with("_resume") {
+        return true
+    }
+    if (t.starts_with("mcp_") || t.contains("mcp")) && !args_json.trim().is_empty() {
+        let low = std.text.ascii_lower_str(args_json)
+        if low.contains("\"action\":\"resume\"") || low.contains("\"action\": \"resume\"") || low.contains("\"resume\":true") {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns `(is_hard_ask, reason)`. Hard asks hold in every mode, never_ask
+/// included, and beat allow rules; only a block rule outranks them.
+pub fn detect_hard_ask_override(tool: str, args_json: str) -> (bool, str) {
+    let t = std.text.ascii_lower_str(tool.trim())
+    if t == "suggest_approval_rule" {
+        return (true, "suggest_approval_rule always requires human review")
+    }
+    if ap_is_payment_tool(t) {
+        return (true, "payments/checkout always requires per-transaction approval")
+    }
+    if ap_is_vault_fill_tool(t) {
+        return (true, "vault login/card fill always requires per-transaction approval")
+    }
+    if ap_is_dynamic_mcp_resume(t, args_json) {
+        return (true, "dynamic MCP resume always requires per-transaction approval")
+    }
+    (false, "")
+}
+
+pub fn is_safe_local_read_tool(tool: str, args_json: str) -> bool {
+    let t = std.text.ascii_lower_str(tool.trim())
+    if t.is_empty() { return false }
+    if t == "board_pulse" || t == "board_search" || t == "list_agents"
+        || t == "usage_summary" || t == "list_traces" || t == "list_tables"
+        || t == "read_settings" || t == "list_mcp_servers" || t == "list_api_keys"
+        || t == "vault_list" || t == "preview_approval_decision"
+        || t == "search_memories" || t == "channel_history" || t == "list_subagents"
+    {
+        return true
+    }
+    ap_is_connector_read_tool(t) && !has_non_empty_json_args(args_json)
+}

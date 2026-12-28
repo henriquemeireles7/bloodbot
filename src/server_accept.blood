@@ -126,6 +126,7 @@ priv fn routine_tick_at(mut db: bsqlite.Database, mut cache: ServerCache, db_pat
     let _ran = tick_due_routines_async(mut db, db_path)
     let _reaped = reap_dead_runs(mut db)
     let _woken = rw_tick_pending_wakes(mut db, db_path, now)
+    let _expired = try expire_unattended_approvals(mut db, now)
 }
 
 priv fn routine_tick(mut db: bsqlite.Database, mut cache: ServerCache, db_path: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random } {

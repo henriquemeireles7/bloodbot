@@ -46,6 +46,8 @@ priv fn is_scrubbed_child_env(key: str) -> bool {
     if bloodkit.proc.is_sensitive_env_key(key) { return true }
     let k = std.text.ascii_upper_str(key)
     k == "CLOT_BIN" || k == "BLOODGATE_BIN"
+        || k == "BLOODBOT_CREDENTIAL_PROXY_URL"
+        || k == "BLOODBOT_CREDENTIAL_PROXY_TOKEN"
 }
 
 // Strip BloodBot server/companion secrets, API keys, and loader hooks before

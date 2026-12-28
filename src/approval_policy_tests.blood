@@ -1,0 +1,443 @@
+namespace bloodbot
+
+// Comprehensive tests for Rakazo Group 1 (cl-914d):
+// 3-mode approvals, away mode, registrable domains & multi-tenant isolation,
+// shell command rules & broad wrapper refusal, per-transaction hard-ask overrides,
+// outbound leak guards, unattended card expiry,
+// OneCLI-compatible credential proxy, and HTTP/MCP wiring.
+
+priv layer ApTestEnv(k1: str, v1: str, k2: str, v2: str): std.sys.Env needs { std.sys.Env } {
+    fn var(name: str) -> Option<str> {
+        if !k1.is_empty() && name == k1 { return .Some(v1.clone()) }
+        if !k2.is_empty() && name == k2 { return .Some(v2.clone()) }
+        std.sys.Env.var(name)
+    }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> {
+        if !k1.is_empty() && name == k1 { return .Some(std.bytes.Bytes.from_vec(std.bytes.of_str(v1))) }
+        if !k2.is_empty() && name == k2 { return .Some(std.bytes.Bytes.from_vec(std.bytes.of_str(v2))) }
+        std.sys.Env.var_bytes(name)
+    }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> {
+        let out = std.sys.Env.vars_bytes()
+        if !k1.is_empty() {
+            out.push(std.sys.EnvEntryBytes {
+                key: std.bytes.Bytes.from_vec(std.bytes.of_str(k1)),
+                value: std.bytes.Bytes.from_vec(std.bytes.of_str(v1)),
+            })
+        }
+        if !k2.is_empty() {
+            out.push(std.sys.EnvEntryBytes {
+                key: std.bytes.Bytes.from_vec(std.bytes.of_str(k2)),
+                value: std.bytes.Bytes.from_vec(std.bytes.of_str(v2)),
+            })
+        }
+        out
+    }
+    fn arg(i: u64) -> Option<str> { std.sys.Env.arg(i) }
+    fn arg0_bytes() -> Option<std.bytes.Bytes> { std.sys.Env.arg0_bytes() }
+    fn arg_bytes(i: u64) -> Option<std.bytes.Bytes> { std.sys.Env.arg_bytes(i) }
+    fn hostname() -> str fails { std.sys.IoError } { std.sys.Env.hostname()? }
+}
+
+priv fn aptest_req(method: str, path: str, query: str, body: str) -> HttpRequest {
+    HttpRequest { method: method.clone(), path: path.clone(), query: query.clone(), content_length: body.len(), body: body.clone() }
+}
+
+test "approval policy: 3 modes, away mode strictness, precedence, and batch strictest wins" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+
+        // Default policy is ask / ask
+        let def = get_approval_policy(mut db, "default")?
+        assert def.mode == "ask" && def.away_mode == "ask"
+
+        // Reject away_mode looser than mode
+        assert save_approval_policy(mut db, "default", "ask", "auto", true, 100i64)? is .Err(_)
+        assert save_approval_policy(mut db, "default", "auto", "never_ask", true, 100i64)? is .Err(_)
+        assert save_approval_policy(mut db, "default", "bogus", "ask", true, 100i64)? is .Err(_)
+
+        // Valid: mode=never_ask, away_mode=ask
+        let p = match save_approval_policy(mut db, "default", "never_ask", "ask", true, 200i64)? {
+            .Ok(v) => v
+            .Err(_) => { assert false; ApprovalPolicyConfig {} }
+        }
+        assert p.mode == "never_ask" && p.away_mode == "ask"
+        assert effective_approval_mode(p, false) == "never_ask"
+        assert effective_approval_mode(p, true) == "ask"
+
+        // Tightening main mode without passing away_mode auto-tightens away_mode
+        let p2 = match save_approval_policy(mut db, "s2", "never_ask", "auto", true, 210i64)? {
+            .Ok(v) => v
+            .Err(_) => { assert false; ApprovalPolicyConfig {} }
+        }
+        assert p2.away_mode == "auto"
+        let p2b = match save_approval_policy(mut db, "s2", "ask", "", false, 220i64)? {
+            .Ok(v) => v
+            .Err(_) => { assert false; ApprovalPolicyConfig {} }
+        }
+        assert p2b.mode == "ask" && p2b.away_mode == "ask"
+
+        // Precedence: block > ask > allow > mode_default
+        assert save_approval_rule(mut db, "default", "tool", "edit_file", "allow", 300i64)? is .Ok(_)
+        assert save_approval_rule(mut db, "default", "site", "evil.example.com", "block", 301i64)? is .Ok(_)
+        assert save_approval_rule(mut db, "default", "command", "shell:git push", "ask", 302i64)? is .Ok(_)
+
+        // Tool allow + site block => block wins even in never_ask mode
+        let d_blk = evaluate_approval_request(mut db, ApprovalEvalRequest {
+            space_id: "default", tool: "edit_file", site: "https://api.evil.example.com/v1",
+        })?
+        assert d_blk.decision == "block" && d_blk.matched_scope == "site"
+
+        // Tool allow + command ask => ask wins even in never_ask mode
+        let d_ask = evaluate_approval_request(mut db, ApprovalEvalRequest {
+            space_id: "default", tool: "edit_file", command: "git push origin main",
+        })?
+        assert d_ask.decision == "ask" && d_ask.matched_scope == "command"
+
+        // Away mode enforces stricter default for routine/webhook triggers
+        let d_main = evaluate_approval_request(mut db, ApprovalEvalRequest {
+            space_id: "default", tool: "send_message", is_away: false,
+        })?
+        let d_away = evaluate_approval_request(mut db, ApprovalEvalRequest {
+            space_id: "default", tool: "send_message", is_away: true,
+        })?
+        assert d_main.decision == "allow" && d_away.decision == "ask" && d_away.effective_mode == "ask"
+
+        // Batch evaluation: strictest decision across all items wins
+        let batch: Vec<ApprovalEvalRequest> = [
+            ApprovalEvalRequest { space_id: "default", tool: "edit_file" },
+            ApprovalEvalRequest { space_id: "default", command: "git push origin dev" },
+            ApprovalEvalRequest { space_id: "default", site: "https://sub.evil.example.com/" },
+        ]
+        let d_batch = evaluate_approval_batch(mut db, "default", batch.view_of())?
+        assert d_batch.decision == "block"
+    }
+}
+
+test "approval policy: registrable domain matching & multi-tenant suffix isolation" {
+    assert registrable_domain("https://docs.example.com/guide?a=1") == "example.com"
+    assert registrable_domain("a.b.c.example.com") == "example.com"
+    assert registrable_domain("https://app.corp.co.uk/login") == "corp.co.uk"
+
+    // Multi-tenant public suffixes MUST isolate subdomains
+    for suffix in ["github.io", "pages.dev", "netlify.app", "vercel.app", "herokuapp.com", "workers.dev", "onrender.com"] {
+        let a = "alice.${suffix}"
+        let b = "bob.${suffix}"
+        let a_sub = "docs.alice.${suffix}"
+        assert registrable_domain("https://${a}/path") == a
+        assert registrable_domain("https://${a_sub}/path") == a
+        assert registrable_domain("https://${b}/path") == b
+        assert site_rule_matches(a, "allow", "https://${a_sub}/x")
+        assert !site_rule_matches(a, "allow", "https://${b}/x")
+        // Bare multi-tenant suffix MUST be refused as standing allow rule
+        assert normalize_site_rule_target(suffix, "allow") is .Err(_)
+        // Bare multi-tenant suffix IS allowed as a block rule and matches subdomains
+        assert normalize_site_rule_target(suffix, "block") is .Ok(_)
+        assert site_rule_matches(suffix, "block", "https://${b}/evil")
+    }
+
+    // Standard domain matches subdomains
+    assert site_rule_matches("example.com", "allow", "https://docs.example.com/api")
+    assert !site_rule_matches("example.com", "allow", "https://notexample.com/api")
+}
+
+test "approval policy: shell command rules & broad wrapper allow refusal" {
+    // Standing allow rules MUST refuse all 19 broad wrappers (including full paths)
+    let wrappers = [
+        "bash", "sh", "zsh", "dash", "fish",
+        "python", "python3", "node", "bun", "deno",
+        "ruby", "perl", "php", "sudo", "env",
+        "eval", "exec", "xargs", "awk",
+    ]
+    for w in wrappers {
+        assert normalize_command_rule_target("shell:${w}", "allow") is .Err(_)
+        assert normalize_command_rule_target("shell:/usr/bin/${w} -c foo", "allow") is .Err(_)
+        // Blocking or asking on wrappers IS permitted
+        assert normalize_command_rule_target("shell:${w}", "block") is .Ok(_)
+        assert normalize_command_rule_target("shell:${w}", "ask") is .Ok(_)
+    }
+    assert normalize_command_rule_target("shell:python3.12 script.py", "allow") is .Err(_)
+    assert normalize_command_rule_target("shell:git push && rm -rf /", "allow") is .Err(_)
+
+    // Specific commands normalize cleanly and match prefix tokens safely
+    let norm = match normalize_command_rule_target("shell:/usr/bin/git push", "allow") {
+        .Ok(v) => v
+        .Err(_) => { assert false; "" }
+    }
+    assert norm == "shell:git push"
+    assert command_rule_matches("shell:git push", "allow", "git push origin main")
+    assert command_rule_matches("shell:git push", "allow", "/usr/bin/git push")
+    assert !command_rule_matches("shell:git push", "allow", "git push-evil origin")
+    // Chained/injected commands NEVER match a standing allow rule
+    assert !command_rule_matches("shell:git push", "allow", "git push origin main && rm -rf /")
+    assert !command_rule_matches("shell:git push", "allow", "git push $(id)")
+    assert !command_rule_matches("shell:git push", "allow", "sudo git push origin main")
+    // Block/ask rules STILL catch chained and wrapped commands
+    assert command_rule_matches("shell:git push", "block", "echo hi && git push origin main")
+    assert command_rule_matches("shell:git push", "block", "sudo git push origin main")
+}
+
+test "approval policy: per-transaction hard-ask overrides, outbound leak guards & site normalization" {
+    let ask_pol = ApprovalPolicyConfig { space_id: "default", mode: "ask", away_mode: "ask" }
+    let auto_pol = ApprovalPolicyConfig { space_id: "default", mode: "auto", away_mode: "ask" }
+    let never_pol = ApprovalPolicyConfig { space_id: "default", mode: "never_ask", away_mode: "never_ask" }
+
+    let allow_all: Vec<ApprovalRule> = [
+        ApprovalRule { id: "r1", space_id: "default", scope: "tool", target: "stripe_checkout", action: "allow" },
+        ApprovalRule { id: "r2", space_id: "default", scope: "tool", target: "browser_fill_login", action: "allow" },
+        ApprovalRule { id: "r3", space_id: "default", scope: "tool", target: "autofill_card", action: "allow" },
+        ApprovalRule { id: "r4", space_id: "default", scope: "tool", target: "suggest_approval_rule", action: "allow" },
+        ApprovalRule { id: "r5", space_id: "default", scope: "tool", target: "mcp_resume", action: "allow" },
+    ]
+
+    // Payments/checkout, vault login/card fill, dynamic MCP resume NEVER skip ask via allow in ask/auto
+    for tool in ["stripe_checkout", "browser_fill_login", "autofill_card", "mcp_resume"] {
+        let req = ApprovalEvalRequest { space_id: "default", tool: tool.clone() }
+        let da = evaluate_approval_with(ask_pol, allow_all.view_of(), req)
+        let db = evaluate_approval_with(auto_pol, allow_all.view_of(), req)
+        assert da.decision == "ask" && da.hard_ask_override
+        assert db.decision == "ask" && db.hard_ask_override
+    }
+
+    // Hard asks hold in never_ask mode too, allow rule or not
+    for tool in ["stripe_checkout", "browser_fill_login", "autofill_card", "mcp_resume", "suggest_approval_rule"] {
+        let dn = evaluate_approval_with(never_pol, allow_all.view_of(), ApprovalEvalRequest { space_id: "default", tool: tool.clone() })
+        assert dn.decision == "ask" && dn.hard_ask_override
+    }
+    // A plain tool in never_ask is allowed without a card
+    assert evaluate_approval_with(never_pol, allow_all.view_of(), ApprovalEvalRequest { tool: "send_message" }).decision == "allow"
+    let req_sug = ApprovalEvalRequest { space_id: "default", tool: "suggest_approval_rule" }
+
+    // Block rule still beats hard-ask override
+    let blk_sug: Vec<ApprovalRule> = [
+        ApprovalRule { id: "rb", space_id: "default", scope: "tool", target: "suggest_approval_rule", action: "block" },
+    ]
+    assert evaluate_approval_with(never_pol, blk_sug.view_of(), req_sug).decision == "block"
+
+    // Outbound-leak guards: web_fetch, browser_navigate, parameterized connector reads are consequential
+    let empty_rules: Vec<ApprovalRule> = []
+    let d_wf = evaluate_approval_with(auto_pol, empty_rules.view_of(), ApprovalEvalRequest { tool: "web_fetch", site: "https://example.com" })
+    let d_bn = evaluate_approval_with(auto_pol, empty_rules.view_of(), ApprovalEvalRequest { tool: "browser_navigate", site: "https://example.com" })
+    let d_cr_param = evaluate_approval_with(auto_pol, empty_rules.view_of(), ApprovalEvalRequest { tool: "connector_read", args_json: r#"{"query":"secret token"}"# })
+    let d_cr_empty = evaluate_approval_with(auto_pol, empty_rules.view_of(), ApprovalEvalRequest { tool: "connector_read", args_json: "{}" })
+    assert d_wf.consequential && d_wf.decision == "ask"
+    assert d_bn.consequential && d_bn.decision == "ask"
+    assert d_cr_param.consequential && d_cr_param.decision == "ask"
+    assert !d_cr_empty.consequential && d_cr_empty.decision == "allow"
+
+    // Site normalization drops port, path, query, fragment; IPs stay exact
+    assert registrable_domain("https://secret-tenant.internal.example.com:8443/private/doc?tok=xyz#top") == "example.com"
+    assert registrable_domain("https://sub.alice.github.io/secret") == "alice.github.io"
+    assert registrable_domain("http://127.0.0.1:8080/admin") == "127.0.0.1"
+    assert registrable_domain("javascript:alert(1)") == ""
+    assert registrable_domain("mailto:someone") == ""
+    assert registrable_domain("docs.example.com:8080/x") == "example.com"
+    // Site rules with credentials or spaces in the target are refused
+    assert normalize_site_rule_target("user@example.com", "block") is .Err(_)
+    assert normalize_site_rule_target("exa mple.com", "block") is .Err(_)
+}
+
+test "approval policy: unattended approval expiry respects TTL and never expires interactive chats" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+
+        let base_ts: i64 = 10_000_000i64
+        // 1. Old unattended approval (empty thread_id, older than 30 min) -> MUST expire
+        create_approval(mut db, ApprovalItem {
+            id: "apr_unatt_old", agent_id: "a1", thread_id: "", kind: "action",
+            title: "Routine push", status: "pending", created_ms: base_ts - 2_000_000i64,
+        })?
+        // 2. Old webhook approval (kind=webhook) -> MUST expire
+        create_approval(mut db, ApprovalItem {
+            id: "apr_wh_old", agent_id: "a1", thread_id: "webhook:wh1", kind: "webhook",
+            title: "Webhook action", status: "pending", created_ms: base_ts - 1_900_000i64,
+        })?
+        // 3. Fresh unattended approval (10 min old < 30 min) -> MUST stay pending
+        create_approval(mut db, ApprovalItem {
+            id: "apr_unatt_fresh", agent_id: "a1", thread_id: "", kind: "routine",
+            title: "Fresh routine", status: "pending", created_ms: base_ts - 600_000i64,
+        })?
+        // 4. Old interactive chat approval (real thread_id, kind=action) -> MUST stay pending!
+        create_approval(mut db, ApprovalItem {
+            id: "apr_chat_old", agent_id: "a1", thread_id: "th_interactive_1", kind: "action",
+            title: "Interactive chat confirm", status: "pending", created_ms: base_ts - 5_000_000i64,
+        })?
+
+        let res = expire_unattended_approvals(mut db, base_ts)?
+        assert res.ok && res.expired_count == 2i64 && res.ttl_ms == 1_800_000i64
+        assert get_approval(mut db, "apr_unatt_old")? is .Some(a1) && a1.status == "expired"
+        assert get_approval(mut db, "apr_wh_old")? is .Some(a2) && a2.status == "expired"
+        assert get_approval(mut db, "apr_unatt_fresh")? is .Some(a3) && a3.status == "pending"
+        assert get_approval(mut db, "apr_chat_old")? is .Some(a4) && a4.status == "pending"
+
+        // Custom BLOODBOT_UNATTENDED_APPROVAL_EXPIRE_MS=300000 (5 min) expires the 10-min card
+        provide { ApTestEnv("BLOODBOT_UNATTENDED_APPROVAL_EXPIRE_MS", "300000", "", "") } {
+            let res2 = expire_unattended_approvals(mut db, base_ts)?
+            assert res2.expired_count == 1i64 && res2.ttl_ms == 300_000i64
+            assert get_approval(mut db, "apr_unatt_fresh")? is .Some(a3b) && a3b.status == "expired"
+            // Interactive chat card STILL pending
+            assert get_approval(mut db, "apr_chat_old")? is .Some(a4b) && a4b.status == "pending"
+        }
+    }
+}
+
+test "approval policy: OneCLI credential proxy URL/token validation, ONECLI_* preservation & live reachability fallback" {
+    provide { std.sys.Host } {
+        // Token validation: accepts oc_agent_, rejects oc_key_ and oc_auth_
+        assert validate_credential_proxy_token("oc_agent_9f8e7d6c5b4a") is .Ok(_)
+        assert validate_credential_proxy_token("oc_key_secret_admin_123") is .Err(_)
+        assert validate_credential_proxy_token("oc_auth_session_token_123") is .Err(_)
+        assert validate_credential_proxy_token("random_token_123456") is .Err(_)
+
+        // URL validation: refuses non-HTTPS unless loopback
+        assert validate_credential_proxy_url("http://proxy.example.com:8080") is .Err(_)
+        assert validate_credential_proxy_url("http://10.0.0.5:8080") is .Err(_)
+        assert validate_credential_proxy_url("http://169.254.169.254:80") is .Err(_)
+        assert validate_credential_proxy_url("https://proxy.example.com:8443") is .Ok(_)
+        assert validate_credential_proxy_url("http://127.0.0.1:10255") is .Ok(_)
+        assert validate_credential_proxy_url("http://localhost:10255") is .Ok(_)
+        assert validate_credential_proxy_url("http://[::1]:10255") is .Ok(_)
+        // Embedded forbidden token in URL rejected
+        assert validate_credential_proxy_url("https://x:oc_key_12345678@proxy.example.com:8443") is .Err(_)
+        assert validate_credential_proxy_url("http://x:oc_auth_12345678@127.0.0.1:10255") is .Err(_)
+
+        // Preserves user-supplied ONECLI_* vars and merges NO_PROXY
+        let cmd = std.sys.command("true")
+        cmd.env = .Some(["PATH=/usr/bin", "ONECLI_CA_CERT=/custom/ca.pem", "ONECLI_PROFILE=prod", "NO_PROXY=corp.internal"])
+        let st = apply_credential_proxy_env_with(
+            mut cmd, "https://proxy.example.com:8443", "oc_agent_abc123456789", "", true,
+        )
+        assert st.applied && st.token_hint == "oc_agent_****6789" && !st.proxy_origin.contains("abc123")
+        let env_list = cmd.env ?? []
+        let has_onecli_ca = false
+        let has_onecli_prof = false
+        let has_https_proxy = false
+        let has_http_proxy = false
+        let has_no_proxy = false
+        for item in env_list {
+            if item == "ONECLI_CA_CERT=/custom/ca.pem" { has_onecli_ca = true }
+            if item == "ONECLI_PROFILE=prod" { has_onecli_prof = true }
+            if item == "HTTPS_PROXY=https://x:oc_agent_abc123456789@proxy.example.com:8443" { has_https_proxy = true }
+            if item == "HTTP_PROXY=https://x:oc_agent_abc123456789@proxy.example.com:8443" { has_http_proxy = true }
+            if item.starts_with("NO_PROXY=") && item.contains("corp.internal") && item.contains("localhost") && item.contains("127.0.0.1") { has_no_proxy = true }
+        }
+        assert has_onecli_ca && has_onecli_prof && has_https_proxy && has_http_proxy && has_no_proxy
+
+        // An inherited (None) env is never replaced by only the proxy vars
+        let bare = std.sys.command("true")
+        let st_bare = apply_credential_proxy_env_with(mut bare, "https://proxy.example.com:8443", "oc_agent_abc123456789", "", true)
+        assert !st_bare.applied && bare.env is .None
+
+        // Live loopback socket probe: reachable applies, closed port falls back safely
+        let live_url = ""
+        {
+            let lis = std.sys.Net.listen(
+                std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0u16 },
+                std.sys.ListenOptions {},
+            )?
+            defer std.sys.Net.close_quiet(move lis)
+            let bound_port = std.sys.Net.local_port(lis)?
+            live_url = "http://127.0.0.1:${bound_port}"
+            provide { ApTestEnv("BLOODBOT_CREDENTIAL_PROXY_URL", live_url, "BLOODBOT_CREDENTIAL_PROXY_TOKEN", "oc_agent_live98765432") } {
+                // scrub_child_env MUST scrub BLOODBOT_CREDENTIAL_PROXY_* vars
+                let scmd = std.sys.command("true")
+                scrub_child_env(mut scmd)
+                for item in scmd.env ?? [] {
+                    assert !item.starts_with("BLOODBOT_CREDENTIAL_PROXY_")
+                }
+                let c_ok = std.sys.command("true")
+                c_ok.env = .Some(["ONECLI_USER=keep"])
+                let r_ok = apply_credential_proxy_env(mut c_ok)
+                assert r_ok.applied
+            }
+        }
+        // Port is now closed: safe fallback leaves cmd.env untouched
+        provide { ApTestEnv("BLOODBOT_CREDENTIAL_PROXY_URL", live_url, "BLOODBOT_CREDENTIAL_PROXY_TOKEN", "oc_agent_live98765432") } {
+            let c_down = std.sys.command("true")
+            c_down.env = .Some(["ONECLI_USER=keep"])
+            let r_down = apply_credential_proxy_env(mut c_down)
+            assert !r_down.applied && r_down.reason.contains("unreachable")
+            let down_env = c_down.env ?? []
+            assert down_env.len() == 1u64 && down_env[0u64] == "ONECLI_USER=keep"
+        }
+    }
+}
+
+test "approval policy: HTTP routes and MCP tools end-to-end roundtrip" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+
+        // MCP specs include suggest_approval_rule and preview_approval_decision
+        let specs = mcp_collect_tool_specs()
+        let has_suggest = false
+        let has_preview = false
+        for sp in specs {
+            if sp.name == "suggest_approval_rule" { has_suggest = true }
+            if sp.name == "preview_approval_decision" { has_preview = true }
+        }
+        assert has_suggest && has_preview
+
+        // HTTP GET/POST /api/approvals/policy via full route_api
+        let g0 = route_api(mut db, aptest_req("GET", "/api/approvals/policy", "", ""), ":memory:", ".")
+        assert g0.status == 200u16 && g0.body.contains("\"mode\":\"ask\"")
+
+        let p_bad = route_api(mut db, aptest_req("POST", "/api/approvals/policy", "", r#"{"mode":"ask","away_mode":"never_ask"}"#), ":memory:", ".")
+        assert p_bad.status == 400u16
+
+        let p_ok = route_api(mut db, aptest_req("POST", "/api/approvals/policy", "", r#"{"mode":"auto","away_mode":"ask"}"#), ":memory:", ".")
+        assert p_ok.status == 200u16 && p_ok.body.contains("\"mode\":\"auto\"") && p_ok.body.contains("\"away_mode\":\"ask\"")
+
+        // HTTP POST/GET/DELETE /api/approvals/rules
+        let r_bad = route_api(mut db, aptest_req("POST", "/api/approvals/rules", "", r#"{"scope":"command","target":"shell:bash","action":"allow"}"#), ":memory:", ".")
+        assert r_bad.status == 400u16 && r_bad.body.contains("broad shell wrapper")
+
+        let r_ok = route_api(mut db, aptest_req("POST", "/api/approvals/rules", "", r#"{"scope":"site","target":"https://docs.example.com/a","action":"block"}"#), ":memory:", ".")
+        assert r_ok.status == 200u16 && r_ok.body.contains("\"target\":\"example.com\"")
+
+        let r_list = route_api(mut db, aptest_req("GET", "/api/approvals/rules", "", ""), ":memory:", ".")
+        assert r_list.status == 200u16 && r_list.body.contains("\"example.com\"")
+
+        // HTTP POST /api/approvals/preview (single and batch)
+        let prev1 = route_api(mut db, aptest_req("POST", "/api/approvals/preview", "", r#"{"site":"https://api.example.com/v2"}"#), ":memory:", ".")
+        assert prev1.status == 200u16 && prev1.body.contains("\"decision\":\"block\"")
+
+        let prev_batch = route_api(mut db, aptest_req("POST", "/api/approvals/preview", "", r#"{"items":[{"tool":"board_pulse"},{"site":"https://sub.example.com"}]}"#), ":memory:", ".")
+        assert prev_batch.status == 200u16 && prev_batch.body.contains("\"decision\":\"block\"")
+
+        // MCP suggest_approval_rule returns structured diff preview card and NEVER mutates DB
+        let count_before = list_approval_rules(mut db, "default", "")?.len()
+        let sug_raw = std.bytes.of_str(r#"{"scope":"command","target":"shell:git push","action":"allow","reason":"routine deploys"}"#)
+        let sug = st_call_tool(mut db, "suggest_approval_rule", .Some(std.json.Cursor.new(sug_raw.view_of()))) ?? (false, "")
+        assert sug.0 && sug.1.contains("\"preview_only\":true") && sug.1.contains("\"requires_human_confirmation\":true")
+        assert sug.1.contains("\"current_decision\":\"ask\"") && sug.1.contains("\"projected_decision\":\"allow\"")
+        assert list_approval_rules(mut db, "default", "")?.len() == count_before
+
+        // MCP suggest_approval_rule refuses broad wrappers too
+        let sug_bad_raw = std.bytes.of_str(r#"{"scope":"command","target":"shell:python3","action":"allow"}"#)
+        let sug_bad = st_call_tool(mut db, "suggest_approval_rule", .Some(std.json.Cursor.new(sug_bad_raw.view_of()))) ?? (true, "")
+        assert !sug_bad.0 && sug_bad.1.contains("broad shell wrapper")
+
+        // MCP preview_approval_decision
+        let pr_raw = std.bytes.of_str(r#"{"tool":"web_fetch","site":"https://other.org"}"#)
+        let pr = st_call_tool(mut db, "preview_approval_decision", .Some(std.json.Cursor.new(pr_raw.view_of()))) ?? (false, "")
+        assert pr.0 && pr.1.contains("\"decision\":\"ask\"") && pr.1.contains("\"consequential\":true")
+
+        // DELETE /api/approvals/rules/:id
+        let rules_now = list_approval_rules(mut db, "default", "")?
+        assert rules_now.len() == 1u64
+        let del = route_api(mut db, aptest_req("DELETE", "/api/approvals/rules/${rules_now[0u64].id}", "", ""), ":memory:", ".")
+        assert del.status == 200u16 && del.body.contains("\"deleted\":true")
+        assert list_approval_rules(mut db, "default", "")?.is_empty()
+
+        // HTTP POST /api/approvals/expire
+        create_approval(mut db, ApprovalItem {
+            id: "apr_http_exp", agent_id: "a1", thread_id: "", kind: "routine",
+            title: "Old unattended", status: "pending", created_ms: 1000i64,
+        })?
+        let exp = route_api(mut db, aptest_req("POST", "/api/approvals/expire", "", "{}"), ":memory:", ".")
+        assert exp.status == 200u16 && exp.body.contains("\"expired_count\":1")
+    }
+}
