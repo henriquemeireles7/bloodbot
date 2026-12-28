@@ -608,14 +608,6 @@ priv fn s04_channel_post(mut db: bsqlite.Database, body: str) -> HttpResponse ne
     s04_ok_json(ch)
 }
 
-priv fn s04_channel_msg_post(mut db: bsqlite.Database, cid: str, body: str) -> HttpResponse needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
-    let body_txt = s04_json_str(body, "body", "")
-    if body_txt.trim().is_empty() { return http_error(400u16, "body is required") }
-    let msg = ChannelMessage { id: make_id("chm"), channel_id: cid.clone(), author: s04_json_str(body, "author", "founder"), body: body_txt, created_ms: now_ms() }
-    post_channel_message(mut db, msg)?
-    s04_ok_json(msg)
-}
-
 priv fn s04_template_apply(mut db: bsqlite.Database, body: str) -> HttpResponse needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
     let tmpl = s04_json_str(body, "template", "solo-founder")
     let ws = s04_json_str(body, "workspace", ".")
@@ -631,20 +623,15 @@ priv fn s04_ops_get(mut db: bsqlite.Database, req: HttpRequest) -> Option<HttpRe
         return .Some(s04_ok_json(list_mcp_servers(mut db, en == "1" || en == "true")?))
     }
     if req.path == "/api/channels" { return .Some(s04_ok_json(list_channels(mut db)?)) }
-    let .Some(cid) = s04_seg_between(req.path, "/api/channels/", "/messages") else { return .None }
-    let lim = s04_parse_i64_or(query_param(req.query, "limit"), 100)
-    .Some(s04_ok_json(list_channel_messages(mut db, cid, lim)?))
+    .None
 }
 
 priv fn s04_ops_post_sub(mut db: bsqlite.Database, req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } fails { bsqlite.Error } {
     if s04_seg_between(req.path, "/api/companions/", "/exec") is .Some(cid) { return .Some(comp_http_exec(mut db, cid, req.body)?) }
     if s04_seg_between(req.path, "/api/companions/", "/run") is .Some(cid) { return .Some(comp_http_exec(mut db, cid, req.body)?) }
-    if s04_seg_between(req.path, "/api/mcp/", "/toggle") is .Some(mid) {
-        let ok = toggle_mcp_server(mut db, mid, s04_json_bool(req.body, "enabled", true))?
-        return .Some(s04_ok_json(OkPayload { ok: ok, id: mid }))
-    }
-    let .Some(cid) = s04_seg_between(req.path, "/api/channels/", "/messages") else { return .None }
-    .Some(s04_channel_msg_post(mut db, cid, req.body)?)
+    let .Some(mid) = s04_seg_between(req.path, "/api/mcp/", "/toggle") else { return .None }
+    let ok = toggle_mcp_server(mut db, mid, s04_json_bool(req.body, "enabled", true))?
+    .Some(s04_ok_json(OkPayload { ok: ok, id: mid }))
 }
 
 priv fn s04_ops_post(mut db: bsqlite.Database, req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } fails { bsqlite.Error } {
@@ -718,5 +705,6 @@ pub fn handle_v04_route(
     match move s04_handle_runs_threads(mut db, req, db_path)? { .Some(r) => return .Some(r), .None => {} }
     match move handle_crm_bridge_route(mut db, req, db_path)? { .Some(r) => return .Some(r), .None => {} }
     match move s04_handle_attachments_webhooks(mut db, req, db_path)? { .Some(r) => return .Some(r), .None => {} }
+    match move handle_channel_wake_route(mut db, req, db_path)? { .Some(r) => return .Some(r), .None => {} }
     s04_handle_ops(mut db, req)?
 }

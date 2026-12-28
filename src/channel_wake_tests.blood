@@ -1,0 +1,387 @@
+namespace bloodbot
+
+// ---------------------------------------------------------------------------
+// Live @mention Group Channels Tests: Mention Parser, Channel Meta CRUD,
+// Anti-Loop & Note Suppression, MCP channel_post, and Idempotent Reply Sync
+// ---------------------------------------------------------------------------
+
+priv fn cwt_seed_agent(mut db: bsqlite.Database, id: str, name: str, paused: bool) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    upsert_agent(mut db, Agent {
+        id: id.clone(),
+        name: name.clone(),
+        provider: "mock",
+        model: "mock-v1",
+        workspace: ".",
+        instructions: "Reply briefly.",
+        paused: paused,
+        browser_enabled: false,
+        created_ms: 1000i64,
+        updated_ms: 1000i64,
+    })?
+}
+
+priv fn cwt_cleanup_tree(path: str) needs { std.sys.Fs } {
+    if path.is_empty() { return }
+    let _rm = try std.sys.Fs.remove_tree(path)
+}
+
+test "parse_channel_mentions strips code blocks inline code emails and deduplicates" {
+    let body = """
+        @CEO please check with (@builder, [@Code_Reviewer; :@ops]).
+        Email alice.smith@example.com and support@example.org should not trigger.
+        Inline `@ignored_inline` and ``@ignored_double`` must be skipped.
+        ```blood
+        // @ignored_fenced and @all inside code fence
+        let x = "@still_ignored"
+        ```
+        Also ping @builder. and @ALL and cc:@growth_lead!
+        Lone unclosed `backtick before @after_tick
+    """
+    let got = parse_channel_mentions(body)
+    assert got.len() == 7u64
+    assert got[0u64] == "ceo"
+    assert got[1u64] == "builder"
+    assert got[2u64] == "code_reviewer"
+    assert got[3u64] == "ops"
+    assert got[4u64] == "all"
+    assert got[5u64] == "growth_lead"
+    assert got[6u64] == "after_tick"
+}
+
+test "resolve_channel_mention_targets matches id name slugs skips paused and caps at 5" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+
+        cwt_seed_agent(mut db, "ag_1", "CEO", false)?
+        cwt_seed_agent(mut db, "ag_2", "Code Reviewer", false)?
+        cwt_seed_agent(mut db, "ag_3", "Ops Lead", false)?
+        cwt_seed_agent(mut db, "ag_4", "Growth", false)?
+        cwt_seed_agent(mut db, "ag_5", "Design", false)?
+        cwt_seed_agent(mut db, "ag_6", "Security", false)?
+        cwt_seed_agent(mut db, "ag_7", "QA Bot", false)?
+        cwt_seed_agent(mut db, "ag_paused", "Paused Agent", true)?
+
+        // Case-insensitive id, name, dash slug, underscore slug; paused skipped; deduped.
+        let m1: Vec<str> = ["AG_1", "code-reviewer", "code_reviewer", "ops_lead", "paused-agent"]
+        let t1 = resolve_channel_mention_targets(mut db, "ch_dev", m1.view_of())?
+        assert t1.len() == 3u64
+        assert t1[0u64].id == "ag_1"
+        assert t1[1u64].id == "ag_2"
+        assert t1[2u64].id == "ag_3"
+
+        // Explicit 7 mentions capped at CHANNEL_WAKE_MAX_AGENTS (5).
+        let m2: Vec<str> = ["ag_1", "ag_2", "ag_3", "ag_4", "ag_5", "ag_6", "ag_7"]
+        let t2 = resolve_channel_mention_targets(mut db, "ch_dev", m2.view_of())?
+        assert t2.len() == CHANNEL_WAKE_MAX_AGENTS
+
+        // @all without channel meta members wakes up to 5 active agents.
+        let m_all: Vec<str> = ["all"]
+        let t_all_default = resolve_channel_mention_targets(mut db, "ch_nometa", m_all.view_of())?
+        assert t_all_default.len() == CHANNEL_WAKE_MAX_AGENTS
+        for ag in t_all_default {
+            assert !ag.paused
+        }
+
+        // @all with configured channel meta members wakes only those active members.
+        upsert_channel_meta(mut db, ChannelMeta {
+            channel_id: "ch_dev",
+            members: ["ag_2", "Growth", "ag_paused"],
+            instructions: "Stay focused",
+            updated_ms: 1000i64,
+        })?
+        let t_all_meta = resolve_channel_mention_targets(mut db, "ch_dev", m_all.view_of())?
+        assert t_all_meta.len() == 2u64
+        assert t_all_meta[0u64].id == "ag_2"
+        assert t_all_meta[1u64].id == "ag_4"
+    }
+}
+
+test "bb_channel_meta CRUD and HTTP GET meta PATCH channel routes" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+
+        ensure_channel_meta_table(mut db)?
+        ensure_channel_meta_table(mut db)?
+
+        upsert_channel(mut db, Channel {
+            id: "ch_hq",
+            name: "#hq",
+            description: "HQ",
+            members_csv: "CEO, Builder",
+            section: "channels",
+            created_ms: 100i64,
+        })?
+
+        // Initial GET falls back to bb_channels.members_csv.
+        let r0 = route_api(mut db, HttpRequest { method: "GET", path: "/api/channels/ch_hq/meta", query: "" }, ":memory:", ".")
+        assert r0.status == 200u16
+        assert r0.body.contains("CEO") && r0.body.contains("Builder")
+
+        // PATCH members + instructions.
+        let r1 = route_api(
+            mut db,
+            HttpRequest {
+                method: "PATCH",
+                path: "/api/channels/ch_hq",
+                query: "",
+                body: "{\"members\":[\"ag_ceo\",\"ag_ops\"],\"instructions\":\"Keep replies under 3 bullets.\"}",
+            },
+            ":memory:",
+            ".",
+        )
+        assert r1.status == 200u16
+        assert r1.body.contains("ag_ceo") && r1.body.contains("ag_ops")
+        assert r1.body.contains("Keep replies under 3 bullets.")
+
+        // Partial PATCH (instructions only) preserves existing members.
+        let r2 = route_api(
+            mut db,
+            HttpRequest {
+                method: "PATCH",
+                path: "/api/channels/ch_hq",
+                query: "",
+                body: "{\"instructions\":\"Updated rule.\"}",
+            },
+            ":memory:",
+            ".",
+        )
+        assert r2.status == 200u16
+        assert r2.body.contains("ag_ceo") && r2.body.contains("Updated rule.")
+
+        // GET returns persisted metadata.
+        let r3 = route_api(mut db, HttpRequest { method: "GET", path: "/api/channels/ch_hq/meta", query: "" }, ":memory:", ".")
+        assert r3.status == 200u16
+        assert r3.body.contains("ag_ops") && r3.body.contains("Updated rule.")
+    }
+}
+
+test "channel_wake_on_post honors note suppression and anti-loop guards" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+
+        cwt_seed_agent(mut db, "ag_ceo", "CEO", false)?
+        cwt_seed_agent(mut db, "ag_builder", "Builder", false)?
+        upsert_channel(mut db, Channel { id: "ch_hq", name: "#hq", created_ms: 100i64 })?
+
+        let msg = ChannelMessage {
+            id: "chm_1",
+            channel_id: "ch_hq",
+            author: "founder",
+            body: "Hey @builder ship this",
+            created_ms: 200i64,
+        }
+
+        // note: true stores without waking.
+        let out_note = channel_wake_on_post_opts(mut db, ":memory:", msg.clone(), ChannelWakeOpts {
+            note: true, depth: 0i64, author_kind: "human", stage_only: true,
+        })
+        assert out_note.woken.is_empty() && out_note.skipped_reason == "note"
+
+        // depth >= 1 always hits anti_loop.
+        let out_depth = channel_wake_on_post_opts(mut db, ":memory:", msg.clone(), ChannelWakeOpts {
+            note: false, depth: 1i64, author_kind: "human", allow_agent_wake: true, stage_only: true,
+        })
+        assert out_depth.woken.is_empty() && out_depth.skipped_reason == "anti_loop"
+
+        // author_kind == "agent" blocked by default.
+        let out_ak = channel_wake_on_post_opts(mut db, ":memory:", msg.clone(), ChannelWakeOpts {
+            note: false, depth: 0i64, author_kind: "agent", allow_agent_wake: false, stage_only: true,
+        })
+        assert out_ak.woken.is_empty() && out_ak.skipped_reason == "anti_loop"
+
+        // Author matching an existing agent name blocked by default.
+        let ag_msg = ChannelMessage {
+            id: "chm_2",
+            channel_id: "ch_hq",
+            author: "CEO",
+            body: "Hey @builder check this",
+            created_ms: 201i64,
+        }
+        let out_ag_name = channel_wake_on_post_opts(mut db, ":memory:", ag_msg.clone(), ChannelWakeOpts {
+            note: false, depth: 0i64, author_kind: "", allow_agent_wake: false, stage_only: true,
+        })
+        assert out_ag_name.woken.is_empty() && out_ag_name.skipped_reason == "anti_loop"
+
+        // Explicit allow_agent_wake: true at depth 0 permits wake (and never self-wakes).
+        let out_allow = channel_wake_on_post_opts(mut db, ":memory:", ag_msg, ChannelWakeOpts {
+            note: false, depth: 0i64, author_kind: "agent", allow_agent_wake: true, stage_only: true,
+        })
+        assert out_allow.woken.len() == 1u64
+        assert out_allow.woken[0u64].agent_id == "ag_builder"
+
+        // MCP channel_post enforces note & depth: 1 anti-loop.
+        let mcp_note_raw = "{\"channel_id\":\"ch_hq\",\"author\":\"CEO\",\"body\":\"@builder fyi\",\"note\":true}"
+        let (ok_n, res_n) = mcp04_t_channel_post(mut db, ":memory:", .Some(std.json.Cursor.new(std.bytes.of_str(mcp_note_raw))), 300i64)
+        assert ok_n && res_n.contains("\"skipped_reason\":\"note\"") && res_n.contains("\"woken\":[]")
+
+        let mcp_loop_raw = "{\"channel_id\":\"ch_hq\",\"author\":\"CEO\",\"body\":\"@builder ping\"}"
+        let (ok_l, res_l) = mcp04_t_channel_post(mut db, ":memory:", .Some(std.json.Cursor.new(std.bytes.of_str(mcp_loop_raw))), 301i64)
+        assert ok_l && res_l.contains("\"skipped_reason\":\"anti_loop\"") && res_l.contains("\"woken\":[]")
+    }
+}
+
+test "end-to-end channel wake mock worker execution and idempotent reply sync" {
+    provide { std.sys.Host } {
+        let base_dir = "/tmp/bloodbot_cwtest_${make_id("dir")}"
+        std.sys.Fs.make_dir_all(base_dir)?
+        defer cwt_cleanup_tree(base_dir)
+        let db_path = "${base_dir}/cw.db"
+
+        let run_id = ""
+        let thread_id = ""
+        {
+            let db = open_store(db_path)?
+            defer bsqlite.Database.close(move db)
+
+            cwt_seed_agent(mut db, "ag_builder", "Builder", false)?
+            upsert_channel(mut db, Channel { id: "ch_ship", name: "#ship-room", created_ms: 100i64 })?
+            upsert_channel_meta(mut db, ChannelMeta {
+                channel_id: "ch_ship",
+                members: ["ag_builder"],
+                instructions: "Report ship status clearly.",
+                updated_ms: 110i64,
+            })?
+            post_channel_message(mut db, ChannelMessage {
+                id: "chm_prior",
+                channel_id: "ch_ship",
+                author: "founder",
+                body: "Release cut started",
+                created_ms: 150i64,
+            })?
+
+            let trigger = ChannelMessage {
+                id: "chm_trig",
+                channel_id: "ch_ship",
+                author: "founder",
+                body: "@builder confirm build green",
+                created_ms: 200i64,
+            }
+            post_channel_message(mut db, trigger.clone())?
+
+            let outcome = channel_wake_on_post_opts(mut db, db_path, trigger, ChannelWakeOpts {
+                note: false, depth: 0i64, author_kind: "human", stage_only: true,
+            })
+            assert outcome.woken.len() == 1u64
+            run_id = outcome.woken[0u64].run_id.clone()
+            thread_id = outcome.woken[0u64].thread_id.clone()
+
+            // Dedicated channel thread created with Channel: #ship-room title.
+            if get_thread(mut db, thread_id)? is .Some(th) {
+                assert th.agent_id == "ag_builder"
+                assert th.title == "Channel: #ship-room"
+            } else {
+                assert false
+            }
+
+            // Active run prompt contains channel name, instructions, history, and trigger.
+            if get_active_run(mut db, run_id)? is .Some(ar) {
+                assert ar.prompt.contains("#ship-room")
+                assert ar.prompt.contains("Report ship status clearly.")
+                assert ar.prompt.contains("Release cut started")
+                assert ar.prompt.contains("@builder confirm build green")
+            } else {
+                assert false
+            }
+
+            // GET /api/channels/ch_ship/wakes shows active running wake before worker finishes.
+            let rw_before = route_api(mut db, HttpRequest { method: "GET", path: "/api/channels/ch_ship/wakes", query: "" }, db_path, base_dir)
+            assert rw_before.status == 200u16
+            assert rw_before.body.contains(run_id) && rw_before.body.contains("\"status\":\"running\"")
+        }
+
+        // Execute the staged run via BloodBot's real worker on the mock provider.
+        let code = exec_run_worker(db_path, run_id, base_dir)
+        assert code == 0u8
+
+        let db2 = open_store(db_path)?
+        defer bsqlite.Database.close(move db2)
+
+        // GET /api/channels/ch_ship/messages triggers sync_channel_wake_replies and returns the agent reply.
+        let rm1 = route_api(mut db2, HttpRequest { method: "GET", path: "/api/channels/ch_ship/messages", query: "" }, db_path, base_dir)
+        assert rm1.status == 200u16
+        assert rm1.body.contains("\"author\":\"Builder\"")
+        assert rm1.body.contains("chm_wk_${run_id}")
+
+        let msgs1 = list_channel_messages(mut db2, "ch_ship", 50i64)?
+        assert msgs1.len() == 3u64
+        assert msgs1[2u64].author == "Builder"
+        assert !msgs1[2u64].body.trim().is_empty()
+
+        // Wakes endpoint now shows status "posted".
+        let rw_after = route_api(mut db2, HttpRequest { method: "GET", path: "/api/channels/ch_ship/wakes", query: "" }, db_path, base_dir)
+        assert rw_after.status == 200u16
+        assert rw_after.body.contains("\"status\":\"posted\"")
+
+        // Idempotency: re-syncing and re-fetching messages MUST NOT post duplicates.
+        let posted_again = sync_channel_wake_replies(mut db2, "ch_ship")
+        assert posted_again == 0i64
+        let rm2 = route_api(mut db2, HttpRequest { method: "GET", path: "/api/channels/ch_ship/messages", query: "" }, db_path, base_dir)
+        assert rm2.status == 200u16
+        let msgs2 = list_channel_messages(mut db2, "ch_ship", 50i64)?
+        assert msgs2.len() == 3u64
+    }
+}
+
+test "HTTP POST /api/channels/<id>/messages returns backwards-compatible payload with woken array" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+
+        cwt_seed_agent(mut db, "ag_1", "Builder", false)?
+        upsert_channel(mut db, Channel { id: "ch_api", name: "#api", created_ms: 100i64 })?
+
+        let r_note = route_api(
+            mut db,
+            HttpRequest {
+                method: "POST",
+                path: "/api/channels/ch_api/messages",
+                query: "",
+                body: "{\"author\":\"founder\",\"body\":\"@builder quiet note\",\"note\":true}",
+            },
+            ":memory:",
+            ".",
+        )
+        assert r_note.status == 200u16
+        assert r_note.body.contains("\"channel_id\":\"ch_api\"")
+        assert r_note.body.contains("\"author\":\"founder\"")
+        assert r_note.body.contains("\"woken\":[]")
+        assert r_note.body.contains("\"skipped_reason\":\"note\"")
+    }
+}
+
+test "sync_channel_wake_replies handles failed and cancelled runs cleanly" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+
+        upsert_channel(mut db, Channel { id: "ch_err", name: "#err", created_ms: 100i64 })?
+        create_active_run(mut db, ActiveRun {
+            id: "run_fail_1", thread_id: "th_f1", agent_id: "ag_1",
+            status: "error", error_msg: "provider timeout", started_ms: 100i64, ended_ms: 200i64,
+        })?
+        create_active_run(mut db, ActiveRun {
+            id: "run_cancel_1", thread_id: "th_c1", agent_id: "ag_2",
+            status: "cancelled", started_ms: 100i64, ended_ms: 200i64,
+        })?
+        record_channel_wake(mut db, ChannelWakeRecord {
+            run_id: "run_fail_1", channel_id: "ch_err", agent_id: "ag_1",
+            agent_name: "Builder", thread_id: "th_f1", status: "running", created_ms: 100i64,
+        })?
+        record_channel_wake(mut db, ChannelWakeRecord {
+            run_id: "run_cancel_1", channel_id: "ch_err", agent_id: "ag_2",
+            agent_name: "Ops", thread_id: "th_c1", status: "running", created_ms: 101i64,
+        })?
+
+        let posted = sync_channel_wake_replies(mut db, "ch_err")
+        assert posted == 0i64
+        assert list_channel_messages(mut db, "ch_err", 20i64)?.is_empty()
+
+        let wakes = list_channel_wakes(mut db, "ch_err", 10i64)
+        assert wakes.len() == 2u64
+        assert wakes[0u64].run_id == "run_cancel_1" && wakes[0u64].status == "cancelled"
+        assert wakes[1u64].run_id == "run_fail_1" && wakes[1u64].status == "error"
+    }
+}

@@ -232,7 +232,7 @@ priv fn mcp04_push_tools(mut w: Vec<ToolSpec>) {
     push_tool_spec(mut w, "ask_question", "Ask the user a structured clarifying question via the approval queue", r#"{"type":"object","properties":{"agent_id":{"type":"string"},"thread_id":{"type":"string"},"title":{"type":"string"},"detail":{"type":"string"},"options_json":{"type":"string"}},"required":["title"]}"#)
     push_tool_spec(mut w, "request_takeover", "Request human takeover for a sensitive or blocked step", r#"{"type":"object","properties":{"agent_id":{"type":"string"},"thread_id":{"type":"string"},"title":{"type":"string"},"detail":{"type":"string"}},"required":["title"]}"#)
     push_tool_spec(mut w, "vault_list", "List stored vault secret metadata (never reveals raw secret values)", r#"{"type":"object","properties":{"kind":{"type":"string"}}}"#)
-    push_tool_spec(mut w, "channel_post", "Post a message to a shared group channel", r#"{"type":"object","properties":{"channel_id":{"type":"string"},"author":{"type":"string"},"body":{"type":"string"}},"required":["channel_id","body"]}"#)
+    push_tool_spec(mut w, "channel_post", "Post a message to a shared group channel", r#"{"type":"object","properties":{"channel_id":{"type":"string"},"author":{"type":"string"},"body":{"type":"string"},"note":{"type":"boolean","description":"Store without waking mentioned agents"}},"required":["channel_id","body"]}"#)
     push_tool_spec(mut w, "attach_files_to_response", "Attach files from disk to your reply in this chat; the user sees them as file chips and can open or download them", r#"{"type":"object","properties":{"paths":{"type":"array","items":{"type":"string"},"description":"Absolute file paths"},"thread_id":{"type":"string"}},"required":["paths"]}"#)
     push_tool_spec(mut w, "react_to_user_message", "React with one emoji to the user's latest message in this chat (or to message_id in it) for a clear emotional moment; an empty emoji is refused, react again to replace", r#"{"type":"object","properties":{"emoji":{"type":"string","description":"Exactly one emoji"},"message_id":{"type":"string"},"thread_id":{"type":"string"}},"required":["emoji"]}"#)
     fleet_specs(mut w)
@@ -406,21 +406,32 @@ priv fn mcp04_t_vault_list(mut db: bsqlite.Database, args: Option<std.json.Curso
     (true, std.json.encode(rows))
 }
 
-priv fn mcp04_t_channel_post(mut db: bsqlite.Database, args: Option<std.json.Cursor>, ts: i64) -> (bool, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+priv fn mcp04_t_channel_post(mut db: bsqlite.Database, db_path: str, args: Option<std.json.Cursor>, ts: i64) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let channel_id = arg_str(args, "channel_id", "")
     let body = arg_str(args, "body", "")
     if channel_id.trim().is_empty() || body.trim().is_empty() {
         return (false, "missing required arguments: channel_id and body")
     }
     let m = ChannelMessage { id: make_id("chm"), channel_id: channel_id, author: arg_str(args, "author", "agent"), body: body, created_ms: ts }
-    let encoded = std.json.encode(m)
-    try { post_channel_message(mut db, m)? } catch { e => { return mcp04_db_res(e) } }
-    (true, encoded)
+    try { post_channel_message(mut db, m.clone())? } catch { e => { return mcp04_db_res(e) } }
+    let note = arg_bool(args, "note", false)
+    let outcome = channel_wake_on_post(mut db, db_path, m.clone(), note, 1i64, "agent", false)
+    let resp = ChannelPostResponse {
+        id: m.id,
+        channel_id: m.channel_id,
+        author: m.author,
+        body: m.body,
+        created_ms: m.created_ms,
+        woken: outcome.woken,
+        skipped_reason: outcome.skipped_reason,
+    }
+    (true, std.json.encode(resp))
 }
 
-priv fn mcp04_t_channel_history(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> (bool, str) needs { std.sys.Fs } {
+priv fn mcp04_t_channel_history(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> (bool, str) needs { std.sys.Fs, std.sys.Clock } {
     let channel_id = arg_str(args, "channel_id", "")
     if channel_id.trim().is_empty() { return (false, "missing required argument: channel_id") }
+    let _synced = sync_channel_wake_replies(mut db, channel_id)
     let rows = try { list_channel_messages(mut db, channel_id, arg_i64(args, "limit", 50))? } catch { e => { return mcp04_db_res(e) } }
     (true, std.json.encode(rows))
 }
@@ -467,7 +478,7 @@ priv fn mcp04_call_tool(
     if tool_name == "ask_question" { return .Some(mcp04_t_approval(mut db, args, ts, "question")) }
     if tool_name == "request_takeover" { return .Some(mcp04_t_approval(mut db, args, ts, "takeover")) }
     if tool_name == "vault_list" { return .Some(mcp04_t_vault_list(mut db, args)) }
-    if tool_name == "channel_post" { return .Some(mcp04_t_channel_post(mut db, args, ts)) }
+    if tool_name == "channel_post" { return .Some(mcp04_t_channel_post(mut db, db_path, args, ts)) }
     if tool_name == "channel_history" { return .Some(mcp04_t_channel_history(mut db, args)) }
     fleet_call_tool(mut db, tool_name, args)
 }

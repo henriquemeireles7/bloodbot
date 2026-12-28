@@ -1,0 +1,611 @@
+namespace bloodbot
+
+// ---------------------------------------------------------------------------
+// Live @mention Group Channels: Metadata, Mention Parser, Anti-Loop Guard,
+// Background Wake Execution & Idempotent Reply Sync (bb_channel_meta, bb_channel_wakes)
+// ---------------------------------------------------------------------------
+
+pub const CHANNEL_WAKE_MAX_AGENTS: u64 = 5u64
+priv const CW_CONTEXT_LIMIT: i64 = 12i64
+priv const CW_LOAD_GUARD_LIMIT: f64 = 12.0
+priv const CW_MAX_ACTIVE_RUNS: u64 = 16u64
+priv const CW_META_COLS: str = "channel_id, members_json, instructions, updated_ms"
+priv const CW_WAKE_COLS: str = "run_id, channel_id, agent_id, agent_name, thread_id, status, created_ms"
+
+@derive(std.Json, Eq, Show)
+pub struct ChannelMeta {
+    pub channel_id: str
+    pub members: Vec<str> = []
+    pub instructions: str = ""
+    pub updated_ms: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ChannelWakeRecord {
+    pub run_id: str
+    pub channel_id: str
+    pub agent_id: str
+    pub agent_name: str
+    pub thread_id: str = ""
+    pub status: str = "running"
+    pub created_ms: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ChannelWokenAgent {
+    pub agent_id: str
+    pub agent_name: str
+    pub run_id: str
+    pub thread_id: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ChannelWakeOutcome {
+    pub woken: Vec<ChannelWokenAgent> = []
+    pub skipped_reason: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ChannelPostResponse {
+    pub id: str
+    pub channel_id: str
+    pub author: str
+    pub body: str
+    pub created_ms: i64
+    pub woken: Vec<ChannelWokenAgent> = []
+    pub skipped_reason: str = ""
+}
+
+pub struct ChannelWakeOpts {
+    pub note: bool = false
+    pub depth: i64 = 0
+    pub author_kind: str = ""
+    pub allow_agent_wake: bool = false
+    pub dispatch_run: bool = true
+    pub stage_only: bool = false
+    pub self_bin: str = ""
+    pub load_1m: f64 = 0.0
+}
+
+// ---------------------------------------------------------------------------
+// Schema Setup (Idempotent)
+// ---------------------------------------------------------------------------
+
+pub fn ensure_channel_meta_table(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let ddl = "CREATE TABLE IF NOT EXISTS bb_channel_meta (channel_id TEXT PRIMARY KEY, members_json TEXT NOT NULL DEFAULT '[]', instructions TEXT NOT NULL DEFAULT '', updated_ms INTEGER NOT NULL DEFAULT 0);"
+    let _ = db.exec(ddl)?
+}
+
+pub fn ensure_channel_wakes_table(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let ddl = """
+        CREATE TABLE IF NOT EXISTS bb_channel_wakes (
+            run_id TEXT PRIMARY KEY, channel_id TEXT NOT NULL, agent_id TEXT NOT NULL,
+            agent_name TEXT NOT NULL, thread_id TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'running', created_ms INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_bb_channel_wakes_chan ON bb_channel_wakes(channel_id, status, created_ms);
+    """
+    let _ = db.exec(ddl)?
+}
+
+// ---------------------------------------------------------------------------
+// Channel Metadata Store (bb_channel_meta)
+// ---------------------------------------------------------------------------
+
+priv fn cw_push_unique_exact(mut out: Vec<str>, val: str) {
+    for cur in out { if cur == val { return } }
+    out.push(val.clone())
+}
+
+priv fn cw_split_csv(csv: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in csv.split(",") {
+        let t = part.trim()
+        if !t.is_empty() { cw_push_unique_exact(mut out, t) }
+    }
+    out
+}
+
+priv fn cw_fallback_members_from_channel(mut db: bsqlite.Database, channel_id: str) -> Vec<str> needs { std.sys.Fs } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(channel_id)]
+    match try db.query_params("SELECT members_csv FROM bb_channels WHERE id = ? LIMIT 1", p) {
+        .Ok(rs) => if rs.rows.is_empty() { [] } else { cw_split_csv(row_str(rs.rows[0u64], 0u64)) }
+        .Err(_) => []
+    }
+}
+
+pub fn get_channel_meta(mut db: bsqlite.Database, channel_id: str) -> ChannelMeta needs { std.sys.Fs } fails { bsqlite.Error } {
+    let cid = channel_id.trim()
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(cid)]
+    let rs = match try db.query_params("SELECT ${CW_META_COLS} FROM bb_channel_meta WHERE channel_id = ? LIMIT 1", p) {
+        .Ok(rows) => rows
+        .Err(_) => {
+            ensure_channel_meta_table(mut db)?
+            return ChannelMeta { channel_id: cid.clone(), members: cw_fallback_members_from_channel(mut db, cid) }
+        }
+    }
+    if rs.rows.is_empty() {
+        return ChannelMeta { channel_id: cid.clone(), members: cw_fallback_members_from_channel(mut db, cid) }
+    }
+    let row = rs.rows[0u64]
+    ChannelMeta {
+        channel_id: row_str(row, 0u64),
+        members: mcp04_parse_str_array(row_str(row, 1u64)),
+        instructions: row_str(row, 2u64),
+        updated_ms: row_i64(row, 3u64),
+    }
+}
+
+pub fn upsert_channel_meta(mut db: bsqlite.Database, meta: ChannelMeta) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    ensure_channel_meta_table(mut db)?
+    let clean_members: Vec<str> = []
+    for m in meta.members {
+        let t = m.trim()
+        if !t.is_empty() { cw_push_unique_exact(mut clean_members, t) }
+    }
+    let sql = "INSERT OR REPLACE INTO bb_channel_meta (${CW_META_COLS}) VALUES (?, ?, ?, ?)"
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(meta.channel_id.trim()), sql_text(std.json.encode(clean_members)),
+        sql_text(meta.instructions), sql_int(meta.updated_ms),
+    ]
+    let _ = db_exec_params_retry(mut db, sql, params.view_of())?
+}
+
+priv struct ChannelMetaPatch {
+    has_members: bool = false
+    members: Vec<str> = []
+    has_instructions: bool = false
+    instructions: str = ""
+}
+
+priv fn cw_read_str_array(mut arr: std.json.Cursor) -> Vec<str> {
+    let out: Vec<str> = []
+    let _ok: bool = try {
+        while arr.next_elem()? is .Some(el) {
+            if el.kind()? is .Str {
+                let s = el.as_str()?.trim()
+                if !s.is_empty() { cw_push_unique_exact(mut out, s) }
+            }
+        }
+        true
+    } catch { std.json.Bad { .. } => false }
+    out
+}
+
+priv fn cw_parse_meta_patch(body: str) -> ChannelMetaPatch {
+    let out = ChannelMetaPatch {}
+    if body.trim().is_empty() { return out }
+    let raw: [u8] = body
+    let it = std.json.Cursor.new(raw)
+    let _ok: bool = try {
+        while it.next_field()? is .Some(f) {
+            let key = std.text.from_utf8_lossy(f.key_raw)
+            let kind = f.value.kind()?
+            if key == "members" && (kind is .Array) {
+                let arr = f.value
+                out.has_members = true
+                out.members = cw_read_str_array(mut arr)
+            } else if key == "instructions" && (kind is .Str) {
+                out.has_instructions = true
+                out.instructions = f.value.as_str()?
+            }
+        }
+        true
+    } catch { std.json.Bad { .. } => false }
+    out
+}
+
+pub fn patch_channel_meta(mut db: bsqlite.Database, channel_id: str, body: str) -> ChannelMeta needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    ensure_channel_meta_table(mut db)?
+    let cur = get_channel_meta(mut db, channel_id)?
+    let p = cw_parse_meta_patch(body)
+    let next = ChannelMeta {
+        channel_id: channel_id.trim(),
+        members: if p.has_members { p.members } else { cur.members },
+        instructions: if p.has_instructions { p.instructions } else { cur.instructions },
+        updated_ms: now_ms(),
+    }
+    upsert_channel_meta(mut db, next.clone())?
+    next
+}
+
+// ---------------------------------------------------------------------------
+// Accurate @mention Parser (Code-Aware, Email-Safe, Case-Insensitive & Slugs)
+// ---------------------------------------------------------------------------
+
+priv fn cw_is_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+priv fn cw_is_handle_char(b: u8) -> bool { cw_is_alnum(b) || b == '-' || b == '_' }
+
+priv fn cw_valid_mention_prefix(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '(' || b == '[' || b == ',' || b == ':' || b == ';'
+}
+
+priv fn cw_count_ticks(s: str, pos: u64) -> u64 {
+    let c: u64 = 0u64
+    while pos + c < s.len() && s.byte(pos + c) == '`' { c += 1u64 }
+    c
+}
+
+priv fn cw_find_fence_end(s: str, start: u64, ticks: u64) -> u64 {
+    let i = start
+    while i < s.len() {
+        if s.byte(i) == '`' {
+            let run = cw_count_ticks(s, i)
+            if run >= ticks { return i + run }
+            i += run
+            continue
+        }
+        i += 1u64
+    }
+    s.len()
+}
+
+priv fn cw_find_inline_end(s: str, start: u64, ticks: u64) -> Option<u64> {
+    let i = start
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '\n' { return .None }
+        if b == '`' {
+            let run = cw_count_ticks(s, i)
+            if run == ticks { return .Some(i + run) }
+            i += run
+            continue
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn cw_strip_code(body: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(body.len())
+    let i: u64 = 0u64
+    while i < body.len() {
+        if body.byte(i) != '`' { out.push_byte(body.byte(i)); i += 1u64; continue }
+        let ticks = cw_count_ticks(body, i)
+        if ticks >= 3u64 { out.push_byte(' '); i = cw_find_fence_end(body, i + ticks, ticks); continue }
+        if cw_find_inline_end(body, i + ticks, ticks) is .Some(end) { out.push_byte(' '); i = end; continue }
+        for _ in 0u64..ticks { out.push_byte('`') }
+        i += ticks
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn cw_slug(raw: str, sep: u8) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let need_sep = false
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        if cw_is_alnum(b) {
+            if need_sep && !out.is_empty() { out.push_byte(sep) }
+            need_sep = false
+            out.push_byte(if b >= 'A' && b <= 'Z' { b + 32u8 } else { b })
+        } else if !out.is_empty() {
+            need_sep = true
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn parse_channel_mentions(body: str) -> Vec<str> {
+    let clean = cw_strip_code(body)
+    let out: Vec<str> = []
+    let n = clean.len()
+    let i: u64 = 0u64
+    while i < n {
+        if clean.byte(i) != '@' { i += 1u64; continue }
+        if i > 0u64 && !cw_valid_mention_prefix(clean.byte(i - 1u64)) { i += 1u64; continue }
+        let start = i + 1u64
+        if start >= n || !cw_is_alnum(clean.byte(start)) { i += 1u64; continue }
+        let end = start + 1u64
+        while end < n && cw_is_handle_char(clean.byte(end)) { end += 1u64 }
+        cw_push_unique_exact(mut out, std.text.ascii_lower_str(clean[start..end].clone()))
+        i = end
+    }
+    out
+}
+
+priv fn cw_agent_matches(ag: Agent, handle_low: str) -> bool {
+    if handle_low.is_empty() { return false }
+    std.text.ascii_lower_str(ag.id.trim()) == handle_low
+        || std.text.ascii_lower_str(ag.name.trim()) == handle_low
+        || cw_slug(ag.name, '-') == handle_low
+        || cw_slug(ag.name, '_') == handle_low
+}
+
+priv fn cw_push_agent_capped(mut out: Vec<Agent>, ag: Agent) {
+    if out.len() >= CHANNEL_WAKE_MAX_AGENTS { return }
+    for cur in out { if cur.id == ag.id { return } }
+    out.push(ag.clone())
+}
+
+priv fn cw_find_active_agent(agents: [Agent], handle: str) -> Option<Agent> {
+    let low = std.text.ascii_lower_str(handle.trim())
+    for ag in agents { if !ag.paused && cw_agent_matches(ag, low) { return .Some(ag.clone()) } }
+    .None
+}
+
+priv fn cw_add_all_targets(mut db: bsqlite.Database, channel_id: str, agents: [Agent], mut out: Vec<Agent>) needs { std.sys.Fs } {
+    let meta = try { get_channel_meta(mut db, channel_id)? } catch { _ => ChannelMeta { channel_id: channel_id.clone() } }
+    if !meta.members.is_empty() {
+        for m in meta.members {
+            if cw_find_active_agent(agents, m) is .Some(ag) { cw_push_agent_capped(mut out, ag) }
+        }
+        return
+    }
+    for ag in agents { if !ag.paused { cw_push_agent_capped(mut out, ag.clone()) } }
+}
+
+pub fn resolve_channel_mention_targets(mut db: bsqlite.Database, channel_id: str, mentions: [str]) -> Vec<Agent> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let agents = list_agents(mut db)?
+    let out: Vec<Agent> = []
+    for raw in mentions {
+        if out.len() >= CHANNEL_WAKE_MAX_AGENTS { break }
+        let h = std.text.ascii_lower_str(raw.trim())
+        if h == "all" { cw_add_all_targets(mut db, channel_id, agents.view_of(), mut out); continue }
+        if cw_find_active_agent(agents.view_of(), h) is .Some(ag) { cw_push_agent_capped(mut out, ag) }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Anti-Loop Guard, Channel Context Prompt & Dedicated Channel Thread
+// ---------------------------------------------------------------------------
+
+priv fn cw_author_is_agent(agents: [Agent], author: str) -> bool {
+    let low = std.text.ascii_lower_str(author.trim())
+    if low.is_empty() { return false }
+    for ag in agents { if cw_agent_matches(ag, low) { return true } }
+    false
+}
+
+priv fn cw_is_anti_loop(agents: [Agent], author: str, depth: i64, author_kind: str, allow_agent_wake: bool) -> bool {
+    if depth >= 1i64 { return true }
+    if allow_agent_wake { return false }
+    let ak = std.text.ascii_lower_str(author_kind.trim())
+    if ak == "agent" { return true }
+    if ak == "human" { return false }
+    cw_author_is_agent(agents, author)
+}
+
+priv fn cw_channel_display_name(mut db: bsqlite.Database, channel_id: str) -> str needs { std.sys.Fs } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(channel_id)]
+    let name = match try db.query_params("SELECT name FROM bb_channels WHERE id = ? LIMIT 1", p) {
+        .Ok(rs) => if rs.rows.is_empty() { channel_id.clone() } else { row_str(rs.rows[0u64], 0u64) }
+        .Err(_) => channel_id.clone()
+    }
+    let t = name.trim()
+    if t.is_empty() { channel_id.clone() } else { t }
+}
+
+priv fn cw_channel_thread_title(ch_name: str) -> str {
+    if ch_name.starts_with("#") { "Channel: ${ch_name}" } else { "Channel: #${ch_name}" }
+}
+
+priv fn cw_ensure_channel_thread(mut db: bsqlite.Database, agent_id: str, channel_id: str, ch_name: str, ts: i64) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let key: [u8] = "${channel_id}\n${agent_id}"
+    let tid = "th_ch_${u64_to_hex(std.hash.xxh64(key, 0u64))}"
+    if get_thread(mut db, tid)? is .Some(t) {
+        if t.agent_id == agent_id { return t.id }
+        let alt = make_id("th")
+        create_thread(mut db, Thread { id: alt.clone(), agent_id: agent_id.clone(), title: cw_channel_thread_title(ch_name), status: "idle", created_ms: ts, updated_ms: ts })?
+        return alt
+    }
+    create_thread(mut db, Thread { id: tid.clone(), agent_id: agent_id.clone(), title: cw_channel_thread_title(ch_name), status: "idle", created_ms: ts, updated_ms: ts })?
+    tid
+}
+
+priv fn cw_build_prompt(ch_name: str, instructions: str, history: [ChannelMessage], trigger: ChannelMessage) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("Channel: ${cw_channel_thread_title(ch_name)} (${trigger.channel_id})\n")
+    let inst = instructions.trim()
+    if !inst.is_empty() { b.push_str("\nChannel Instructions:\n${inst}\n") }
+    if !history.is_empty() {
+        b.push_str("\nRecent channel messages:\n")
+        for m in history { b.push_str("- ${m.author}: ${truncate_preview(m.body, 800u64)}\n") }
+    }
+    b.push_str("\nTriggering message from ${trigger.author}:\n${trigger.body}\n\n")
+    b.push_str("Reply directly with your response for this channel. Your reply will be posted back to the channel automatically.")
+    b.finish()
+}
+
+// ---------------------------------------------------------------------------
+// Channel Wake Table (bb_channel_wakes) & Launch
+// ---------------------------------------------------------------------------
+
+priv fn cw_decode_wake(row: bsqlite.OutRow) -> ChannelWakeRecord {
+    ChannelWakeRecord {
+        run_id: row_str(row, 0u64), channel_id: row_str(row, 1u64), agent_id: row_str(row, 2u64),
+        agent_name: row_str(row, 3u64), thread_id: row_str(row, 4u64), status: row_str(row, 5u64),
+        created_ms: row_i64(row, 6u64),
+    }
+}
+
+pub fn record_channel_wake(mut db: bsqlite.Database, rec: ChannelWakeRecord) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    ensure_channel_wakes_table(mut db)?
+    let sql = "INSERT OR REPLACE INTO bb_channel_wakes (${CW_WAKE_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?)"
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(rec.run_id), sql_text(rec.channel_id), sql_text(rec.agent_id),
+        sql_text(rec.agent_name), sql_text(rec.thread_id), sql_text(rec.status), sql_int(rec.created_ms),
+    ]
+    let _ = db_exec_params_retry(mut db, sql, params.view_of())?
+}
+
+pub fn list_channel_wakes(mut db: bsqlite.Database, channel_id: str, limit: i64) -> Vec<ChannelWakeRecord> needs { std.sys.Fs } {
+    let lim = if limit <= 0i64 || limit > 200i64 { 50i64 } else { limit }
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(channel_id), sql_int(lim)]
+    let out: Vec<ChannelWakeRecord> = []
+    match try db.query_params("SELECT ${CW_WAKE_COLS} FROM bb_channel_wakes WHERE channel_id = ? ORDER BY created_ms DESC, run_id DESC LIMIT ?", p) {
+        .Ok(rs) => { for row in rs.rows { out.push(cw_decode_wake(row)) } }
+        .Err(_) => ()
+    }
+    out
+}
+
+priv fn cw_launch_guard(mut db: bsqlite.Database, db_path: str, opts: ChannelWakeOpts) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    if opts.load_1m >= CW_LOAD_GUARD_LIMIT { return .Some("high_load") }
+    let active = try { list_active_runs(mut db, "running", "", 32)? } catch { _ => [] }
+    if active.len() >= CW_MAX_ACTIVE_RUNS { return .Some("concurrency_cap") }
+    if opts.stage_only { return .None }
+    if !opts.dispatch_run { return .Some("dispatch_disabled") }
+    if rw_skip_spawn_env() { return .Some("skip_env") }
+    if !rw_is_live_db(db_path) { return .Some("no_live_db") }
+    .None
+}
+
+priv fn cw_stage_run(mut db: bsqlite.Database, ag: Agent, tid: str, prompt: str, ts: i64) -> Result<ActiveRun, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let run = ActiveRun { id: make_id("run"), thread_id: tid.clone(), agent_id: ag.id.clone(), role: "channel_wake", prompt: prompt.clone(), status: "running", started_ms: ts, updated_ms: ts }
+    match try create_active_run(mut db, run.clone()) { .Ok(_) => .Ok(run), .Err(e) => .Err("failed to stage run: ${e}") }
+}
+
+priv fn cw_dispatch_one(
+    mut db: bsqlite.Database, db_path: str, ag: Agent, channel_id: str, ch_name: str, prompt: str, opts: ChannelWakeOpts,
+) -> Option<ChannelWokenAgent> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let ts = now_ms()
+    let tid = try { cw_ensure_channel_thread(mut db, ag.id, channel_id, ch_name, ts)? } catch { _ => return .None }
+    let run_res = if opts.stage_only {
+        cw_stage_run(mut db, ag.clone(), tid, prompt, ts)
+    } else {
+        let bin = if opts.self_bin.trim().is_empty() { resolve_self_bin() } else { opts.self_bin.clone() }
+        start_async_run(mut db, bin, db_path, ag.id, tid, prompt, "", "channel_wake")
+    }
+    let .Ok(run) = run_res else { return .None }
+    let rec = ChannelWakeRecord { run_id: run.id.clone(), channel_id: channel_id.clone(), agent_id: ag.id.clone(), agent_name: ag.name.clone(), thread_id: run.thread_id.clone(), status: "running", created_ms: run.started_ms }
+    let _saved = try record_channel_wake(mut db, rec)
+    .Some(ChannelWokenAgent { agent_id: ag.id.clone(), agent_name: ag.name.clone(), run_id: run.id, thread_id: run.thread_id })
+}
+
+priv fn cw_filter_self(targets: Vec<Agent>, author: str) -> Vec<Agent> {
+    let author_low = std.text.ascii_lower_str(author.trim())
+    let out: Vec<Agent> = []
+    for ag in targets { if !cw_agent_matches(ag, author_low) { out.push(ag.clone()) } }
+    out
+}
+
+pub fn channel_wake_on_post_opts(
+    mut db: bsqlite.Database, db_path: str, msg: ChannelMessage, opts: ChannelWakeOpts,
+) -> ChannelWakeOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if opts.note { return ChannelWakeOutcome { skipped_reason: "note" } }
+    let agents: Vec<Agent> = try { list_agents(mut db)? } catch { _ => [] }
+    if cw_is_anti_loop(agents.view_of(), msg.author, opts.depth, opts.author_kind, opts.allow_agent_wake) {
+        return ChannelWakeOutcome { skipped_reason: "anti_loop" }
+    }
+    let mentions = parse_channel_mentions(msg.body)
+    if mentions.is_empty() { return ChannelWakeOutcome { skipped_reason: "no_mentions" } }
+    let resolved: Vec<Agent> = try { resolve_channel_mention_targets(mut db, msg.channel_id, mentions.view_of())? } catch { _ => [] }
+    let filtered = cw_filter_self(resolved, msg.author)
+    if filtered.is_empty() { return ChannelWakeOutcome { skipped_reason: "no_matching_agents" } }
+    if cw_launch_guard(mut db, db_path, opts.clone()) is .Some(why) { return ChannelWakeOutcome { skipped_reason: why } }
+    let ch_name = cw_channel_display_name(mut db, msg.channel_id)
+    let meta = try { get_channel_meta(mut db, msg.channel_id)? } catch { _ => ChannelMeta { channel_id: msg.channel_id.clone() } }
+    let history: Vec<ChannelMessage> = try { list_channel_messages(mut db, msg.channel_id, CW_CONTEXT_LIMIT)? } catch { _ => [] }
+    let prompt = cw_build_prompt(ch_name, meta.instructions, history.view_of(), msg.clone())
+    let woken: Vec<ChannelWokenAgent> = []
+    for ag in filtered {
+        if cw_dispatch_one(mut db, db_path, ag, msg.channel_id, ch_name, prompt, opts.clone()) is .Some(w) { woken.push(w) }
+    }
+    ChannelWakeOutcome { woken: woken, skipped_reason: "" }
+}
+
+pub fn channel_wake_on_post(
+    mut db: bsqlite.Database, db_path: str, msg: ChannelMessage, note: bool, depth: i64, author_kind: str, allow_agent_wake: bool,
+) -> ChannelWakeOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    channel_wake_on_post_opts(mut db, db_path, msg, ChannelWakeOpts {
+        note: note, depth: depth, author_kind: author_kind.clone(), allow_agent_wake: allow_agent_wake,
+        dispatch_run: true, stage_only: false, self_bin: resolve_self_bin(), load_1m: host_load_1m(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Idempotent Reply Sync (bb_active_runs + bb_messages -> bb_channel_messages)
+// ---------------------------------------------------------------------------
+
+priv fn cw_find_assistant_reply(mut db: bsqlite.Database, run: ActiveRun, wake: ChannelWakeRecord) -> str needs { std.sys.Fs } {
+    let tid = if !run.thread_id.is_empty() { run.thread_id.clone() } else { wake.thread_id.clone() }
+    if !tid.is_empty() && !run.trace_id.is_empty() {
+        let p1: Vec<bsqlite.OwnedVal> = [sql_text(tid), sql_text(run.trace_id)]
+        if (try db.query_params("SELECT content FROM bb_messages WHERE thread_id = ? AND role = 'assistant' AND trace_id = ? ORDER BY created_ms DESC, rowid DESC LIMIT 1", p1)) is .Ok(rs) {
+            if !rs.rows.is_empty() { return row_str(rs.rows[0u64], 0u64) }
+        }
+    }
+    if !tid.is_empty() {
+        let p2: Vec<bsqlite.OwnedVal> = [sql_text(tid), sql_int(wake.created_ms)]
+        if (try db.query_params("SELECT content FROM bb_messages WHERE thread_id = ? AND role = 'assistant' AND created_ms >= ? ORDER BY created_ms DESC, rowid DESC LIMIT 1", p2)) is .Ok(rs) {
+            if !rs.rows.is_empty() { return row_str(rs.rows[0u64], 0u64) }
+        }
+    }
+    run.reply_preview.clone()
+}
+
+priv fn cw_claim_wake_status(mut db: bsqlite.Database, run_id: str, next_status: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(next_status), sql_text(run_id)]
+    match try db_exec_params_retry(mut db, "UPDATE bb_channel_wakes SET status = ? WHERE run_id = ? AND status = 'running'", p.view_of()) {
+        .Ok(n) => n > 0i64
+        .Err(_) => false
+    }
+}
+
+priv fn cw_sync_one_wake(mut db: bsqlite.Database, w: ChannelWakeRecord) -> i64 needs { std.sys.Fs, std.sys.Clock } {
+    let run_opt: Option<ActiveRun> = try { get_active_run(mut db, w.run_id)? } catch { _ => .None }
+    let .Some(run) = run_opt else { let _ = cw_claim_wake_status(mut db, w.run_id, "error"); return 0i64 }
+    if run.status == "running" || run.status == "queued" { return 0i64 }
+    if run.status == "cancelled" { let _ = cw_claim_wake_status(mut db, w.run_id, "cancelled"); return 0i64 }
+    let next_status = if run.status == "completed" || run.status == "done" { "posted" } else { "error" }
+    let reply = cw_find_assistant_reply(mut db, run.clone(), w.clone())
+    if !cw_claim_wake_status(mut db, w.run_id, next_status) || reply.trim().is_empty() { return 0i64 }
+    let author = if w.agent_name.trim().is_empty() { w.agent_id.clone() } else { w.agent_name.clone() }
+    let ts = if run.ended_ms > 0i64 { run.ended_ms } else { now_ms() }
+    let msg = ChannelMessage { id: "chm_wk_${w.run_id}", channel_id: w.channel_id.clone(), author: author, body: reply, created_ms: ts }
+    match try post_channel_message(mut db, msg) { .Ok(_) => 1i64, .Err(_) => 0i64 }
+}
+
+pub fn sync_channel_wake_replies(mut db: bsqlite.Database, channel_id: str) -> i64 needs { std.sys.Fs, std.sys.Clock } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(channel_id)]
+    let .Ok(rs) = try db.query_params("SELECT ${CW_WAKE_COLS} FROM bb_channel_wakes WHERE channel_id = ? AND status = 'running' ORDER BY created_ms ASC, run_id ASC", p) else { return 0i64 }
+    let posted: i64 = 0i64
+    for row in rs.rows { posted += cw_sync_one_wake(mut db, cw_decode_wake(row)) }
+    posted
+}
+
+// ---------------------------------------------------------------------------
+// HTTP Route Handler (Wired from handle_v04_route)
+// ---------------------------------------------------------------------------
+
+priv fn cw_post_message_http(mut db: bsqlite.Database, cid: str, body: str, db_path: str) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let body_txt = s04_json_str(body, "body", "")
+    if body_txt.trim().is_empty() { return http_error(400u16, "body is required") }
+    let msg = ChannelMessage { id: make_id("chm"), channel_id: cid.clone(), author: s04_json_str(body, "author", "founder"), body: body_txt, created_ms: now_ms() }
+    post_channel_message(mut db, msg.clone())?
+    let outcome = channel_wake_on_post(mut db, db_path, msg.clone(), s04_json_bool(body, "note", false), s04_json_i64(body, "depth", 0i64), s04_json_str(body, "author_kind", ""), s04_json_bool(body, "allow_agent_wake", false))
+    s04_ok_json(ChannelPostResponse { id: msg.id, channel_id: msg.channel_id, author: msg.author, body: msg.body, created_ms: msg.created_ms, woken: outcome.woken, skipped_reason: outcome.skipped_reason })
+}
+
+priv fn cw_handle_get(mut db: bsqlite.Database, req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if s04_seg_between(req.path, "/api/channels/", "/meta") is .Some(cid) {
+        return .Some(s04_ok_json(get_channel_meta(mut db, cid)?))
+    }
+    if s04_seg_between(req.path, "/api/channels/", "/wakes") is .Some(cid) {
+        let _synced = sync_channel_wake_replies(mut db, cid)
+        return .Some(s04_ok_json(list_channel_wakes(mut db, cid, s04_parse_i64_or(query_param(req.query, "limit"), 50))))
+    }
+    if s04_seg_between(req.path, "/api/channels/", "/messages") is .Some(cid) {
+        let _synced = sync_channel_wake_replies(mut db, cid)
+        return .Some(s04_ok_json(list_channel_messages(mut db, cid, s04_parse_i64_or(query_param(req.query, "limit"), 100))?))
+    }
+    .None
+}
+
+pub fn handle_channel_wake_route(mut db: bsqlite.Database, req: HttpRequest, db_path: str) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    if req.method == "GET" { return cw_handle_get(mut db, req)? }
+    if req.method == "PATCH" {
+        let .Some(cid) = s04_seg_after(req.path, "/api/channels/") else { return .None }
+        return .Some(s04_ok_json(patch_channel_meta(mut db, cid, req.body)?))
+    }
+    if req.method == "POST" {
+        let .Some(cid) = s04_seg_between(req.path, "/api/channels/", "/messages") else { return .None }
+        return .Some(cw_post_message_http(mut db, cid, req.body, db_path)?)
+    }
+    .None
+}
