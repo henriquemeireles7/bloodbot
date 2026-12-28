@@ -233,7 +233,7 @@ pub fn list_provider_models(id: str, refresh: bool) -> Vec<ModelInfo> needs { st
     list_provider_models_in(default_data_dir(), default_home_dir(), id, refresh, now_ms())
 }
 
-pub fn run_provider_test(id: str, model: str) -> ProviderTestResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+pub fn run_provider_test(id: str, model: str) -> ProviderTestResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Net } {
     let probe = Agent { id: "provider-test", name: "provider-test", provider: id.clone(), model: model.clone(), workspace: default_data_dir() }
     let sink = live_off()
     let r = dispatch_provider(probe, "Reply with exactly one word: ready", "", "", "", mut sink)
@@ -319,7 +319,7 @@ pub fn start_provider_test(id: str, model: str) -> ProviderTestResult needs { st
 }
 
 /// `bloodbot _provider-test <id> [--model M]`: the detached worker body.
-pub fn cli_provider_test(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+pub fn cli_provider_test(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Net } {
     let pos = positional_args(opts.rest, 1u64)
     if pos.is_empty() || !registered_provider(pos[0u64]) {
         write_stderr("usage: bloodbot _provider-test <claude|codex|gemini|opencode|acp:id> [--model M]")

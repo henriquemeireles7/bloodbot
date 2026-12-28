@@ -1,0 +1,137 @@
+namespace bloodbot
+
+// Only the launch context can select a policy. Never trust tool arguments
+// such as space_id, thread_id, agent_id or is_away for authorization.
+struct BridgePolicySession {
+    reviews: Vec<(str, str)> = []
+    policy_ready: bool = false
+    run_id: str = ""
+    thread_id: str = ""
+}
+
+struct BridgeOrigin {
+    thread_id: str = ""
+    agent_id: str = ""
+    away: bool = true
+}
+
+priv fn bridge_origin(mut db: bsqlite.Database, rid: str, tid: str) -> BridgeOrigin needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !rid.is_empty() {
+        if get_active_run(mut db, rid)? is .Some(run) {
+            let away = run.role != "agent" || !run.parent_run_id.is_empty()
+            return BridgeOrigin { thread_id: run.thread_id.clone(), agent_id: run.agent_id.clone(), away }
+        }
+    }
+    if !tid.is_empty() {
+        if get_thread(mut db, tid)? is .Some(t) {
+            return BridgeOrigin { thread_id: t.id.clone(), agent_id: t.agent_id.clone(), away: !rid.starts_with("turn_") }
+        }
+    }
+    BridgeOrigin {}
+}
+
+// Keep the card kind intact for question and confirmation renderers. Only the
+// server can mark an in-chat request unattended when issuing the card id.
+priv fn bridge_card_id(mut db: bsqlite.Database) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let rid = (std.sys.Env.var("BLOODBOT_RUN_ID") ?? "").trim()
+    if rid.is_empty() { return make_id("apr") }
+    let ctx = try { bridge_origin(mut db, rid, std.sys.Env.var("BLOODBOT_THREAD_ID") ?? "")? } catch { _ => BridgeOrigin {} }
+    make_id(if ctx.away { "apr_away" } else { "apr" })
+}
+
+priv fn bridge_approval_request(name: str, args: Option<std.json.Cursor>, raw: str, away: bool) -> ApprovalEvalRequest {
+    let req = ApprovalEvalRequest { tool: name.clone(), args_json: raw.clone(), is_away: away }
+    if name == "user_computer" {
+        req.is_consequential = true
+        let action = comp_normalize_action(arg_str(args, "action", ""))
+        if action == "run" {
+            req.command = arg_str(args, "command", "").trim()
+            if req.command.is_empty() { req.command = arg_str(args, "cmd", "").trim() }
+        }
+        if action == "open" {
+            let target = arg_str(args, "target", "").trim()
+            if target.starts_with("https://") || target.starts_with("http://") { req.site = target }
+        }
+    }
+    if name == "web_fetch" || name == "browser_navigate" || name == "browser_open" {
+        req.site = arg_str(args, "url", "")
+    }
+    req
+}
+
+// Requesting a human decision or generating a read-only preview must never
+// recursively generate a second permission card. Explicit blocks still win.
+priv fn bridge_review_tool(name: str) -> bool {
+    name == "ask_question" || name == "ask_approval" || name == "ask_ui"
+        || name == "ask_user" || name == "request_takeover" || name == "suggest_approval_rule"
+}
+
+priv fn bridge_review_detail(req: ApprovalEvalRequest, args: Option<std.json.Cursor>) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("One call only. Review the requested action before approving.")
+    if !req.site.is_empty() { b.push_str("\nHost: ${extract_site_host(req.site)}") }
+    if !req.command.is_empty() { b.push_str("\nCommand: ${sanitize_action_output(req.command, 4096u64)}") }
+    for key in ["action", "machine", "path", "cwd", "title", "project", "channel_id", "to_agent", "task_id", "table", "name"] {
+        let v = arg_str(args, key, "").trim()
+        if !v.is_empty() { b.push_str("\n${key}: ${sanitize_action_output(v, 160u64)}") }
+    }
+    b.finish()
+}
+
+// The stdio session is serial. A card's id is kept only by this bridge and
+// consumed before dispatch. Neither an unrelated approval nor a caller-supplied
+// id can release a tool call. No raw arguments are saved in the retry table.
+priv fn bridge_review_once(
+    mut br: BridgePolicySession, mut db: bsqlite.Database, ctx: BridgeOrigin, req: ApprovalEvalRequest, args: Option<std.json.Cursor>,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    if req.command.len() > 4096u64 { return "Command too long to review safely. Split it into separate calls." }
+    let key = remote_sha256_hex("${req.tool}\n${req.args_json}")
+    for i in 0u64..br.reviews.len() {
+        if br.reviews[i].0 != key { continue }
+        let id = br.reviews[i].1.clone()
+        let .Some(a) = get_approval(mut db, id)? else { return "Approval no longer available" }
+        let expired = ctx.away && now_ms() - a.created_ms >= unattended_approval_ttl_ms()
+        if !expired && a.status == "pending" { return "Approval pending (${id}). Wait for a decision before retrying." }
+        let _drop = try br.reviews.remove(i)
+        if a.status != "approved" || a.thread_id != ctx.thread_id || a.agent_id != ctx.agent_id { return "Approval refused" }
+        if expired { return "Approval expired" }
+        return ""
+    }
+    if br.reviews.len() >= 32u64 { return "Too many pending approvals in this session" }
+    let id = make_id("apr")
+    create_approval(mut db, ApprovalItem {
+        id: id.clone(), agent_id: ctx.agent_id.clone(), thread_id: ctx.thread_id.clone(),
+        kind: if ctx.away { "unattended" } else { "tool" },
+        title: "Allow ${req.tool} once?", detail: bridge_review_detail(req, args),
+        risk: "high", status: "pending", created_ms: now_ms(),
+    })?
+    br.reviews.push((key, id.clone()))
+    "Approval required (${id}). Wait for the user, then retry the identical call in this session."
+}
+
+priv fn bridge_gate(
+    mut br: BridgePolicySession, mut db: bsqlite.Database, name: str, args: Option<std.json.Cursor>, raw: str,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    if !br.policy_ready {
+        ensure_approval_policy_schema(mut db)?
+        br.policy_ready = true
+    }
+    let rid = first_nonempty(br.run_id, (std.sys.Env.var("BLOODBOT_RUN_ID") ?? "").trim())
+    let tid = first_nonempty(br.thread_id, (std.sys.Env.var("BLOODBOT_THREAD_ID") ?? "").trim())
+    let ctx = bridge_origin(mut db, rid, tid)?
+    let req = bridge_approval_request(name, args, raw, ctx.away)
+    // Cache schema setup only. Read live rules every time, including on retries.
+    let config = ap_read_config(mut db, req.space_id)?
+    let scope = if req.site.is_empty() && req.command.is_empty() { "tool" } else { "" }
+    let rules = ap_read_rules(mut db, req.space_id, scope)?
+    let decision = evaluate_approval_with(config, rules.view_of(), req)
+    if decision.decision != "ask" && !br.reviews.is_empty() {
+        let key = remote_sha256_hex("${req.tool}\n${req.args_json}")
+        for i in 0u64..br.reviews.len() {
+            if br.reviews[i].0 == key { let _drop = try br.reviews.remove(i); break }
+        }
+    }
+    if decision.decision == "block" { return "Blocked by approval policy" }
+    if decision.decision == "allow" || bridge_review_tool(name) { return "" }
+    bridge_review_once(mut br, mut db, ctx, req, args)?
+}

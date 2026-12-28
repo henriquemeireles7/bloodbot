@@ -392,71 +392,81 @@ priv fn sched_build_prompt(base_prompt: str, late: CoalesceTickResult, end_dec: 
     b.finish()
 }
 
-priv fn sched_run_one_routine(
-    mut db: bsqlite.Database,
-    r: Routine,
-    mcp_config_path: str,
-    allow_shell_gates: bool,
-    now: i64,
-    cur_minute: i64,
-    now_secs: i64,
-) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
-    if !r.enabled { return .None }
-    let meta = get_routine_meta(mut db, r.id)
-    let end_dec = evaluate_end_date(r.schedule, now, meta.ends_at_ms)
-    if end_dec.expired {
-        let _ret = retire_routine(mut db, r.id, "expired past ends_at_ms=${meta.ends_at_ms}", now)
-        return .Some("retired:${r.id}:end_date")
+// A single decision path for the foreground CLI and Mission Control worker.
+// Only a claimed tick may reach either provider dispatch.
+struct ScheduledTurn {
+    thread_id: str = ""
+    prompt: str = ""
+    late: str = ""
+    retire: bool = false
+}
+
+priv fn sched_zero_cost_check(
+    mut db: bsqlite.Database, r: Routine, now: i64, allow_shell: bool, allow_scripts: bool,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let skip = routine_gate_skip(mut db, r, now, allow_shell)
+    if !skip.is_empty() { return skip }
+    let .Some(script) = get_routine_script(mut db, r.id) else { return "" }
+    if !script.enabled { return "" }
+    if !allow_scripts {
+        routine_mark(mut db, r.id, "skipped:script_blocked", now)
+        return "skipped:${r.id}:script_blocked"
     }
-    let has_pending = meta.pending_due_ms > 0i64 && meta.pending_due_ms <= now
-    if !routine_due(r.clone(), cur_minute, now_secs) && !has_pending { return .None }
+    let fp = sched_routine_fingerprint(mut db, r)
+    let sc = run_saved_routine_script(mut db, r, fp, allow_scripts, now)
+    if sc.quiet_skip { "quiet_skip:${r.id}" } else { "" }
+}
 
-    let due_at = if has_pending { meta.pending_due_ms } else { cur_minute * 60_000i64 }
+priv fn sched_prepare(
+    mut db: bsqlite.Database, r: Routine, meta: RoutineMeta, allow_shell: bool, allow_scripts: bool, now: i64,
+) -> Result<ScheduledTurn, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if !r.enabled || r.schedule == "webhook" { return .Err("") }
+    if meta.ends_at_ms > 0 && now > meta.ends_at_ms {
+        let _ret = retire_routine(mut db, r.id, "expired past ends_at_ms=${meta.ends_at_ms}", now)
+        return .Err("retired:${r.id}:end_date")
+    }
+    let minute = now / 60_000i64
+    let pending = meta.pending_due_ms > 0 && meta.pending_due_ms <= now
+    if !pending && !routine_due(r, minute, now / 1000i64) { return .Err("") }
+    let end_dec = evaluate_end_date(r.schedule, now, meta.ends_at_ms)
+    let skip = sched_zero_cost_check(mut db, r, now, allow_shell, allow_scripts)
+    if !skip.is_empty() {
+        clear_pending_routine_tick(mut db, r.id, now)
+        if end_dec.retire_after_run { let _ret = retire_routine(mut db, r.id, "final check skipped", now) }
+        return .Err(skip)
+    }
+    let due_at = if pending { meta.pending_due_ms } else { minute * 60_000i64 }
     let late = evaluate_late_run(r.id, due_at, now)
-    let eff_prompt = sched_build_prompt(r.prompt, late.clone(), end_dec.clone())
-
-    let hc = rf_evaluate_in_chat_dispatch(mut db, r.clone(), meta.clone(), eff_prompt.clone(), now)
-    if hc.action == "wait" {
-        return .Some("waiting:${r.id}:in_chat:${hc.active_run_id}")
+    let prompt = sched_build_prompt(r.prompt, late, end_dec)
+    let hc = rf_evaluate_in_chat_dispatch(mut db, r, meta, prompt, now)
+    if hc.action == "skip" { return .Err("") }
+    if hc.action == "wait" || hc.action == "retry" {
+        if !pending { let _tick = coalesce_routine_tick(mut db, r.id, due_at, now) }
+        return .Err("waiting:${r.id}:in_chat:${hc.active_run_id}")
     }
     if hc.action == "handoff" {
         clear_pending_routine_tick(mut db, r.id, now)
         routine_mark(mut db, r.id, "handoff", now)
-        if end_dec.retire_after_run {
-            let _ret = retire_routine(mut db, r.id, "final run handed off before end date", now)
-        }
-        return .Some("handoff:${r.id}:${hc.active_run_id}")
+        if end_dec.retire_after_run { let _ret = retire_routine(mut db, r.id, "final run handed off", now) }
+        return .Err("handoff:${r.id}:${hc.active_run_id}")
     }
+    if !routine_claim_minute(mut db, r.id, minute, now) { return .Err("") }
+    if pending { clear_pending_routine_tick(mut db, r.id, now) }
+    let target = if meta.exec_mode == ROUTINE_MODE_IN_CHAT { meta.thread_id.clone() } else { "" }
+    .Ok(ScheduledTurn { thread_id: target, prompt, late: late.late_annotation.clone(), retire: end_dec.retire_after_run })
+}
 
-    let fp = sched_routine_fingerprint(mut db, r.clone())
-    let sc = run_saved_routine_script(mut db, r.clone(), fp, allow_shell_gates, now)
-    if sc.quiet_skip {
-        clear_pending_routine_tick(mut db, r.id, now)
-        if end_dec.retire_after_run {
-            let _ret = retire_routine(mut db, r.id, "final run quiet_skip before end date", now)
-        }
-        return .Some("quiet_skip:${r.id}")
+priv fn sched_run_one_routine(
+    mut db: bsqlite.Database, r: Routine, meta: RoutineMeta, mcp_config_path: str, allow_shell_gates: bool, now: i64,
+) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    let turn = match move sched_prepare(mut db, r, meta, allow_shell_gates, allow_shell_gates, now) {
+        .Err(reason) => return if reason.is_empty() { .None } else { .Some(reason) }
+        .Ok(t) => t
     }
-
-    let skip = routine_gate_skip(mut db, r.clone(), now, allow_shell_gates)
-    if !skip.is_empty() {
-        clear_pending_routine_tick(mut db, r.id, now)
-        return .Some(skip)
-    }
-    if !routine_claim_minute(mut db, r.id, cur_minute, now) { return .None }
-    clear_pending_routine_tick(mut db, r.id, now)
-
-    let target_thread = if meta.exec_mode == ROUTINE_MODE_IN_CHAT { meta.thread_id.clone() } else { "" }
-    let extra = if late.is_late {
-        "Scheduled routine '${r.name}' (id=${r.id}, schedule=${r.schedule}, ${late.late_annotation})."
-    } else {
-        "Scheduled routine '${r.name}' (id=${r.id}, schedule=${r.schedule})."
-    }
-    let outcome = run_agent_turn(mut db, r.agent_id, target_thread, eff_prompt, mcp_config_path, extra)
-    let res = routine_finish_turn(mut db, r.id, outcome, late.late_annotation, now)
-    if end_dec.retire_after_run {
-        let _ret = retire_routine(mut db, r.id, "completed final run before end date", now)
-    }
+    let extra = "Scheduled routine '${r.name}' (id=${r.id}, schedule=${r.schedule})."
+    let outcome = run_agent_turn(mut db, r.agent_id, turn.thread_id, turn.prompt, mcp_config_path, extra)
+    let res = routine_finish_turn(mut db, r.id, outcome, turn.late, now)
+    if turn.retire { let _ret = retire_routine(mut db, r.id, "completed final run before end date", now) }
     .Some(res)
 }
 
@@ -466,12 +476,12 @@ pub fn run_due_routines_at(
     allow_shell_gates: bool,
     now: i64,
 ) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
-    let now_secs = now / 1_000i64
-    let cur_minute = now_secs / 60i64
     let routines: Vec<Routine> = try { list_routines(mut db)? } catch { _ => [] }
     let report: Vec<str> = []
+    let metas = rf_meta_map(mut db)
     for r in routines {
-        if sched_run_one_routine(mut db, r, mcp_config_path, allow_shell_gates, now, cur_minute, now_secs) is .Some(entry) {
+        let meta = metas.get_cloned_str(r.id).unwrap_or(default_routine_meta(r.id))
+        if sched_run_one_routine(mut db, r, meta, mcp_config_path, allow_shell_gates, now) is .Some(entry) {
             report.push(entry)
         }
     }

@@ -303,10 +303,12 @@ pub fn direct_api_builtin_tools_anthropic() -> str {
     r#"[{"name":"search_memories","description":"Search persistent BloodBot memories","input_schema":{"type":"object","properties":{"agent_id":{"type":"string"},"query":{"type":"string"},"limit":{"type":"integer"}}}},{"name":"remember","description":"Store a persistent memory entry","input_schema":{"type":"object","properties":{"agent_id":{"type":"string"},"content":{"type":"string"},"label":{"type":"string"},"scope":{"type":"string"}},"required":["content"]}},{"name":"list_tables","description":"List SQLite user data tables","input_schema":{"type":"object","properties":{"include_system":{"type":"boolean"}}}},{"name":"query_data","description":"Run a read-only SQL SELECT query on user data tables","input_schema":{"type":"object","properties":{"sql":{"type":"string"}},"required":["sql"]}}]"#
 }
 
-pub fn direct_api_exec_builtin_tool(mut db: bsqlite.Database, name: str, args_json: str) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+priv fn direct_api_exec_builtin_tool(mut db: bsqlite.Database, mut policy: BridgePolicySession, name: str, args_json: str) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let raw = if args_json.trim().is_empty() { "{}" } else { args_json.trim() }
     let bytes = std.bytes.of_str(raw)
     let cur: Option<std.json.Cursor> = if raw.starts_with("{") { .Some(std.json.Cursor.new(bytes.view_of())) } else { .None }
+    let reason = try { bridge_gate(mut policy, mut db, name, cur, raw)? } catch { _ => "Cannot verify approval. Tool was not executed." }
+    if !reason.is_empty() { return (false, reason) }
     let ts = now_ms()
     if name == "search_memories" { return call_mcp_tool_search_memories(mut db, cur) }
     if name == "remember" { return call_mcp_tool_remember(mut db, cur, ts) }

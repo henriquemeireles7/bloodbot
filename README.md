@@ -4,7 +4,7 @@
 
 One compiled native binary. Embedded pure-Blood SQLite (`bsqlite`). Zero Electron. Zero LLM API keys required: runs directly on your existing **Claude**, **OpenAI Codex** and **Google Gemini** subscriptions, or on **OpenCode**'s free models.
 
-**Guides:** [Getting started](docs/GETTING-STARTED.md) · [Providers](docs/PROVIDERS.md) · [Benchmarks](docs/BENCHMARKS.md) · [OpenBot parity](docs/PARITY.md) · [Changelog](CHANGELOG.md)
+**Guides:** [Getting started](docs/GETTING-STARTED.md) · [Providers](docs/PROVIDERS.md) · [Approvals](docs/APPROVALS.md) · [Benchmarks](docs/BENCHMARKS.md) · [OpenBot parity](docs/PARITY.md) · [Changelog](CHANGELOG.md)
 
 ## Install
 

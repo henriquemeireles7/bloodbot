@@ -119,7 +119,7 @@ struct CodexCall {
     start_ms: i64 = 0
 }
 
-priv fn codex_once(call: CodexCall, prompt: str, session_id: str, mut sink: LiveSink) -> ProviderTurnResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+priv fn codex_once(call: CodexCall, prompt: str, session_id: str, mut sink: LiveSink) -> ProviderTurnResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Net } {
     let model = call.model
     let cmd = std.sys.command(call.bin)
     cmd.env = .Some(call.env.clone())
@@ -134,7 +134,7 @@ priv fn codex_once(call: CodexCall, prompt: str, session_id: str, mut sink: Live
     std.sys.arg(mut cmd, "--")
     std.sys.arg(mut cmd, prompt)
     std.sys.timeout(mut cmd, DEFAULT_TURN_TIMEOUT_NS)
-    match run_cli_live(cmd, "codex", mut sink) {
+    match run_cli_live(mut cmd, "codex", mut sink) {
         .Err(msg) => err_turn("codex", model, now_ms() - call.start_ms, msg)
         .Ok(out) => {
             let parsed = parse_codex_jsonl(out.stdout)
@@ -147,7 +147,7 @@ priv fn codex_once(call: CodexCall, prompt: str, session_id: str, mut sink: Live
     }
 }
 
-pub fn run_codex_turn(prompt: str, system_prompt: str, cwd: str, model: str, session_id: str, mcp_config_path: str, opts: TurnOpts, mut sink: LiveSink) -> ProviderTurnResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+pub fn run_codex_turn(prompt: str, system_prompt: str, cwd: str, model: str, session_id: str, mcp_config_path: str, opts: TurnOpts, mut sink: LiveSink) -> ProviderTurnResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Net } {
     let bin = find_codex_bin()
     if bin.is_empty() { return err_turn("codex", model, 0, "codex subscription cli not found") }
     if !session_id.is_empty() && !is_safe_cli_token(session_id) { return err_turn("codex", model, 0, "invalid session_id") }

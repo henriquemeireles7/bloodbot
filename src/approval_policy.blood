@@ -180,6 +180,10 @@ pub fn unattended_approval_ttl_ms() -> i64 needs { std.sys.Env } {
 
 pub fn get_approval_policy(mut db: bsqlite.Database, space_id: str) -> ApprovalPolicyConfig needs { std.sys.Fs, std.sys.Env } fails { bsqlite.Error } {
     ensure_approval_policy_schema(mut db)?
+    ap_read_config(mut db, space_id)?
+}
+
+priv fn ap_read_config(mut db: bsqlite.Database, space_id: str) -> ApprovalPolicyConfig needs { std.sys.Fs, std.sys.Env } fails { bsqlite.Error } {
     let sp = ap_clean_space(space_id)
     let ttl = unattended_approval_ttl_ms()
     let params: Vec<bsqlite.OwnedVal> = [sql_text(sp)]
@@ -236,6 +240,10 @@ priv fn ap_decode_rule(row: bsqlite.OutRow) -> ApprovalRule {
 
 pub fn list_approval_rules(mut db: bsqlite.Database, space_id: str, scope: str) -> Vec<ApprovalRule> needs { std.sys.Fs } fails { bsqlite.Error } {
     ensure_approval_policy_schema(mut db)?
+    ap_read_rules(mut db, space_id, scope)?
+}
+
+priv fn ap_read_rules(mut db: bsqlite.Database, space_id: str, scope: str) -> Vec<ApprovalRule> needs { std.sys.Fs } fails { bsqlite.Error } {
     let sp = ap_clean_space(space_id)
     let sc = std.text.ascii_lower_str(scope.trim())
     let rs = if sc.is_empty() {
@@ -448,7 +456,7 @@ pub fn suggest_approval_rule_preview(
 
 // Pending cards nobody is watching: no chat thread (routine/webhook/CRM runs)
 // or an explicit unattended thread/kind. Interactive chat cards never match.
-priv const AP_UNATTENDED_WHERE: str = "status = 'pending' AND created_ms > 0 AND created_ms <= ? AND (thread_id = '' OR thread_id LIKE 'routine:%' OR thread_id LIKE 'webhook:%' OR thread_id LIKE 'away:%' OR thread_id LIKE 'cron:%' OR kind IN ('routine', 'webhook', 'unattended', 'away', 'background', 'external'))"
+priv const AP_UNATTENDED_WHERE: str = "status = 'pending' AND created_ms > 0 AND created_ms <= ? AND (substr(id, 1, 9) = 'apr_away_' OR thread_id = '' OR thread_id LIKE 'routine:%' OR thread_id LIKE 'webhook:%' OR thread_id LIKE 'away:%' OR thread_id LIKE 'cron:%' OR kind IN ('routine', 'webhook', 'unattended', 'away', 'background', 'external'))"
 
 pub fn expire_unattended_approvals(mut db: bsqlite.Database, now_ts: i64) -> ApprovalExpireResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
     let ttl = unattended_approval_ttl_ms()

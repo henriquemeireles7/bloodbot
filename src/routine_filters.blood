@@ -493,6 +493,9 @@ pub fn rf_evaluate_in_chat_dispatch(
         return dec
     }
     if dec.action == "handoff" {
+        if !routine_claim_minute(mut db, r.id, now / 60_000i64, now) {
+            return InChatHandoffDecision { action: "skip" }
+        }
         let steer_body = "[routine_handoff routine=${r.id} name=${r.name}] ${prompt_text}"
         let sm = SteerMessage {
             id: make_id("str"),
@@ -502,7 +505,9 @@ pub fn rf_evaluate_in_chat_dispatch(
             delivered: false,
             created_ms: now,
         }
-        let _enq = try enqueue_steer(mut db, sm)
+        if (try enqueue_steer(mut db, sm)).is_err() {
+            return InChatHandoffDecision { action: "retry" }
+        }
         rf_set_waiting_since(mut db, meta, 0i64, now)
         rsig_record_run_quiet(mut db, r.id, live.id, "handoff", dec.note, now)
     }

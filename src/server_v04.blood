@@ -269,40 +269,28 @@ pub fn serve_static_asset(repo_dir: str, rel_path: str, content_type: str, fallb
     HttpResponse { status: 200u16, status_text: "OK", content_type: content_type.clone(), body: body, is_sse: false }
 }
 
-priv fn s04_routine_due(r: Routine, cur_min: i64, now_secs: i64) -> bool {
-    if !r.enabled { return false }
-    if r.last_run_ms > 0 && (r.last_run_ms / 60_000) >= cur_min { return false }
-    cron_matches(r.schedule, now_secs)
-}
-
-// "" runs, "board" runs only when the agent has board work; any other gate is shell-only and skipped here.
-priv fn s04_routine_gate_ok(mut db: bsqlite.Database, r: Routine, now: i64) -> bool needs { std.sys.Fs } {
-    let gate = r.gate_cmd.trim()
-    if gate.is_empty() { return true }
-    if gate != "board" { return false }
-    let ok_gate: bool = try { board_gate(mut db, r.agent_id)?.0 } catch { _ => false }
-    if !ok_gate {
-        let _s: bool = try { update_routine_run(mut db, r.id, "skipped:board_gate", now)?; true } catch { _ => false }
-    }
-    ok_gate
-}
-
 pub fn tick_due_routines_async(
     mut db: bsqlite.Database,
     db_path: str,
 ) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let now = now_ms()
-    let now_secs = now / 1_000
-    let cur_min = now_secs / 60
     let routines: Vec<Routine> = try { list_routines(mut db)? } catch { _ => [] }
-    let self_bin = resolve_self_bin()
     let started: Vec<str> = []
+    if routines.is_empty() { return started }
+    let metas = rf_meta_map(mut db)
+    let scripts = (std.sys.Env.var("BLOODBOT_ALLOW_ROUTINE_SCRIPTS") ?? "") == "1"
+    let self_bin = resolve_self_bin()
     for r in routines {
-        if !s04_routine_due(r, cur_min, now_secs) { continue }
-        if !s04_routine_gate_ok(mut db, r, now) { continue }
-        let run_res = start_async_run(mut db, self_bin, db_path, r.agent_id, "", r.prompt, "", "routine")
-        let outcome = if run_res is .Ok(run) { started.push(run.id.clone()); "queued" } else { "error" }
-        let _u: bool = try { update_routine_run(mut db, r.id, outcome, now)?; true } catch { _ => false }
+        let meta = metas.get_cloned_str(r.id).unwrap_or(default_routine_meta(r.id))
+        let .Ok(turn) = sched_prepare(mut db, r, meta, false, scripts, now) else { continue }
+        let res = start_async_run(mut db, self_bin, db_path, r.agent_id, turn.thread_id, turn.prompt, "", "routine")
+        if res is .Ok(run) {
+            started.push(run.id.clone())
+            routine_mark(mut db, r.id, "queued", now)
+            if turn.retire { let _ret = retire_routine(mut db, r.id, "queued final run", now) }
+        } else {
+            routine_mark(mut db, r.id, "error", now)
+        }
     }
     started
 }
@@ -523,6 +511,9 @@ priv fn s04_webhook(mut db: bsqlite.Database, rtn_id: str, req: HttpRequest, db_
     match move trigger_webhook_routine(mut db, resolve_self_bin(), db_path, rtn_id, req.body, req.webhook_secret, req.webhook_sig) {
         .Ok(run) => s04_ok_json(run)
         .Err(msg) => {
+            if msg.starts_with("skipped:") {
+                return http_json(200u16, "OK", "{\"ok\":true,\"skipped\":true,\"reason\":${json_quote(msg)}}")
+            }
             let code: u16 = if msg.starts_with("unauthorized:") { 401u16 } else if msg.starts_with("routine is not") || msg.starts_with("routine is disabled") { 403u16 } else { 404u16 }
             http_error(code, msg)
         }

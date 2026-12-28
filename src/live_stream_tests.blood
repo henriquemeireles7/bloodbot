@@ -26,7 +26,7 @@ test "run_cli_live streams claude deltas and tool cards before the process ends"
         let cmd = std.sys.command("sh")
         std.sys.arg(mut cmd, "-c")
         std.sys.arg(mut cmd, "${first}${check}${yes}${tools}")
-        let out = match run_cli_live(cmd, "claude", mut sink) {
+        let out = match run_cli_live(mut cmd, "claude", mut sink) {
             .Ok(o) => o
             .Err(msg) => { assert msg == ""; return }
         }
@@ -51,7 +51,7 @@ test "run_cli_live without a sink path runs the command the blocking way" {
         let cmd = std.sys.command("sh")
         std.sys.arg(mut cmd, "-c")
         std.sys.arg(mut cmd, "printf hi")
-        let got = match run_cli_live(cmd, "claude", mut sink) { .Ok(o) => o.stdout, .Err(e) => e }
+        let got = match run_cli_live(mut cmd, "claude", mut sink) { .Ok(o) => o.stdout, .Err(e) => e }
         assert got == "hi"
         assert sink.seq == 0
     }

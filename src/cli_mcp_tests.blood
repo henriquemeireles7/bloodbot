@@ -113,6 +113,8 @@ test "handle_mcp_request handles initialize notifications ping tools/list and to
         let db = open_memory_store()?
         defer bsqlite.Database.close(move db)
         init_schema(mut db)?
+        assert save_approval_rule(mut db, "default", "tool", "board_open", "allow", now_ms())? is .Ok(_)
+        assert save_approval_rule(mut db, "default", "tool", "remember", "allow", now_ms())? is .Ok(_)
         let br = mcp_bridge_new(default_db_path())?
 
         // 1. initialize
@@ -195,6 +197,8 @@ test "handle_mcp_request v0.4 tools cover subagents steer questions takeover vau
         let db = open_memory_store()?
         defer bsqlite.Database.close(move db)
         init_schema(mut db)?
+        assert save_approval_rule(mut db, "default", "tool", "channel_post", "allow", now_ms())? is .Ok(_)
+        assert save_approval_rule(mut db, "default", "tool", "steer_run", "allow", now_ms())? is .Ok(_)
         let br = mcp_bridge_new(default_db_path())?
         let _ = handle_mcp_request(mut br, mut db, r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#)
         let _ = handle_mcp_request(mut br, mut db, r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)

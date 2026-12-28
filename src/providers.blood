@@ -565,7 +565,7 @@ priv fn run_cli_status(cmd: std.sys.Command, provider: str) -> Result<std.sys.Ou
     catch { std.sys.IoError { path, .. } => .Err("failed to spawn ${provider} (${path})") }
 }
 
-pub fn run_claude_turn(prompt: str, system_prompt: str, cwd: str, model: str, session_id: str, mcp_config_path: str, opts: TurnOpts, mut sink: LiveSink) -> ProviderTurnResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+pub fn run_claude_turn(prompt: str, system_prompt: str, cwd: str, model: str, session_id: str, mcp_config_path: str, opts: TurnOpts, mut sink: LiveSink) -> ProviderTurnResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Net } {
     let bin = find_claude_bin()
     if bin.is_empty() { return err_turn("claude", model, 0, "claude subscription cli not found") }
     if !session_id.is_empty() && !is_safe_cli_token(session_id) { return err_turn("claude", model, 0, "invalid session_id") }
@@ -586,7 +586,7 @@ pub fn run_claude_turn(prompt: str, system_prompt: str, cwd: str, model: str, se
     std.sys.arg(mut cmd, prompt)
     if !cwd.is_empty() && path_exists(cwd) { std.sys.in_dir(mut cmd, cwd) }
     std.sys.timeout(mut cmd, DEFAULT_TURN_TIMEOUT_NS)
-    match run_cli_live(cmd, "claude", mut sink) {
+    match run_cli_live(mut cmd, "claude", mut sink) {
         .Err(msg) => err_turn("claude", model, now_ms() - start_ms, msg)
         .Ok(out) => {
             let parsed = parse_claude_stream_json(out.stdout)
@@ -596,7 +596,7 @@ pub fn run_claude_turn(prompt: str, system_prompt: str, cwd: str, model: str, se
     }
 }
 
-pub fn run_gemini_turn(prompt: str, system_prompt: str, cwd: str, model: str, session_id: str, mcp_config_path: str, mut sink: LiveSink) -> ProviderTurnResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+pub fn run_gemini_turn(prompt: str, system_prompt: str, cwd: str, model: str, session_id: str, mcp_config_path: str, mut sink: LiveSink) -> ProviderTurnResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Net } {
     let bin = find_gemini_bin()
     if bin.is_empty() { return err_turn("gemini", model, 0, "gemini/antigravity subscription cli not found") }
     let start_ms = now_ms()

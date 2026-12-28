@@ -470,13 +470,13 @@ priv fn da_anth_assistant_msg(acc: DirectApiStreamAcc) -> str {
     "{\"role\":\"assistant\",\"content\":[${std.text.join(blocks, ",")}]}"
 }
 
-priv fn da_exec_tools(mut db: bsqlite.Database, kind: str, acc: DirectApiStreamAcc, mut msgs: Vec<str>, mut res: ProviderTurnResult, mut sink: LiveSink) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+priv fn da_exec_tools(mut db: bsqlite.Database, mut policy: BridgePolicySession, kind: str, acc: DirectApiStreamAcc, mut msgs: Vec<str>, mut res: ProviderTurnResult, mut sink: LiveSink) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
     if kind == "anthropic" { msgs.push(da_anth_assistant_msg(acc)) } else { msgs.push(da_openai_tool_msg(acc)) }
     let anth_results: Vec<str> = []
     for tc in acc.tool_calls {
         let inp_prev = truncate_preview(tc.arguments, 240u64)
         live_emit(mut sink, "tool_start", tc.name, live_tool_meta(tc.id, tc.name, inp_prev, "", "running"))
-        let (ok, out) = direct_api_exec_builtin_tool(mut db, tc.name, tc.arguments)
+        let (ok, out) = direct_api_exec_builtin_tool(mut db, mut policy, tc.name, tc.arguments)
         let st = if ok { "ok" } else { "error" }
         let out_prev = truncate_preview(out, 240u64)
         live_emit(mut sink, "tool_done", st, live_tool_meta(tc.id, tc.name, inp_prev, out_prev, st))
@@ -579,6 +579,7 @@ pub fn direct_api_run_turn(
     let hdrs = da_auth_headers(valid.kind, api_key)
     let tools_json = if valid.kind == "anthropic" { direct_api_builtin_tools_anthropic() } else { direct_api_builtin_tools_openai() }
     let res = ProviderTurnResult { ok: true, provider: pid.clone(), model: eff_model.clone() }
+    let policy = BridgePolicySession { run_id: sink.run_id.clone(), thread_id: sink.thread_id.clone() }
     let round = 0i64
     while round < DA_MAX_TOOL_ROUNDS {
         round += 1i64
@@ -592,7 +593,7 @@ pub fn direct_api_run_turn(
         res.cached_tokens += acc.cached_tokens
         res.output_tokens += acc.output_tokens
         if acc.tool_calls.is_empty() { res.reply = acc.text.clone(); break }
-        da_exec_tools(mut db, valid.kind, acc, mut msgs, mut res, mut sink)
+        da_exec_tools(mut db, mut policy, valid.kind, acc, mut msgs, mut res, mut sink)
     }
     res.duration_ms = now_ms() - start_ms
     res

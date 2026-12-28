@@ -125,12 +125,12 @@ pub fn ask_wait(mut db: bsqlite.Database, id: str, wait_ms: i64) -> Option<Appro
     }
 }
 
-priv fn ask_new_card(mut db: bsqlite.Database, s: AskSpec, tid: str, agent_arg: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+priv fn ask_new_card(mut db: bsqlite.Database, s: AskSpec, tid: str, agent_arg: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
     let agent_id = match get_thread(mut db, tid)? {
         .Some(t) => t.agent_id.clone()
         .None => if agent_arg.is_empty() { "agent" } else { agent_arg.clone() }
     }
-    let id = make_id("apr")
+    let id = bridge_card_id(mut db)
     let base_risk = if s.kind == "confirm" { "medium" } else { "low" }
     let mg = bloodkit.mcp.check_money_gate(bloodkit.mcp.MoneyGatePolicy {}, s.kind, s.title, s.detail, "")
     let risk = if mg.money_gated { "high" } else { base_risk }

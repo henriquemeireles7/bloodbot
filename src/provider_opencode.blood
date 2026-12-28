@@ -262,7 +262,7 @@ pub fn opencode_run_args(model: str, session_id: str, standalone: bool, opts: Tu
     args
 }
 
-priv fn opencode_once(call: OpencodeCall, prompt: str, session_id: str, mut sink: LiveSink) -> ProviderTurnResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+priv fn opencode_once(call: OpencodeCall, prompt: str, session_id: str, mut sink: LiveSink) -> ProviderTurnResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Net } {
     let model = call.model
     let start_ms = call.start_ms
     let cmd = std.sys.command(call.bin)
@@ -273,7 +273,7 @@ priv fn opencode_once(call: OpencodeCall, prompt: str, session_id: str, mut sink
     for a in opencode_run_args(model, session_id, call.standalone, call.opts, prompt) { std.sys.arg(mut cmd, a) }
     if !call.cwd.is_empty() { std.sys.in_dir(mut cmd, call.cwd) }
     std.sys.timeout(mut cmd, DEFAULT_TURN_TIMEOUT_NS)
-    match run_cli_live(cmd, "opencode", mut sink) {
+    match run_cli_live(mut cmd, "opencode", mut sink) {
         .Err(msg) => err_turn("opencode", model, now_ms() - start_ms, msg)
         .Ok(out) => {
             let parsed = parse_opencode_json(out.stdout)
@@ -286,7 +286,7 @@ priv fn opencode_once(call: OpencodeCall, prompt: str, session_id: str, mut sink
     }
 }
 
-pub fn run_opencode_turn(prompt: str, system_prompt: str, cwd: str, model: str, session_id: str, mcp_config_path: str, opts: TurnOpts, mut sink: LiveSink) -> ProviderTurnResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+pub fn run_opencode_turn(prompt: str, system_prompt: str, cwd: str, model: str, session_id: str, mcp_config_path: str, opts: TurnOpts, mut sink: LiveSink) -> ProviderTurnResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Net } {
     let bin = find_opencode_bin()
     if bin.is_empty() { return err_turn("opencode", model, 0, "opencode cli not found") }
     if !model.is_empty() && !is_safe_cli_token(model) { return err_turn("opencode", model, 0, "invalid model name") }

@@ -12,18 +12,49 @@ priv fn ap_is_multi_tenant_suffix(s: str) -> bool {
         || s == "s3.amazonaws.com"
 }
 
-priv fn ap_is_two_label_cc_suffix(s: str) -> bool {
-    s == "co.uk" || s == "org.uk" || s == "ac.uk" || s == "gov.uk"
-        || s == "com.au" || s == "net.au" || s == "org.au"
-        || s == "co.jp" || s == "ne.jp" || s == "or.jp"
-        || s == "com.br" || s == "org.br" || s == "net.br"
-        || s == "co.nz" || s == "co.in" || s == "co.za" || s == "co.kr"
-        || s == "com.cn" || s == "com.tw" || s == "com.hk" || s == "com.sg"
-        || s == "com.mx" || s == "com.ar"
+// The sorted, ASCII-encoded PSL is searched in place. This avoids constructing
+// thousands of strings on startup or consulting a remote service on each grant.
+priv fn ap_suffix_compare(at: u64, key: str) -> i64 {
+    for i in 0u64..key.len() {
+        let c = AP_SUFFIXES.byte(at + i)
+        if c == '|' || c < key.byte(i) { return -1i64 }
+        if c > key.byte(i) { return 1i64 }
+    }
+    if AP_SUFFIXES.byte(at + key.len()) == '|' { 0i64 } else { 1i64 }
 }
 
-priv fn ap_is_two_label_suffix(s: str) -> bool {
-    ap_is_multi_tenant_suffix(s) || ap_is_two_label_cc_suffix(s)
+priv fn ap_suffix_exists(key: str) -> bool {
+    let lo = 0u64
+    let hi = AP_SUFFIXES.len()
+    while lo < hi {
+        let at = (lo + hi) / 2u64
+        while at > lo && AP_SUFFIXES.byte(at - 1u64) != '|' { at -= 1u64 }
+        let order = ap_suffix_compare(at, key)
+        if order == 0i64 { return true }
+        if order > 0i64 {
+            hi = at
+        } else {
+            while AP_SUFFIXES.byte(at) != '|' { at += 1u64 }
+            lo = at + 1u64
+        }
+    }
+    false
+}
+
+// Find the longest rule, taking exceptions before wildcards. The default rule
+// is one label. Retain the application's extra tenant boundaries between updates.
+priv fn ap_public_suffix(host: str) -> str {
+    let candidate = host.clone()
+    while true {
+        let .Ok(dot) = try candidate.find(".") else { return candidate }
+        let tail = candidate[(dot + 1u64)..candidate.len()].clone()
+        if ap_suffix_exists("!${candidate}") { return tail }
+        if ap_is_multi_tenant_suffix(candidate) || ap_suffix_exists(candidate) || ap_suffix_exists("*.${tail}") {
+            return candidate
+        }
+        candidate = tail
+    }
+    host.clone()
 }
 
 priv fn ap_has_ctl_or_space(s: str) -> bool {
@@ -105,29 +136,18 @@ pub fn registrable_domain(raw: str) -> str {
     let h = extract_site_host(raw)
     if h.is_empty() { return "" }
     if h == "localhost" || ap_is_ip_literal(h) { return h }
-    let parts: Vec<str> = []
-    for p in h.split(".") { parts.push(p.clone()) }
-    let n = parts.len()
-    if n < 2u64 { return h }
-    if n >= 4u64 {
-        let last3 = "${parts[n - 3u64]}.${parts[n - 2u64]}.${parts[n - 1u64]}"
-        if last3 == "s3.amazonaws.com" {
-            return "${parts[n - 4u64]}.${last3}"
-        }
-    }
-    let last2 = "${parts[n - 2u64]}.${parts[n - 1u64]}"
-    if ap_is_two_label_suffix(last2) {
-        if n == 2u64 { return last2 }
-        return "${parts[n - 3u64]}.${last2}"
-    }
-    last2
+    let suffix = ap_public_suffix(h)
+    if suffix.len() >= h.len() { return h }
+    let start = h.len() - suffix.len() - 1u64
+    while start > 0u64 && h.byte(start - 1u64) != '.' { start -= 1u64 }
+    h[start..h.len()].clone()
 }
 
 pub fn is_bare_public_suffix(host: str) -> bool {
     let h = extract_site_host(host)
     if h.is_empty() { return true }
-    if !h.contains(".") { return h != "localhost" }
-    ap_is_two_label_suffix(h) || h == "s3.amazonaws.com"
+    if h == "localhost" || ap_is_ip_literal(h) { return false }
+    ap_public_suffix(h) == h
 }
 
 pub fn normalize_site_rule_target(raw: str, action: str) -> Result<str, str> {
@@ -183,8 +203,8 @@ pub fn is_broad_shell_wrapper(exec_tok: str) -> bool {
 }
 
 pub fn shell_has_metachars(raw: str) -> bool {
-    raw.contains(";") || raw.contains("&&") || raw.contains("||")
-        || raw.contains("|") || raw.contains("$(") || raw.contains("`")
+    raw.contains(";") || raw.contains("&") || raw.contains("||")
+        || raw.contains("|") || raw.contains("$") || raw.contains("`")
         || raw.contains("\n") || raw.contains("\r") || raw.contains(">") || raw.contains("<")
 }
 
@@ -220,7 +240,7 @@ priv fn ap_first_token(cmd: str) -> str {
 pub fn normalize_command_rule_target(raw: str, action: str) -> Result<str, str> {
     let norm_raw = ap_strip_shell_prefix(collapse_spaces(raw))
     if norm_raw.is_empty() { return .Err("command rule target is empty") }
-    if action == "allow" && shell_has_metachars(norm_raw) {
+    if action == "allow" && shell_has_metachars(raw) {
         return .Err("refused: cannot save chained or metacharacter shell command as standing allow rule")
     }
     let norm = normalize_shell_command(norm_raw)
@@ -258,10 +278,12 @@ priv fn ap_split_shell_segments(raw: str) -> Vec<str> {
 
 pub fn command_rule_matches(rule_target: str, rule_action: str, request_cmd: str) -> bool {
     let rule_cmd = normalize_shell_command(rule_target)
-    let raw_req = ap_strip_shell_prefix(collapse_spaces(request_cmd))
+    let raw_req = ap_strip_shell_prefix(request_cmd)
     if rule_cmd.is_empty() || raw_req.is_empty() { return false }
     if rule_action == "allow" {
         if shell_has_metachars(raw_req) { return false }
+        let exe = ap_first_token(collapse_spaces(raw_req))
+        if exe.contains("/") && exe != "/usr/bin/${ap_basename(exe)}" && exe != "/bin/${ap_basename(exe)}" { return false }
         let norm_req = normalize_shell_command(raw_req)
         if is_broad_shell_wrapper(ap_first_token(norm_req)) { return false }
         return ap_cmd_prefix_match(rule_cmd, norm_req)

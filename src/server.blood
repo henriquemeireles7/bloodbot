@@ -517,8 +517,11 @@ priv fn srv_post_routine(mut db: bsqlite.Database, req: HttpRequest) -> HttpResp
         prompt: json_str(req.body, "prompt", ""), gate_cmd: gate,
         enabled: json_bool(req.body, "enabled", true), created_ms: now_ms(),
     }
-    upsert_routine(mut db, r)?
-    ok_json(r)
+    let args = std.json.Cursor.new(req.body)
+    match rw_store_with_meta(mut db, r, .Some(args), r.created_ms)? {
+        .Err(reason) => http_error(400u16, reason)
+        .Ok(saved) => ok_json(rsig_routine_view(mut db, saved))
+    }
 }
 
 priv fn srv_post_approval(mut db: bsqlite.Database, req: HttpRequest) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random } fails { bsqlite.Error } {
@@ -565,7 +568,10 @@ priv fn srv_migrate_openbot(mut db: bsqlite.Database, req: HttpRequest) -> HttpR
 priv fn handle_ops_route(
     mut db: bsqlite.Database, req: HttpRequest, db_path: str,
 ) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net } fails { bsqlite.Error } {
-    if req.method == "GET" && req.path == "/api/routines" { return .Some(ok_json(list_routines(mut db)?)) }
+    if req.method == "GET" && req.path == "/api/routines" {
+        let rows = list_routines(mut db)?
+        return .Some(ok_json(rsig_routine_views(mut db, rows.view_of())))
+    }
     if req.method == "POST" && req.path == "/api/routines" { return .Some(srv_post_routine(mut db, req)?) }
     if req.method == "POST" && req.path == "/api/routines/run-due" {
         let self_bin = resolve_self_bin()

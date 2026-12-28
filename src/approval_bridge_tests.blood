@@ -1,0 +1,106 @@
+namespace bloodbot
+
+test "MCP approval binds one exact request and rechecks live rules" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        let br = mcp_bridge_new(":memory:")?
+        let _ = handle_mcp_request(mut br, mut db, r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#)
+        let _ = handle_mcp_request(mut br, mut db, r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+        let raw = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"board_open","arguments":{"title":"First task"}}}"#
+        let other = r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"board_open","arguments":{"title":"Second task"}}}"#
+        assert (handle_mcp_request(mut br, mut db, raw) ?? "").contains("Approval required")
+        assert (handle_mcp_request(mut br, mut db, raw) ?? "").contains("Approval pending")
+        let cards = list_approvals(mut db, "pending")?
+        assert cards.len() == 1u64
+        assert decide_approval(mut db, cards[0].id, "approved", "", now_ms())?
+        assert (handle_mcp_request(mut br, mut db, other) ?? "").contains("Approval required")
+        assert (handle_mcp_request(mut br, mut db, raw) ?? "").contains("First task")
+        assert (handle_mcp_request(mut br, mut db, raw) ?? "").contains("Approval required")
+        assert save_approval_rule(mut db, "default", "tool", "board_open", "block", now_ms())? is .Ok(_)
+        assert (handle_mcp_request(mut br, mut db, raw) ?? "").contains("Blocked by approval policy")
+        let read = r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"list_agents","arguments":{}}}"#
+        assert save_approval_rule(mut db, "*", "tool", "list_agents", "block", now_ms())? is .Ok(_)
+        assert (handle_mcp_request(mut br, mut db, read) ?? "").contains("Blocked by approval policy")
+    }
+}
+
+test "standing command grants reject chained lines, substitutions and unrelated executables" {
+    assert command_rule_matches("shell:git status", "allow", "/usr/bin/git status --short")
+    for cmd in ["git status\necho extra", "git status & true", "git status $$HOME", "./git status", "/tmp/git status"] {
+        assert !command_rule_matches("shell:git status", "allow", cmd)
+    }
+}
+
+test "async scheduler honors end dates and claims an overdue in-chat handoff once" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        let now = now_ms()
+        upsert_agent(mut db, rft_mock_agent("ag_test", "Bot", "Help", "mock", ""))?
+        create_thread(mut db, Thread { id: "th_test", agent_id: "ag_test", title: "Main", created_ms: now, updated_ms: now })?
+        create_active_run(mut db, ActiveRun { id: "run_busy", thread_id: "th_test", agent_id: "ag_test", role: "routine", status: "running", started_ms: now, updated_ms: now })?
+        assert bridge_origin(mut db, "run_busy", "th_test")?.away
+        for id in ["expired", "ready"] {
+            upsert_routine(mut db, Routine { id: id.clone(), agent_id: "ag_test", name: id.clone(), schedule: "* * * * *", prompt: "Check", enabled: true, created_ms: 100 })?
+            upsert_routine_meta(mut db, RoutineMeta { routine_id: id.clone(), exec_mode: "in_chat", thread_id: "th_test",
+                waiting_since_ms: now - 400_000, ends_at_ms: if id == "expired" { now - 1 } else { 0 }, updated_ms: now })?
+        }
+        assert tick_due_routines_async(mut db, ":memory:").is_empty()
+        assert tick_due_routines_async(mut db, ":memory:").is_empty()
+        let steers = pop_pending_steers(mut db, "run_busy", "th_test")?
+        assert steers.len() == 1u64 && steers[0].content.contains("routine=ready")
+        assert get_routine(mut db, "expired")? is .Some(expired) && !expired.enabled
+    }
+}
+
+test "public suffix rules include private sites, wildcards and exceptions" {
+    assert registrable_domain("cdn.shop.blogspot.com") == "shop.blogspot.com"
+    assert !site_rule_matches("shop.blogspot.com", "allow", "other.blogspot.com")
+    assert registrable_domain("docs.a.b.ck") == "a.b.ck"
+    assert is_bare_public_suffix("b.ck")
+    assert registrable_domain("docs.www.ck") == "www.ck"
+    assert registrable_domain("a.city.kawasaki.jp") == "city.kawasaki.jp"
+    assert !site_rule_matches("one.com.sg", "allow", "two.com.sg")
+    assert is_bare_public_suffix("com.br")
+}
+
+test "away question expires without expiring an interactive card in the same chat" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        for id in ["apr_away_12", "apr_13"] {
+            create_approval(mut db, ApprovalItem { id: id.clone(), agent_id: "agent", thread_id: "th_same",
+                kind: "question", title: "Review", status: "pending", created_ms: 100 })?
+        }
+        let result = expire_unattended_approvals(mut db, 100 + unattended_approval_ttl_ms())?
+        assert result.expired_count == 1
+        assert get_approval(mut db, "apr_13")? is .Some(card) && card.status == "pending"
+    }
+}
+
+test "direct provider tools honor active blocks and deny unapproved writes" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        let policy = BridgePolicySession {}
+        assert direct_api_exec_builtin_tool(mut db, mut policy, "list_tables", "{}").0
+        assert save_approval_rule(mut db, "default", "tool", "list_tables", "block", now_ms())? is .Ok(_)
+        assert !direct_api_exec_builtin_tool(mut db, mut policy, "list_tables", "{}").0
+        let result = direct_api_exec_builtin_tool(mut db, mut policy, "remember", r#"{"content":"not yet"}"#)
+        assert !result.0 && result.1.contains("Approval required")
+    }
+}
+
+test "HTTP stores routine filters atomically and leaves no unfiltered wake on error" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        let bad = rwtest_req("POST", "/api/routines", "", r#"{"id":"invalid","schedule":"webhook","ends_at_ms":-2}"#)
+        assert route_api(mut db, bad, ":memory:", ".").status == 400u16
+        assert get_routine(mut db, "invalid")? is .None
+        let good = rwtest_req("POST", "/api/routines", "", r#"{"id":"filtered","schedule":"webhook","only_contains":"updates"}"#)
+        assert route_api(mut db, good, ":memory:", ".").status == 200u16
+        assert get_routine_meta(mut db, "filtered").only_contains == "updates"
+    }
+}

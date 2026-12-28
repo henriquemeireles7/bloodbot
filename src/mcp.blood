@@ -343,7 +343,7 @@ priv fn call_mcp_tool_ask_approval(mut db: bsqlite.Database, args: Option<std.js
     let mg = bloodkit.mcp.check_money_gate(bloodkit.mcp.MoneyGatePolicy {}, kind, title, detail, "")
     let risk = if mg.money_gated { "high" } else { raw_risk }
     let item = ApprovalItem {
-        id: make_id("apr"),
+        id: bridge_card_id(mut db),
         agent_id: arg_str(args, "agent_id", "agent"),
         thread_id: arg_str(args, "thread_id", ""),
         task_id: arg_str(args, "task_id", ""),
@@ -444,6 +444,7 @@ pub struct McpBridge {
     raw_schemas: std.Map<str, str>
     schemas: std.Map<str, std.json.Value>
     no_required: Set<str>
+    policy: BridgePolicySession = BridgePolicySession {}
 }
 
 // Build catalog entries directly from ToolSpec structs without serializing and
@@ -544,7 +545,8 @@ pub fn mcp_bridge_on_call(
     }
     let raw: [u8] = call.arguments_raw
     let args: Option<std.json.Cursor> = if raw.is_empty() { .None } else { .Some(std.json.Cursor.new(raw)) }
-    let res = call_mcp_tool(mut db, br.db_path, call.name, args)
+    let reason = try { bridge_gate(mut br.policy, mut db, call.name, args, call.arguments_raw)? } catch { _ => "Cannot verify approval. Tool was not executed." }
+    let res = if reason.is_empty() { call_mcp_tool(mut db, br.db_path, call.name, args) } else { (false, reason) }
     let _ = br.session.reply_tool(call.id, mcp_tool_result(res.0, res.1))
 }
 

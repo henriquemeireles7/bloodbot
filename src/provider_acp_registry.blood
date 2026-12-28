@@ -317,7 +317,7 @@ pub fn delete_acp_provider(id_or_prefixed: str) -> Result<bool, str> needs { std
 // Dispatch & Provider Catalog Cards
 // ---------------------------------------------------------------------------
 
-pub fn run_registered_acp_turn_in(data_dir: str, provider_id: str, prompt: str, system_prompt: str, cwd: str, model: str, session_id: str, mcp_config_path: str, mut sink: LiveSink) -> ProviderTurnResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+pub fn run_registered_acp_turn_in(data_dir: str, provider_id: str, prompt: str, system_prompt: str, cwd: str, model: str, session_id: str, mcp_config_path: str, mut sink: LiveSink) -> ProviderTurnResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Net } {
     let start_ms = now_ms()
     let .Some(cfg) = get_acp_provider_in(data_dir, provider_id) else {
         return err_turn(provider_id, model, now_ms() - start_ms, "unknown acp provider: ${provider_id}")
@@ -339,7 +339,7 @@ pub fn run_registered_acp_turn_in(data_dir: str, provider_id: str, prompt: str, 
     run_acp_turn(spec, prompt, system_prompt, cwd, session_id, mcp_config_path, mut sink, start_ms)
 }
 
-pub fn run_registered_acp_turn(provider_id: str, prompt: str, system_prompt: str, cwd: str, model: str, session_id: str, mcp_config_path: str, mut sink: LiveSink) -> ProviderTurnResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+pub fn run_registered_acp_turn(provider_id: str, prompt: str, system_prompt: str, cwd: str, model: str, session_id: str, mcp_config_path: str, mut sink: LiveSink) -> ProviderTurnResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Net } {
     run_registered_acp_turn_in(default_data_dir(), provider_id, prompt, system_prompt, cwd, model, session_id, mcp_config_path, mut sink)
 }
 

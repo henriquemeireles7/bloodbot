@@ -423,7 +423,8 @@ priv fn live_spawn(cmd: std.sys.Command, provider: str) -> Result<std.sys.IoChil
 
 // Runs a provider CLI and maps its stdout lines into `sink` as they arrive.
 // The Output carries the full stdout, so final parsing is unchanged.
-pub fn run_cli_live(cmd: std.sys.Command, provider: str, mut sink: LiveSink) -> Result<std.sys.Output, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+pub fn run_cli_live(mut cmd: std.sys.Command, provider: str, mut sink: LiveSink) -> Result<std.sys.Output, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Net } {
+    if !provider_proxy_ready(mut cmd) { return .Err("configured credential proxy unavailable") }
     if !live_active(sink) { return run_cli_status(cmd, provider) }
     let start_ms = now_ms()
     let child = match live_spawn(cmd, provider) {

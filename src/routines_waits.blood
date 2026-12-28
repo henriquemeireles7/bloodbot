@@ -225,6 +225,22 @@ priv fn rw_patch_routine_fields(mut db: bsqlite.Database, move r: Routine, c: st
     .Ok(out)
 }
 
+// A rejected filter must never leave an enabled, unfiltered routine behind.
+priv fn rw_store_with_meta(
+    mut db: bsqlite.Database, r: Routine, args: Option<std.json.Cursor>, ts: i64,
+) -> Result<Routine, str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let saved = db.transaction_immediate(|mut tx: bsqlite.Database| -> Result<Routine, str> {
+        match rf_sync_meta_from_args(mut tx, r.id, args, ts)? {
+            .Err(msg) => .Err(msg)
+            .Ok(_) => {
+                upsert_routine(mut tx, r)?
+                .Ok(r.clone())
+            }
+        }
+    })?
+    saved
+}
+
 pub fn rw_create_routine(mut db: bsqlite.Database, args: Option<std.json.Cursor>, by_http: bool, ts: i64) -> Result<Routine, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
     let name = match agt_clean_name(arg_str(args, "name", ""), RW_NAME_MAX, "Routine name") { .Err(m) => return .Err(m), .Ok(n) => n }
     let sched = match rsig_clean_kind_schedule(arg_str(args, "kind", ""), arg_str(args, "schedule", "")) { .Err(m) => return .Err(m), .Ok(s) => s }
@@ -236,9 +252,7 @@ pub fn rw_create_routine(mut db: bsqlite.Database, args: Option<std.json.Cursor>
         id: make_id("rtn"), agent_id: agent_id, name: name, schedule: sched,
         prompt: prompt, gate_cmd: gate, enabled: arg_bool(args, "enabled", true), created_ms: ts,
     }
-    upsert_routine(mut db, r)?
-    match rf_sync_meta_from_args(mut db, r.id, args, ts)? { .Err(m) => return .Err(m), .Ok(_) => {} }
-    .Ok(r)
+    rw_store_with_meta(mut db, r, args, ts)?
 }
 
 pub fn rw_update_routine(mut db: bsqlite.Database, id: str, args: Option<std.json.Cursor>, by_http: bool) -> Result<Routine, str> needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -251,11 +265,7 @@ pub fn rw_update_routine(mut db: bsqlite.Database, id: str, args: Option<std.jso
     } catch { std.json.Bad { .. } => .Err("arguments are not valid JSON"), e => fail e }
     match move patched {
         .Err(m) => .Err(m)
-        .Ok(r) => {
-            upsert_routine(mut db, r)?
-            match rf_sync_meta_from_args(mut db, r.id, args, 0i64)? { .Err(m) => return .Err(m), .Ok(_) => {} }
-            .Ok(r)
-        }
+        .Ok(r) => rw_store_with_meta(mut db, r, args, 0i64)?
     }
 }
 
@@ -541,8 +551,8 @@ priv fn rw_on_channel_posted(mut db: bsqlite.Database, m: ChannelMessage) needs 
 
 priv fn rw_specs(mut w: Vec<ToolSpec>) {
     push_tool_spec(mut w, "list_routines", "List scheduled routines, optionally filtered by agent_id", r#"{"type":"object","properties":{"agent_id":{"type":"string"}}}"#)
-    push_tool_spec(mut w, "create_routine", "Create a scheduled cron or webhook routine with an optional $0 gate_cmd", r#"{"type":"object","properties":{"name":{"type":"string"},"kind":{"type":"string","enum":["cron","webhook"]},"schedule":{"type":"string","description":"5-field UTC cron, shorthand (@hourly/@daily/@weekly), or 'webhook'"},"prompt":{"type":"string"},"agent_id":{"type":"string"},"gate_cmd":{"type":"string","description":"Optional $0 pre-wake gate ('board' or shell command)"},"enabled":{"type":"boolean"}},"required":["name","prompt"]}"#)
-    push_tool_spec(mut w, "update_routine", "Patch an existing routine by routine_id (or id); only provided fields change", r#"{"type":"object","properties":{"routine_id":{"type":"string"},"id":{"type":"string"},"name":{"type":"string"},"kind":{"type":"string","enum":["cron","webhook"]},"schedule":{"type":"string"},"prompt":{"type":"string"},"gate_cmd":{"type":"string"},"enabled":{"type":"boolean"},"agent_id":{"type":"string"}}}"#)
+    push_tool_spec(mut w, "create_routine", "Create a scheduled cron or webhook routine with an optional $0 gate_cmd", r#"{"type":"object","properties":{"exec_mode":{"type":"string","enum":["in_chat","alongside"]},"thread_id":{"type":"string"},"only_contains":{"type":"string"},"field_filters_json":{"type":"string"},"ends_at_ms":{"type":"integer"},"name":{"type":"string"},"kind":{"type":"string","enum":["cron","webhook"]},"schedule":{"type":"string","description":"5-field UTC cron, shorthand (@hourly/@daily/@weekly), or 'webhook'"},"prompt":{"type":"string"},"agent_id":{"type":"string"},"gate_cmd":{"type":"string","description":"Optional $0 pre-wake gate ('board' or shell command)"},"enabled":{"type":"boolean"}},"required":["name","prompt"]}"#)
+    push_tool_spec(mut w, "update_routine", "Patch an existing routine by routine_id (or id); only provided fields change", r#"{"type":"object","properties":{"exec_mode":{"type":"string","enum":["in_chat","alongside"]},"thread_id":{"type":"string"},"only_contains":{"type":"string"},"field_filters_json":{"type":"string"},"ends_at_ms":{"type":"integer"},"routine_id":{"type":"string"},"id":{"type":"string"},"name":{"type":"string"},"kind":{"type":"string","enum":["cron","webhook"]},"schedule":{"type":"string"},"prompt":{"type":"string"},"gate_cmd":{"type":"string"},"enabled":{"type":"boolean"},"agent_id":{"type":"string"}}}"#)
     push_tool_spec(mut w, "delete_routine", "Delete a scheduled routine by routine_id (or id)", r#"{"type":"object","properties":{"routine_id":{"type":"string"},"id":{"type":"string"}}}"#)
     push_tool_spec(mut w, "test_routine", "Evaluate a routine's $0 gate and optionally run/dispatch it (use dry_run:true to test gate only)", r#"{"type":"object","properties":{"routine_id":{"type":"string"},"id":{"type":"string"},"dry_run":{"type":"boolean"},"payload":{"type":"string"}}}"#)
     rsig_specs(mut w)

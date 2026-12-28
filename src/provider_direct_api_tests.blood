@@ -391,6 +391,7 @@ test "live TCP mock server: OpenAI & Anthropic streaming 2-round tool loop and e
         assert port > 0u16
 
         // 1. OpenAI chunked SSE + 2-round tool loop (remember -> final reply)
+        assert save_approval_rule(mut db, "default", "tool", "remember", "allow", now_ms())? is .Ok(_)
         let ocfg = dat_cfg("mock_oai", "Mock OAI", "openai", "http://127.0.0.1:${port}/v1", "LOOPBACK_API_KEY")
         let osink = LiveSink { path: "${dir}/oai_live.ndjson", run_id: "ro1", thread_id: "to1" }
         let ores = direct_api_run_turn(mut db, ocfg, "gpt-mock", "You are helpful.", "Remember this.", "", TurnOpts {}, mut osink)

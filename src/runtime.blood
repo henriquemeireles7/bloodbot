@@ -95,7 +95,7 @@ pub fn dispatch_cli_provider_opts(
     existing_session_id: str,
     mcp_config_path: str,
     mut sink: LiveSink,
-) -> ProviderTurnResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+) -> ProviderTurnResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Net } {
     match base_prov {
         "claude" => run_claude_turn(
             user_prompt,
@@ -173,7 +173,7 @@ priv fn dispatch_provider(
     existing_session_id: str,
     mcp_config_path: str,
     mut sink: LiveSink,
-) -> ProviderTurnResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+) -> ProviderTurnResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Net } {
     let resolved = resolve_turn_opts_with_account(agent, default_data_dir())
     dispatch_cli_provider_opts(resolved.0, agent, resolved.1, user_prompt, system_prompt, existing_session_id, mcp_config_path, mut sink)
 }

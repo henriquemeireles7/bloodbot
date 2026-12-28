@@ -307,10 +307,11 @@ priv fn run_acp_exchange(mut child: std.sys.IoChild, mut stream: AcpStream, syst
     .Ok(sid)
 }
 
-priv fn run_acp_turn_io(spec: AcpLaunchSpec, prompt: str, system_prompt: str, cwd: str, session_id: str, mcp_config_path: str, mut sink: LiveSink, start_ms: i64) -> ProviderTurnResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+priv fn run_acp_turn_io(spec: AcpLaunchSpec, prompt: str, system_prompt: str, cwd: str, session_id: str, mcp_config_path: str, mut sink: LiveSink, start_ms: i64) -> ProviderTurnResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Net } fails { std.sys.IoError } {
     let eff_cwd = if !cwd.is_empty() && path_exists(cwd) { cwd.clone() } else { "." }
     let cmd = std.sys.command(spec.bin)
     scrub_child_env(mut cmd)
+    if !provider_proxy_ready(mut cmd) { return err_turn(spec.provider_id, spec.model, now_ms() - start_ms, "configured credential proxy unavailable") }
     for a in spec.args { std.sys.arg(mut cmd, a) }
     if path_exists(eff_cwd) { std.sys.in_dir(mut cmd, eff_cwd) }
     std.sys.timeout(mut cmd, DEFAULT_TURN_TIMEOUT_NS)
@@ -340,7 +341,7 @@ priv fn run_acp_turn_io(spec: AcpLaunchSpec, prompt: str, system_prompt: str, cw
 
 /// Runs one turn against any ACP-compliant stdio CLI, streaming live updates
 /// into `sink` during `session/prompt` (never during `session/load` replay).
-pub fn run_acp_turn(spec: AcpLaunchSpec, prompt: str, system_prompt: str, cwd: str, session_id: str, mcp_config_path: str, mut sink: LiveSink, start_ms: i64) -> ProviderTurnResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+pub fn run_acp_turn(spec: AcpLaunchSpec, prompt: str, system_prompt: str, cwd: str, session_id: str, mcp_config_path: str, mut sink: LiveSink, start_ms: i64) -> ProviderTurnResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Net } {
     if spec.bin.is_empty() {
         return err_turn(spec.provider_id, spec.model, now_ms() - start_ms, "${spec.provider_id} acp binary not found")
     }
@@ -358,6 +359,6 @@ priv fn antigravity_acp_spec(bin: str, model: str) -> AcpLaunchSpec needs { std.
     }
 }
 
-pub fn run_antigravity_acp_live(bin: str, prompt: str, system_prompt: str, cwd: str, model: str, session_id: str, mcp_config_path: str, mut sink: LiveSink, start_ms: i64) -> ProviderTurnResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+pub fn run_antigravity_acp_live(bin: str, prompt: str, system_prompt: str, cwd: str, model: str, session_id: str, mcp_config_path: str, mut sink: LiveSink, start_ms: i64) -> ProviderTurnResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Net } {
     run_acp_turn(antigravity_acp_spec(bin, model), prompt, system_prompt, cwd, session_id, mcp_config_path, mut sink, start_ms)
 }
