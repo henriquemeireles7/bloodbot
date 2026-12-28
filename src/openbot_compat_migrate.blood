@@ -1,0 +1,609 @@
+namespace bloodbot
+
+// ---------------------------------------------------------------------------
+// Full-Fidelity migrate-openbot v2 Extensions:
+// Channels + ChannelMeta (lead_agent_id) + Channel Messages,
+// Thread Messages (secret skip + redaction), and Non-Secret MCP Servers.
+// HARD SAFETY RULE: NEVER reads or copies headers, env, tokens, access_token,
+// refresh_token, client_secret, cookies, or vault columns/files.
+// ---------------------------------------------------------------------------
+
+priv const OBM_MAX_MSG_BYTES: u64 = 32768u64
+priv const OBM_MAX_INSTR_BYTES: u64 = 16384u64
+
+priv struct ObmChannelMembers {
+    by_channel: std.Map<str, Vec<str>>
+    leads: std.Map<str, str>
+}
+
+priv struct ObmMcpRow {
+    id: str
+    name: str
+    transport: str
+    url: str
+    command: str
+    args_json: str
+    enabled: bool
+    scope: str
+    created_ms: i64
+}
+
+// ---------------------------------------------------------------------------
+// Table & Column Helpers
+// ---------------------------------------------------------------------------
+
+priv fn obm_list_safe_tables(mut src: bsqlite.Database) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let .Ok(rs) = try src.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name ASC") else {
+        return out
+    }
+    for row in rs.rows {
+        let tname = row_str(row, 0u64)
+        if tbl_is_safe_ident(tname) && !mig_is_sensitive_table(tname) {
+            out.push(tname)
+        }
+    }
+    out
+}
+
+priv fn obm_push_unique(mut xs: Vec<str>, val: str) {
+    let t = val.trim()
+    if t.is_empty() { return }
+    for x in xs { if x == t { return } }
+    xs.push(t)
+}
+
+priv fn obm_parse_members_field(raw: str) -> Vec<str> {
+    let t = raw.trim()
+    if t.is_empty() { return [] }
+    if t.starts_with("[") {
+        let out: Vec<str> = []
+        for m in mcp04_parse_str_array(t) { obm_push_unique(mut out, m) }
+        return out
+    }
+    let out: Vec<str> = []
+    for part in t.split(",") { obm_push_unique(mut out, part) }
+    out
+}
+
+priv fn obm_is_lead_role(role: str, is_lead: bool) -> bool {
+    if is_lead { return true }
+    let lo = tbl_ascii_lower(role.trim())
+    lo == "lead" || lo == "owner" || lo == "chair" || lo == "channel_lead"
+}
+
+// ---------------------------------------------------------------------------
+// ChannelMeta + lead_agent_id Storage (bb_channel_meta)
+// ---------------------------------------------------------------------------
+
+priv fn obm_ensure_channel_lead_col(mut dst: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    ensure_channel_meta_table(mut dst)?
+    let rs = dst.query("PRAGMA table_info(bb_channel_meta)")?
+    for row in rs.rows {
+        if tbl_ascii_lower(row_str(row, 1u64)) == "lead_agent_id" { return }
+    }
+    let _ = dst.exec("ALTER TABLE bb_channel_meta ADD COLUMN lead_agent_id TEXT NOT NULL DEFAULT ''")?
+}
+
+pub fn ob_save_channel_meta_with_lead(mut dst: bsqlite.Database, channel_id: str, members: [str], instructions: str, lead_agent_id: str, ts: i64) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    obm_ensure_channel_lead_col(mut dst)?
+    let clean_members: Vec<str> = []
+    for m in members { obm_push_unique(mut clean_members, m) }
+    let sql = "INSERT OR REPLACE INTO bb_channel_meta (channel_id, members_json, instructions, updated_ms, lead_agent_id) VALUES (?, ?, ?, ?, ?)"
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(channel_id.trim()), sql_text(std.json.encode(clean_members)),
+        sql_text(instructions), sql_int(ts), sql_text(lead_agent_id.trim()),
+    ]
+    let _ = db_exec_params_retry(mut dst, sql, params.view_of())?
+}
+
+pub fn ob_get_channel_lead(mut db: bsqlite.Database, channel_id: str) -> str needs { std.sys.Fs } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(channel_id.trim())]
+    match try db.query_params("SELECT lead_agent_id FROM bb_channel_meta WHERE channel_id = ? LIMIT 1", params) {
+        .Ok(rs) => if rs.rows.is_empty() { "" } else { row_str(rs.rows[0u64], 0u64) }
+        .Err(_) => ""
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Channel & Channel Message Migration
+// ---------------------------------------------------------------------------
+
+priv fn obm_load_channel_members(mut src: bsqlite.Database, tname: str, mut acc: ObmChannelMembers) needs { std.sys.Fs } {
+    let qname = tbl_quote_ident(tname)
+    let .Ok(rs) = try src.query("SELECT * FROM ${qname}") else { return } // clot-ok: quoted SQLite table identifier via tbl_quote_ident
+    let cols = obm_lower_cols(rs)
+    let i_cid = mig_col_idx(cols, ["channel_id", "channelid"])
+    let i_mem = mig_col_idx(cols, ["agent_id", "member_id", "member", "agent_name", "name"])
+    let i_role = mig_col_idx(cols, ["role", "kind"])
+    let i_lead = mig_col_idx(cols, ["is_lead", "lead"])
+    for row in rs.rows {
+        let cid = mig_row_opt_str(row, i_cid, "").trim()
+        let mem = mig_row_opt_str(row, i_mem, "").trim()
+        if cid.is_empty() || mem.is_empty() || mig_looks_secret_text("member", mem) { continue }
+        let list: Vec<str> = try { acc.by_channel.get(cid)?.clone() } catch { std.NotFound { .. } => [] }
+        obm_push_unique(mut list, mem)
+        acc.by_channel.insert(cid.clone(), list)
+        if obm_is_lead_role(mig_row_opt_str(row, i_role, ""), mig_row_opt_bool(row, i_lead, false)) {
+            acc.leads.insert(cid, mem)
+        }
+    }
+}
+
+priv fn obm_merge_channel_members(raw_csv: str, cid: str, lead: str, acc: ObmChannelMembers) -> Vec<str> {
+    let out = obm_parse_members_field(raw_csv)
+    let extra: Vec<str> = try { acc.by_channel.get(cid)?.clone() } catch { std.NotFound { .. } => [] }
+    for m in extra { obm_push_unique(mut out, m) }
+    if !lead.is_empty() { obm_push_unique(mut out, lead) }
+    out
+}
+
+priv fn obm_import_channels_table(mut dst: bsqlite.Database, mut src: bsqlite.Database, tname: str, acc: ObmChannelMembers, dry_run: bool, ts: i64, mut report: MigrationReport) needs { std.sys.Fs, std.sys.Clock } {
+    let qname = tbl_quote_ident(tname)
+    let .Ok(rs) = try src.query("SELECT * FROM ${qname}") else { return } // clot-ok: quoted SQLite table identifier via tbl_quote_ident
+    let cols = obm_lower_cols(rs)
+    let i_id = mig_col_idx(cols, ["id", "channel_id"])
+    let i_nm = mig_col_idx(cols, ["name", "title", "slug"])
+    let i_ds = mig_col_idx(cols, ["description", "topic", "purpose", "title"])
+    let i_mb = mig_col_idx(cols, ["members_csv", "members", "member_ids"])
+    let i_sc = mig_col_idx(cols, ["section", "section_name", "category"])
+    let i_ld = mig_col_idx(cols, ["lead_agent_id", "lead_agent", "lead_id", "owner_agent_id", "owner_id"])
+    let i_in = mig_col_idx(cols, ["instructions", "system_prompt", "prompt", "rules", "guidelines"])
+    let i_cr = mig_col_idx(cols, ["created_ms", "created_at"])
+
+    let found: i64 = 0i64
+    let imported: i64 = 0i64
+    let idx: i64 = 0i64
+    for row in rs.rows {
+        idx += 1i64
+        let cid = mig_row_opt_str(row, i_id, "ob_ch_${idx}").trim()
+        let name = mig_row_opt_str(row, i_nm, cid.clone()).trim()
+        let desc = mig_row_opt_str(row, i_ds, "").trim()
+        let instr = mig_row_opt_str(row, i_in, "").trim()
+        if cid.is_empty() || name.is_empty() { continue }
+        if mig_looks_secret_text(name, desc) || mig_looks_secret_text("instructions", instr) { continue }
+        let row_lead = mig_row_opt_str(row, i_ld, "").trim()
+        let map_lead = try { acc.leads.get(cid)?.clone() } catch { std.NotFound { .. } => "" }
+        let lead = if !row_lead.is_empty() { row_lead } else { map_lead }
+        let members = obm_merge_channel_members(mig_row_opt_str(row, i_mb, ""), cid, lead, acc)
+        let safe_desc = truncate_preview(ob_redact_text(desc), 1024u64)
+        let safe_instr = truncate_preview(ob_redact_text(instr), OBM_MAX_INSTR_BYTES)
+        let created = mig_row_opt_i64(row, i_cr, ts)
+        found += 1i64
+        if dry_run { continue }
+        let ch = Channel {
+            id: cid.clone(), name: name.clone(), description: safe_desc,
+            members_csv: std.text.join(members, ","),
+            section: mig_row_opt_str(row, i_sc, "channels").trim(), created_ms: created,
+        }
+        if (try upsert_channel(mut dst, ch)).is_ok() {
+            let _m = try ob_save_channel_meta_with_lead(mut dst, cid, members.view_of(), safe_instr, lead, created)
+            imported += 1i64
+        }
+    }
+    let note = if dry_run { "found openbot.db channels (${tname}): ${found} rows" } else { "imported openbot.db channels (${tname}): ${imported}/${found} rows" }
+    report.notes.push(note)
+}
+
+priv fn obm_lower_cols(rs: bsqlite.RowSet) -> Vec<str> {
+    let cols: Vec<str> = []
+    for c in rs.columns { cols.push(tbl_ascii_lower(c.name)) }
+    cols
+}
+
+priv fn obm_note_msg_counts(
+    mut report: MigrationReport,
+    kind: str,
+    tname: str,
+    dry_run: bool,
+    found: i64,
+    imported: i64,
+    skipped_secret: i64,
+) {
+    if dry_run {
+        report.notes.push("found openbot.db ${kind} (${tname}): ${found} safe rows (${skipped_secret} secret skipped)")
+    } else {
+        report.notes.push("imported openbot.db ${kind} (${tname}): ${imported}/${found} safe rows (${skipped_secret} secret skipped)")
+    }
+}
+
+priv fn obm_import_channel_messages_table(
+    mut dst: bsqlite.Database,
+    mut src: bsqlite.Database,
+    tname: str,
+    dry_run: bool,
+    ts: i64,
+    mut report: MigrationReport,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let qname = tbl_quote_ident(tname)
+    let .Ok(rs) = try src.query("SELECT * FROM ${qname}") else { return } // clot-ok: quoted SQLite table identifier via tbl_quote_ident
+    let cols = obm_lower_cols(rs)
+
+    let i_id = mig_col_idx(cols, ["id", "message_id", "msg_id"])
+    let i_cid = mig_col_idx(cols, ["channel_id", "channelid"])
+    let i_au = mig_col_idx(cols, ["author", "sender", "sender_id", "agent_id", "from_agent", "role"])
+    let i_bd = mig_col_idx(cols, ["body", "content", "text", "message"])
+    let i_cr = mig_col_idx(cols, ["created_ms", "created_at", "timestamp"])
+
+    let found: i64 = 0i64
+    let imported: i64 = 0i64
+    let skipped_secret: i64 = 0i64
+    let idx: i64 = 0i64
+    for row in rs.rows {
+        idx += 1i64
+        let cid = mig_row_opt_str(row, i_cid, "").trim()
+        let author = mig_row_opt_str(row, i_au, "founder").trim()
+        let body = mig_row_opt_str(row, i_bd, "")
+        if cid.is_empty() || body.trim().is_empty() { continue }
+        if mig_looks_secret_text(author, body) {
+            skipped_secret += 1i64
+            continue
+        }
+        found += 1i64
+        if dry_run { continue }
+        let safe_body = truncate_preview(ob_redact_text(body), OBM_MAX_MSG_BYTES)
+        let mid = mig_row_opt_str(row, i_id, "ob_chm_${idx}").trim()
+        let params: Vec<bsqlite.OwnedVal> = [
+            sql_text(mid), sql_text(cid), sql_text(author), sql_text(safe_body),
+            sql_int(mig_row_opt_i64(row, i_cr, ts)),
+        ]
+        let sql = "INSERT OR IGNORE INTO bb_channel_messages (id, channel_id, author, body, created_ms) VALUES (?, ?, ?, ?, ?)"
+        if (try db_exec_params_retry(mut dst, sql, params.view_of())) is .Ok(n) && n > 0i64 {
+            imported += 1i64
+        }
+    }
+    obm_note_msg_counts(mut report, "channel messages", tname, dry_run, found, imported, skipped_secret)
+}
+
+pub fn ob_migrate_channels(
+    mut dst: bsqlite.Database,
+    mut src: bsqlite.Database,
+    dry_run: bool,
+    ts: i64,
+    mut report: MigrationReport,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let tables = obm_list_safe_tables(mut src)
+    let acc = ObmChannelMembers {
+        by_channel: std.Map.new<str, Vec<str>>(),
+        leads: std.Map.new<str, str>(),
+    }
+    for tname in tables {
+        let lo = tbl_ascii_lower(tname)
+        if lo == "channel_members" || lo == "group_channel_members" {
+            obm_load_channel_members(mut src, tname, mut acc)
+        }
+    }
+    for tname in tables {
+        let lo = tbl_ascii_lower(tname)
+        if lo == "channels" || lo == "group_channels" || lo == "chat_channels" {
+            obm_import_channels_table(mut dst, mut src, tname, acc, dry_run, ts, mut report)
+        }
+    }
+    for tname in tables {
+        let lo = tbl_ascii_lower(tname)
+        if lo == "channel_messages" || lo == "group_channel_messages" {
+            obm_import_channel_messages_table(mut dst, mut src, tname, dry_run, ts, mut report)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Thread Message Migration (Secret Skip + Defense-in-Depth Redaction)
+// ---------------------------------------------------------------------------
+
+priv fn obm_norm_msg_role(raw: str) -> str {
+    let lo = tbl_ascii_lower(raw.trim())
+    match lo {
+        "user" | "human" | "founder" => "user"
+        "assistant" | "agent" | "model" | "bot" => "assistant"
+        "system" => "system"
+        _ => "user"
+    }
+}
+
+priv fn obm_import_thread_msgs_table(
+    mut dst: bsqlite.Database,
+    mut src: bsqlite.Database,
+    tname: str,
+    dry_run: bool,
+    ts: i64,
+    mut report: MigrationReport,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let qname = tbl_quote_ident(tname)
+    let .Ok(rs) = try src.query("SELECT * FROM ${qname}") else { return } // clot-ok: quoted SQLite table identifier via tbl_quote_ident
+    let cols = obm_lower_cols(rs)
+
+    let i_id = mig_col_idx(cols, ["id", "message_id", "msg_id"])
+    let i_th = mig_col_idx(cols, ["thread_id", "conversation_id", "chat_id"])
+    let i_ag = mig_col_idx(cols, ["agent_id", "agentid", "owner_id"])
+    let i_rl = mig_col_idx(cols, ["role", "sender_role", "author_role", "sender"])
+    let i_ct = mig_col_idx(cols, ["content", "text", "body", "message"])
+    let i_cr = mig_col_idx(cols, ["created_ms", "created_at", "timestamp"])
+
+    let found: i64 = 0i64
+    let imported: i64 = 0i64
+    let skipped_secret: i64 = 0i64
+    let idx: i64 = 0i64
+    for row in rs.rows {
+        idx += 1i64
+        let tid = mig_row_opt_str(row, i_th, "").trim()
+        let content = mig_row_opt_str(row, i_ct, "")
+        let raw_role = mig_row_opt_str(row, i_rl, "user")
+        if tid.is_empty() || content.trim().is_empty() { continue }
+        if mig_looks_secret_text(raw_role, content) {
+            skipped_secret += 1i64
+            continue
+        }
+        found += 1i64
+        if dry_run { continue }
+        let safe_content = truncate_preview(ob_redact_text(content), OBM_MAX_MSG_BYTES)
+        let mid = mig_row_opt_str(row, i_id, "ob_msg_${idx}").trim()
+        let params: Vec<bsqlite.OwnedVal> = [
+            sql_text(mid), sql_text(tid),
+            sql_text(mig_row_opt_str(row, i_ag, "default").trim()),
+            sql_text(obm_norm_msg_role(raw_role)),
+            sql_text(safe_content), sql_text("[]"), sql_text(""),
+            sql_int(mig_row_opt_i64(row, i_cr, ts)),
+        ]
+        let sql = "INSERT OR IGNORE INTO bb_messages (id, thread_id, agent_id, role, content, tool_calls_json, trace_id, created_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+        if (try db_exec_params_retry(mut dst, sql, params.view_of())) is .Ok(n) && n > 0i64 {
+            imported += 1i64
+        }
+    }
+    obm_note_msg_counts(mut report, "thread messages", tname, dry_run, found, imported, skipped_secret)
+}
+
+pub fn ob_migrate_thread_messages(
+    mut dst: bsqlite.Database,
+    mut src: bsqlite.Database,
+    dry_run: bool,
+    ts: i64,
+    mut report: MigrationReport,
+) needs { std.sys.Fs, std.sys.Clock } {
+    for tname in obm_list_safe_tables(mut src) {
+        let lo = tbl_ascii_lower(tname)
+        if lo == "messages" || lo == "chat_messages" || lo == "thread_messages" || lo == "conversation_messages" {
+            obm_import_thread_msgs_table(mut dst, mut src, tname, dry_run, ts, mut report)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Safe Non-Secret MCP Server Registry Migration
+// ---------------------------------------------------------------------------
+
+priv fn obm_is_safe_mcp_col(col_low: str) -> bool {
+    match col_low {
+        "id" | "server_id" | "name" | "title" | "transport" | "type" | "kind"
+        | "url" | "endpoint" | "command" | "cmd" | "binary" | "args" | "args_json"
+        | "enabled" | "active" | "scope" | "created_ms" | "created_at" => true
+        _ => false
+    }
+}
+
+priv fn obm_sanitize_mcp_url(raw_url: str) -> str {
+    let t = raw_url.trim()
+    if t.is_empty() { return "" }
+    let q_opt: Option<u64> = try { .Some(t.find("?")?) } catch { std.NotFound { .. } => .None }
+    let no_q = match q_opt {
+        .Some(qi) => t[0u64..qi].trim()
+        .None => t.clone()
+    }
+    if no_q.contains("@") || mig_looks_secret_text("url", no_q) { return "" }
+    let lo = tbl_ascii_lower(no_q)
+    if !lo.starts_with("https://") && !lo.starts_with("http://") { return "" }
+    no_q
+}
+
+priv fn obm_sanitize_args_json(raw: str) -> str {
+    let t = raw.trim()
+    if t.is_empty() || !t.starts_with("[") { return "[]" }
+    let clean: Vec<str> = []
+    for arg in mcp04_parse_str_array(t) {
+        if !mig_looks_secret_text("arg", arg) {
+            clean.push(arg.clone())
+        }
+    }
+    std.json.encode(clean)
+}
+
+priv fn obm_is_http_transport(transport: str, url: str) -> bool {
+    let lo = tbl_ascii_lower(transport.trim())
+    if lo == "http" || lo == "https" || lo == "sse" || lo == "streamable-http" || lo == "streamable_http" {
+        return true
+    }
+    let u = tbl_ascii_lower(url.trim())
+    u.starts_with("https://") || u.starts_with("http://")
+}
+
+priv fn obm_persist_one_mcp(mut dst: bsqlite.Database, item: ObmMcpRow, dry_run: bool, mut report: MigrationReport) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if item.name.is_empty() || mig_looks_secret_text("mcp_name", item.name) { return false }
+    let is_http = obm_is_http_transport(item.transport, item.url)
+    let eff_cmd = if is_http { obm_sanitize_mcp_url(item.url) } else { item.command.trim() }
+    if eff_cmd.is_empty() || mig_looks_secret_text("mcp_cmd", eff_cmd) { return false }
+    let eff_args = if is_http { "[]" } else { obm_sanitize_args_json(item.args_json) }
+    let eff_scope = if is_http { "http" } else if item.scope.is_empty() { "stdio" } else { item.scope.clone() }
+    if is_http {
+        let verb = if dry_run { "found" } else { "imported" }
+        report.notes.push("${verb} mcp server (http): ${item.name} -> ${eff_cmd} [auth_hint: \"oauth_signin_required\"]")
+    }
+    if dry_run { return true }
+    let sql = "INSERT OR IGNORE INTO bb_mcp_servers (id, name, command, args_json, env_keys_json, enabled, scope, created_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(item.id), sql_text(item.name), sql_text(eff_cmd), sql_text(eff_args),
+        sql_text("[]"), sql_bool(item.enabled), sql_text(eff_scope), sql_int(item.created_ms),
+    ]
+    (try db_exec_params_retry(mut dst, sql, params.view_of())) is .Ok(n) && n > 0i64
+}
+
+priv fn obm_select_safe_mcp_cols(mut src: bsqlite.Database, tname: str) -> Vec<str> needs { std.sys.Fs } {
+    let qname = tbl_quote_ident(tname)
+    let out: Vec<str> = []
+    let .Ok(info) = try src.query("PRAGMA table_info(${qname})") else { return out }
+    for row in info.rows {
+        let cname = row_str(row, 1u64)
+        let lo = tbl_ascii_lower(cname)
+        if !cname.is_empty() && obm_is_safe_mcp_col(lo) {
+            out.push(cname)
+        }
+    }
+    out
+}
+
+priv fn obm_import_mcp_table(mut dst: bsqlite.Database, mut src: bsqlite.Database, tname: str, dry_run: bool, ts: i64, mut report: MigrationReport) needs { std.sys.Fs, std.sys.Clock } {
+    let safe_cols = obm_select_safe_mcp_cols(mut src, tname)
+    if safe_cols.is_empty() { return }
+    let quoted_cols: Vec<str> = []
+    let cols_low: Vec<str> = []
+    for c in safe_cols {
+        quoted_cols.push(tbl_quote_ident(c))
+        cols_low.push(tbl_ascii_lower(c))
+    }
+    let qname = tbl_quote_ident(tname)
+    let col_sql = std.text.join(quoted_cols, ", ")
+    let .Ok(rs) = try src.query("SELECT ${col_sql} FROM ${qname}") else { return } // clot-ok: allowlisted non-secret columns quoted via tbl_quote_ident
+
+    let i_id = mig_col_idx(cols_low, ["id", "server_id"])
+    let i_nm = mig_col_idx(cols_low, ["name", "title"])
+    let i_tr = mig_col_idx(cols_low, ["transport", "type", "kind"])
+    let i_ur = mig_col_idx(cols_low, ["url", "endpoint"])
+    let i_cm = mig_col_idx(cols_low, ["command", "cmd", "binary"])
+    let i_ar = mig_col_idx(cols_low, ["args_json", "args"])
+    let i_en = mig_col_idx(cols_low, ["enabled", "active"])
+    let i_sc = mig_col_idx(cols_low, ["scope"])
+    let i_cr = mig_col_idx(cols_low, ["created_ms", "created_at"])
+
+    let found: i64 = 0i64
+    let imported: i64 = 0i64
+    let idx: i64 = 0i64
+    for row in rs.rows {
+        idx += 1i64
+        let item = ObmMcpRow {
+            id: mig_row_opt_str(row, i_id, "ob_mcp_${idx}").trim(),
+            name: mig_row_opt_str(row, i_nm, "").trim(),
+            transport: mig_row_opt_str(row, i_tr, "").trim(),
+            url: mig_row_opt_str(row, i_ur, "").trim(),
+            command: mig_row_opt_str(row, i_cm, "").trim(),
+            args_json: mig_row_opt_str(row, i_ar, "[]"),
+            enabled: mig_row_opt_bool(row, i_en, true),
+            scope: mig_row_opt_str(row, i_sc, "").trim(),
+            created_ms: mig_row_opt_i64(row, i_cr, ts),
+        }
+        if item.name.is_empty() { continue }
+        found += 1i64
+        if obm_persist_one_mcp(mut dst, item, dry_run, mut report) && !dry_run { imported += 1i64 }
+    }
+    let note = if dry_run { "found openbot.db mcp servers (${tname}): ${found} rows" } else { "imported openbot.db mcp servers (${tname}): ${imported}/${found} rows" }
+    report.notes.push(note)
+}
+
+pub fn ob_migrate_mcp_servers_safe(
+    mut dst: bsqlite.Database,
+    mut src: bsqlite.Database,
+    dry_run: bool,
+    ts: i64,
+    mut report: MigrationReport,
+) needs { std.sys.Fs, std.sys.Clock } {
+    for tname in obm_list_safe_tables(mut src) {
+        let lo = tbl_ascii_lower(tname)
+        if lo == "mcp_servers" || lo == "mcp_registry" || lo == "external_mcp_servers" {
+            obm_import_mcp_table(mut dst, mut src, tname, dry_run, ts, mut report)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Optional Safe MCP JSON Config Importer & Single v2 Entry Point
+// ---------------------------------------------------------------------------
+
+priv fn obm_import_mcp_json_obj(
+    mut dst: bsqlite.Database,
+    mut obj: std.json.Cursor,
+    dry_run: bool,
+    ts: i64,
+    mut report: MigrationReport,
+) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { std.json.Bad } {
+    let count: i64 = 0i64
+    let idx: i64 = 0i64
+    while obj.next_field()? is .Some(f) {
+        idx += 1i64
+        let name = std.text.from_utf8_lossy(f.key_raw).trim()
+        if !(f.value.kind()? is .Object) { continue }
+        let v = f.value
+        let item = ObmMcpRow {
+            id: "ob_mcp_json_${idx}",
+            name: name,
+            transport: v.str_or("transport", v.str_or("type", "")?)?,
+            url: v.str_or("url", v.str_or("endpoint", "")?)?,
+            command: v.str_or("command", "")?,
+            args_json: match v.opt_field("args")? {
+                .Some(a) => if a.kind()? is .Array { std.json.encode(a.decode<Vec<str>>()?) } else { "[]" }
+                .None => "[]"
+            },
+            enabled: v.bool_or("enabled", true)?,
+            scope: "",
+            created_ms: ts,
+        }
+        if obm_persist_one_mcp(mut dst, item, dry_run, mut report) { count += 1i64 }
+    }
+    count
+}
+
+priv fn obm_import_mcp_json_file(
+    mut dst: bsqlite.Database,
+    openbot_config: str,
+    real_ob_cfg: str,
+    dry_run: bool,
+    ts: i64,
+    mut report: MigrationReport,
+) needs { std.sys.Fs, std.sys.Clock } {
+    for fname in ["mcp_servers.json", "mcp.json"] {
+        let p = std.path.join(openbot_config, fname)
+        if !mig_path_within_resolved(real_ob_cfg, p) { continue }
+        let raw = try { std.sys.Fs.read_text(p)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => continue }
+        let parsed: i64 = try {
+            let root = std.json.Cursor.new(raw)
+            if root.opt_field("mcpServers")? is .Some(srvs) && (srvs.kind()? is .Object) {
+                let c = srvs
+                obm_import_mcp_json_obj(mut dst, mut c, dry_run, ts, mut report)?
+            } else {
+                0i64
+            }
+        } catch { std.json.Bad { .. } => 0i64 }
+        if parsed > 0i64 {
+            let verb = if dry_run { "found" } else { "imported" }
+            report.notes.push("${verb} mcp config (${fname}): ${parsed} safe entries")
+        }
+    }
+}
+
+/// Single entry point for v2 migration extras (channels, thread messages, safe MCP servers).
+pub fn ob_migrate_v2_extras(
+    mut dst: bsqlite.Database,
+    openbot_dir: str,
+    openbot_config: str,
+    dry_run: bool,
+    ts: i64,
+    mut report: MigrationReport,
+) needs { std.sys.Fs, std.sys.Clock } {
+    if !openbot_dir.trim().is_empty() && ob_path_exists(std.path.join(openbot_dir, "Shared")) {
+        report.notes.push("openbot layout root detected: ${ob_clean_dir(openbot_dir)}")
+    }
+    let real_ob_cfg = mig_resolve_root(openbot_config)
+    if real_ob_cfg.is_empty() { return }
+    let ob_path = std.path.join(openbot_config, "openbot.db")
+    if mig_path_within_resolved(real_ob_cfg, ob_path) && ob_path_exists(ob_path) {
+        match move try bsqlite.Database.open(ob_path) {
+            .Ok(src) => {
+                ob_migrate_channels(mut dst, mut src, dry_run, ts, mut report)
+                ob_migrate_thread_messages(mut dst, mut src, dry_run, ts, mut report)
+                ob_migrate_mcp_servers_safe(mut dst, mut src, dry_run, ts, mut report)
+                bsqlite.Database.close(move src)
+            }
+            .Err(e) => {
+                report.notes.push("openbot.db v2 extras error: ${bsqlite.error_text(e)}")
+            }
+        }
+    }
+    obm_import_mcp_json_file(mut dst, openbot_config, real_ob_cfg, dry_run, ts, mut report)
+}

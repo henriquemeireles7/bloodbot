@@ -1,0 +1,321 @@
+namespace bloodbot
+
+// ---------------------------------------------------------------------------
+// Unit Tests: OpenBot Layout Mode, Live AGENTS.md Auto-Injection,
+// Provider/Model/Effort Mapping, and Lossless migrate-openbot v2 Extensions.
+// ---------------------------------------------------------------------------
+
+priv layer ObTestRootEnv(root_val: str): std.sys.Env needs { std.sys.Env } {
+    fn var(name: str) -> Option<str> {
+        if name == "BLOODBOT_OPENBOT_ROOT" {
+            if root_val.is_empty() { .None } else { .Some(root_val.clone()) }
+        } else {
+            std.sys.Env.var(name)
+        }
+    }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> {
+        if name == "BLOODBOT_OPENBOT_ROOT" {
+            if root_val.is_empty() { .None } else { .Some(std.bytes.Bytes.from_vec(std.bytes.of_str(root_val))) }
+        } else {
+            std.sys.Env.var_bytes(name)
+        }
+    }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { std.sys.Env.vars_bytes() }
+    fn arg(i: u64) -> Option<str> { std.sys.Env.arg(i) }
+    fn arg0_bytes() -> Option<std.bytes.Bytes> { std.sys.Env.arg0_bytes() }
+    fn arg_bytes(i: u64) -> Option<std.bytes.Bytes> { std.sys.Env.arg_bytes(i) }
+    fn hostname() -> str fails { std.sys.IoError } { std.sys.Env.hostname()? }
+}
+
+priv fn obtest_rm_tree(path: str) needs { std.sys.Fs } {
+    let _rm = try std.sys.Fs.remove_tree(path)
+}
+
+priv fn obtest_symlink(target: str, link_path: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("ln")
+    std.sys.arg(mut cmd, "-s")
+    std.sys.arg(mut cmd, target)
+    std.sys.arg(mut cmd, link_path)
+    let _ = std.sys.Process.run_status(cmd)?
+}
+
+test "openbot_compat: ob_resolve_layout_root checks env, Agents/agent- parent, and direct Shared" {
+    provide { std.sys.Host } {
+        let base = "/tmp/bloodbot_obroot_${make_id("d")}"
+        let root = "${base}/OpenBot"
+        let ag_ws = "${root}/Agents/agent-abc123"
+        let env_root = "${base}/EnvOpenBot"
+        std.sys.Fs.make_dir_all("${root}/Shared")?
+        std.sys.Fs.make_dir_all(ag_ws)?
+        std.sys.Fs.make_dir_all("${env_root}/Shared")?
+        std.sys.write_text("${root}/Shared/AGENTS.md", "# Global Rules\n")?
+        defer obtest_rm_tree(base)
+
+        provide { ObTestRootEnv("") } {
+            assert ob_resolve_layout_root(ag_ws) == root
+            assert ob_resolve_layout_root("${root}/") == root
+            assert ob_resolve_layout_root("/tmp/nonexistent-workspace-xyz") == ""
+        }
+        provide { ObTestRootEnv("${env_root}/") } {
+            assert ob_resolve_layout_root(ag_ws) == env_root
+        }
+    }
+}
+
+test "openbot_compat: ob_load_live_agents_md loads Shared + agent, redacts secrets, caps 16 KiB, blocks symlinks" {
+    provide { std.sys.Host } {
+        let base = "/tmp/bloodbot_obmd_${make_id("d")}"
+        let root = "${base}/OpenBot"
+        let ag_ws = "${root}/Agents/agent-test1"
+        let esc_ws = "${root}/Agents/agent-escape"
+        std.sys.Fs.make_dir_all("${root}/Shared")?
+        std.sys.Fs.make_dir_all(ag_ws)?
+        std.sys.Fs.make_dir_all(esc_ws)?
+        defer obtest_rm_tree(base)
+
+        let fake_pat = "${"ghp_"}1234567890abcdefghij1234567890"
+        let fake_ant = "${"sk-"}ant-api03-1234567890abcdefghij1234"
+        std.sys.write_text("${root}/Shared/AGENTS.md", "Global rule line 1.\nAccidental leak: ${fake_pat}\n")?
+        std.sys.write_text("${ag_ws}/AGENTS.md", "Agent rule line 1.\nBad key: ${fake_ant}\n")?
+
+        provide { ObTestRootEnv("") } {
+            let loaded = ob_load_live_agents_md(root, ag_ws)
+            assert loaded.contains("# Global Rules (Shared/AGENTS.md)")
+            assert loaded.contains("# Agent Rules (AGENTS.md)")
+            assert loaded.contains("Global rule line 1.")
+            assert loaded.contains("Agent rule line 1.")
+            assert !loaded.contains(fake_pat)
+            assert !loaded.contains(fake_ant)
+
+            // Duplicate read avoided when agent_workspace points at Shared
+            let same = ob_load_live_agents_md(root, "${root}/Shared")
+            assert same.contains("# Global Rules (Shared/AGENTS.md)")
+            assert !same.contains("# Agent Rules (AGENTS.md)")
+
+            // Symlink escape out of workspace is rejected
+            std.sys.write_text("${base}/outside.txt", "OUTSIDE_SECRET_BODY")?
+            obtest_symlink("${base}/outside.txt", "${esc_ws}/AGENTS.md")?
+            let esc = ob_load_live_agents_md(root, esc_ws)
+            assert !esc.contains("OUTSIDE_SECRET_BODY")
+            assert !esc.contains("# Agent Rules (AGENTS.md)")
+
+            // Size cap enforces <= 16 KiB per file
+            let big = std.text.Builder.new()
+            for _ in 0u64..600u64 {
+                big.push_str("0123456789abcdefghijklmnopqrstuvwxyz____")
+            }
+            std.sys.write_text("${ag_ws}/AGENTS.md", big.finish())?
+            let capped = ob_load_live_agents_md("", ag_ws)
+            assert capped.contains("...[truncated]")
+            assert capped.len() <= (OB_AGENTS_MD_MAX_BYTES * 2u64 + 128u64)
+        }
+    }
+}
+
+test "openbot_compat: ob_default_agent_folders includes Shared deduped" {
+    let f1 = ob_default_agent_folders("/home/user/OpenBot", "/home/user/OpenBot/Agents/agent-1", ["/work/repo", "/home/user/OpenBot/Shared/"])
+    assert f1.len() == 2u64
+    assert f1[0u64] == "/work/repo"
+    assert f1[1u64] == "/home/user/OpenBot/Shared"
+
+    let f2 = ob_default_agent_folders("", "/home/user/OpenBot/Agents/agent-2", [])
+    assert f2.len() == 1u64
+    assert f2[0u64] == "/home/user/OpenBot/Shared"
+}
+
+test "openbot_compat: ob_map_provider_model preserves Claude, Codex, Gemini, OpenCode and effort" {
+    let c1 = ob_map_provider_model("", "Opus 5.5 high", "", "claude")
+    assert c1.0 == "claude" && c1.1 == "claude-opus-4-6" && c1.2 == "high"
+
+    let c2 = ob_map_provider_model("anthropic", "claude-opus (Max)", "", "gemini")
+    assert c2.0 == "claude" && c2.1 == "claude-opus-4-6" && c2.2 == "max"
+
+    let c3 = ob_map_provider_model("", "sonnet", "medium", "gemini")
+    assert c3.0 == "claude" && c3.1 == "claude-sonnet-4-6" && c3.2 == "medium"
+
+    let c4 = ob_map_provider_model("", "haiku (Low)", "", "gemini")
+    assert c4.0 == "claude" && c4.1 == "claude-haiku-4-5" && c4.2 == "low"
+
+    let x1 = ob_map_provider_model("", "GPT-6.3-Astra high", "", "claude")
+    assert x1.0 == "codex" && x1.1 == "gpt-5.4" && x1.2 == "high"
+
+    let x2 = ob_map_provider_model("openai", "gpt-5.3-codex", "xhigh", "claude")
+    assert x2.0 == "codex" && x2.1 == "gpt-5.3-codex" && x2.2 == "xhigh"
+
+    let x3 = ob_map_provider_model("", "o4-mini (Medium)", "", "claude")
+    assert x3.0 == "codex" && x3.1 == "o4-mini" && x3.2 == "medium"
+
+    let g1 = ob_map_provider_model("antigravity", "Gemini Neon (High)", "", "claude")
+    assert g1.0 == "gemini" && g1.1 == "gemini-2.5-pro" && g1.2 == "high"
+
+    let g2 = ob_map_provider_model("", "Gemini Helium (XHigh)", "", "claude")
+    assert g2.0 == "gemini" && g2.1 == "gemini-2.5-pro" && g2.2 == "xhigh"
+
+    let g3 = ob_map_provider_model("", "Gemini Carbon (Low)", "", "claude")
+    assert g3.0 == "gemini" && g3.1 == "gemini-2.5-flash" && g3.2 == "low"
+
+    let g4 = ob_map_provider_model("", "gemini-3-pro", "high", "claude")
+    assert g4.0 == "gemini" && g4.1 == "gemini-3-pro" && g4.2 == "high"
+
+    let oc = ob_map_provider_model("opencode", "anthropic/claude-sonnet-4-6", "high", "claude")
+    assert oc.0 == "opencode" && oc.1 == "anthropic/claude-sonnet-4-6" && oc.2 == "high"
+
+    let unk = ob_map_provider_model("", "mystery-model", "", "claude")
+    assert unk.0 == "claude" && unk.1 == "" && unk.2 == ""
+}
+
+priv fn obtest_seed_v2_db(ob_db_path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let ob = bsqlite.Database.open_rw(ob_db_path)?
+    defer bsqlite.Database.close(move ob)
+    let fake_bearer = "Authorization: ${"Bearer "}AbCdEf1234567890"
+    let fake_key = "${"sk-"}proj-1234567890abcdefghij123456"
+    let fake_hdr = "DECOY_MCP_HEADER_SECRET_999"
+    let fake_tok = "DECOY_MCP_REFRESH_TOKEN_888"
+    let _ = ob.exec("""
+        CREATE TABLE channels (
+            id TEXT PRIMARY KEY, name TEXT, description TEXT, members_csv TEXT,
+            section TEXT, lead_agent_id TEXT, instructions TEXT, created_ms INTEGER
+        );
+        INSERT INTO channels VALUES (
+            'feb6b985-55e4-84fb-adc8-d966d209b58a', 'Founder To-Do',
+            'Human approvals and founder decisions', 'CEO,CPO',
+            '0 · Core & Orchestrator', 'agent-ceo',
+            'Route founder replies to the owning C-level desk.', 1000
+        );
+        CREATE TABLE channel_members (channel_id TEXT, agent_id TEXT, role TEXT);
+        INSERT INTO channel_members VALUES ('feb6b985-55e4-84fb-adc8-d966d209b58a', 'CTO', 'member');
+        CREATE TABLE channel_messages (id TEXT PRIMARY KEY, channel_id TEXT, author TEXT, body TEXT, created_ms INTEGER);
+        INSERT INTO channel_messages VALUES ('chm_ok', 'feb6b985-55e4-84fb-adc8-d966d209b58a', 'CEO', '[CEO · APPROVAL] Confirm domain renewal', 1010);
+        CREATE TABLE messages (id TEXT PRIMARY KEY, thread_id TEXT, agent_id TEXT, role TEXT, content TEXT, created_ms INTEGER);
+        INSERT INTO messages VALUES ('m_ok1', 'th_1', 'agent-ceo', 'user', 'Ship v2 migration cleanly', 2000);
+        INSERT INTO messages VALUES ('m_ok2', 'th_1', 'agent-ceo', 'assistant', 'Migration verified.', 2005);
+        CREATE TABLE mcp_servers (
+            id TEXT PRIMARY KEY, name TEXT, transport TEXT, url TEXT, command TEXT, args_json TEXT,
+            enabled INTEGER, headers TEXT, env TEXT, access_token TEXT, refresh_token TEXT,
+            client_secret TEXT, cookies TEXT, vault TEXT, created_ms INTEGER
+        );
+    """)?
+    let p_chm: Vec<bsqlite.OwnedVal> = [sql_text("chm_sec"), sql_text("feb6b985-55e4-84fb-adc8-d966d209b58a"), sql_text("CEO"), sql_text("Leaked ${fake_bearer}"), sql_int(1011)]
+    let _ = ob.exec_params("INSERT INTO channel_messages VALUES (?, ?, ?, ?, ?)", p_chm)?
+
+    let p_msg: Vec<bsqlite.OwnedVal> = [sql_text("m_sec"), sql_text("th_1"), sql_text("agent-ceo"), sql_text("user"), sql_text("My key is ${fake_key}"), sql_int(2006)]
+    let _ = ob.exec_params("INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?)", p_msg)?
+
+    let p_http: Vec<bsqlite.OwnedVal> = [
+        sql_text("mcp_gh"), sql_text("github"), sql_text("http"), sql_text("https://api.githubcopilot.com/mcp?secret=dropme"),
+        sql_text(""), sql_text("[]"), sql_int(1), sql_text(fake_hdr), sql_text("ENV_SECRET"), sql_text("AT_123"),
+        sql_text(fake_tok), sql_text("CS_456"), sql_text("CK_789"), sql_text("VAULT_000"), sql_int(3000),
+    ]
+    let _ = ob.exec_params("INSERT INTO mcp_servers VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", p_http)?
+
+    let p_stdio: Vec<bsqlite.OwnedVal> = [
+        sql_text("mcp_fw"), sql_text("freewill"), sql_text("stdio"), sql_text(""),
+        sql_text("/usr/local/bin/freewill-mcp"), sql_text("[\"--stdio\"]"), sql_int(1),
+        sql_text(fake_hdr), sql_text("ENV_SECRET_2"), sql_text("AT_2"), sql_text(fake_tok),
+        sql_text("CS_2"), sql_text("CK_2"), sql_text("VAULT_2"), sql_int(3001),
+    ]
+    let _ = ob.exec_params("INSERT INTO mcp_servers VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", p_stdio)?
+}
+
+test "openbot_compat: ob_migrate_v2_extras imports Founder To-Do, safe thread messages, and non-secret MCP servers" {
+    provide { std.sys.Host } {
+        let base = "/tmp/bloodbot_obv2_${make_id("d")}"
+        let ob_dir = "${base}/OpenBot"
+        let ob_cfg = "${base}/OpenBotCfg"
+        std.sys.Fs.make_dir_all("${ob_dir}/Shared")?
+        std.sys.Fs.make_dir_all(ob_cfg)?
+        defer obtest_rm_tree(base)
+
+        obtest_seed_v2_db("${ob_cfg}/openbot.db")?
+
+        let dst = open_store("${base}/target.db")?
+        defer bsqlite.Database.close(move dst)
+
+        // Dry run writes nothing
+        let dry_rep = MigrationReport { dry_run: true, openbot_dir: ob_dir.clone(), openbot_config_dir: ob_cfg.clone() }
+        ob_migrate_v2_extras(mut dst, ob_dir, ob_cfg, true, 9000i64, mut dry_rep)
+        assert list_channels(mut dst)?.is_empty()
+        assert list_messages(mut dst, "th_1")?.is_empty()
+        assert list_mcp_servers(mut dst, false)?.is_empty()
+
+        // Live run imports cleanly and idempotently
+        let live_rep = MigrationReport { dry_run: false, openbot_dir: ob_dir.clone(), openbot_config_dir: ob_cfg.clone() }
+        ob_migrate_v2_extras(mut dst, ob_dir, ob_cfg, false, 9000i64, mut live_rep)
+        ob_migrate_v2_extras(mut dst, ob_dir, ob_cfg, false, 9000i64, mut live_rep)
+
+        let chans = list_channels(mut dst)?
+        assert chans.len() == 1u64
+        assert chans[0u64].id == "feb6b985-55e4-84fb-adc8-d966d209b58a"
+        assert chans[0u64].name == "Founder To-Do"
+        assert chans[0u64].members_csv.contains("CEO") && chans[0u64].members_csv.contains("CTO")
+        let meta = get_channel_meta(mut dst, "feb6b985-55e4-84fb-adc8-d966d209b58a")?
+        assert meta.instructions.contains("Route founder replies")
+        assert ob_get_channel_lead(mut dst, "feb6b985-55e4-84fb-adc8-d966d209b58a") == "agent-ceo"
+
+        let cmsgs = list_channel_messages(mut dst, "feb6b985-55e4-84fb-adc8-d966d209b58a", 20)?
+        assert cmsgs.len() == 1u64 && cmsgs[0u64].id == "chm_ok"
+
+        let tmsgs = list_messages(mut dst, "th_1")?
+        assert tmsgs.len() == 2u64
+        assert tmsgs[0u64].id == "m_ok1" && tmsgs[1u64].id == "m_ok2"
+
+        let mcps = list_mcp_servers(mut dst, false)?
+        assert mcps.len() == 2u64
+        let encoded_mcps = std.json.encode(mcps)
+        assert !encoded_mcps.contains("DECOY_MCP_HEADER_SECRET")
+        assert !encoded_mcps.contains("DECOY_MCP_REFRESH_TOKEN")
+        assert !encoded_mcps.contains("ENV_SECRET")
+        assert !encoded_mcps.contains("secret=dropme")
+        assert encoded_mcps.contains("https://api.githubcopilot.com/mcp")
+        assert encoded_mcps.contains("/usr/local/bin/freewill-mcp")
+        for m in mcps { assert m.env_keys_json == "[]" }
+
+        let notes_joined = std.text.join(live_rep.notes, "\n")
+        assert notes_joined.contains("oauth_signin_required")
+        assert !notes_joined.contains("DECOY_MCP_HEADER_SECRET")
+        assert !notes_joined.contains("DECOY_MCP_REFRESH_TOKEN")
+    }
+}
+
+test "openbot_compat: mcp_servers.json safe import strips headers/env and blocks symlinked openbot.db" {
+    provide { std.sys.Host } {
+        let base = "/tmp/bloodbot_objson_${make_id("d")}"
+        let ob_dir = "${base}/OpenBot"
+        let ob_cfg = "${base}/OpenBotCfg"
+        std.sys.Fs.make_dir_all("${ob_dir}/Shared")?
+        std.sys.Fs.make_dir_all(ob_cfg)?
+        defer obtest_rm_tree(base)
+
+        std.sys.write_text("${ob_cfg}/mcp_servers.json", """
+{"mcpServers":{
+  "linear":{"transport":"http","url":"https://mcp.linear.app/sse","headers":{"Authorization":"DECOY_JSON_HDR_777"},"enabled":true},
+  "local":{"transport":"stdio","command":"/usr/bin/env","args":["echo","ok"],"env":{"SECRET":"DECOY_JSON_ENV_666"},"enabled":true}
+}}
+""")?
+
+        let dst = open_store("${base}/target.db")?
+        defer bsqlite.Database.close(move dst)
+
+        let rep = MigrationReport { dry_run: false, openbot_dir: ob_dir.clone(), openbot_config_dir: ob_cfg.clone() }
+        ob_migrate_v2_extras(mut dst, ob_dir, ob_cfg, false, 9500i64, mut rep)
+
+        let mcps = list_mcp_servers(mut dst, false)?
+        assert mcps.len() == 2u64
+        let raw = std.json.encode(mcps)
+        assert raw.contains("https://mcp.linear.app/sse")
+        assert !raw.contains("DECOY_JSON_HDR_777")
+        assert !raw.contains("DECOY_JSON_ENV_666")
+        assert std.text.join(rep.notes, "\n").contains("oauth_signin_required")
+
+        // Symlinked openbot.db pointing outside openbot_config is ignored
+        let outside_db = "${base}/outside.db"
+        obtest_seed_v2_db(outside_db)?
+        obtest_symlink(outside_db, "${ob_cfg}/openbot.db")?
+        let dst2 = open_store("${base}/target2.db")?
+        defer bsqlite.Database.close(move dst2)
+        let rep2 = MigrationReport { dry_run: false, openbot_dir: ob_dir.clone(), openbot_config_dir: ob_cfg.clone() }
+        ob_migrate_v2_extras(mut dst2, ob_dir, ob_cfg, false, 9600i64, mut rep2)
+        assert list_channels(mut dst2)?.is_empty()
+        assert list_messages(mut dst2, "th_1")?.is_empty()
+    }
+}

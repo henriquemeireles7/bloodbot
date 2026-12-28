@@ -1,0 +1,342 @@
+namespace bloodbot
+
+// ---------------------------------------------------------------------------
+// OpenBot Layout Discovery, Live AGENTS.md Auto-Injection & Provider/Model
+// Preservation Helpers (exported for runtime, migrate, and CLI hooks).
+// ---------------------------------------------------------------------------
+
+pub const OB_AGENTS_MD_MAX_BYTES: u64 = 16384u64
+priv const OB_TRUNC_SUFFIX: str = "\n...[truncated]"
+
+// ---------------------------------------------------------------------------
+// Path & Redaction Helpers
+// ---------------------------------------------------------------------------
+
+priv fn ob_clean_dir(raw: str) -> str {
+    let t = raw.trim()
+    if t.is_empty() { return "" }
+    let norm = std.path.normalize(t)
+    while norm.len() > 1u64 && norm.ends_with("/") {
+        norm = norm[0u64..(norm.len() - 1u64)].clone()
+    }
+    norm
+}
+
+priv fn ob_path_exists(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() || mig_is_forbidden_path(path) { return false }
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn ob_root_from_agents_path(ws: str) -> str {
+    let idx_opt: Option<u64> = try { .Some(ws.find("/Agents/agent-")?) } catch { std.NotFound { .. } => .None }
+    let .Some(idx) = idx_opt else { return "" }
+    if idx == 0u64 { return "" }
+    ob_clean_dir(ws[0u64..idx].clone())
+}
+
+pub fn ob_redact_text(s: str) -> str {
+    if s.is_empty() { return "" }
+    let step1 = clot.lib.redact.redact(s)
+    bloodkit.vault.redact_secrets(step1)
+}
+
+priv fn ob_cap_bytes(raw: str, max_bytes: u64) -> str {
+    if raw.len() <= max_bytes { return raw.clone() }
+    if max_bytes <= OB_TRUNC_SUFFIX.len() {
+        let cut = raw.floor_char_boundary(max_bytes)
+        return raw[0u64..cut].clone()
+    }
+    let keep = max_bytes - OB_TRUNC_SUFFIX.len()
+    let cut = raw.floor_char_boundary(keep)
+    "${raw[0u64..cut]}${OB_TRUNC_SUFFIX}"
+}
+
+// ---------------------------------------------------------------------------
+// 1. OpenBot Layout Discovery & Live AGENTS.md Auto-Injection
+// ---------------------------------------------------------------------------
+
+/// Resolves the OpenBot layout root directory:
+/// 1) `BLOODBOT_OPENBOT_ROOT` env var (if non-empty and safe)
+/// 2) Parent `<root>` derived from `.../Agents/agent-...` when `<root>/Shared` exists
+/// 3) `<agent_workspace>` directly when `<agent_workspace>/Shared/AGENTS.md` exists
+pub fn ob_resolve_layout_root(agent_workspace: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var("BLOODBOT_OPENBOT_ROOT") is .Some(env_root) {
+        let cand = ob_clean_dir(env_root)
+        if !cand.is_empty() && !mig_is_forbidden_path(cand) {
+            return cand
+        }
+    }
+    let ws = ob_clean_dir(agent_workspace)
+    if ws.is_empty() || mig_is_forbidden_path(ws) { return "" }
+    let derived = ob_root_from_agents_path(ws)
+    if !derived.is_empty() && ob_path_exists(std.path.join(derived, "Shared")) {
+        return derived
+    }
+    let direct_shared = std.path.join(std.path.join(ws, "Shared"), "AGENTS.md")
+    if ob_path_exists(direct_shared) {
+        return ws
+    }
+    ""
+}
+
+priv fn ob_resolve_file_within(root_dir: str, file_path: str) -> str needs { std.sys.Fs } {
+    if root_dir.is_empty() || file_path.is_empty() { return "" }
+    let real_root = mig_resolve_root(root_dir)
+    if !mig_path_within_resolved(real_root, file_path) { return "" }
+    let real_file = try { std.sys.Fs.resolve(file_path)? } catch { std.sys.IoError { .. } => return "" }
+    if mig_is_forbidden_path(real_file) { return "" }
+    real_file
+}
+
+priv fn ob_read_live_md(real_file: str) -> str needs { std.sys.Fs } {
+    if real_file.is_empty() { return "" }
+    let raw = try { std.sys.Fs.read_text(real_file)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return "" }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return "" }
+    let capped = ob_cap_bytes(trimmed, OB_AGENTS_MD_MAX_BYTES)
+    ob_redact_text(capped)
+}
+
+/// Loads `<openbot_root>/Shared/AGENTS.md` and `<agent_workspace>/AGENTS.md`
+/// (each capped at 16 KiB, deduplicated by resolved path, symlink-escape guarded,
+/// and secret-redacted).
+pub fn ob_load_live_agents_md(openbot_root: str, agent_workspace: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let root = if !openbot_root.trim().is_empty() {
+        ob_clean_dir(openbot_root)
+    } else {
+        ob_resolve_layout_root(agent_workspace)
+    }
+    let shared_real = if !root.is_empty() {
+        ob_resolve_file_within(root, std.path.join(std.path.join(root, "Shared"), "AGENTS.md"))
+    } else {
+        ""
+    }
+    let global_md = ob_read_live_md(shared_real)
+
+    let ws = ob_clean_dir(agent_workspace)
+    let agent_real = if !ws.is_empty() {
+        ob_resolve_file_within(ws, std.path.join(ws, "AGENTS.md"))
+    } else {
+        ""
+    }
+    let agent_md = if !agent_real.is_empty() && agent_real != shared_real {
+        ob_read_live_md(agent_real)
+    } else {
+        ""
+    }
+
+    if !global_md.is_empty() && !agent_md.is_empty() {
+        return "# Global Rules (Shared/AGENTS.md)\n${global_md}\n\n# Agent Rules (AGENTS.md)\n${agent_md}"
+    }
+    if !global_md.is_empty() {
+        return "# Global Rules (Shared/AGENTS.md)\n${global_md}"
+    }
+    if !agent_md.is_empty() {
+        return "# Agent Rules (AGENTS.md)\n${agent_md}"
+    }
+    ""
+}
+
+priv fn ob_push_unique_folder(mut out: Vec<str>, raw: str) {
+    let clean = ob_clean_dir(raw)
+    if clean.is_empty() || mig_is_forbidden_path(clean) { return }
+    for cur in out {
+        if cur == clean { return }
+    }
+    out.push(clean)
+}
+
+/// Ensures `<openbot_root>/Shared` is included in an agent's allowed folders
+/// when running in OpenBot layout mode (deduped).
+pub fn ob_default_agent_folders(openbot_root: str, agent_workspace: str, existing: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in existing {
+        ob_push_unique_folder(mut out, f)
+    }
+    let root = if !openbot_root.trim().is_empty() {
+        ob_clean_dir(openbot_root)
+    } else {
+        ob_root_from_agents_path(ob_clean_dir(agent_workspace))
+    }
+    if !root.is_empty() && !mig_is_forbidden_path(root) {
+        ob_push_unique_folder(mut out, std.path.join(root, "Shared"))
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 2. Per-Agent Provider / Model / Reasoning Effort Preservation
+// ---------------------------------------------------------------------------
+
+priv fn ob_norm_effort(raw: str) -> str {
+    let s = tbl_ascii_lower(raw.trim())
+    if s.starts_with("(") && s.ends_with(")") && s.len() >= 2u64 {
+        s = s[1u64..(s.len() - 1u64)].trim()
+    }
+    match s {
+        "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" => s
+        _ => ""
+    }
+}
+
+priv fn ob_find_last_byte(s: str, target: u8) -> Option<u64> {
+    let i = s.len()
+    while i > 0u64 {
+        i -= 1u64
+        if s.byte(i) == target { return .Some(i) }
+    }
+    .None
+}
+
+priv fn ob_split_paren_effort(s: str) -> (str, str) {
+    if !s.ends_with(")") { return (s.clone(), "") }
+    let .Some(open_i) = ob_find_last_byte(s, '(') else { return (s.clone(), "") }
+    let inner = ob_norm_effort(s[(open_i + 1u64)..(s.len() - 1u64)].clone())
+    if inner.is_empty() { return (s.clone(), "") }
+    (s[0u64..open_i].trim(), inner)
+}
+
+priv fn ob_split_word_effort(s: str) -> (str, str) {
+    let sep_opt = ob_find_last_byte(s, ' ')
+    let .Some(sep) = sep_opt else { return (s.clone(), "") }
+    let tail = ob_norm_effort(s[(sep + 1u64)..s.len()].clone())
+    if tail.is_empty() { return (s.clone(), "") }
+    (s[0u64..sep].trim(), tail)
+}
+
+priv fn ob_split_trailing_effort(raw: str) -> (str, str) {
+    let t = raw.trim()
+    if t.is_empty() { return ("", "") }
+    let (stem_p, eff_p) = ob_split_paren_effort(t)
+    if !eff_p.is_empty() { return (stem_p, eff_p) }
+    ob_split_word_effort(t)
+}
+
+priv fn ob_has_digit(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= '0' && b <= '9' { return true }
+    }
+    false
+}
+
+priv fn ob_is_delim(b: u8) -> bool {
+    b == ' ' || b == '-' || b == '_' || b == '/' || b == ':' || b == '(' || b == ')'
+}
+
+priv fn ob_has_token_prefix(low: str, tok: str) -> bool {
+    let n = low.len()
+    let m = tok.len()
+    if m == 0u64 || n < m { return false }
+    let pos: u64 = 0u64
+    while pos + m <= n {
+        let opt: Option<u64> = try { .Some(low[pos..n].find(tok)?) } catch { std.NotFound { .. } => .None }
+        let .Some(rel) = opt else { return false }
+        let at = pos + rel
+        let left_ok = at == 0u64 || ob_is_delim(low.byte(at - 1u64))
+        let after = at + m
+        let right_ok = after == n || ob_is_delim(low.byte(after))
+        if left_ok && right_ok { return true }
+        pos = at + 1u64
+    }
+    false
+}
+
+priv fn ob_is_codex_hint(low: str) -> bool {
+    if mig_contains_any(low, ["codex", "gpt-", "gpt ", "openai", "astra"]) { return true }
+    ob_has_token_prefix(low, "o3") || ob_has_token_prefix(low, "o4")
+}
+
+priv fn ob_provider_from_hint(low: str) -> str {
+    if low.is_empty() { return "" }
+    if low.contains("opencode") { return "opencode" }
+    if mig_contains_any(low, ["claude", "opus", "sonnet", "haiku", "anthropic"]) { return "claude" }
+    if ob_is_codex_hint(low) { return "codex" }
+    if mig_contains_any(low, ["gemini", "neon", "helium", "carbon", "hydrogen", "antigravity", "google"]) {
+        return "gemini"
+    }
+    ""
+}
+
+priv fn ob_map_claude_model(stem_low: str) -> str {
+    if stem_low.starts_with("claude-") && ob_has_digit(stem_low) && pm_valid_model_id(stem_low) {
+        return stem_low.clone()
+    }
+    if stem_low.contains("opus") { return "claude-opus-4-6" }
+    if stem_low.contains("sonnet") { return "claude-sonnet-4-6" }
+    if stem_low.contains("haiku") { return "claude-haiku-4-5" }
+    ""
+}
+
+priv fn ob_map_codex_model(stem_low: str) -> str {
+    if stem_low.contains("astra") { return "gpt-5.4" }
+    let is_direct = stem_low.starts_with("gpt-") || stem_low == "o3" || stem_low.starts_with("o3-")
+        || stem_low == "o4" || stem_low.starts_with("o4-")
+    if is_direct && pm_valid_model_id(stem_low) { return stem_low.clone() }
+    if ob_has_token_prefix(stem_low, "o4") { return "o4-mini" }
+    if ob_has_token_prefix(stem_low, "o3") { return "o3" }
+    if stem_low.contains("5.3") { return "gpt-5.3-codex" }
+    if stem_low.contains("5.2") { return "gpt-5.2-codex" }
+    if stem_low.contains("mini") { return "gpt-5-mini" }
+    if stem_low.contains("gpt") || stem_low.contains("codex") { return "gpt-5.4" }
+    ""
+}
+
+priv fn ob_map_gemini_model(stem_low: str) -> str {
+    if stem_low.contains("carbon") || stem_low.contains("hydrogen") { return "gemini-2.5-flash" }
+    if stem_low.contains("neon") || stem_low.contains("helium") { return "gemini-2.5-pro" }
+    if stem_low.starts_with("gemini-") && ob_has_digit(stem_low) && pm_valid_model_id(stem_low) {
+        return stem_low.clone()
+    }
+    if stem_low.contains("flash") { return "gemini-2.5-flash" }
+    if stem_low.contains("pro") { return "gemini-2.5-pro" }
+    ""
+}
+
+priv fn ob_map_opencode_model(stem: str, stem_low: str) -> str {
+    if stem.is_empty() || stem_low == "opencode" { return "" }
+    if pm_valid_model_id(stem) { return stem.clone() }
+    ""
+}
+
+priv fn ob_detect_provider(prov_low: str, model_low: str) -> str {
+    if prov_low.contains("opencode") || model_low.contains("opencode") { return "opencode" }
+    let from_model = ob_provider_from_hint(model_low)
+    if !from_model.is_empty() { return from_model }
+    ob_provider_from_hint(prov_low)
+}
+
+/// Maps OpenBot provider/model/effort hints into BloodBot `(provider, model, reasoning_effort)`.
+/// Falls back cleanly to `(fallback_provider, "", "")` when unknown.
+pub fn ob_map_provider_model(
+    raw_provider: str,
+    raw_model: str,
+    raw_effort: str,
+    fallback_provider: str,
+) -> (str, str, str) {
+    let (m_stem, m_eff) = ob_split_trailing_effort(raw_model)
+    let (p_stem, p_eff) = ob_split_trailing_effort(raw_provider)
+    let explicit_eff = ob_norm_effort(raw_effort)
+    let eff = if !explicit_eff.is_empty() {
+        explicit_eff
+    } else if !m_eff.is_empty() {
+        m_eff
+    } else {
+        p_eff
+    }
+
+    let prov_low = tbl_ascii_lower(p_stem)
+    let model_low = tbl_ascii_lower(m_stem)
+    let prov = ob_detect_provider(prov_low, model_low)
+    if prov.is_empty() {
+        return (fallback_provider.trim(), "", "")
+    }
+    let mapped_model = match prov {
+        "claude" => ob_map_claude_model(model_low)
+        "codex" => ob_map_codex_model(model_low)
+        "gemini" => ob_map_gemini_model(model_low)
+        "opencode" => ob_map_opencode_model(m_stem, model_low)
+        _ => ""
+    }
+    (prov, mapped_model, eff)
+}
