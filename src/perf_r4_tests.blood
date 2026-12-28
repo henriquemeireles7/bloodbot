@@ -1,0 +1,189 @@
+namespace bloodbot
+
+// Round-4 10WH tests: indexed routines/deliveries queries + schema v6 fast-guard
+// upgrade + backward tail-chunk read_stream_events parity and fallbacks.
+
+priv fn r4_assert_stream_parity(path: str, after_seq: i64, expected_len: u64) needs { std.sys.Fs } {
+    let got = read_stream_events(path, after_seq)
+    let ref_evs = runs_read_stream_full(path, after_seq)
+    assert got.len() == expected_len
+    assert got.len() == ref_evs.len()
+    assert std.json.encode(got) == std.json.encode(ref_evs)
+}
+
+priv fn r4_write_stream_lines(path: str, count: i64, pad: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = std.text.Builder.new()
+    for i in 1i64..(count + 1i64) {
+        let ev = StreamEvent {
+            seq: i,
+            run_id: "run_r4",
+            thread_id: "th_r4",
+            kind: "delta",
+            text: "ev_${i}_${pad}",
+            meta: "m_${i}",
+            ts_ms: 1_700_000_000_000i64 + i,
+        }
+        b.push_str(std.json.encode(ev))
+        b.push_str("\n")
+    }
+    std.sys.write_text(path, b.finish())?
+}
+
+test "r4: schema v6 creates additive routine/delivery indexes and upgrades existing v5 & fast-guard DBs" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bb-r4-schema")?
+        let db_path = "${dir.path()}/r4.db"
+        defer std.test.TempDir.close_quiet(move dir)
+
+        // 1. Fresh DB lands at v6 with both new additive indexes
+        {
+            let db = open_store(db_path)?
+            defer bsqlite.Database.close(move db)
+            let v_rs = db.query("PRAGMA user_version")?
+            assert !v_rs.rows.is_empty() && row_i64(v_rs.rows[0u64], 0u64) == STORE_SCHEMA_VERSION
+            let idx_rs = db.query("SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name IN ('idx_bb_routine_runs_outcome_rtn', 'idx_bb_msg_deliv_created')")?
+            assert !idx_rs.rows.is_empty() && row_i64(idx_rs.rows[0u64], 0u64) == 2i64
+
+            // Simulate pre-existing v5 DB lacking both new indexes
+            let _ = db.exec("DROP INDEX idx_bb_routine_runs_outcome_rtn; DROP INDEX idx_bb_msg_deliv_created; PRAGMA user_version = 5")?
+        }
+
+        // 2. open_store_ro detects missing indexes and upgrades cleanly to v6
+        {
+            let db_ro = open_store_ro(db_path)?
+            defer bsqlite.Database.close(move db_ro)
+            let v_ro = db_ro.query("PRAGMA user_version")?
+            assert !v_ro.rows.is_empty() && row_i64(v_ro.rows[0u64], 0u64) == STORE_SCHEMA_VERSION
+            let idx_ro = db_ro.query("SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name IN ('idx_bb_routine_runs_outcome_rtn', 'idx_bb_msg_deliv_created')")?
+            assert !idx_ro.rows.is_empty() && row_i64(idx_ro.rows[0u64], 0u64) == 2i64
+
+            // Simulate v6 DB with dropped index -> fast-guard still catches and repairs
+            let _ = db_ro.exec("DROP INDEX idx_bb_msg_deliv_created")?
+        }
+
+        let db3 = open_store(db_path)?
+        defer bsqlite.Database.close(move db3)
+        let idx3 = db3.query("SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name IN ('idx_bb_routine_runs_outcome_rtn', 'idx_bb_msg_deliv_created')")?
+        assert !idx3.rows.is_empty() && row_i64(idx3.rows[0u64], 0u64) == 2i64
+    }
+}
+
+test "r4: correlated rsig_routine_views tiebreak parity and indexed list_message_deliveries" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        upsert_agent(mut db, perf_mock_agent("ag_r4"))?
+
+        // Tiebreak on identical created_ms must match rsig_routine_view (ORDER BY created_ms DESC, id DESC)
+        let r1 = Routine { id: "rtn_tie", agent_id: "ag_r4", name: "Tie", schedule: "@hourly", prompt: "Go", enabled: true, created_ms: 100 }
+        let r2 = Routine { id: "rtn_empty", agent_id: "ag_r4", name: "Empty", schedule: "@hourly", prompt: "Go", enabled: true, created_ms: 101 }
+        upsert_routine(mut db, r1.clone())?
+        upsert_routine(mut db, r2.clone())?
+        let ins = "INSERT INTO bb_routine_runs (id, routine_id, run_id, outcome, note, created_ms) VALUES (?, ?, ?, ?, ?, ?)"
+        let _ = db.exec_params(ins, [sql_text("rr_a"), sql_text("rtn_tie"), sql_text("run_1"), sql_text("failed"), sql_text("older_id"), sql_int(5000)])?
+        let _ = db.exec_params(ins, [sql_text("rr_z"), sql_text("rtn_tie"), sql_text("run_2"), sql_text("ok"), sql_text("newer_id"), sql_int(5000)])?
+        let _ = db.exec_params(ins, [sql_text("rr_0"), sql_text("rtn_tie"), sql_text("run_0"), sql_text("failed"), sql_text("earliest"), sql_int(4000)])?
+
+        let single = rsig_routine_view(mut db, r1.clone())
+        let rtns: Vec<Routine> = [r1.clone(), r2.clone()]
+        let batch = rsig_routine_views(mut db, rtns.view_of())
+        assert batch.len() == 2u64
+        assert batch[0u64] == single
+        assert batch[0u64].last_outcome == "ok" && batch[0u64].last_note == "newer_id" && batch[0u64].failure_count == 2i64
+        assert batch[1u64].id == "rtn_empty" && batch[1u64].last_outcome == "" && batch[1u64].failure_count == 0i64
+
+        // list_message_deliveries deterministic ordering + dropped-table recovery
+        record_message_delivery(mut db, MessageDeliveryRecord { id: "del_a", message_id: "m1", from_agent: "ag_r4", to_agent: "ag_b", created_ms: 2000, updated_ms: 2000 })?
+        record_message_delivery(mut db, MessageDeliveryRecord { id: "del_b", message_id: "m2", from_agent: "ag_r4", to_agent: "ag_b", created_ms: 2000, updated_ms: 2000 })?
+        record_message_delivery(mut db, MessageDeliveryRecord { id: "del_c", message_id: "m3", from_agent: "ag_r4", to_agent: "ag_c", created_ms: 3000, updated_ms: 3000 })?
+        let all_d = list_message_deliveries(mut db, "", 10i64)?
+        assert all_d.len() == 3u64 && all_d[0u64].id == "del_c" && all_d[1u64].id == "del_b" && all_d[2u64].id == "del_a"
+        let filt_d = list_message_deliveries(mut db, "ag_b", 10i64)?
+        assert filt_d.len() == 2u64 && filt_d[0u64].id == "del_b" && filt_d[1u64].id == "del_a"
+
+        let _ = db.exec("DROP TABLE bb_message_deliveries")?
+        assert list_message_deliveries(mut db, "", 10i64)?.is_empty()
+    }
+}
+
+test "r4: read_stream_events backward tail-chunk parity across empty, small, 10k-line, partial-append, and non-monotonic cases" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bb-r4-stream")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+
+        // 1. Empty file
+        let empty_p = "${root}/empty.ndjson"
+        std.sys.write_text(empty_p, "")?
+        r4_assert_stream_parity(empty_p, 0i64, 0u64)
+        r4_assert_stream_parity(empty_p, 5i64, 0u64)
+
+        // 2. Small file (< 8 KB)
+        let small_p = "${root}/small.ndjson"
+        r4_write_stream_lines(small_p, 12i64, "short")?
+        r4_assert_stream_parity(small_p, 0i64, 12u64)
+        r4_assert_stream_parity(small_p, 10i64, 2u64)
+        r4_assert_stream_parity(small_p, 12i64, 0u64)
+
+        // 3. 10,000-line file (~2.2 MB): after==last, last-1, last-500 (multi-chunk doubling), after==0
+        let big_p = "${root}/big10k.ndjson"
+        let pad120 = "abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij"
+        r4_write_stream_lines(big_p, 10_000i64, pad120)?
+        r4_assert_stream_parity(big_p, 10_000i64, 0u64)
+        r4_assert_stream_parity(big_p, 9_999i64, 1u64)
+        r4_assert_stream_parity(big_p, 9_500i64, 500u64)
+        r4_assert_stream_parity(big_p, 0i64, 10_000u64)
+
+        // 4. Partial trailing line (writer mid-append: both after "seq": and truncated before "seq":)
+        let part_p = "${root}/partial.ndjson"
+        r4_write_stream_lines(part_p, 120i64, pad120)?
+        {
+            let fd = std.sys.Fs.open(part_p, std.sys.OpenHow.Append)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let _ = std.sys.Fs.write_all(fd, std.bytes.of_str("{\"seq\":121,\"run_id\":\"run_r4\",\"text\":\"half").view_of())?
+        }
+        r4_assert_stream_parity(part_p, 120i64, 0u64)
+        r4_assert_stream_parity(part_p, 119i64, 1u64)
+
+        let part2_p = "${root}/partial_noseq.ndjson"
+        r4_write_stream_lines(part2_p, 120i64, pad120)?
+        {
+            let fd = std.sys.Fs.open(part2_p, std.sys.OpenHow.Append)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let _ = std.sys.Fs.write_all(fd, std.bytes.of_str("{\"se").view_of())?
+        }
+        r4_assert_stream_parity(part2_p, 120i64, 0u64)
+        r4_assert_stream_parity(part2_p, 119i64, 1u64)
+
+        // 5. Partial UTF-8 multibyte boundary at EOF -> automatic fallback matches full scan
+        let utf8_p = "${root}/partial_utf8.ndjson"
+        r4_write_stream_lines(utf8_p, 120i64, pad120)?
+        {
+            let fd = std.sys.Fs.open(utf8_p, std.sys.OpenHow.Append)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let bad_tail = std.bytes.Bytes.with_capacity(32u64)
+            bad_tail.push_str("{\"seq\":121,\"text\":\"caf")
+            bad_tail.push_byte(0xC3u8)
+            let _ = std.sys.Fs.write_all(fd, bad_tail.view_of())?
+        }
+        r4_assert_stream_parity(utf8_p, 119i64, 0u64)
+
+        // 6. Non-monotonic fallback (tail contains seq drop 200 -> 50)
+        let nm_p = "${root}/nonmono.ndjson"
+        r4_write_stream_lines(nm_p, 120i64, pad120)?
+        append_stream_event(nm_p, StreamEvent { seq: 200i64, run_id: "run_r4", thread_id: "th_r4", kind: "delta", text: "spike" })
+        append_stream_event(nm_p, StreamEvent { seq: 50i64, run_id: "run_r4", thread_id: "th_r4", kind: "delta", text: "drop" })
+        r4_assert_stream_parity(nm_p, 150i64, 1u64)
+        r4_assert_stream_parity(nm_p, 119i64, 2u64)
+
+        // 7. Missing runs_fast_seq format ("seq" : 125 with space before colon) -> fallback parity
+        let fmt_p = "${root}/spaced_seq.ndjson"
+        r4_write_stream_lines(fmt_p, 120i64, pad120)?
+        {
+            let fd = std.sys.Fs.open(fmt_p, std.sys.OpenHow.Append)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let _ = std.sys.Fs.write_all(fd, std.bytes.of_str("{\"seq\" : 125,\"run_id\":\"run_r4\",\"thread_id\":\"th_r4\",\"kind\":\"delta\",\"text\":\"spaced\",\"meta\":\"\",\"ts_ms\":1}\n").view_of())?
+        }
+        r4_assert_stream_parity(fmt_p, 119i64, 2u64)
+    }
+}

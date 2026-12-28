@@ -107,6 +107,7 @@ pub fn ensure_agent_msg_tables(mut db: bsqlite.Database) needs { std.sys.Fs } fa
         CREATE INDEX IF NOT EXISTS idx_bb_msg_deliv_to ON bb_message_deliveries(to_agent, created_ms DESC);
         CREATE INDEX IF NOT EXISTS idx_bb_msg_deliv_reply ON bb_message_deliveries(reply_to_id);
         CREATE INDEX IF NOT EXISTS idx_bb_msg_deliv_msg ON bb_message_deliveries(message_id);
+        CREATE INDEX IF NOT EXISTS idx_bb_msg_deliv_created ON bb_message_deliveries(created_ms DESC, id DESC);
     """
     let _ = db.exec(ddl)?
 }
@@ -152,10 +153,7 @@ pub fn record_message_delivery(mut db: bsqlite.Database, rec: MessageDeliveryRec
     let _ = db_exec_params_retry(mut db, sql, params.view_of())?
 }
 
-pub fn list_message_deliveries(mut db: bsqlite.Database, agent_id: str, limit: i64) -> Vec<MessageDeliveryRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
-    ensure_agent_msg_tables(mut db)?
-    let lim = if limit <= 0i64 || limit > 200i64 { 50i64 } else { limit }
-    let aid = agent_id.trim()
+priv fn am_query_deliveries(mut db: bsqlite.Database, aid: str, lim: i64) -> Vec<MessageDeliveryRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
     let rs = if aid.is_empty() {
         db.query_params("SELECT ${AM_DELIVERY_COLS} FROM bb_message_deliveries ORDER BY created_ms DESC, id DESC LIMIT ?", [sql_int(lim)])?
     } else {
@@ -164,6 +162,18 @@ pub fn list_message_deliveries(mut db: bsqlite.Database, agent_id: str, limit: i
     let out: Vec<MessageDeliveryRecord> = []
     for row in rs.rows { out.push(am_decode_delivery(row)) }
     out
+}
+
+pub fn list_message_deliveries(mut db: bsqlite.Database, agent_id: str, limit: i64) -> Vec<MessageDeliveryRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let lim = if limit <= 0i64 || limit > 200i64 { 50i64 } else { limit }
+    let aid = agent_id.trim()
+    match move try am_query_deliveries(mut db, aid, lim) {
+        .Ok(out) => out
+        .Err(_) => {
+            ensure_agent_msg_tables(mut db)?
+            am_query_deliveries(mut db, aid, lim)?
+        }
+    }
 }
 
 priv fn am_query_delivery_one(mut db: bsqlite.Database, sql: str, params: Vec<bsqlite.OwnedVal>) -> Option<MessageDeliveryRecord> needs { std.sys.Fs } {

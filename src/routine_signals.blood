@@ -96,6 +96,7 @@ pub fn ensure_routine_runs_table(mut db: bsqlite.Database) needs { std.sys.Fs } 
         );
         CREATE INDEX IF NOT EXISTS idx_bb_routine_runs_rtn ON bb_routine_runs(routine_id, created_ms DESC, id DESC);
         CREATE INDEX IF NOT EXISTS idx_bb_routine_runs_outcome ON bb_routine_runs(routine_id, outcome);
+        CREATE INDEX IF NOT EXISTS idx_bb_routine_runs_outcome_rtn ON bb_routine_runs(outcome, routine_id);
     """
     let _ = db.exec(ddl)?
 }
@@ -241,32 +242,30 @@ pub fn rsig_routine_views(mut db: bsqlite.Database, rows: [Routine]) -> Vec<Rout
     if rows.is_empty() { return [] }
     let meta_map = rf_meta_map(mut db)
     let sc_map = rf_active_script_map(mut db)
-    let lrs = match move try db.query("SELECT routine_id, outcome, note, MAX(created_ms) FROM bb_routine_runs GROUP BY routine_id") {
-        .Ok(rs) => rs
+    let has_any = match move try db.query("SELECT 1 FROM bb_routine_runs LIMIT 1") {
+        .Ok(rs) => !rs.rows.is_empty()
         .Err(_) => {
             rsig_ensure_table_quiet(mut db)
             return rsig_fresh_views_with_meta(rows, meta_map, sc_map)
         }
     }
-    if lrs.rows.is_empty() {
+    if !has_any {
         return rsig_fresh_views_with_meta(rows, meta_map, sc_map)
-    }
-    let out: Vec<RoutineView> = []
-    let last_out_map: std.Map<str, str> = std.Map.new()
-    let last_note_map: std.Map<str, str> = std.Map.new()
-    for row in lrs.rows {
-        let rid = row_str(row, 0u64)
-        last_out_map.insert(rid.clone(), row_str(row, 1u64))
-        last_note_map.insert(rid, row_str(row, 2u64))
     }
     let fails_map: std.Map<str, i64> = std.Map.new()
     let frs_res = try db.query("SELECT routine_id, COUNT(*) FROM bb_routine_runs WHERE outcome = 'failed' GROUP BY routine_id")
     if frs_res is .Ok(frs) {
         for row in frs.rows { fails_map.insert(row_str(row, 0u64), row_i64(row, 1u64)) }
     }
+    let out: Vec<RoutineView> = []
+    let latest_sql = "SELECT outcome, note FROM bb_routine_runs WHERE routine_id = ? ORDER BY created_ms DESC, id DESC LIMIT 1"
     for r in rows {
-        let lo = last_out_map.get_cloned_str(r.id).unwrap_or("")
-        let ln = last_note_map.get_cloned_str(r.id).unwrap_or("")
+        let lo = ""
+        let ln = ""
+        if (try db.query_params(latest_sql, [sql_text(r.id)])) is .Ok(lrs) && !lrs.rows.is_empty() {
+            lo = row_str(lrs.rows[0u64], 0u64)
+            ln = row_str(lrs.rows[0u64], 1u64)
+        }
         let fc = fails_map.get_cloned_str(r.id).unwrap_or(0i64)
         let v = rsig_build_view(r.clone(), lo, ln, fc)
         let m = meta_map.get_cloned_str(r.id).unwrap_or(default_routine_meta(r.id))

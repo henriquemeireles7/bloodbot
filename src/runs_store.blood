@@ -365,9 +365,139 @@ pub fn runs_last_seq_fast(stream_path: str) -> i64 needs { std.sys.Fs } {
     max_seq
 }
 
-pub fn read_stream_events(stream_path: str, after_seq: i64) -> Vec<StreamEvent> needs { std.sys.Fs } {
+priv const RUNS_TAIL_MIN_SIZE: u64 = 8192u64
+
+priv enum TailProbe {
+    Found(i64),
+    NeedMore,
+    Fallback,
+}
+
+priv fn runs_read_range(fd: std.os.Fd, offset: u64, want: u64) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    let buf = std.bytes.Bytes.with_capacity(want)
+    while buf.len() < want {
+        let got = try {
+            std.sys.Fs.read_at(fd, offset + buf.len(), want - buf.len(), mut buf)?
+        } catch {
+            std.sys.IoError { .. } => return .None
+        }
+        if got == 0u64 { return .None }
+    }
+    .Some(buf)
+}
+
+priv fn runs_find_byte(bs: [u8], from: u64, needle: u8) -> Option<u64> {
+    let i = from
+    while i < bs.len() {
+        if bs[i] == needle { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn runs_chunk_earliest_seq(bs: [u8], is_eof_chunk: bool) -> TailProbe {
+    let .Some(first_nl) = runs_find_byte(bs, 0u64, '\n') else { return .NeedMore }
+    let i = first_nl + 1u64
+    while i < bs.len() {
+        let start = i
+        let next_nl = runs_find_byte(bs, i, '\n')
+        let end = next_nl ?? bs.len()
+        if next_nl.is_none() && !is_eof_chunk { return .NeedMore }
+        let line = try {
+            std.text.from_utf8_slice(bs[start..end])?
+        } catch {
+            std.Malformed { .. } => return .Fallback
+        }
+        let t = line.trim()
+        if !t.is_empty() {
+            return match runs_fast_seq(t) {
+                .Some(seq) => .Found(seq)
+                .None => .Fallback
+            }
+        }
+        i = if next_nl is .Some(p) { p + 1u64 } else { bs.len() }
+    }
+    .NeedMore
+}
+
+priv fn runs_join_chunks_rev(chunks: [std.bytes.Bytes]) -> std.bytes.Bytes {
+    let total = 0u64
+    for c in chunks { total += c.len() }
+    let out = std.bytes.Bytes.with_capacity(total)
+    let idx = chunks.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        out.push_bytes(chunks[idx].view_of())
+    }
+    out
+}
+
+priv fn runs_parse_tail_window(bs: [u8], after_seq: i64) -> Option<Vec<StreamEvent>> {
+    let .Some(first_nl) = runs_find_byte(bs, 0u64, '\n') else { return .None }
+    let start = first_nl + 1u64
+    let text = try {
+        std.text.from_utf8_slice(bs[start..bs.len()])?
+    } catch {
+        std.Malformed { .. } => return .None
+    }
     let out: Vec<StreamEvent> = []
-    if stream_path.is_empty() { return out }
+    let have_prev = false
+    let prev_seq = 0i64
+    let saw_anchor = false
+    for raw_line in text.lines() {
+        let t = raw_line.trim()
+        if t.is_empty() { continue }
+        let .Some(seq_val) = runs_fast_seq(t) else { return .None }
+        if have_prev && seq_val < prev_seq { return .None }
+        have_prev = true
+        prev_seq = seq_val
+        if seq_val <= after_seq {
+            saw_anchor = true
+            continue
+        }
+        if (try std.json.decode<StreamEvent>(t)) is .Ok(ev) {
+            if ev.seq != seq_val { return .None }
+            out.push(ev)
+        }
+    }
+    if !saw_anchor { return .None }
+    .Some(out)
+}
+
+priv fn runs_read_stream_tail(stream_path: str, after_seq: i64, size: u64) -> Option<Vec<StreamEvent>> needs { std.sys.Fs } {
+    let fd = try { std.sys.Fs.open(stream_path, std.sys.OpenHow.Read)? } catch { std.sys.IoError { .. } => return .None }
+    defer std.sys.Fs.close_quiet(move fd)
+    let chunks: Vec<std.bytes.Bytes> = []
+    let cur_offset = size
+    let step = RUNS_TAIL_MIN_SIZE
+    let half_size = size / 2u64
+    let total_read = 0u64
+    while cur_offset > 0u64 {
+        if cur_offset <= step { return .None }
+        let new_offset = cur_offset - step
+        if total_read > 0u64 && total_read + step > half_size { return .None }
+        let .Some(chunk) = runs_read_range(fd, new_offset, step) else { return .None }
+        let probe = runs_chunk_earliest_seq(chunk.view_of(), chunks.is_empty())
+        chunks.push(chunk)
+        total_read += step
+        cur_offset = new_offset
+        match probe {
+            .Found(first_seq) => if first_seq <= after_seq { break }
+            .NeedMore => {}
+            .Fallback => return .None
+        }
+        step = step * 2u64
+    }
+    if chunks.is_empty() { return .None }
+    if chunks.len() == 1u64 {
+        return runs_parse_tail_window(chunks[0u64].view_of(), after_seq)
+    }
+    let joined = runs_join_chunks_rev(chunks.view_of())
+    runs_parse_tail_window(joined.view_of(), after_seq)
+}
+
+priv fn runs_read_stream_full(stream_path: str, after_seq: i64) -> Vec<StreamEvent> needs { std.sys.Fs } {
+    let out: Vec<StreamEvent> = []
     let content: str = try {
         std.sys.Fs.read_text(stream_path)?
     } catch {
@@ -389,4 +519,17 @@ pub fn read_stream_events(stream_path: str, after_seq: i64) -> Vec<StreamEvent> 
         }
     }
     out
+}
+
+pub fn read_stream_events(stream_path: str, after_seq: i64) -> Vec<StreamEvent> needs { std.sys.Fs } {
+    if stream_path.is_empty() { return [] }
+    if after_seq > 0i64 {
+        let size = try { std.sys.Fs.stat(stream_path)?.len } catch { std.sys.IoError { .. } => 0u64 }
+        if size > RUNS_TAIL_MIN_SIZE {
+            if runs_read_stream_tail(stream_path, after_seq, size) is .Some(evs) {
+                return evs
+            }
+        }
+    }
+    runs_read_stream_full(stream_path, after_seq)
 }
