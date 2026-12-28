@@ -638,26 +638,28 @@ pub fn am_build_section_teammates_prompt(mut db: bsqlite.Database, agent_id: str
     if key.is_empty() { return "" }
     let caller_opt: Option<Agent> = try { agt_resolve(mut db, key)? } catch { _ => .None }
     let .Some(caller) = caller_opt else { return "" }
+    am_teammates_for_agent(mut db, caller)
+}
+
+// Reuse the caller already loaded for the turn. Only fetch public peer fields.
+priv fn am_teammates_for_agent(mut db: bsqlite.Database, caller: Agent) -> str needs { std.sys.Fs } {
     let sec = caller.section.trim()
     if sec.is_empty() { return "" }
-    let sec_low = std.text.ascii_lower_str(sec)
-    let all_agents: Vec<Agent> = try { list_agents(mut db)? } catch { _ => [] }
-    let peers: Vec<Agent> = []
-    for ag in all_agents {
-        if ag.id == caller.id || ag.paused { continue }
-        if std.text.ascii_lower_str(ag.section.trim()) == sec_low { peers.push(ag.clone()) }
-    }
-    if peers.is_empty() { return "" }
+    let peers = try {
+        db.query_params("SELECT id, name, title FROM bb_agents WHERE id <> ? AND paused = 0 AND lower(trim(section)) = ? ORDER BY name, id",
+            [sql_text(caller.id), sql_text(std.text.ascii_lower_str(sec))])?
+    } catch { _ => return "" }
+    if peers.rows.is_empty() { return "" }
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_str("section", sec)
     w.key("agents")
     w.begin_array()
-    for p in peers {
+    for p in peers.rows {
         w.begin_object()
-        w.field_str("id", p.id)
-        w.field_str("name", p.name)
-        w.field_str("title", p.title)
+        w.field_str("id", row_str(p, 0u64))
+        w.field_str("name", row_str(p, 1u64))
+        w.field_str("title", row_str(p, 2u64))
         w.end_object()
     }
     w.end_array()

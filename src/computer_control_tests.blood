@@ -1,0 +1,147 @@
+namespace bloodbot
+
+// Tests for computer control: vision-model handoff, browser guard (restart
+// budget, screenshot dedup, no-op click breaker) and the screen-lease mirror
+// of docs/formal-models/screen-lease.tla.
+
+priv fn cctest_page(url: str, text: str) -> BrowserActionResult {
+    BrowserActionResult { ok: true, backend: "chromium", url: url.clone(), title: "t", text: text.clone() }
+}
+
+test "vision handoff pins main and vision models across enter/leave" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        let cfg = ComputerModelConfig { main_provider: "claude", main_model: "opus", vision_provider: "gemini", vision_model: "gemini-cu" }
+        assert enter_computer_mode(mut db, "run_bad", "ag_1", ComputerModelConfig { main_model: "opus" }, "x", 1000i64)? is .Err(_)
+        assert enter_computer_mode(mut db, "", "ag_1", cfg.clone(), "x", 1000i64)? is .Err(_)
+        let .Ok(s1) = enter_computer_mode(mut db, "run_v", "ag_1", cfg.clone(), "desktop form", 1000i64)? else { assert false; return }
+        assert s1.in_computer_mode && s1.handoff_count == 1i64
+        assert active_model_for_session(s1).1 == "gemini-cu"
+        let .Ok(s2) = leave_computer_mode(mut db, "run_v", "back to code", 2000i64)? else { assert false; return }
+        assert !s2.in_computer_mode && active_model_for_session(s2.clone()).1 == "opus"
+        assert s2.config.vision_model == "gemini-cu"
+        let other = ComputerModelConfig { main_provider: "openai", main_model: "gpt-5", vision_provider: "openai", vision_model: "gpt-5-v" }
+        let .Ok(s3) = enter_computer_mode(mut db, "run_v", "ag_1", other, "again", 3000i64)? else { assert false; return }
+        assert s3.handoff_count == 2i64 && s3.created_ms == 1000i64
+        assert s3.config.main_model == "opus" && s3.config.vision_model == "gemini-cu"
+        assert leave_computer_mode(mut db, "missing", "", 4000i64)? is .Err(_)
+    }
+}
+
+test "browser guard restarts at most once per 10 minutes and persists" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        let g = load_browser_guard(mut db, "work")?
+        assert g.screen_id == "work" && cc_restart_allowed(g.clone(), 5_000i64)
+        g.last_restart_ms = 5_000i64
+        g.restart_count = 1i64
+        save_browser_guard(mut db, g)?
+        let back = load_browser_guard(mut db, "work")?
+        assert back.restart_count == 1i64
+        assert !cc_restart_allowed(back.clone(), 5_000i64 + CC_RESTART_COOLDOWN_MS - 1i64)
+        assert cc_restart_allowed(back.clone(), 5_000i64 + CC_RESTART_COOLDOWN_MS)
+        assert cc_cdp_unhealthy(BrowserActionResult { ok: false, error: "cdp_unhealthy: DevTools did not answer within 2s" })
+        assert !cc_cdp_unhealthy(BrowserActionResult { ok: false, error: "Element not found for click" })
+        assert !cc_cdp_unhealthy(BrowserActionResult { ok: true, text: "cdp_unhealthy" })
+    }
+}
+
+test "unchanged screenshots are stripped and changed ones pass through" {
+    let g = BrowserGuard {}
+    let shot = BrowserActionResult { ok: true, backend: "chromium", result: "iVBORw0KGgoAAAA" }
+    let (g1, r1) = cc_after_action(g, "", "screenshot", shot.clone())
+    assert r1.result == "iVBORw0KGgoAAAA" && !g1.frame_hash.is_empty()
+    let (g2, r2) = cc_after_action(g1.clone(), "", "screenshot", shot.clone())
+    assert r2.result.is_empty() && r2.text.contains("screenshot_unchanged") && g2.frame_hash == g1.frame_hash
+    let (g3, r3) = cc_after_action(g2, "", "screenshot", BrowserActionResult { ok: true, result: "iVBORw0KGgoBBBB" })
+    assert r3.result == "iVBORw0KGgoBBBB" && g3.frame_hash != g1.frame_hash
+    let (g4, r4) = cc_after_action(g3.clone(), "", "screenshot", BrowserActionResult { ok: false, error: "boom" })
+    assert r4.error == "boom" && g4 == g3
+}
+
+test "identical no-op click is refused until the page changes" {
+    provide { std.sys.Host } {
+        let click = BrDriverReq { action: "click", selector: "#go", text: "Go" }
+        let sig = cc_click_sig(click.clone())
+        assert !sig.is_empty() && !sig.contains("#go") && cc_click_sig(BrDriverReq { action: "snapshot" }).is_empty()
+        let (g0, _) = cc_after_action(BrowserGuard {}, "", "snapshot", cctest_page("https://a.example/", "hello"))
+        assert !cc_noop_refused(g0.clone(), sig)
+        // The click left url/title/text unchanged: the same click is now refused.
+        let (g1, _) = cc_after_action(g0, sig, "click", cctest_page("https://a.example/", "hello"))
+        assert cc_noop_refused(g1.clone(), sig)
+        assert !cc_noop_refused(g1.clone(), cc_click_sig(BrDriverReq { action: "click", selector: "#other" }))
+        // A snapshot of the same page keeps the refusal; a changed page clears it.
+        let (g2, _) = cc_after_action(g1, "", "snapshot", cctest_page("https://a.example/", "hello"))
+        assert cc_noop_refused(g2.clone(), sig)
+        let (g3, _) = cc_after_action(g2, "", "snapshot", cctest_page("https://a.example/", "hello, updated"))
+        assert !cc_noop_refused(g3.clone(), sig)
+        // A click that changes the page is never marked as a no-op.
+        let (g4, _) = cc_after_action(g3, sig, "click", cctest_page("https://a.example/next", "next"))
+        assert !cc_noop_refused(g4.clone(), sig)
+        // The guarded exec refuses before touching the browser.
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        ensure_computer_control_schema(mut db)?
+        save_browser_guard(mut db, BrowserGuard { screen_id: "shared", page_hash: g4.page_hash, noop_sig: sig })?
+        let out = cc_guarded_browser_exec(mut db, "shared", "/tmp/bb_guard", click, now_ms())
+        assert !out.ok && out.error.contains("computer.visual_noop_loop")
+    }
+}
+
+test "screen-lease mirror: exclusive human takeover, awake hold, bot refusal" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        assert acquire_bot_screen_lease(mut db, "main", "ag_1", 60_000i64, 1000i64)? is .Ok(l) && l.state == "bot_active"
+        assert acquire_bot_screen_lease(mut db, "main", "ag_2", 60_000i64, 2000i64)? is .Err(_)
+        // WaitingBlocksBots: a takeover request holds the screen awake for 30m.
+        let w = request_human_takeover(mut db, "main", "2FA login", 5_000i64)?
+        assert w.state == "waiting_takeover" && w.awake_until_ms == 5_000i64 + CC_AWAKE_HOLD_MS
+        assert is_awake_hold_active(w.clone(), 5_000i64 + CC_AWAKE_HOLD_MS - 1i64)
+        assert !is_awake_hold_active(w.clone(), 5_000i64 + CC_AWAKE_HOLD_MS)
+        assert assert_bot_screen_allowed(mut db, "main", 10_000i64)? is .Err(m1) && m1.contains("waiting")
+        // HumanExclusive: while a human holds the screen no bot may act.
+        let h = acquire_human_screen_lease(mut db, "main", "founder", 120_000i64, "keyboard", 20_000i64)?
+        assert h.state == "human_held" && h.holder_id == "founder"
+        assert assert_bot_screen_allowed(mut db, "main", 25_000i64)? is .Err(m2) && m2.contains("human_takeover_active")
+        assert acquire_bot_screen_lease(mut db, "main", "ag_1", 60_000i64, 25_000i64)? is .Err(_)
+        assert heartbeat_human_screen_lease(mut db, "main", "founder", 120_000i64, 30_000i64)? is .Ok(hb) && hb.expires_ms == 150_000i64
+        assert heartbeat_human_screen_lease(mut db, "main", "other", 120_000i64, 31_000i64)? is .Err(_)
+        assert !release_human_screen_lease(mut db, "main", "other", 32_000i64)?
+        // An expired human lease no longer blocks bots (HumanBlocks in the spec).
+        assert assert_bot_screen_allowed(mut db, "main", 150_000i64)? is .Ok(true)
+        assert release_human_screen_lease(mut db, "main", "founder", 40_000i64)?
+        assert acquire_bot_screen_lease(mut db, "main", "ag_2", 60_000i64, 42_000i64)? is .Ok(b2) && b2.holder_id == "ag_2"
+        // The guarded browser path honours the lease.
+        let _ = acquire_human_screen_lease(mut db, "shared", "founder", 120_000i64, "login", now_ms())?
+        let blocked = cc_guarded_browser_exec(mut db, "shared", "/tmp/bb_guard", BrDriverReq { action: "snapshot" }, now_ms())
+        assert !blocked.ok && blocked.error.contains("human_takeover_active")
+        let specs: Vec<ToolSpec> = []
+        br_specs(mut specs)
+        let saw = 0i64
+        for sp in specs { if sp.name.starts_with("computer_") { saw += 1i64 } }
+        assert saw == 3i64
+        let r = handle_browser_route(mut db, HttpRequest { method: "GET", path: "/api/computer/takeover", query: "screen_id=shared" })?
+        assert r is .Some(res) && res.status == 200u16 && res.body.contains("human_held")
+    }
+}
+
+test "queued computer mode routes only enabled agents to configured targets at step boundaries" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        let agent = Agent { id: "ag_screen", name: "Screen", provider: "mock", model: "main", computer_use: true, browser_enabled: true, backup_models: ["mock:vision"] }
+        upsert_agent(mut db, agent)?
+        let cfg = ComputerModelConfig { main_provider: "mock", main_model: "main", vision_provider: "mock", vision_model: "vision" }
+        assert cc_allowed_target(agent, ComputerModelConfig { vision_provider: "mock", vision_model: "unknown" }).is_none()
+        assert enter_computer_mode(mut db, "run_screen", agent.id, cfg, "test", 100i64)? is .Ok(_)
+        let sink = LiveSink { run_id: "run_screen" }
+        let v = run_agent_turn_live(mut db, agent.id, "", "look", "", "", mut sink)
+        assert v.ok && v.reply == "[mock:vision] look"
+        assert leave_computer_mode(mut db, "run_screen", "done", 200i64)? is .Ok(_)
+        let m = run_agent_turn_live(mut db, agent.id, v.thread_id, "continue", "", "", mut sink)
+        assert m.ok && m.reply == "[mock:main] continue"
+    }
+}

@@ -454,31 +454,25 @@ pub fn skills_csv_seed_lists(csv: str) -> (Vec<str>, Vec<str>) {
     (inc, exc)
 }
 
+/// Sorted lines, so the prompt-cache prefix stays byte-stable whatever order
+/// the skill folders are listed in.
 pub fn render_skills_prompt(skills: [SkillInfo], enabled_csv: str) -> str {
     let (allow_all, filter, excluded) = parse_skills_filter(enabled_csv)
-    let b = std.text.Builder.new()
-    let count: u64 = 0u64
+    let lines: Vec<str> = []
     for sk in skills {
         if !sk.enabled { continue }
         let lname = std.text.ascii_lower_str(sk.name)
         let lid = std.text.ascii_lower_str(sk.id)
         if excluded.contains(lname) || excluded.contains(lid) { continue }
         if !allow_all && !filter.contains(lname) && !filter.contains(lid) { continue }
-        if count == 0u64 {
-            b.push_str("# Available Skills\n")
-            b.push_str("Read the matching SKILL.md before executing specialized workflows:\n")
-        }
-        b.push_str("- ")
-        b.push_str(sk.name)
-        b.push_str(" (")
-        b.push_str(sk.source_path)
-        b.push_str(")")
-        if !sk.description.is_empty() {
-            b.push_str(": ")
-            b.push_str(sk.description)
-        }
-        b.push_str("\n")
-        count += 1u64
+        let desc = if sk.description.is_empty() { "" } else { ": ${sk.description}" }
+        lines.push("- ${sk.name} (${sk.source_path})${desc}\n")
     }
+    if lines.is_empty() { return "" }
+    lines.sort()
+    let b = std.text.Builder.new()
+    b.push_str("# Available Skills\n")
+    b.push_str("Read the matching SKILL.md before executing specialized workflows:\n")
+    for line in lines { b.push_str(line) }
     b.finish()
 }

@@ -1,0 +1,212 @@
+namespace bloodbot
+
+// Property tests for src/run_reliability.blood. Each test mirrors the
+// invariants of one spec in docs/formal-models/ on the real functions.
+
+priv fn rtest_mock_agent(id: str) -> Agent {
+    Agent {
+        id: id.clone(), name: id.clone(), provider: "mock", model: "mock-rel",
+        workspace: ".", instructions: "Be deterministic and concise.",
+        created_ms: 1000i64, updated_ms: 1000i64,
+    }
+}
+
+priv fn rtest_run(id: str, status: str) -> ActiveRun {
+    ActiveRun {
+        id: id.clone(), thread_id: "th_${id}", agent_id: "ag_rel", role: "agent",
+        prompt: "do the work", status: status.clone(), started_ms: 10_000i64, updated_ms: 10_000i64,
+    }
+}
+
+priv fn get_run_lease(mut db: bsqlite.Database, run_id: str) -> Option<RunLease> needs { std.sys.Fs } fails { bsqlite.Error } {
+    ensure_run_reliability_schema(mut db)?
+    let rs = db.query_params("SELECT ${REL_LEASE_COLS} FROM bb_run_leases WHERE run_id = ? LIMIT 1", [sql_text(run_id)])?
+    if rs.rows.is_empty() { .None } else { .Some(rel_decode_lease(rs.rows[0u64])) }
+}
+
+priv fn rtest_status(mut db: bsqlite.Database, run_id: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    match get_active_run(mut db, run_id)? { .Some(r) => r.status, .None => "" }
+}
+
+// run-lease.tla: SingleActiveOwner, FenceMonotonic, StaleFenceRejected,
+// CheckpointMonotonic, CompletedIsFinal.
+test "run-lease mirror: one live owner, fences only grow, stale owners cannot write" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        create_active_run(mut db, rtest_run("run_l1", "running"))?
+
+        let .Ok(l1) = acquire_run_lease(mut db, "run_l1", "w1", 5_000i64, 10_000i64)? else { assert false; return }
+        assert l1.fence_token == 1i64 && l1.state == "active"
+        // SingleActiveOwner: a live lease of w1 blocks w2; w1 re-acquiring keeps its fence.
+        assert acquire_run_lease(mut db, "run_l1", "w2", 5_000i64, 12_000i64)? is .Err(_)
+        assert acquire_run_lease(mut db, "run_l1", "w1", 5_000i64, 12_000i64)? is .Ok(same) && same.fence_token == 1i64
+
+        // CheckpointMonotonic + secrets never stored.
+        assert checkpoint_run_step(mut db, "run_l1", "w1", 1i64, 2i64, "partial token=sk-ant-123456789012345678901234", "tr", 13_000i64)?
+        assert !checkpoint_run_step(mut db, "run_l1", "w1", 1i64, 1i64, "older", "tr", 13_100i64)?
+        assert !checkpoint_run_step(mut db, "run_l1", "w1", 9i64, 3i64, "wrong fence", "tr", 13_100i64)?
+
+        // Takeover after expiry bumps the fence; the step and checkpoint carry over.
+        let .Ok(l2) = acquire_run_lease(mut db, "run_l1", "w2", 5_000i64, 930_000i64)? else { assert false; return }
+        assert l2.fence_token == 2i64 && l2.step_seq == 2i64 && !l2.checkpoint_reply.contains("sk-ant-1234567890")
+        // StaleFenceRejected: w1 can no longer checkpoint, hand off, or complete.
+        assert !checkpoint_run_step(mut db, "run_l1", "w1", 1i64, 3i64, "stale", "", 930_100i64)?
+        assert !handoff_run_on_drain(mut db, "run_l1", "w1", 1i64, 930_100i64)?
+        assert !complete_run_lease(mut db, "run_l1", "w1", 1i64, 930_100i64)?
+
+        // Hand-off makes the lease resumable; the next owner gets fence 3.
+        assert handoff_run_on_drain(mut db, "run_l1", "w2", 2i64, 931_000i64)?
+        assert rtest_status(mut db, "run_l1")? == "queued"
+        let .Ok(l3) = acquire_run_lease(mut db, "run_l1", "w3", 5_000i64, 931_100i64)? else { assert false; return }
+        assert l3.fence_token == 3i64 && l3.step_seq == 2i64
+        // CompletedIsFinal.
+        assert complete_run_lease(mut db, "run_l1", "w3", 3i64, 932_000i64)?
+        assert acquire_run_lease(mut db, "run_l1", "w4", 5_000i64, 999_000i64)? is .Err(_)
+        assert get_run_lease(mut db, "run_l1")? is .Some(fin) && fin.state == "completed" && fin.fence_token == 3i64
+    }
+}
+
+// run-lifecycle.tla: NoStartWhileDraining, DrainEndsAtDeadline,
+// TerminalAbsorbing, ResumeOnlyAfterDrain.
+test "run-lifecycle mirror: drain queues new runs, ends at its deadline, terminal runs stay terminal" {
+    provide { std.sys.Host } {
+        assert resolve_run_drain_ms(22_000i64) == 22_000i64
+        assert resolve_run_drain_ms(9_999_999i64) == RUN_DRAIN_MAX_MS
+        assert resolve_run_drain_ms(5i64) == RUN_DRAIN_DEFAULT_MS
+
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        upsert_agent(mut db, rtest_mock_agent("ag_rel"))?
+        assert !is_draining(mut db, 1_000i64)
+
+        let now = now_ms()
+        let ds = begin_graceful_drain(mut db, 60_000i64, "update", now)?
+        assert ds.draining && ds.deadline_ms == now + 60_000i64 && ds.reason == "update"
+        // DrainEndsAtDeadline: a drain nobody clears stops by itself.
+        assert is_draining(mut db, now + 59_999i64) && !is_draining(mut db, now + 60_000i64)
+
+        // NoStartWhileDraining: the run is staged as queued, no worker is spawned.
+        let .Ok(q) = start_async_run(mut db, "/nonexistent/bloodbot", ":memory:", "ag_rel", "", "hello", "", "agent") else { assert false; return }
+        assert q.status == "queued" && q.pid == 0i64
+        assert rtest_status(mut db, q.id)? == "queued"
+        assert get_drain_state(mut db, now)?.queued_runs == 1i64
+
+        // ResumeOnlyAfterDrain: the claim is refused while draining, wins once after.
+        assert !claim_queued_run(mut db, q.id, now)?
+        assert resume_queued_runs(mut db, "/nonexistent/bloodbot", ":memory:", now) == 0i64
+        clear_graceful_drain(mut db, now)?
+        assert !get_drain_state(mut db, now)?.draining
+        assert claim_queued_run(mut db, q.id, now)?
+        assert !claim_queued_run(mut db, q.id, now)?
+        assert rtest_status(mut db, q.id)? == "running"
+
+        // TerminalAbsorbing: completed runs are never claimed back.
+        create_active_run(mut db, rtest_run("run_done", "completed"))?
+        assert !claim_queued_run(mut db, "run_done", now)?
+        update_active_run_state(mut db, "run_done", "running", "", "", "", now, 0i64)?
+        assert rtest_status(mut db, "run_done")? == "completed"
+
+        // HTTP surface.
+        let r = handle_browser_route(mut db, HttpRequest { method: "POST", path: "/api/runtime/drain", query: "", body: "{\"drain_ms\":\"30000\",\"reason\":\"ops\"}" })?
+        assert r is .Some(res) && res.status == 200u16 && res.body.contains("\"draining\":true")
+        let c = handle_browser_route(mut db, HttpRequest { method: "POST", path: "/api/runtime/drain/clear", query: "" })?
+        assert c is .Some(cr) && cr.body.contains("\"draining\":false")
+    }
+}
+
+// Step-boundary hand-off as the worker runs it (wrk_rel_* hooks).
+test "worker step boundary: finish when nothing is left, hand off pending steers, resume with them" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        let run = rtest_run("run_w1", "running")
+        create_active_run(mut db, run.clone())?
+
+        let .Ok(h1) = wrk_rel_enter(mut db, run.clone()) else { assert false; return }
+        assert h1.active && h1.base_step == 0i64
+        assert wrk_rel_first_prompt(mut db, run.clone(), h1.clone()) is .Some(p) && p == "do the work"
+        // No drain: keep going.
+        assert wrk_rel_step(mut db, h1.clone(), run.clone(), 0i64, "step one", "tr_1").is_none()
+
+        // Drain with no queued steer: the run just finishes normally.
+        let _ = begin_graceful_drain(mut db, 60_000i64, "test", now_ms())?
+        assert wrk_rel_step(mut db, h1.clone(), run.clone(), 1i64, "step two", "tr_2").is_none()
+
+        // Drain with more work waiting: checkpoint and hand off.
+        enqueue_steer(mut db, SteerMessage { id: "st_1", run_id: run.id.clone(), thread_id: run.thread_id.clone(), content: "and then this", created_ms: 20_000i64 })?
+        assert has_pending_steers(mut db, run.id, run.thread_id)?
+        assert wrk_rel_step(mut db, h1.clone(), run.clone(), 2i64, "step three", "tr_3") is .Some(.Drained)
+        assert rtest_status(mut db, run.id)? == "queued"
+        wrk_rel_exit(mut db, h1.clone(), run.id, .Drained)
+        assert get_run_lease(mut db, run.id)? is .Some(l) && l.state == "resumable" && l.step_seq == 3i64
+
+        // After the drain a fresh worker resumes from the checkpoint with the steer.
+        clear_graceful_drain(mut db, now_ms())?
+        assert claim_queued_run(mut db, run.id, now_ms())?
+        let .Ok(h2) = wrk_rel_enter(mut db, run.clone()) else { assert false; return }
+        assert h2.fence_token == 2i64 && h2.base_step == 3i64 && h2.checkpoint_reply == "step three"
+        assert wrk_rel_first_prompt(mut db, run.clone(), h2.clone()) is .Some(p2) && p2 == "and then this"
+        assert wrk_rel_first_prompt(mut db, run.clone(), h2.clone()).is_none()
+        // The old owner lost the lease: it must stop instead of writing.
+        assert wrk_rel_step(mut db, h1, run.clone(), 3i64, "late write", "tr_x") is .Some(.Cancelled)
+        assert wrk_rel_step(mut db, h2.clone(), run.clone(), 0i64, "step four", "tr_4").is_none()
+        wrk_rel_exit(mut db, h2, run.id, .Done)
+        assert get_run_lease(mut db, run.id)? is .Some(fin) && fin.state == "completed" && fin.step_seq == 4i64
+    }
+}
+
+// routine-tick.tla: CoalesceBounded, LateRunSoundness, RetiredNeverFires.
+test "routine-tick mirror: one pending tick per routine, late flag exact at 15 minutes, nothing fires past the end date" {
+    let delays: Vec<i64> = [0i64, 60_000i64, ROUTINE_LATE_HONESTY_MS - 1i64, ROUTINE_LATE_HONESTY_MS, 3_600_000i64]
+    for d in delays {
+        let r = evaluate_late_run("rtn_p", 1_000_000i64, 1_000_000i64 + d)
+        assert r.is_late == (d >= ROUTINE_LATE_HONESTY_MS)
+        assert r.is_late || r.time_context.is_empty()
+    }
+    assert !evaluate_late_run("rtn_p", 0i64, 9_999_999i64).is_late
+
+    let ends = 86_400_000i64
+    assert evaluate_end_date("0 * * * *", ends + 1i64, ends).expired
+    assert !evaluate_end_date("0 * * * *", ends - 7_200_000i64, ends).expired
+    assert !evaluate_end_date("0 * * * *", ends + 1i64, 0i64).expired
+
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        let dues: Vec<i64> = [32_400_000i64, 36_000_000i64, 33_000_000i64, 39_600_000i64]
+        let max_due: i64 = 0i64
+        let n: i64 = 0i64
+        for due in dues {
+            if due > max_due { max_due = due }
+            let c = coalesce_routine_tick(mut db, "rtn_c", due, 40_000_000i64)
+            // CoalesceBounded: one pending slot that only moves forward.
+            assert c.due_at_ms == max_due && c.coalesced == (n > 0i64)
+            assert get_routine_meta(mut db, "rtn_c").pending_due_ms == max_due
+            n += 1i64
+        }
+        clear_pending_routine_tick(mut db, "rtn_c", 40_000_001i64)
+        assert get_routine_meta(mut db, "rtn_c").pending_due_ms == 0i64
+    }
+}
+
+test "live webhook auth precedes filters, expiry and any worker launch" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        let agent = rtest_mock_agent("ag_wh")
+        agent.paused = true
+        upsert_agent(mut db, agent)?
+        upsert_routine(mut db, Routine { id: "wh", name: "hook", agent_id: "ag_wh", schedule: "webhook", prompt: "handle event", enabled: true })?
+        upsert_routine_meta(mut db, RoutineMeta { routine_id: "wh", only_contains: "build", field_filters_json: r#"{"state":"done"}"# })?
+        let payload = r#"{"event":"build","state":"done"}"#
+        assert trigger_webhook_routine_checked(mut db, "", "", "wh", "", "", "", "secret", true) is .Err(a) && a.starts_with("unauthorized:")
+        assert trigger_webhook_routine_checked(mut db, "", "", "wh", "", "secret", "", "secret", true) is .Err(b) && b.starts_with("skipped:")
+        assert trigger_webhook_routine_checked(mut db, "", "", "wh", r#"{"event":"build","state":"pending"}"#, "secret", "", "secret", true) is .Err(c) && c.starts_with("skipped:")
+        assert trigger_webhook_routine_checked(mut db, "", "", "wh", payload, "secret", "", "secret", true) is .Err(d) && d.contains("paused")
+        upsert_routine_meta(mut db, RoutineMeta { routine_id: "wh", ends_at_ms: 100i64 })?
+        assert trigger_webhook_routine_checked(mut db, "", "", "wh", payload, "secret", "", "secret", true) is .Err(e) && e == "skipped:expired"
+        assert get_routine(mut db, "wh")? is .Some(r) && !r.enabled
+        assert list_active_runs(mut db, "all", "", 10i64)?.is_empty()
+    }
+}

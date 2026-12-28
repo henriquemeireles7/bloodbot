@@ -352,7 +352,10 @@ try:
             if rem <= 0 or not pump(rem): break
         return False
 
+    # Chromium startup has its own budget. Probe the ready driver before any user action.
     tid = wait_id(send("Target.createTarget", {"url": "about:blank"}))["targetId"]
+    try: wait_id(send("Browser.getVersion"), 2.0)
+    except Exception as e: raise RuntimeError(f"cdp_unhealthy: DevTools did not answer within 2s ({e})")
     sid = wait_id(send("Target.attachToTarget", {"targetId": tid, "flatten": True}))["sessionId"]
     cur_sid[0] = sid
     wait_id(send("Page.enable", {}, sid)); wait_id(send("Network.enable", {}, sid))
@@ -394,8 +397,9 @@ try:
         goto(cur_u); res_str = act
         if act == "click":
             events.clear(); sel = json.dumps(req.get("selector") or ""); txt = json.dumps(req.get("text") or "")
-            ok = eval_js(f"(() => {{ const s={sel}, t={txt}.toLowerCase(); let el = s ? document.querySelector(s) : null; if (!el && t) el = Array.from(document.querySelectorAll('a,button,input[type=submit]')).find(e => (e.innerText||e.value||'').toLowerCase().includes(t)); if (!el) return false; el.click(); return true; }})()")
-            if not ok: raise RuntimeError("Element not found for click")
+            n = eval_js(f"(() => {{ const s={sel}, t={txt}.toLowerCase(), has = e => (e.innerText||e.value||'').toLowerCase().includes(t); if (!s && !t) return 0; let c = Array.from(document.querySelectorAll(s || 'a,button,input[type=submit]')).filter(has); if (c.length !== 1) return c.length; c[0].click(); return -1; }})()")
+            if n == 0: raise RuntimeError("Element not found for click; take a fresh browser_snapshot")
+            if n != -1: raise RuntimeError(f"stale ref: {n} elements match on the fresh page; take a fresh browser_snapshot and pass a unique selector/text")
             wait_ev("Page.loadEventFired", 5.0, sid)
         elif act == "type":
             events.clear(); sel = json.dumps(req.get("selector") or ""); val = json.dumps(req.get("text") or "")
@@ -681,6 +685,7 @@ priv fn br_specs(mut w: Vec<ToolSpec>) {
     push_tool_spec(mut w, "browser_click", "Click an element by CSS selector or visible text on the current page", r#"{"type":"object","properties":{"selector":{"type":"string"},"text":{"type":"string"},"profile":{"type":"string"},"agent_id":{"type":"string"}}}"#)
     push_tool_spec(mut w, "browser_type", "Type text into an input selector and optionally submit the form", r#"{"type":"object","properties":{"selector":{"type":"string"},"text":{"type":"string"},"submit":{"type":"boolean"},"profile":{"type":"string"},"agent_id":{"type":"string"}},"required":["selector","text"]}"#)
     push_tool_spec(mut w, "browser_run_script", "Run a small JavaScript snippet on the current page and return the sanitized result", r#"{"type":"object","properties":{"script":{"type":"string"},"profile":{"type":"string"},"agent_id":{"type":"string"}},"required":["script"]}"#)
+    cc_specs(mut w)
 }
 
 priv fn br_caller_key(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> str needs { std.sys.Fs, std.sys.Env } {
@@ -694,7 +699,7 @@ priv fn br_run_action(mut db: bsqlite.Database, args: Option<std.json.Cursor>, r
     let prof_arg = arg_str(args, "profile", "")
     let resolved = try { resolve_browser_profile(mut db, aid, prof_arg, default_data_dir())? } catch { e => return (false, "db error: ${e}") }
     let (prof, dir) = match resolved { .Ok(t) => (t.1, t.2), .Err(m) => return (false, m) }
-    let out = br_dispatch(prof, dir, req, now_ms())
+    let out = cc_guarded_browser_exec(mut db, prof, dir, req, now_ms())
     (out.ok, std.json.encode(out))
 }
 
@@ -741,7 +746,7 @@ priv fn br_call_tool(mut db: bsqlite.Database, tool_name: str, args: Option<std.
     if tool_name == "browser_click" { return .Some(br_t_click(mut db, args)) }
     if tool_name == "browser_type" { return .Some(br_t_type(mut db, args)) }
     if tool_name == "browser_run_script" { return .Some(br_t_script(mut db, args)) }
-    .None
+    cc_call_tool(mut db, tool_name, args)
 }
 
 priv fn br_http_res(pair: (bool, str)) -> HttpResponse {
@@ -763,6 +768,8 @@ priv fn br_http_get(mut db: bsqlite.Database, req: HttpRequest) -> Option<HttpRe
 }
 
 pub fn handle_browser_route(mut db: bsqlite.Database, req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { bsqlite.Error } {
+    if req.path.starts_with("/api/computer/") { return handle_computer_control_route(mut db, req)? }
+    if req.path.starts_with("/api/runtime/") { return handle_run_reliability_route(mut db, req)? }
     if req.method == "GET" { return br_http_get(mut db, req)? }
     if req.method != "POST" { return .None }
     if seg_between(req.path, "/api/agents/", "/browser-profile") is .Some(aid) {

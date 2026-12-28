@@ -717,6 +717,8 @@ pub fn start_http_server(
     } catch { std.sys.IoError { path, .. } => { write_stderr("bloodbot: failed to listen on ${host}:${port} (${path})"); return 1u8 } }
     defer std.sys.Net.close_quiet(move listener)
 
+    // A fresh server ends any drain the previous one started; queued runs resume on the next tick.
+    let _undrain = try clear_graceful_drain(mut db, now_ms())
     let extra_hosts = std.sys.Env.var("BLOODBOT_ALLOWED_HOSTS") ?? ""
     let assets = load_static_assets(repo_dir)
     let ui_tag_json = "{\"ui\":${std.json.encode(ui_tag(assets.view_of()))}}"

@@ -175,6 +175,13 @@ pub fn upsert_routine_meta(mut db: bsqlite.Database, meta: RoutineMeta) needs { 
     }
 }
 
+// A failed metadata read must not turn a restricted webhook into an unrestricted one.
+priv fn webhook_meta(mut db: bsqlite.Database, rid: str) -> RoutineMeta needs { std.sys.Fs } fails { bsqlite.Error } {
+    ensure_routine_filters_schema(mut db)?
+    let rs = db.query_params("SELECT ${RF_META_COLS} FROM bb_routine_meta WHERE routine_id = ? LIMIT 1", [sql_text(rid)])?
+    if rs.rows.is_empty() { default_routine_meta(rid) } else { rf_decode_meta(rs.rows[0u64]) }
+}
+
 pub fn get_routine_meta(mut db: bsqlite.Database, routine_id: str) -> RoutineMeta needs { std.sys.Fs } {
     let rid = routine_id.trim()
     if rid.is_empty() { return default_routine_meta("") }

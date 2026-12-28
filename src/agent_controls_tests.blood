@@ -128,8 +128,8 @@ test "cl-0b32: per-agent skills isolate Agent A from Agent B in prompt injection
         assert ag_a.skills_csv == "-alpha-ops" && ag_b.skills_csv == ""
 
         let hdrs = discover_skill_headers(root)
-        let prompt_a = build_effective_system_prompt(ag_a.instructions, [], render_skills_prompt(hdrs.view_of(), ag_a.skills_csv))
-        let prompt_b = build_effective_system_prompt(ag_b.instructions, [], render_skills_prompt(hdrs.view_of(), ag_b.skills_csv))
+        let prompt_a = build_effective_system_prompt(ag_a.instructions, [], render_skills_prompt(hdrs.view_of(), ag_a.skills_csv), "")
+        let prompt_b = build_effective_system_prompt(ag_b.instructions, [], render_skills_prompt(hdrs.view_of(), ag_b.skills_csv), "")
         assert !prompt_a.contains("alpha-ops") && prompt_a.contains("beta-ops")
         assert prompt_b.contains("alpha-ops") && prompt_b.contains("beta-ops")
 

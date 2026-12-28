@@ -268,14 +268,21 @@ priv fn svc_status(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys
     if up { 0u8 } else { 1u8 }
 }
 
-priv fn svc_restart(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Clock } {
+/// Drains live runs at their next step boundary before the service restarts.
+pub fn svc_drain_before_restart(db_path: str, reason: str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    let left = drain_for_restart(db_path, reason)
+    if left > 0i64 { write_stdout("${left} run(s) still mid-step at the drain deadline; restarting anyway.\n") }
+}
+
+priv fn svc_restart(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Random } {
     let mac = is_macos()
+    if path_exists(svc_file(mac)) { svc_drain_before_restart(opts.db_path, "service_restart") }
     let r = if mac { launchd_kick(svc_file(true), true) } else { svc_run(["systemctl", "--user", "restart", SERVICE_UNIT]) }
     if !r.ok { write_stderr("service: restart failed: ${r.out} (is it installed? run `bloodbot service install`)"); return 1u8 }
     if wait_healthy(opts.port) { write_stdout("restarted\n"); 0u8 } else { write_stderr("service: restarted but not answering yet"); 1u8 }
 }
 
-pub fn cmd_service(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Clock } {
+pub fn cmd_service(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Random } {
     let pos = positional_args(opts.rest, 1u64)
     let sub = if pos.is_empty() { "status" } else { pos[0u64].clone() }
     match sub {

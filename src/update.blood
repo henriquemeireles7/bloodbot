@@ -179,7 +179,7 @@ pub fn service_runs_bin(unit: str, bin: str) -> bool {
     bin.starts_with("/private/") && unit.contains(bin[8u64..bin.len()])
 }
 
-pub fn cmd_update(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Clock } {
+pub fn cmd_update(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Random } {
     let latest = latest_release_tag()
     if !latest.ok { write_stderr("update: could not read the latest release (private repo? sign in with: gh auth login): ${latest.out}"); return 1u8 }
     let tag = latest.out
@@ -225,6 +225,7 @@ pub fn cmd_update(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.
     if path_exists(svc) && !service_runs_bin(read_small(svc), self_bin) {
         write_stdout("The background service runs a different bloodbot; it was left alone.\n")
     } else if path_exists(svc) {
+        svc_drain_before_restart(opts.db_path, "update")
         let r = if is_macos() { launchd_kick(svc_file(true), true) } else { svc_run(["systemctl", "--user", "restart", "bloodbot.service"]) }
         if r.ok && wait_healthy(opts.port) { write_stdout("Background service restarted.\n") } else { write_stdout("Restart the service with `bloodbot service restart`.\n") }
     }

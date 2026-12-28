@@ -1,0 +1,343 @@
+namespace bloodbot
+
+// ---------------------------------------------------------------------------
+// Step-boundary graceful drain and fenced run leases.
+//
+// Runs start directly: start_async_run spawns the worker, no queue poller.
+// During a drain (update or restart) new runs wait as "queued", and a live
+// worker finishes its current model/tool step, checkpoints it, and hands any
+// remaining steer work to a fresh worker once the drain ends. reap_dead_runs
+// stays the only periodic sweep, for crashed workers.
+// Formal model: docs/formal-models/run-lease.tla and run-lifecycle.tla.
+// ---------------------------------------------------------------------------
+
+pub const RUN_DRAIN_DEFAULT_MS: i64 = 15_000i64
+pub const RUN_DRAIN_MAX_MS: i64 = 300_000i64
+// A lease is renewed at every step boundary; a step can take minutes.
+pub const RUN_LEASE_DEFAULT_MS: i64 = 900_000i64
+const REL_RESUME_BATCH: i64 = 20i64
+const REL_DRAIN_POLL_MS: i64 = 200i64
+
+@derive(std.Json, Eq, Show)
+pub struct DrainState {
+    pub draining: bool = false, pub started_ms: i64 = 0, pub deadline_ms: i64 = 0,
+    pub drain_ms: i64 = RUN_DRAIN_DEFAULT_MS, pub reason: str = "",
+    pub running_runs: i64 = 0, pub queued_runs: i64 = 0,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct RunLease {
+    pub run_id: str = "", pub owner_id: str = "", pub fence_token: i64 = 1,
+    pub state: str = "active", pub step_seq: i64 = 0, pub checkpoint_reply: str = "",
+    pub checkpoint_meta: str = "", pub acquired_ms: i64 = 0,
+    pub heartbeat_ms: i64 = 0, pub expires_ms: i64 = 0,
+}
+
+@derive(Eq, Show)
+pub struct WorkerRelHandle {
+    pub active: bool = false, pub owner_id: str = "", pub fence_token: i64 = 0,
+    pub base_step: i64 = 0, pub checkpoint_reply: str = "",
+}
+
+pub fn ensure_run_reliability_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("""
+        CREATE TABLE IF NOT EXISTS bb_drain_state (
+            id TEXT PRIMARY KEY, draining INTEGER NOT NULL DEFAULT 0,
+            started_ms INTEGER NOT NULL DEFAULT 0, deadline_ms INTEGER NOT NULL DEFAULT 0,
+            drain_ms INTEGER NOT NULL DEFAULT 15000, reason TEXT NOT NULL DEFAULT '',
+            updated_ms INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS bb_run_leases (
+            run_id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, fence_token INTEGER NOT NULL DEFAULT 1,
+            state TEXT NOT NULL DEFAULT 'active', step_seq INTEGER NOT NULL DEFAULT 0,
+            checkpoint_reply TEXT NOT NULL DEFAULT '', checkpoint_meta TEXT NOT NULL DEFAULT '',
+            acquired_ms INTEGER NOT NULL DEFAULT 0, heartbeat_ms INTEGER NOT NULL DEFAULT 0,
+            expires_ms INTEGER NOT NULL DEFAULT 0
+        );
+    """)?
+}
+
+// ---------------------------------------------------------------------------
+// Drain state (a drain ends by itself at its deadline)
+// ---------------------------------------------------------------------------
+
+pub fn resolve_run_drain_ms(override_ms: i64) -> i64 needs { std.sys.Env } {
+    let raw = if override_ms > 0i64 {
+        override_ms
+    } else {
+        parse_i64_or((std.sys.Env.var("BLOODBOT_RUN_DRAIN_MS") ?? "").trim(), RUN_DRAIN_DEFAULT_MS)
+    }
+    if raw < 100i64 { return RUN_DRAIN_DEFAULT_MS }
+    if raw > RUN_DRAIN_MAX_MS { return RUN_DRAIN_MAX_MS }
+    raw
+}
+
+pub fn is_draining(mut db: bsqlite.Database, now: i64) -> bool needs { std.sys.Fs } {
+    let rs = try { db.query("SELECT draining, deadline_ms FROM bb_drain_state WHERE id = 'global' LIMIT 1")? } catch { _ => return false }
+    !rs.rows.is_empty() && row_i64(rs.rows[0u64], 0u64) != 0i64 && now < row_i64(rs.rows[0u64], 1u64)
+}
+
+priv fn rel_count_runs(mut db: bsqlite.Database, status: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query_params("SELECT COUNT(*) FROM bb_active_runs WHERE status = ?", [sql_text(status)])?
+    if rs.rows.is_empty() { 0i64 } else { row_i64(rs.rows[0u64], 0u64) }
+}
+
+pub fn get_drain_state(mut db: bsqlite.Database, now: i64) -> DrainState needs { std.sys.Fs } fails { bsqlite.Error } {
+    ensure_run_reliability_schema(mut db)?
+    let running = rel_count_runs(mut db, "running")?
+    let queued = rel_count_runs(mut db, "queued")?
+    let rs = db.query("SELECT started_ms, deadline_ms, drain_ms, reason FROM bb_drain_state WHERE id = 'global' LIMIT 1")?
+    if rs.rows.is_empty() { return DrainState { running_runs: running, queued_runs: queued } }
+    let r = rs.rows[0u64]
+    DrainState {
+        draining: is_draining(mut db, now), started_ms: row_i64(r, 0u64), deadline_ms: row_i64(r, 1u64),
+        drain_ms: row_i64(r, 2u64), reason: row_str(r, 3u64), running_runs: running, queued_runs: queued,
+    }
+}
+
+pub fn begin_graceful_drain(mut db: bsqlite.Database, drain_ms: i64, reason: str, now: i64) -> DrainState needs { std.sys.Fs, std.sys.Env } fails { bsqlite.Error } {
+    ensure_run_reliability_schema(mut db)?
+    let eff = resolve_run_drain_ms(drain_ms)
+    let why = if reason.trim().is_empty() { "graceful_drain" } else { truncate_preview(bloodkit.vault.redact_secrets(clot.lib.redact.redact(reason.trim())), 80u64) }
+    let p: Vec<bsqlite.OwnedVal> = [sql_int(now), sql_int(now + eff), sql_int(eff), sql_text(why), sql_int(now)]
+    let _ = db.exec_params(
+        "INSERT OR REPLACE INTO bb_drain_state (id, draining, started_ms, deadline_ms, drain_ms, reason, updated_ms) VALUES ('global', 1, ?, ?, ?, ?, ?)",
+        p,
+    )?
+    get_drain_state(mut db, now)?
+}
+
+pub fn clear_graceful_drain(mut db: bsqlite.Database, now: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    ensure_run_reliability_schema(mut db)?
+    let _ = db.exec_params("UPDATE bb_drain_state SET draining = 0, updated_ms = ? WHERE id = 'global'", [sql_int(now)])?
+}
+
+/// Used by `bloodbot update` and `bloodbot service restart`: start a drain and
+/// wait until no run is mid-step or the deadline passes. Returns how many runs
+/// were still running when the wait ended.
+pub fn drain_for_restart(db_path: str, reason: str) -> i64 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let db = try { open_store_retry(db_path)? } catch { _ => return 0i64 }
+    defer bsqlite.Database.close(move db)
+    let st = try { begin_graceful_drain(mut db, 0i64, reason, now_ms())? } catch { _ => return 0i64 }
+    let left = st.running_runs
+    while left > 0i64 && now_ms() < st.deadline_ms {
+        std.time.sleep(std.time.millis(REL_DRAIN_POLL_MS))
+        left = try { rel_count_runs(mut db, "running")? } catch { _ => 0i64 }
+    }
+    left
+}
+
+// ---------------------------------------------------------------------------
+// Fenced run leases and step checkpoints
+// ---------------------------------------------------------------------------
+
+const REL_LEASE_COLS: str = "run_id, owner_id, fence_token, state, step_seq, checkpoint_reply, checkpoint_meta, acquired_ms, heartbeat_ms, expires_ms"
+
+priv fn rel_decode_lease(r: bsqlite.OutRow) -> RunLease {
+    RunLease {
+        run_id: row_str(r, 0u64), owner_id: row_str(r, 1u64), fence_token: row_i64(r, 2u64),
+        state: row_str(r, 3u64), step_seq: row_i64(r, 4u64), checkpoint_reply: row_str(r, 5u64),
+        checkpoint_meta: row_str(r, 6u64), acquired_ms: row_i64(r, 7u64),
+        heartbeat_ms: row_i64(r, 8u64), expires_ms: row_i64(r, 9u64),
+    }
+}
+
+/// Pure lease transition: a live lease of another owner blocks, a completed
+/// lease is final, any takeover bumps the fence so the old owner's writes fail.
+priv fn rel_next_lease(cur_opt: Option<RunLease>, run_id: str, owner_id: str, eff_ms: i64, now: i64) -> Result<RunLease, str> {
+    let exp = now + eff_ms
+    match cur_opt {
+        .None => .Ok(RunLease { run_id: run_id.clone(), owner_id: owner_id.clone(), fence_token: 1i64, state: "active", acquired_ms: now, heartbeat_ms: now, expires_ms: exp })
+        .Some(cur) => {
+            if cur.state == "completed" { return .Err("run lease already completed: ${run_id}") }
+            let live = cur.state == "active" && cur.expires_ms > now
+            if live && cur.owner_id != owner_id { return .Err("run lease held by active owner: ${cur.owner_id}") }
+            let next_fence = if live { cur.fence_token } else { cur.fence_token + 1i64 }
+            .Ok(RunLease {
+                run_id: run_id.clone(), owner_id: owner_id.clone(), fence_token: next_fence,
+                state: "active", step_seq: cur.step_seq, checkpoint_reply: cur.checkpoint_reply.clone(),
+                checkpoint_meta: cur.checkpoint_meta.clone(), acquired_ms: now, heartbeat_ms: now, expires_ms: exp,
+            })
+        }
+    }
+}
+
+pub fn acquire_run_lease(mut db: bsqlite.Database, run_id: str, owner_id: str, lease_ms: i64, now: i64) -> Result<RunLease, str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if run_id.trim().is_empty() || owner_id.trim().is_empty() { return .Err("run_id and owner_id are required") }
+    ensure_run_reliability_schema(mut db)?
+    let eff = if lease_ms <= 0i64 { RUN_LEASE_DEFAULT_MS } else { lease_ms }
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> Result<RunLease, str> {
+        let rs = tx.query_params("SELECT ${REL_LEASE_COLS} FROM bb_run_leases WHERE run_id = ? LIMIT 1", [sql_text(run_id)])?
+        let cur_opt: Option<RunLease> = if rs.rows.is_empty() { .None } else { .Some(rel_decode_lease(rs.rows[0u64])) }
+        let l = match rel_next_lease(cur_opt, run_id, owner_id, eff, now) { .Ok(l) => l, .Err(e) => return .Err(e) }
+        let p: Vec<bsqlite.OwnedVal> = [
+            sql_text(l.run_id), sql_text(l.owner_id), sql_int(l.fence_token), sql_text(l.state),
+            sql_int(l.step_seq), sql_text(l.checkpoint_reply), sql_text(l.checkpoint_meta),
+            sql_int(l.acquired_ms), sql_int(l.heartbeat_ms), sql_int(l.expires_ms),
+        ]
+        let _ = tx.exec_params("INSERT OR REPLACE INTO bb_run_leases (${REL_LEASE_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", p)?
+        .Ok(l)
+    })?
+}
+
+/// Saves a finished step and renews the lease. False means the fence is stale
+/// (another owner took the run over) or the step went backwards.
+pub fn checkpoint_run_step(
+    mut db: bsqlite.Database, run_id: str, owner_id: str, fence_token: i64,
+    step_seq: i64, partial_reply: str, meta: str, now: i64,
+) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    ensure_run_reliability_schema(mut db)?
+    let safe_reply = truncate_preview(bloodkit.vault.redact_secrets(clot.lib.redact.redact(partial_reply)), 4096u64)
+    let safe_meta = truncate_preview(clot.lib.redact.redact(meta), 512u64)
+    let p: Vec<bsqlite.OwnedVal> = [
+        sql_int(step_seq), sql_text(safe_reply), sql_text(safe_meta), sql_int(now), sql_int(now + RUN_LEASE_DEFAULT_MS),
+        sql_text(run_id), sql_text(owner_id), sql_int(fence_token), sql_int(step_seq),
+    ]
+    let n = db.exec_params(
+        "UPDATE bb_run_leases SET step_seq = ?, checkpoint_reply = ?, checkpoint_meta = ?, heartbeat_ms = ?, expires_ms = ? WHERE run_id = ? AND owner_id = ? AND fence_token = ? AND state = 'active' AND step_seq < ?",
+        p,
+    )?
+    n > 0i64
+}
+
+/// Hands a run back at a step boundary: the lease becomes resumable and the
+/// run waits as "queued" until the drain ends.
+pub fn handoff_run_on_drain(mut db: bsqlite.Database, run_id: str, owner_id: str, fence_token: i64, now: i64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    ensure_run_reliability_schema(mut db)?
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> bool {
+        let p: Vec<bsqlite.OwnedVal> = [sql_int(now), sql_text(run_id), sql_text(owner_id), sql_int(fence_token)]
+        let n = tx.exec_params(
+            "UPDATE bb_run_leases SET state = 'resumable', owner_id = '', heartbeat_ms = ?, expires_ms = 0 WHERE run_id = ? AND owner_id = ? AND fence_token = ? AND state = 'active'",
+            p,
+        )?
+        if n <= 0i64 { return false }
+        let _ = tx.exec_params(
+            "UPDATE bb_active_runs SET status = 'queued', pid = 0, updated_ms = ? WHERE id = ? AND status = 'running'",
+            [sql_int(now), sql_text(run_id)],
+        )?
+        true
+    })?
+}
+
+pub fn complete_run_lease(mut db: bsqlite.Database, run_id: str, owner_id: str, fence_token: i64, now: i64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    ensure_run_reliability_schema(mut db)?
+    let p: Vec<bsqlite.OwnedVal> = [sql_int(now), sql_text(run_id), sql_text(owner_id), sql_int(fence_token)]
+    let n = db.exec_params(
+        "UPDATE bb_run_leases SET state = 'completed', heartbeat_ms = ?, expires_ms = 0 WHERE run_id = ? AND owner_id = ? AND fence_token = ? AND state = 'active'",
+        p,
+    )?
+    n > 0i64
+}
+
+pub fn has_pending_steers(mut db: bsqlite.Database, run_id: str, thread_id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query_params(
+        "SELECT COUNT(*) FROM bb_steer_queue WHERE delivered = 0 AND (run_id = ? OR (? != '' AND thread_id = ?))",
+        [sql_text(run_id), sql_text(thread_id), sql_text(thread_id)],
+    )?
+    !rs.rows.is_empty() && row_i64(rs.rows[0u64], 0u64) > 0i64
+}
+
+// ---------------------------------------------------------------------------
+// Resume after a drain (one atomic claim per queued run)
+// ---------------------------------------------------------------------------
+
+/// queued -> running, refused while a drain is on. Only one caller wins.
+pub fn claim_queued_run(mut db: bsqlite.Database, run_id: str, now: i64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let n = db.exec_params(
+        "UPDATE bb_active_runs SET status = 'running', pid = 0, updated_ms = ? WHERE id = ? AND status = 'queued' AND NOT EXISTS (SELECT 1 FROM bb_drain_state WHERE id = 'global' AND draining = 1 AND deadline_ms > ?)",
+        [sql_int(now), sql_text(run_id), sql_int(now)],
+    )?
+    n > 0i64
+}
+
+/// Called from the server tick: starts a worker for every queued run once the
+/// drain is over. Returns the number of workers started.
+pub fn resume_queued_runs(mut db: bsqlite.Database, self_bin: str, db_path: str, now: i64) -> i64 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if is_draining(mut db, now) { return 0i64 }
+    let runs: Vec<ActiveRun> = try { list_active_runs(mut db, "queued", "", REL_RESUME_BATCH)? } catch { _ => return 0i64 }
+    let started: i64 = 0i64
+    let bin = wrk_self_bin(self_bin)
+    let runs_dir = std.path.join(default_data_dir(), "runs")
+    for r in runs {
+        let won: bool = try { claim_queued_run(mut db, r.id, now)? } catch { _ => false }
+        if !won { continue }
+        match wrk_launch(bin, db_path, r.id, r.thread_id, "${runs_dir}/${r.id}.log") {
+            .Err(msg) => { let _f = wrk_record_spawn_fail(mut db, r.id, r.thread_id, r.stream_path, msg) }
+            .Ok(pid) => { wrk_save_pid(mut db, r.id, pid); started += 1i64 }
+        }
+    }
+    started
+}
+
+// ---------------------------------------------------------------------------
+// Worker hooks (called from src/worker.blood)
+// ---------------------------------------------------------------------------
+
+/// A worker must own the lease before it can dispatch any external work.
+pub fn wrk_rel_enter(mut db: bsqlite.Database, run: ActiveRun) -> Result<WorkerRelHandle, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let owner = make_id("wk")
+    let attempt = 0i64
+    while attempt <= WRK_BUSY_TRIES {
+        match try acquire_run_lease(mut db, run.id, owner, RUN_LEASE_DEFAULT_MS, now_ms()) {
+            .Ok(.Ok(l)) => return .Ok(WorkerRelHandle { active: true, owner_id: l.owner_id.clone(), fence_token: l.fence_token, base_step: l.step_seq, checkpoint_reply: l.checkpoint_reply.clone() })
+            .Ok(.Err(msg)) => return .Err(msg.clone())
+            .Err(.Busy) => wrk_backoff(attempt)
+            .Err(_) => return .Err("cannot verify run lease")
+        }
+        attempt += 1i64
+    }
+    .Err("database busy acquiring run lease")
+}
+
+/// The first prompt of this worker: the run's own prompt, or, for a run
+/// resumed after a hand-off, the steer messages it handed over (.None when
+/// nothing is left to do).
+pub fn wrk_rel_first_prompt(mut db: bsqlite.Database, run: ActiveRun, h: WorkerRelHandle) -> Option<str> needs { std.sys.Fs } {
+    if h.base_step <= 0i64 { return .Some(run.prompt.clone()) }
+    let steers: Vec<SteerMessage> = try { pop_pending_steers(mut db, run.id, run.thread_id)? } catch { _ => [] }
+    if steers.is_empty() { .None } else { .Some(wrk_combine_steers(steers)) }
+}
+
+/// Step boundary: checkpoint, then decide. .None continues; .Drained means the
+/// run was handed off (drain on and more work waiting); .Cancelled means the
+/// lease was lost to another owner, so this worker must stop writing.
+pub fn wrk_rel_step(mut db: bsqlite.Database, h: WorkerRelHandle, run: ActiveRun, cycle: i64, reply: str, trace_id: str) -> Option<WrkEnd> needs { std.sys.Fs, std.sys.Clock } {
+    if !h.active { return .None }
+    let now = now_ms()
+    let step = h.base_step + cycle + 1i64
+    let saved: bool = match try checkpoint_run_step(mut db, run.id, h.owner_id, h.fence_token, step, reply, trace_id, now) {
+        .Ok(b) => b
+        .Err(_) => return .Some(.Cancelled)
+    }
+    if !saved { return .Some(.Cancelled) }
+    if !is_draining(mut db, now) { return .None }
+    let more: bool = try { has_pending_steers(mut db, run.id, run.thread_id)? } catch { _ => false }
+    if !more { return .None }
+    let handed: bool = try { handoff_run_on_drain(mut db, run.id, h.owner_id, h.fence_token, now)? } catch { _ => false }
+    if handed { .Some(.Drained) } else { .None }
+}
+
+pub fn wrk_rel_exit(mut db: bsqlite.Database, h: WorkerRelHandle, run_id: str, end: WrkEnd) needs { std.sys.Fs, std.sys.Clock } {
+    if !h.active || end is .Drained { return }
+    let _c = try complete_run_lease(mut db, run_id, h.owner_id, h.fence_token, now_ms())
+}
+
+// ---------------------------------------------------------------------------
+// HTTP: GET/POST /api/runtime/drain, POST /api/runtime/drain/clear
+// ---------------------------------------------------------------------------
+
+pub fn handle_run_reliability_route(mut db: bsqlite.Database, req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
+    if req.path != "/api/runtime/drain" && req.path != "/api/runtime/drain/clear" { return .None }
+    let now = now_ms()
+    if req.method == "GET" && req.path == "/api/runtime/drain" {
+        return .Some(http_json(200u16, "OK", std.json.encode(get_drain_state(mut db, now)?)))
+    }
+    if req.method != "POST" { return .None }
+    if req.path == "/api/runtime/drain" {
+        let dms = s04_json_i64(req.body, "drain_ms", parse_i64_or(s04_json_str(req.body, "drain_ms", "0"), 0i64))
+        let st = begin_graceful_drain(mut db, dms, s04_json_str(req.body, "reason", ""), now)?
+        return .Some(http_json(200u16, "OK", std.json.encode(st)))
+    }
+    clear_graceful_drain(mut db, now)?
+    .Some(http_json(200u16, "OK", std.json.encode(get_drain_state(mut db, now)?)))
+}

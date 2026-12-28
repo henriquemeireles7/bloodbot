@@ -83,7 +83,7 @@ pub fn update_active_run_pid(mut db: bsqlite.Database, run_id: str, pid: i64, up
 }
 
 pub fn update_active_run_state(mut db: bsqlite.Database, run_id: str, status: str, trace_id: str, reply_preview: str, error_msg: str, updated_ms: i64, ended_ms: i64) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
-    let sql = "UPDATE bb_active_runs SET status = ?, trace_id = CASE WHEN ? != '' THEN ? ELSE trace_id END, reply_preview = CASE WHEN ? != '' THEN ? ELSE reply_preview END, error_msg = ?, updated_ms = ?, ended_ms = CASE WHEN ? > 0 THEN ? ELSE ended_ms END WHERE id = ?"
+    let sql = "UPDATE bb_active_runs SET status = ?, trace_id = CASE WHEN ? != '' THEN ? ELSE trace_id END, reply_preview = CASE WHEN ? != '' THEN ? ELSE reply_preview END, error_msg = ?, updated_ms = ?, ended_ms = CASE WHEN ? > 0 THEN ? ELSE ended_ms END WHERE id = ? AND status IN ('queued', 'running')"
     let params: Vec<bsqlite.OwnedVal> = [
         sql_text(status),
         sql_text(trace_id),

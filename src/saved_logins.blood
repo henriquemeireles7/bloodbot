@@ -396,7 +396,7 @@ pub fn submit_saved_login_secret(
         .Ok(pair) => pair
         .Err(e) => return .Err(e)
     }
-    let res = br_dispatch(eff_prof, profile_dir, req, ts)
+    let res = cc_guarded_browser_exec(mut db, eff_prof, profile_dir, req, ts)
     if !res.ok {
         let safe_err = login_scrub_all(if res.error.is_empty() { "Secret submission failed" } else { res.error }, env, totp_code)
         return .Err(safe_err)

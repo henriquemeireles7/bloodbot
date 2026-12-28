@@ -256,7 +256,7 @@ pub fn start_async_run(
         updated_ms: now,
         ended_ms: 0,
     }
-    if !wrk_stage_thread_and_run(mut db, existing_th, eff_tid, agent.id, prompt, now, run) {
+    let .Some(staged) = wrk_stage_thread_and_run(mut db, existing_th, eff_tid, agent.id, prompt, now, run) else {
         return .Err("database error staging active run")
     }
 
@@ -270,6 +270,7 @@ pub fn start_async_run(
         ts_ms: now,
     })
 
+    if staged == "queued" { run.status = staged; return .Ok(run) }
     let bin = wrk_self_bin(self_bin)
     // The worker's own error lines land next to its event stream (owner-only dir).
     match wrk_launch(bin, db_path, run_id, eff_tid, "${runs_dir}/${run_id}.log") {
@@ -343,8 +344,8 @@ priv fn wrk_stage_once(
     prompt: str,
     now: i64,
     run: ActiveRun,
-) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
-    db.transaction_immediate(|mut tx: bsqlite.Database| {
+) -> str needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> str {
         match existing_th {
             .Some(t) => update_thread_session(mut tx, t.id, t.provider_session_id, "running", now)?
             .None => {
@@ -362,7 +363,11 @@ priv fn wrk_stage_once(
                 create_thread(mut tx, new_thread)?
             }
         }
-        create_active_run(mut tx, run.clone())?
+        // Serialize the drain decision with the insert so no concurrent restart can miss this run.
+        let staged = run.clone()
+        if is_draining(mut tx, now) { staged.status = "queued" }
+        create_active_run(mut tx, staged.clone())?
+        staged.status
     })?
 }
 
@@ -374,17 +379,17 @@ priv fn wrk_stage_thread_and_run(
     prompt: str,
     now: i64,
     run: ActiveRun,
-) -> bool needs { std.sys.Fs, std.sys.Clock } {
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
     let attempt: i64 = 0
     while attempt <= WRK_BUSY_TRIES {
         match try wrk_stage_once(mut db, existing_th.clone(), eff_tid, agent_id, prompt, now, run.clone()) {
-            .Ok(_) => { return true }
+            .Ok(status) => return .Some(status.clone())
             .Err(.Busy) => wrk_backoff(attempt)
-            .Err(_) => { return false }
+            .Err(_) => { return .None }
         }
         attempt = attempt + 1
     }
-    false
+    .None
 }
 
 priv fn wrk_save_pid(mut db: bsqlite.Database, run_id: str, pid: i64) needs { std.sys.Fs, std.sys.Clock } {
@@ -459,7 +464,7 @@ pub fn exec_run_worker_for(
 }
 
 // How a worker run ended: one explicit state instead of ok/cancelled flags.
-pub enum WrkEnd { Done, Failed, Cancelled }
+pub enum WrkEnd { Done, Failed, Cancelled, Drained }
 
 pub struct WrkResult {
     pub end: WrkEnd
@@ -507,9 +512,10 @@ priv fn wrk_steer_loop(
     mut seq: i64,
     mcp_cfg: str,
     skills_prompt: str,
+    rel_h: WorkerRelHandle,
 ) -> WrkResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
-    let current_prompt = run.prompt.clone()
-    let res = WrkResult { end: .Done, reply: "", error: "", trace_id: "" }
+    let res = WrkResult { end: .Done, reply: rel_h.checkpoint_reply.clone(), error: "", trace_id: "" }
+    let .Some(current_prompt) = wrk_rel_first_prompt(mut db, run, rel_h) else { return res }
     let cycle: i64 = 0
     while cycle <= WRK_MAX_STEER_CYCLES {
         if wrk_is_cancelled(mut db, run.id) { res.end = .Cancelled; return res }
@@ -526,6 +532,7 @@ priv fn wrk_steer_loop(
         }
         // Live deltas already carried the text; otherwise send it in chunks now.
         if sink.deltas == 0 { wrk_emit_reply_deltas(run.stream_path, mut seq, run.id, run.thread_id, outcome.reply, outcome.trace_id) }
+        if wrk_rel_step(mut db, rel_h, run, cycle, res.reply, res.trace_id) is .Some(end) { res.end = end; return res }
         wrk_set_state(mut db, run.id, "running", res.trace_id, res.reply, "", false)
         if cycle >= WRK_MAX_STEER_CYCLES { return res }
         let steers: Vec<SteerMessage> = try { pop_pending_steers(mut db, run.id, run.thread_id)? } catch { _ => [] }
@@ -541,6 +548,10 @@ priv fn wrk_steer_loop(
 priv fn wrk_finish(mut db: bsqlite.Database, run: ActiveRun, mut seq: i64, res: WrkResult) -> u8 needs { std.sys.Fs, std.sys.Clock } {
     match res.end {
         .Cancelled => 0u8
+        .Drained => {
+            wrk_emit(run.stream_path, mut seq, run.id, run.thread_id, "status", "Handed off on graceful drain", res.trace_id)
+            0u8
+        }
         .Done => {
             wrk_set_state(mut db, run.id, "completed", res.trace_id, res.reply, "", true)
             wrk_emit(run.stream_path, mut seq, run.id, run.thread_id, "done", truncate_preview(res.reply, 240u64), res.trace_id)
@@ -567,7 +578,7 @@ priv fn exec_run_worker_inner(
     defer bsqlite.Database.close(move db)
 
     let .Some(run) = wrk_load_run(mut db, run_id) else { return 1u8 }
-    if run.status == "cancelled" { return 0u8 }
+    if run.status != "running" { return 0u8 }
 
     let seq = wrk_last_stream_seq(run.stream_path)
     if seq == 0 {
@@ -585,6 +596,13 @@ priv fn exec_run_worker_inner(
         return 1u8
     }
 
+    let rel_h = match wrk_rel_enter(mut db, run.clone()) {
+        .Ok(h) => h
+        .Err(reason) => {
+            wrk_emit(run.stream_path, mut seq, run.id, run.thread_id, "status", reason, "")
+            return 0u8
+        }
+    }
     let mcp_cfg = if agent.provider == "mock" {
         ""
     } else {
@@ -593,8 +611,9 @@ priv fn exec_run_worker_inner(
     let skills_prompt = render_skills_prompt(discover_skill_headers(repo_dir).view_of(), agent.skills_csv)
     wrk_emit(run.stream_path, mut seq, run.id, run.thread_id, "status", "Starting ${agent.provider} turn...", agent.model)
 
-    let res = wrk_steer_loop(mut db, run, agent, mut seq, mcp_cfg, skills_prompt)
-    let code = wrk_finish(mut db, run, mut seq, res)
+    let res = wrk_steer_loop(mut db, run, agent, mut seq, mcp_cfg, skills_prompt, rel_h.clone())
+    let code = wrk_finish(mut db, run, mut seq, res.clone())
+    wrk_rel_exit(mut db, rel_h, run.id, res.end)
     if !mcp_cfg.is_empty() { wrk_drop_run_mcp(run.id) }
     code
 }
@@ -651,7 +670,7 @@ pub fn stop_active_run(
     let .Some(run) = run_opt else {
         return false
     }
-    if run.status != "running" {
+    if run.status != "running" && run.status != "queued" {
         return false
     }
 
@@ -661,7 +680,7 @@ pub fn stop_active_run(
     let claim_params: Vec<bsqlite.OwnedVal> = [sql_int(now), sql_int(now), sql_text(run.id)]
     let claimed = try db_exec_params_retry(
         mut db,
-        "UPDATE bb_active_runs SET status = 'cancelled', pid = 0, error_msg = 'Stopped by user', updated_ms = ?, ended_ms = ? WHERE id = ? AND status = 'running'",
+        "UPDATE bb_active_runs SET status = 'cancelled', pid = 0, error_msg = 'Stopped by user', updated_ms = ?, ended_ms = ? WHERE id = ? AND status IN ('running', 'queued')",
         claim_params.view_of(),
     )
     let ok_claim = match claimed { .Ok(n) => n > 0i64, .Err(_) => false }
@@ -732,15 +751,19 @@ pub fn trigger_webhook_routine_checked(
     if !remote_webhook_secret_ok(expected_secret, payload, hdr_secret, hdr_sig, remote_auth_on) {
         return .Err("unauthorized: invalid or missing webhook secret/signature")
     }
-    let routines: Vec<Routine> = try { list_routines(mut db)? } catch { _ => return .Err("database error loading routines") }
-    let key = routine_id.trim()
-    let matched: Option<Routine> = .None
-    for r in routines {
-        if r.id == key { matched = .Some(r.clone()); break }
-    }
+    let matched = try { get_routine(mut db, routine_id.trim())? } catch { _ => return .Err("database error loading routine") }
     let .Some(routine) = matched else { return .Err("routine not found: ${routine_id}") }
     if routine.schedule != "webhook" { return .Err("routine is not a webhook routine: ${routine.id}") }
     if !routine.enabled { return .Err("routine is disabled: ${routine.id}") }
+    let now = now_ms()
+    let meta = try { webhook_meta(mut db, routine.id)? } catch { _ => return .Err("database error loading webhook filters") }
+    let ending = evaluate_end_date(routine.schedule, now, meta.ends_at_ms)
+    if ending.expired {
+        let _retired = retire_routine(mut db, routine.id, "expired", now)
+        return .Err("skipped:expired")
+    }
+    let decision = evaluate_routine_event_filters(meta, payload)
+    if !decision.matched { return .Err("skipped:${decision.reason}") }
     if wrk_find_agent(mut db, routine.agent_id) is .Ok(.Some(ag)) && ag.paused {
         return .Err("agent is paused: ${ag.id}")
     }
@@ -754,7 +777,9 @@ pub fn trigger_webhook_routine_checked(
         "${routine.prompt}\n\n<untrusted_webhook_payload>\n${bounded_pay}\n</untrusted_webhook_payload>"
     }
     let _upd: bool = try { update_routine_run(mut db, routine.id, "triggered", now_ms())?; true } catch { _ => false }
-    start_async_run(mut db, self_bin, db_path, routine.agent_id, "", combined_prompt, "", "webhook")
+    let result = start_async_run(mut db, self_bin, db_path, routine.agent_id, "", combined_prompt, "", "webhook")
+    if result.is_ok() && ending.retire_after_run { let _retired = retire_routine(mut db, routine.id, "final_run", now) }
+    result
 }
 
 pub fn trigger_webhook_routine(

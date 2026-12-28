@@ -6,8 +6,6 @@ namespace bloodbot
 // trace spans, usage accounting, and persistent message storage.
 // ---------------------------------------------------------------------------
 
-const MAX_RECENT_MEMORIES: u64 = 12u64
-
 // A turn's bookkeeping rows commit together: one durable flush per phase
 // instead of one per row. Writes stay best-effort, as before, so a failed
 // BEGIN simply falls back to per-row autocommit.
@@ -33,57 +31,43 @@ priv fn rt_live_instructions(agent: Agent) -> str needs { std.sys.Fs, std.sys.En
     "${live}\n\n${stored}"
 }
 
-priv fn build_effective_system_prompt(
-    instructions: str,
-    memories: Vec<Memory>,
-    extra_system_prompt: str,
-) -> str {
-    let out = std.bytes.Bytes.new()
+// A plain agent turn has no verified space ID. Include only unscoped,
+// isolated notes plus the legacy agent/shared notes. Never guess a workspace
+// from the agent's sidebar section or from text supplied to a tool.
+priv const RT_MEMORY_SQL: str = """
+    SELECT id, agent_id, space_id, scope, topic_key, fact, pinned, source_kind, source_actor, version, byte_len, created_ms, updated_ms
+      FROM bb_memory_notes WHERE agent_id = ? AND scope = 'isolated' AND space_id = ''
+    UNION ALL
+    SELECT id, agent_id, '', CASE WHEN scope = 'shared' THEN 'shared' ELSE 'isolated' END,
+           label, content, inclusion IN ('always','essential'), 'legacy', agent_id, 1, 0, created_ms, updated_ms
+      FROM bb_memories WHERE (agent_id = ? OR scope = 'shared') AND length(content) <= 4096
+    ORDER BY pinned DESC, updated_ms DESC, id ASC LIMIT 256
+"""
+
+priv fn rt_memory_notes(mut db: bsqlite.Database, aid: str) -> Vec<HygieneMemory> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = try { db.query_params(RT_MEMORY_SQL, [sql_text(aid), sql_text(aid)])? } catch {
+        _ => {
+            // Lazy migration once for stores predating scoped notes.
+            ensure_memory_hygiene_schema(mut db)?
+            db.query_params(RT_MEMORY_SQL, [sql_text(aid), sql_text(aid)])?
+        }
+    }
+    let out: Vec<HygieneMemory> = []
+    for row in rows.rows { out.push(mh_decode_note(row)) }
+    out
+}
+
+priv fn build_effective_system_prompt(instructions: str, notes: Vec<HygieneMemory>, extra_system_prompt: str, query: str) -> str {
     let inst = instructions.trim()
-    if !inst.is_empty() {
-        out.push_str(inst)
-    }
-
-    // Prioritize essential/always memories first, then recent searchable ones.
-    let essential: Vec<str> = []
-    let recent: Vec<str> = []
-    for m in memories {
-        let line = if m.label.is_empty() {
-            "- ${m.content}"
-        } else {
-            "- [${m.label}] ${m.content}"
-        }
-        if m.inclusion == "always" || m.inclusion == "essential" {
-            essential.push(line)
-        } else if recent.len() < MAX_RECENT_MEMORIES {
-            recent.push(line)
-        }
-    }
-
-    if !essential.is_empty() || !recent.is_empty() {
-        if !out.is_empty() {
-            out.push_str("\n\n")
-        }
-        out.push_str("## Agent Memory\n")
-        for line in essential {
-            out.push_str(line)
-            out.push_byte('\n')
-        }
-        for line in recent {
-            out.push_str(line)
-            out.push_byte('\n')
-        }
-    }
-
     let extra = extra_system_prompt.trim()
-    if !extra.is_empty() {
-        if !out.is_empty() {
-            out.push_str("\n\n")
-        }
-        out.push_str(extra)
-    }
-
-    std.text.from_utf8_lossy(out.view_of())
+    let base = if inst.is_empty() { extra } else if extra.is_empty() { inst } else { "${inst}\n\n${extra}" }
+    if notes.is_empty() { return base }
+    // Reserve room for the framing itself. Rank by relevance and render the
+    // selected set in a stable order even if only last-touched dates changed.
+    let sel = select_memories_for_budget(notes.view_of(), truncate_preview(query, 4096u64), MEMORY_TURN_INJECT_BYTES - 384u64)
+    mh_sort_pinned(mut sel.selected)
+    let block = render_memory_context_block(sel)
+    if block.is_empty() { base } else if base.is_empty() { block } else { "${base}\n\n${block}" }
 }
 
 pub fn dispatch_cli_provider_opts(
@@ -178,12 +162,44 @@ priv fn dispatch_provider(
     dispatch_cli_provider_opts(resolved.0, agent, resolved.1, user_prompt, system_prompt, existing_session_id, mcp_config_path, mut sink)
 }
 
-priv fn rt_load_agent(mut db: bsqlite.Database, agent_id: str) -> Result<Agent, str> needs { std.sys.Fs } {
-    let found: Option<Agent> = try { get_agent(mut db, agent_id)? } catch { _ => { return .Err("database error loading agent: ${agent_id}") } }
-    match found {
-        .Some(ag) => .Ok(ag)
-        .None => .Err("agent not found: ${agent_id}")
+// A single read for agent and co-author, then one each for an existing
+// thread, memories, and the optional list of public section peers.
+pub struct TurnInputs {
+    pub agent: Agent
+    pub thread: Option<Thread> = .None
+    pub memories: Vec<HygieneMemory> = []
+    pub teammates: str = ""
+    pub co_author: str = ""
+    pub db_reads: i64 = 0
+}
+
+priv fn rt_load_turn_inputs(mut db: bsqlite.Database, agent_id: str, thread_id: str) -> Result<TurnInputs, str> needs { std.sys.Fs } {
+    let rs = try {
+        db.query_params("SELECT ${STORE_AGENT_COLS}, (SELECT value FROM bb_settings WHERE key = ?) FROM bb_agents WHERE id = ? LIMIT 1",
+            [sql_text(ST_CO_AUTHOR_KEY), sql_text(agent_id)])?
+    } catch { _ => return .Err("database error loading agent: ${agent_id}") }
+    if rs.rows.is_empty() { return .Err("agent not found: ${agent_id}") }
+    let agent = store_decode_agent(rs.rows[0u64])
+    let ins = TurnInputs { agent: agent.clone(), co_author: row_str(rs.rows[0u64], 15u64), db_reads: 1i64 }
+    if agent.paused { return .Ok(ins) }
+    if !thread_id.is_empty() {
+        ins.thread = try { get_thread(mut db, thread_id)? } catch { _ => .None }
+        ins.db_reads += 1i64
     }
+    ins.memories = try { rt_memory_notes(mut db, agent.id)? } catch { _ => [] }
+    ins.db_reads += 1i64
+    if !agent.section.trim().is_empty() {
+        ins.teammates = am_teammates_for_agent(mut db, agent)
+        ins.db_reads += 1i64
+    }
+    .Ok(ins)
+}
+
+/// Load workspace rules at turn time. Keep stable instructions ahead of contextual notes.
+priv fn rt_turn_system_prompt(ins: TurnInputs, extra_system_prompt: str, query: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let extra = if ins.teammates.is_empty() { extra_system_prompt.clone() } else { "${extra_system_prompt.trim()}\n\n${ins.teammates}" }
+    let base = build_effective_system_prompt(rt_live_instructions(ins.agent), ins.memories, extra, query)
+    if ins.co_author.is_empty() { base } else if base.is_empty() { co_author_prompt(ins.co_author) } else { "${base}\n\n${co_author_prompt(ins.co_author)}" }
 }
 
 // Marks an existing thread running (returning its provider session id) or
@@ -271,11 +287,12 @@ pub fn run_agent_turn_live(
     let start_ms = now_ms()
     let trace_id = make_id("tr")
 
-    // 1. Load Agent
-    let agent = match rt_load_agent(mut db, agent_id) {
-        .Ok(ag) => ag
+    // 1. Load agent, thread, memories and co-author (one read each)
+    let ins = match rt_load_turn_inputs(mut db, agent_id, thread_id) {
+        .Ok(i) => i
         .Err(msg) => { return TurnOutcome { ok: false, thread_id: thread_id.clone(), trace_id, error: msg } }
     }
+    let agent = ins.agent.clone()
     if agent.paused {
         return TurnOutcome {
             ok: false,
@@ -289,14 +306,9 @@ pub fn run_agent_turn_live(
 
     // 2. Ensure Thread exists and mark running
     let eff_tid = if thread_id.is_empty() { make_id("th") } else { thread_id.clone() }
-    let existing_thread_opt: Option<Thread> = if !thread_id.is_empty() {
-        try { get_thread(mut db, thread_id)? } catch { _ => .None }
-    } else {
-        .None
-    }
 
     let pre_batch = begin_write_batch(mut db)
-    let existing_sid = match rt_open_thread(mut db, existing_thread_opt, eff_tid, agent.id, user_prompt, start_ms) {
+    let existing_sid = match rt_open_thread(mut db, ins.thread.clone(), eff_tid, agent.id, user_prompt, start_ms) {
         .Ok(sid) => sid
         .Err(msg) => {
             end_write_batch(mut db, pre_batch, false)
@@ -328,39 +340,33 @@ pub fn run_agent_turn_live(
     // (and durable) for the whole length of a slow provider turn.
     end_write_batch(mut db, pre_batch, true)
 
-    // 4. Load memories and build effective system prompt
-    let memories: Vec<Memory> = try {
-        list_memories(mut db, agent.id)?
-    } catch {
-        _ => []
-    }
-    let teammates = am_build_section_teammates_prompt(mut db, agent.id)
-    let extra_all = if teammates.is_empty() { extra_system_prompt.clone() } else { "${extra_system_prompt.trim()}\n\n${teammates}" }
-    let base_prompt = build_effective_system_prompt(rt_live_instructions(agent), memories, extra_all)
-    let co = try { commit_co_author(mut db)? } catch { _ => "" }
-    let sys_prompt = if co.is_empty() { base_prompt } else if base_prompt.is_empty() { co_author_prompt(co) } else { "${base_prompt}\n\n${co_author_prompt(co)}" }
+    // 4. Build the effective system prompt (stable, cacheable header)
+    let sys_prompt = rt_turn_system_prompt(ins, extra_system_prompt, user_prompt)
 
     // 5. Start root & provider trace spans and invoke subscription driver
     let root_span_id = make_id("sp")
     let provider_span_id = make_id("sp")
     let provider_start_ms = now_ms()
-    let primary_res = dispatch_provider_with_db(mut db, agent, eff_tid, user_msg_id, user_prompt, sys_prompt, existing_sid, mcp_config_path, mut sink)
-    let fo = try_provider_failover(
-        mut db,
-        FailoverCtx {
-            agent: agent.clone(),
-            thread_id: eff_tid.clone(),
-            trace_id: trace_id.clone(),
-            root_span_id: root_span_id.clone(),
-            user_msg_id: user_msg_id.clone(),
-            user_prompt: user_prompt.clone(),
-            effective_sys: sys_prompt.clone(),
-            existing_sid: existing_sid.clone(),
-            mcp_config_path: mcp_config_path.clone(),
-        },
-        primary_res,
-        mut sink,
-    )
+    let ctx = FailoverCtx {
+        agent: agent.clone(),
+        thread_id: eff_tid.clone(),
+        trace_id: trace_id.clone(),
+        root_span_id: root_span_id.clone(),
+        user_msg_id: user_msg_id.clone(),
+        user_prompt: user_prompt.clone(),
+        effective_sys: sys_prompt.clone(),
+        existing_sid: existing_sid.clone(),
+        mcp_config_path: mcp_config_path.clone(),
+    }
+    let fo = if cc_target_for_run(mut db, agent, sink.run_id) is .Some(target) {
+        let cross = target.provider != agent.provider
+        let prior = if cross { load_prior_failover_context(mut db, eff_tid, user_msg_id) } else { "" }
+        let (res, span) = attempt_backup_target(mut db, ctx, target, "computer mode", cross, prior, mut sink)
+        FailoverOutcome { res, switched_provider: cross, fallback_spans: [span] }
+    } else {
+        let primary_res = dispatch_provider_with_db(mut db, agent, eff_tid, user_msg_id, user_prompt, sys_prompt, existing_sid, mcp_config_path, mut sink)
+        try_provider_failover(mut db, ctx, primary_res, mut sink)
+    }
     let prov_res = fo.res
     let end_ms = now_ms()
 

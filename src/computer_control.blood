@@ -1,0 +1,504 @@
+namespace bloodbot
+
+// ---------------------------------------------------------------------------
+// Computer control around the browser driver:
+//   - optional vision-model role handoff (enter/leave computer mode per run)
+//   - self-healing: the driver probes DevTools within 2s; on failure we restart
+//     the profile's browser at most once per 10 minutes, else
+//     computer.screen_not_ready
+//   - unchanged screenshots are stripped from the tool result
+//   - an identical click that left the page unchanged is refused until the
+//     page changes (computer.visual_noop_loop)
+//   - exclusive human screen takeover lease (spec: docs/formal-models/screen-lease.tla)
+// Element refs are re-verified by the driver itself: a click selector (+text)
+// must match exactly one element on the freshly loaded page.
+// ---------------------------------------------------------------------------
+
+pub const CC_RESTART_COOLDOWN_MS: i64 = 600_000i64
+pub const CC_AWAKE_HOLD_MS: i64 = 1_800_000i64
+pub const CC_DEFAULT_LEASE_MS: i64 = 300_000i64
+
+@derive(std.Json, Eq, Show)
+pub struct ComputerModelConfig {
+    pub main_provider: str = "", pub main_model: str = "",
+    pub vision_provider: str = "", pub vision_model: str = "",
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ComputerSession {
+    pub run_id: str = "", pub agent_id: str = "",
+    pub config: ComputerModelConfig = ComputerModelConfig {},
+    pub in_computer_mode: bool = false, pub handoff_count: i64 = 0,
+    pub last_reason: str = "", pub created_ms: i64 = 0, pub updated_ms: i64 = 0,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ScreenLease {
+    pub screen_id: str = "shared", pub holder_kind: str = "none", pub holder_id: str = "",
+    pub state: str = "idle", pub reason: str = "",
+    pub acquired_ms: i64 = 0, pub heartbeat_ms: i64 = 0,
+    pub expires_ms: i64 = 0, pub awake_until_ms: i64 = 0,
+}
+
+// Per-profile browser guard state. noop_sig is the click signature that last
+// left page_hash unchanged; it is cleared as soon as the page state changes.
+@derive(Eq, Show)
+pub struct BrowserGuard {
+    pub screen_id: str = "shared", pub last_restart_ms: i64 = 0, pub restart_count: i64 = 0,
+    pub frame_hash: str = "", pub page_hash: str = "", pub noop_sig: str = "",
+}
+
+pub fn ensure_computer_control_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("""
+        CREATE TABLE IF NOT EXISTS bb_computer_sessions (
+            run_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL DEFAULT '',
+            main_provider TEXT NOT NULL DEFAULT '', main_model TEXT NOT NULL DEFAULT '',
+            vision_provider TEXT NOT NULL DEFAULT '', vision_model TEXT NOT NULL DEFAULT '',
+            in_computer_mode INTEGER NOT NULL DEFAULT 0, handoff_count INTEGER NOT NULL DEFAULT 0,
+            last_reason TEXT NOT NULL DEFAULT '',
+            created_ms INTEGER NOT NULL DEFAULT 0, updated_ms INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS bb_screen_leases (
+            screen_id TEXT PRIMARY KEY, holder_kind TEXT NOT NULL DEFAULT 'none',
+            holder_id TEXT NOT NULL DEFAULT '', state TEXT NOT NULL DEFAULT 'idle',
+            reason TEXT NOT NULL DEFAULT '', acquired_ms INTEGER NOT NULL DEFAULT 0,
+            heartbeat_ms INTEGER NOT NULL DEFAULT 0, expires_ms INTEGER NOT NULL DEFAULT 0,
+            awake_until_ms INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS bb_browser_guard (
+            screen_id TEXT PRIMARY KEY, last_restart_ms INTEGER NOT NULL DEFAULT 0,
+            restart_count INTEGER NOT NULL DEFAULT 0, frame_hash TEXT NOT NULL DEFAULT '',
+            page_hash TEXT NOT NULL DEFAULT '', noop_sig TEXT NOT NULL DEFAULT ''
+        );
+    """)?
+}
+
+priv fn cc_norm_screen(raw: str) -> str {
+    let t = raw.trim()
+    if t.is_empty() { "shared" } else { sanitize_profile_segment(t) }
+}
+
+priv fn cc_reason(s: str) -> str {
+    let t = s.trim()
+    if t.is_empty() { return "" }
+    truncate_preview(bloodkit.vault.redact_secrets(clot.lib.redact.redact(t)), 200u64)
+}
+
+// ---------------------------------------------------------------------------
+// Vision-model role handoff
+// ---------------------------------------------------------------------------
+
+priv fn cc_decode_session(r: bsqlite.OutRow) -> ComputerSession {
+    ComputerSession {
+        run_id: row_str(r, 0u64), agent_id: row_str(r, 1u64),
+        config: ComputerModelConfig {
+            main_provider: row_str(r, 2u64), main_model: row_str(r, 3u64),
+            vision_provider: row_str(r, 4u64), vision_model: row_str(r, 5u64),
+        },
+        in_computer_mode: row_i64(r, 6u64) != 0i64, handoff_count: row_i64(r, 7u64),
+        last_reason: row_str(r, 8u64), created_ms: row_i64(r, 9u64), updated_ms: row_i64(r, 10u64),
+    }
+}
+
+pub fn get_computer_session(mut db: bsqlite.Database, run_id: str) -> Option<ComputerSession> needs { std.sys.Fs } fails { bsqlite.Error } {
+    ensure_computer_control_schema(mut db)?
+    let rs = db.query_params(
+        "SELECT run_id, agent_id, main_provider, main_model, vision_provider, vision_model, in_computer_mode, handoff_count, last_reason, created_ms, updated_ms FROM bb_computer_sessions WHERE run_id = ? LIMIT 1",
+        [sql_text(run_id.trim())],
+    )?
+    if rs.rows.is_empty() { .None } else { .Some(cc_decode_session(rs.rows[0u64])) }
+}
+
+priv fn cc_save_session(mut db: bsqlite.Database, s: ComputerSession) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [
+        sql_text(s.run_id), sql_text(s.agent_id),
+        sql_text(s.config.main_provider), sql_text(s.config.main_model),
+        sql_text(s.config.vision_provider), sql_text(s.config.vision_model),
+        sql_bool(s.in_computer_mode), sql_int(s.handoff_count),
+        sql_text(s.last_reason), sql_int(s.created_ms), sql_int(s.updated_ms),
+    ]
+    let _ = db.exec_params(
+        "INSERT OR REPLACE INTO bb_computer_sessions (run_id, agent_id, main_provider, main_model, vision_provider, vision_model, in_computer_mode, handoff_count, last_reason, created_ms, updated_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        p,
+    )?
+}
+
+priv fn cc_pick(prev: str, next: str) -> str {
+    if prev.is_empty() { next.trim() } else { prev.clone() }
+}
+
+// Models are pinned on the first handoff so a resumed run keeps the same pair.
+priv fn cc_pin_config(prev: ComputerModelConfig, cfg: ComputerModelConfig) -> ComputerModelConfig {
+    ComputerModelConfig {
+        main_provider: cc_pick(prev.main_provider, cfg.main_provider), main_model: cc_pick(prev.main_model, cfg.main_model),
+        vision_provider: cc_pick(prev.vision_provider, cfg.vision_provider), vision_model: cc_pick(prev.vision_model, cfg.vision_model),
+    }
+}
+
+pub fn enter_computer_mode(
+    mut db: bsqlite.Database, run_id: str, agent_id: str,
+    cfg: ComputerModelConfig, reason: str, now: i64,
+) -> Result<ComputerSession, str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rid = run_id.trim()
+    if rid.is_empty() { return .Err("run_id is required") }
+    let prev = get_computer_session(mut db, rid)? ?? ComputerSession { created_ms: now }
+    let pinned = cc_pin_config(prev.config.clone(), cfg)
+    if pinned.vision_model.is_empty() { return .Err("vision_model is required to enter computer mode") }
+    let sess = ComputerSession {
+        run_id: rid, agent_id: agent_id.trim(), config: pinned, in_computer_mode: true,
+        handoff_count: prev.handoff_count + 1i64, last_reason: cc_reason(reason),
+        created_ms: prev.created_ms, updated_ms: now,
+    }
+    cc_save_session(mut db, sess.clone())?
+    .Ok(sess)
+}
+
+pub fn leave_computer_mode(mut db: bsqlite.Database, run_id: str, reason: str, now: i64) -> Result<ComputerSession, str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rid = run_id.trim()
+    let .Some(prev) = get_computer_session(mut db, rid)? else { return .Err("computer session not found: ${rid}") }
+    let sess = prev
+    sess.in_computer_mode = false
+    sess.last_reason = cc_reason(reason)
+    sess.updated_ms = now
+    cc_save_session(mut db, sess.clone())?
+    .Ok(sess)
+}
+
+pub fn active_model_for_session(sess: ComputerSession) -> (str, str) {
+    if sess.in_computer_mode {
+        (sess.config.vision_provider.clone(), sess.config.vision_model.clone())
+    } else {
+        (sess.config.main_provider.clone(), sess.config.main_model.clone())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Browser guard: restart budget, screenshot dedup, no-op click breaker
+// ---------------------------------------------------------------------------
+
+pub fn load_browser_guard(mut db: bsqlite.Database, screen_id: str) -> BrowserGuard needs { std.sys.Fs } fails { bsqlite.Error } {
+    ensure_computer_control_schema(mut db)?
+    let sid = cc_norm_screen(screen_id)
+    let rs = db.query_params(
+        "SELECT last_restart_ms, restart_count, frame_hash, page_hash, noop_sig FROM bb_browser_guard WHERE screen_id = ? LIMIT 1",
+        [sql_text(sid.clone())],
+    )?
+    if rs.rows.is_empty() { return BrowserGuard { screen_id: sid } }
+    let r = rs.rows[0u64]
+    BrowserGuard {
+        screen_id: sid, last_restart_ms: row_i64(r, 0u64), restart_count: row_i64(r, 1u64),
+        frame_hash: row_str(r, 2u64), page_hash: row_str(r, 3u64), noop_sig: row_str(r, 4u64),
+    }
+}
+
+pub fn save_browser_guard(mut db: bsqlite.Database, g: BrowserGuard) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [
+        sql_text(g.screen_id), sql_int(g.last_restart_ms), sql_int(g.restart_count),
+        sql_text(g.frame_hash), sql_text(g.page_hash), sql_text(g.noop_sig),
+    ]
+    let _ = db.exec_params(
+        "INSERT OR REPLACE INTO bb_browser_guard (screen_id, last_restart_ms, restart_count, frame_hash, page_hash, noop_sig) VALUES (?, ?, ?, ?, ?, ?)",
+        p,
+    )?
+}
+
+pub fn hash_frame_content(frame_b64: str) -> str {
+    if frame_b64.is_empty() { return "" }
+    let bs: [u8] = frame_b64
+    std.enc.hex_str(std.crypto.sha256(bs))
+}
+
+pub fn cc_restart_allowed(g: BrowserGuard, now: i64) -> bool {
+    g.last_restart_ms <= 0i64 || now - g.last_restart_ms >= CC_RESTART_COOLDOWN_MS
+}
+
+pub fn cc_cdp_unhealthy(out: BrowserActionResult) -> bool {
+    !out.ok && out.error.starts_with("cdp_unhealthy: DevTools did not answer within 2s")
+}
+
+pub fn cc_click_sig(req: BrDriverReq) -> str {
+    if req.action == "click" { hash_frame_content("click:${req.selector.len()}:${req.selector}${req.text}") } else { "" }
+}
+
+pub fn cc_noop_refused(g: BrowserGuard, sig: str) -> bool {
+    !sig.is_empty() && g.noop_sig == sig
+}
+
+// Pure post-action step: strips a screenshot identical to the previous one and
+// tracks whether a click changed the page (url + title + visible text).
+pub fn cc_after_action(g: BrowserGuard, sig: str, action: str, out: BrowserActionResult) -> (BrowserGuard, BrowserActionResult) {
+    let ng = g.clone()
+    let res = out.clone()
+    if !res.ok { return (ng, res) }
+    if action == "screenshot" {
+        let h = hash_frame_content(res.result)
+        if !h.is_empty() && h == ng.frame_hash {
+            res.result = ""
+            res.text = "computer.screenshot_unchanged: identical to the previous screenshot, which is still valid"
+        }
+        ng.frame_hash = h
+        return (ng, res)
+    }
+    let ph = hash_frame_content("${res.url}\n${res.title}\n${res.text}")
+    if !sig.is_empty() && !ng.page_hash.is_empty() && ph == ng.page_hash {
+        ng.noop_sig = sig.clone()
+    } else if ph != ng.page_hash {
+        ng.noop_sig = ""
+    }
+    ng.page_hash = ph
+    (ng, res)
+}
+
+priv fn cc_refuse(profile: str, profile_dir: str, msg: str) -> BrowserActionResult {
+    BrowserActionResult { ok: false, backend: "computer_control", profile: profile.clone(), profile_dir: profile_dir.clone(), error: msg.clone() }
+}
+
+pub fn cc_guarded_browser_exec(
+    mut db: bsqlite.Database, profile: str, profile_dir: str, req: BrDriverReq, now: i64,
+) -> BrowserActionResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    match try assert_bot_screen_allowed(mut db, profile, now) {
+        .Ok(.Ok(true)) => ()
+        .Ok(.Err(msg)) => return cc_refuse(profile, profile_dir, msg)
+        _ => return cc_refuse(profile, profile_dir, "computer.screen_not_ready: could not verify screen ownership")
+    }
+    let guard_id = if profile == "own" { "own-${hash_frame_content(profile_dir)}" } else { profile.clone() }
+    let g = match try load_browser_guard(mut db, guard_id) {
+        .Ok(v) => v
+        .Err(_) => return cc_refuse(profile, profile_dir, "computer.screen_not_ready: cannot read browser state")
+    }
+    let sig = cc_click_sig(req.clone())
+    if cc_noop_refused(g.clone(), sig) {
+        return cc_refuse(profile, profile_dir, "computer.visual_noop_loop: this exact click left the page unchanged; take a fresh browser_snapshot or change the selector/text instead of repeating it")
+    }
+    let out = br_dispatch(profile, profile_dir, req.clone(), now)
+    if cc_cdp_unhealthy(out.clone()) {
+        if !cc_restart_allowed(g.clone(), now) {
+            return cc_refuse(profile, profile_dir, "computer.screen_not_ready: DevTools did not answer within 2s and the browser was already restarted in the last 10 minutes")
+        }
+        g.last_restart_ms = now
+        g.restart_count += 1i64
+        // Each dispatch starts a fresh process. Never kill a separate profile owner or remove its locks.
+        if (try save_browser_guard(mut db, g.clone())).is_err() { return cc_refuse(profile, profile_dir, "computer.screen_not_ready: cannot reserve retry") }
+        let retry_ms = now_ms()
+        let retry_allowed = try assert_bot_screen_allowed(mut db, profile, retry_ms)
+        if !(retry_allowed is .Ok(.Ok(true))) {
+            return cc_refuse(profile, profile_dir, "computer.screen_not_ready: cannot retry during takeover")
+        }
+        out = br_dispatch(profile, profile_dir, req.clone(), retry_ms)
+        if cc_cdp_unhealthy(out.clone()) { out.error = "computer.screen_not_ready: ${out.error}" }
+    }
+    let (ng, res) = cc_after_action(g, sig, req.action, out)
+    let _saved = try save_browser_guard(mut db, ng)
+    res
+}
+
+// ---------------------------------------------------------------------------
+// Exclusive human screen takeover lease
+// ---------------------------------------------------------------------------
+
+pub fn get_screen_lease(mut db: bsqlite.Database, screen_id: str) -> ScreenLease needs { std.sys.Fs } fails { bsqlite.Error } {
+    ensure_computer_control_schema(mut db)?
+    let sid = cc_norm_screen(screen_id)
+    let rs = db.query_params(
+        "SELECT screen_id, holder_kind, holder_id, state, reason, acquired_ms, heartbeat_ms, expires_ms, awake_until_ms FROM bb_screen_leases WHERE screen_id = ? LIMIT 1",
+        [sql_text(sid.clone())],
+    )?
+    if rs.rows.is_empty() { return ScreenLease { screen_id: sid } }
+    let r = rs.rows[0u64]
+    ScreenLease {
+        screen_id: row_str(r, 0u64), holder_kind: row_str(r, 1u64), holder_id: row_str(r, 2u64),
+        state: row_str(r, 3u64), reason: row_str(r, 4u64), acquired_ms: row_i64(r, 5u64),
+        heartbeat_ms: row_i64(r, 6u64), expires_ms: row_i64(r, 7u64), awake_until_ms: row_i64(r, 8u64),
+    }
+}
+
+priv fn cc_save_screen_lease(mut db: bsqlite.Database, l: ScreenLease) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [
+        sql_text(l.screen_id), sql_text(l.holder_kind), sql_text(l.holder_id), sql_text(l.state),
+        sql_text(l.reason), sql_int(l.acquired_ms), sql_int(l.heartbeat_ms),
+        sql_int(l.expires_ms), sql_int(l.awake_until_ms),
+    ]
+    let _ = db.exec_params(
+        "INSERT OR REPLACE INTO bb_screen_leases (screen_id, holder_kind, holder_id, state, reason, acquired_ms, heartbeat_ms, expires_ms, awake_until_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        p,
+    )?
+}
+
+pub fn is_awake_hold_active(lease: ScreenLease, now: i64) -> bool {
+    lease.state == "waiting_takeover" && lease.awake_until_ms > now
+}
+
+priv fn cc_lease_ms(lease_ms: i64) -> i64 {
+    if lease_ms <= 0i64 { CC_DEFAULT_LEASE_MS } else { lease_ms }
+}
+
+priv fn cc_human_id(raw: str) -> str {
+    if raw.trim().is_empty() { "human" } else { raw.trim() }
+}
+
+pub fn request_human_takeover(mut db: bsqlite.Database, screen_id: str, reason: str, now: i64) -> ScreenLease needs { std.sys.Fs } fails { bsqlite.Error } {
+    ensure_computer_control_schema(mut db)?
+    let lease = ScreenLease {
+        screen_id: cc_norm_screen(screen_id), holder_kind: "human", holder_id: "human",
+        state: "waiting_takeover", reason: cc_reason(reason),
+        acquired_ms: now, heartbeat_ms: now, expires_ms: now + CC_AWAKE_HOLD_MS, awake_until_ms: now + CC_AWAKE_HOLD_MS,
+    }
+    cc_save_screen_lease(mut db, lease.clone())?
+    lease
+}
+
+pub fn acquire_human_screen_lease(mut db: bsqlite.Database, screen_id: str, human_id: str, lease_ms: i64, reason: str, now: i64) -> ScreenLease needs { std.sys.Fs } fails { bsqlite.Error } {
+    ensure_computer_control_schema(mut db)?
+    let lease = ScreenLease {
+        screen_id: cc_norm_screen(screen_id), holder_kind: "human", holder_id: cc_human_id(human_id),
+        state: "human_held", reason: cc_reason(reason),
+        acquired_ms: now, heartbeat_ms: now, expires_ms: now + cc_lease_ms(lease_ms), awake_until_ms: now + CC_AWAKE_HOLD_MS,
+    }
+    cc_save_screen_lease(mut db, lease.clone())?
+    lease
+}
+
+pub fn heartbeat_human_screen_lease(mut db: bsqlite.Database, screen_id: str, human_id: str, lease_ms: i64, now: i64) -> Result<ScreenLease, str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let cur = get_screen_lease(mut db, screen_id)?
+    if cur.state != "human_held" || cur.expires_ms <= now || cur.holder_id != cc_human_id(human_id) {
+        return .Err("human does not hold screen lease for ${cur.screen_id}")
+    }
+    let next = cur
+    next.heartbeat_ms = now
+    next.expires_ms = now + cc_lease_ms(lease_ms)
+    cc_save_screen_lease(mut db, next.clone())?
+    .Ok(next)
+}
+
+pub fn release_human_screen_lease(mut db: bsqlite.Database, screen_id: str, human_id: str, now: i64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let cur = get_screen_lease(mut db, screen_id)?
+    if cur.holder_kind != "human" { return false }
+    if cur.state == "human_held" && cur.holder_id != cc_human_id(human_id) { return false }
+    cc_save_screen_lease(mut db, ScreenLease { screen_id: cur.screen_id, heartbeat_ms: now })?
+    true
+}
+
+pub fn assert_bot_screen_allowed(mut db: bsqlite.Database, screen_id: str, now: i64) -> Result<bool, str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let cur = get_screen_lease(mut db, screen_id)?
+    if cur.state == "human_held" && cur.expires_ms > now {
+        return .Err("computer.human_takeover_active: screen '${cur.screen_id}' is held by human (${cur.holder_id})")
+    }
+    if is_awake_hold_active(cur.clone(), now) {
+        return .Err("computer.human_takeover_waiting: screen '${cur.screen_id}' is awaiting human takeover")
+    }
+    .Ok(true)
+}
+
+pub fn acquire_bot_screen_lease(mut db: bsqlite.Database, screen_id: str, bot_id: str, lease_ms: i64, now: i64) -> Result<ScreenLease, str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if assert_bot_screen_allowed(mut db, screen_id, now)? is .Err(e) { return .Err(e) }
+    let cur = get_screen_lease(mut db, screen_id)?
+    let bid = if bot_id.trim().is_empty() { "bot" } else { bot_id.trim() }
+    if cur.state == "bot_active" && cur.expires_ms > now && cur.holder_id != bid {
+        return .Err("screen '${cur.screen_id}' is held by another bot (${cur.holder_id})")
+    }
+    let next = ScreenLease { screen_id: cur.screen_id, holder_kind: "bot", holder_id: bid, state: "bot_active", acquired_ms: now, heartbeat_ms: now, expires_ms: now + cc_lease_ms(lease_ms) }
+    cc_save_screen_lease(mut db, next.clone())?
+    .Ok(next)
+}
+
+// ---------------------------------------------------------------------------
+// MCP tools & HTTP routes
+// ---------------------------------------------------------------------------
+
+pub fn cc_specs(mut w: Vec<ToolSpec>) {
+    push_tool_spec(mut w, "computer_enter_mode", "Use a configured backup vision model for the next step of this run", r#"{"type":"object","properties":{"vision_provider":{"type":"string"},"vision_model":{"type":"string"},"reason":{"type":"string"}},"required":["vision_model"]}"#)
+    push_tool_spec(mut w, "computer_leave_mode", "Restore the main model at the next step of this run", r#"{"type":"object","properties":{"reason":{"type":"string"}}}"#)
+    push_tool_spec(mut w, "computer_takeover_status", "Inspect the human vs bot screen lease and awake-hold deadline", r#"{"type":"object","properties":{"screen_id":{"type":"string"}}}"#)
+}
+
+priv fn cc_session_reply(r: Result<ComputerSession, str>) -> (bool, str) {
+    match r { .Ok(s) => (true, std.json.encode(s)), .Err(m) => (false, m.clone()) }
+}
+
+priv fn cc_allowed_target(agent: Agent, cfg: ComputerModelConfig) -> Option<BackupTarget> {
+    if !agent.browser_enabled || !agent.computer_use || !is_known_backup_provider(cfg.vision_provider) { return .None }
+    for target in collect_backup_targets(agent) {
+        if target.provider == cfg.vision_provider && target.model == cfg.vision_model { return .Some(target.clone()) }
+    }
+    .None
+}
+
+priv fn cc_target_for_run(mut db: bsqlite.Database, agent: Agent, run_id: str) -> Option<BackupTarget> needs { std.sys.Fs } {
+    if run_id.is_empty() || !agent.computer_use || !agent.browser_enabled { return .None }
+    let sess = try { get_computer_session(mut db, run_id)? } catch { _ => return .None }
+    let .Some(s) = sess else { return .None }
+    if !s.in_computer_mode || s.agent_id != agent.id { return .None }
+    cc_allowed_target(agent, s.config)
+}
+
+pub fn cc_call_tool(mut db: bsqlite.Database, tool_name: str, args: Option<std.json.Cursor>) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if tool_name == "computer_takeover_status" {
+        let r = try { get_screen_lease(mut db, arg_str(args, "screen_id", "shared"))? } catch { e => return .Some((false, "${e}")) }
+        return .Some((true, std.json.encode(r)))
+    }
+    if tool_name != "computer_enter_mode" && tool_name != "computer_leave_mode" { return .None }
+    let caller = fleet_caller(mut db, .None)
+    let run_id = caller.1
+    if run_id.is_empty() || arg_str(args, "run_id", run_id) != run_id { return .Some((false, "Computer mode requires the current active run")) }
+    let reason = arg_str(args, "reason", "")
+    if tool_name == "computer_leave_mode" {
+        let r = try { leave_computer_mode(mut db, run_id, reason, now_ms())? } catch { e => return .Some((false, "${e}")) }
+        return .Some(cc_session_reply(r))
+    }
+    let .Ok(.Some(agent)) = try get_agent(mut db, caller.0) else { return .Some((false, "No active agent")) }
+    let cfg = ComputerModelConfig {
+        main_provider: agent.provider.clone(), main_model: agent.model.clone(),
+        vision_provider: arg_str(args, "vision_provider", agent.provider), vision_model: arg_str(args, "vision_model", ""),
+    }
+    if cc_allowed_target(agent, cfg).is_none() {
+        return .Some((false, "Enable browser and computer use and select a configured subscription backup model"))
+    }
+    let r = try { enter_computer_mode(mut db, run_id, agent.id, cfg, reason, now_ms())? } catch { e => return .Some((false, "${e}")) }
+    .Some(cc_session_reply(r))
+}
+
+priv fn cc_lease_reply(r: Result<ScreenLease, str>) -> HttpResponse {
+    match r { .Ok(l) => http_json(200u16, "OK", std.json.encode(l)), .Err(m) => http_error(409u16, m.clone()) }
+}
+
+priv fn cc_http_post(mut db: bsqlite.Database, req: HttpRequest, now: i64) -> Option<HttpResponse> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sid = s04_json_str(req.body, "screen_id", "shared")
+    let hid = s04_json_str(req.body, "human_id", "human")
+    let reason = s04_json_str(req.body, "reason", "")
+    let lms = s04_json_i64(req.body, "lease_ms", parse_i64_or(s04_json_str(req.body, "lease_ms", "0"), 0i64))
+    if req.path == "/api/computer/takeover/request" {
+        return .Some(http_json(200u16, "OK", std.json.encode(request_human_takeover(mut db, sid, reason, now)?)))
+    }
+    if req.path == "/api/computer/takeover/acquire" {
+        return .Some(http_json(200u16, "OK", std.json.encode(acquire_human_screen_lease(mut db, sid, hid, lms, reason, now)?)))
+    }
+    if req.path == "/api/computer/takeover/heartbeat" {
+        return .Some(cc_lease_reply(heartbeat_human_screen_lease(mut db, sid, hid, lms, now)?))
+    }
+    if req.path == "/api/computer/takeover/release" {
+        return .Some(http_json(200u16, "OK", "{\"ok\":true,\"released\":${release_human_screen_lease(mut db, sid, hid, now)?}}"))
+    }
+    if req.path == "/api/computer/takeover/bot-acquire" {
+        return .Some(cc_lease_reply(acquire_bot_screen_lease(mut db, sid, s04_json_str(req.body, "bot_id", "bot"), lms, now)?))
+    }
+    .None
+}
+
+priv fn cc_http_get(mut db: bsqlite.Database, req: HttpRequest, now: i64) -> Option<HttpResponse> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if req.path == "/api/computer/takeover" {
+        let l = get_screen_lease(mut db, query_param(req.query, "screen_id"))?
+        return .Some(http_json(200u16, "OK", "{\"lease\":${std.json.encode(l)},\"awake_hold_active\":${is_awake_hold_active(l.clone(), now)}}"))
+    }
+    if req.path != "/api/computer/session" { return .None }
+    let .Some(s) = get_computer_session(mut db, query_param(req.query, "run_id"))? else { return .Some(http_error(404u16, "computer session not found")) }
+    let am = active_model_for_session(s.clone())
+    .Some(http_json(200u16, "OK", "{\"session\":${std.json.encode(s)},\"active_provider\":${std.json.encode(am.0)},\"active_model\":${std.json.encode(am.1)}}"))
+}
+
+pub fn handle_computer_control_route(mut db: bsqlite.Database, req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
+    if !req.path.starts_with("/api/computer/") { return .None }
+    let now = now_ms()
+    if req.method == "GET" { return cc_http_get(mut db, req, now)? }
+    if req.method == "POST" { return cc_http_post(mut db, req, now)? }
+    .None
+}
