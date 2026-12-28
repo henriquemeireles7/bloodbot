@@ -1,0 +1,148 @@
+namespace bloodbot
+
+priv fn mh_vec4(a: f64, b: f64, c: f64, d: f64) -> Vec<u8> {
+    let vals: Vec<f64> = [a, b, c, d]
+    clot.lib.search.pack_f32_le(vals.view_of())
+}
+
+priv fn mh_open_db() -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let db = bloodkit.sqlite.open_memory_db()?
+    let _ = init_hybrid_memory_store(mut db)
+    db
+}
+
+test "memory_hybrid: protected-prefix guard blocks system/ and policy/ mutations" {
+    provide { std.sys.Host } {
+        let db = mh_open_db()?
+        defer bsqlite.Database.close(move db)
+
+        assert is_protected_memory_id("system/guardrails")
+        assert is_protected_memory_id("policy/spend-cap")
+        assert !is_protected_memory_id("notes/runbook")
+
+        assert seed_system_memory(mut db, "ceo", "notes/not-sys", "Bad", "Should fail", "{}", 10i64) is .Err(_)
+        assert seed_system_memory(mut db, "ceo", "system/guardrails", "Guardrails", "Never spend without founder approval", "{}", 10i64) is .Ok(_)
+
+        assert upsert_hybrid_memory(mut db, "ceo", "system/guardrails", "Hijack", "Overwritten", "{}", 20i64) is .Err(_)
+        assert upsert_hybrid_memory(mut db, "ceo", "policy/spend-cap", "Hijack", "Overwritten", "{}", 21i64) is .Err(_)
+        assert delete_hybrid_memory(mut db, "system/guardrails") is .Err(_)
+
+        assert upsert_hybrid_memory(mut db, "ceo", "notes/runbook", "Runbook", "Restart worker safely", "{}", 30i64) is .Ok(_)
+        assert delete_hybrid_memory(mut db, "notes/runbook") is .Ok(true)
+        assert delete_hybrid_memory(mut db, "notes/runbook") is .Ok(false)
+    }
+}
+
+test "memory_hybrid: hybrid FTS5 + SIMD vector search, stale-embedding detector, and eval suite" {
+    provide { std.sys.Host } {
+        let db = mh_open_db()?
+        defer bsqlite.Database.close(move db)
+
+        let .Ok(h1) = upsert_hybrid_memory(mut db, "ops", "mem/wal", "SQLite WAL Tuning", "Configure busy timeout and checkpoint cadence for SQLite WAL stores", "{}", 100i64) else {
+            assert false; return
+        }
+        let .Ok(h2) = upsert_hybrid_memory(mut db, "ops", "mem/deploy", "Zero Downtime Deploy", "Roll out binaries cleanly with health checks and symlink switch", "{}", 101i64) else {
+            assert false; return
+        }
+        let _ = upsert_hybrid_memory(mut db, "other", "mem/isolated", "SQLite WAL Other", "Should never leak across namespaces", "{}", 102i64)
+
+        let .Ok(stale_before) = list_stale_memory_embeddings(mut db, "ops") else { assert false; return }
+        assert stale_before.len() == 2u64
+
+        let v_wal = mh_vec4(0.98, 0.12, 0.0, 0.0)
+        let v_dep = mh_vec4(0.05, 0.99, 0.0, 0.0)
+        assert upsert_hybrid_memory_vector(mut db, "mem/wal", v_wal.view_of(), 4u64, h1, 110i64) is .Ok(true)
+        assert upsert_hybrid_memory_vector(mut db, "mem/deploy", v_dep.view_of(), 4u64, h2, 111i64) is .Ok(true)
+
+        let .Ok(stale_clean) = list_stale_memory_embeddings(mut db, "ops") else { assert false; return }
+        assert stale_clean.is_empty()
+
+        let .Ok(hits) = search_hybrid_memories(mut db, "ops", "SQLite WAL", v_wal.view_of(), 5u64) else { assert false; return }
+        assert hits.len() == 2u64
+        assert hits[0u64].id == "mem/wal"
+        assert hits[0u64].lexical_rank == 1u64
+        assert hits[0u64].semantic_rank == 1u64
+
+        let rel1: Vec<str> = ["mem/wal"]
+        let rel2: Vec<str> = ["mem/deploy"]
+        let cases: Vec<bloodkit.search.SearchEvalCase> = [
+            bloodkit.search.SearchEvalCase { id: "c1", query: "SQLite WAL", query_vec_le: v_wal, relevant_ids: rel1, k: 2u64 },
+            bloodkit.search.SearchEvalCase { id: "c2", query: "health checks deploy", query_vec_le: v_dep, relevant_ids: rel2, k: 2u64 },
+        ]
+        let .Ok(metrics) = eval_memory_retrieval(mut db, "ops", cases.view_of()) else { assert false; return }
+        assert metrics.recall >= 0.99
+        assert metrics.mrr >= 0.99
+        assert metrics.ndcg >= 0.99
+
+        // Updating mem/wal text without re-embedding flags it as stale.
+        let .Ok(h1_v2) = upsert_hybrid_memory(mut db, "ops", "mem/wal", "SQLite WAL Tuning v2", "Add PRAGMA synchronous NORMAL guidance", "{}", 150i64) else {
+            assert false; return
+        }
+        assert h1_v2 != h1
+        let .Ok(stale_after) = list_stale_memory_embeddings(mut db, "ops") else { assert false; return }
+        assert stale_after.len() == 1u64 && stale_after[0u64] == "mem/wal"
+    }
+}
+
+test "memory_hybrid: 3-way JSON merge reconciles concurrent settings and flags conflicts" {
+    let base = r#"{"model":"neon","timeout_s":60,"theme":"dark"}"#
+    let ours = r#"{"model":"neon","timeout_s":120,"theme":"dark","retries":3}"#
+    let theirs = r#"{"model":"opus","timeout_s":60,"theme":"dark"}"#
+
+    let ok_res = merge_agent_metadata_3way(base, ours, theirs)
+    assert ok_res.ok
+    assert ok_res.conflicts.is_empty()
+    assert ok_res.merged.contains(r#""model":"opus""#)
+    assert ok_res.merged.contains(r#""timeout_s":120"#)
+    assert ok_res.merged.contains(r#""retries":3"#)
+
+    let conflict_theirs = r#"{"model":"neon","timeout_s":90,"theme":"dark"}"#
+    let bad_res = merge_agent_metadata_3way(base, ours, conflict_theirs)
+    assert !bad_res.ok
+    assert bad_res.conflicts.len() == 1u64
+    assert bad_res.conflicts[0u64] == "timeout_s"
+
+    let malformed = merge_agent_metadata_3way("{bad", ours, theirs)
+    assert !malformed.ok
+}
+
+test "memory_hybrid: bloodkit.extract parses HTML, CSV, XML attachments and indexes into search" {
+    provide { std.sys.Host } {
+        let db = mh_open_db()?
+        defer bsqlite.Database.close(move db)
+
+        let html_bytes = b"<!DOCTYPE html><html><head><title>Pricing Notes</title></head><body><h1>Quarterly Plan</h1><p>Annual seats include audit logs.</p></body></html>"
+        let .Ok(ing_html) = ingest_attachment_to_memory(mut db, "inbox", "att/pricing", html_bytes, "pricing.html", "text/html", 0u64, 200i64) else {
+            assert false; return
+        }
+        assert ing_html.kind == "html"
+        assert ing_html.title == "Pricing Notes"
+
+        let csv_bytes = b"service,owner,slo_ms\nbloodbot,cto,120\nfreewill,coo,200\n"
+        let .Ok(csv_doc) = extract_attachment_markdown(csv_bytes, "slos.csv", "text/csv", 0u64) else {
+            assert false; return
+        }
+        assert csv_doc.kind == "csv"
+        assert csv_doc.markdown.contains("| service | owner | slo_ms |")
+        assert csv_doc.markdown.contains("| bloodbot | cto | 120 |")
+
+        let xml_bytes = b"<?xml version=\"1.0\"?><note><title>Release Check</title><body>All checks green</body></note>"
+        let .Ok(xml_doc) = extract_attachment_markdown(xml_bytes, "check.xml", "application/xml", 0u64) else {
+            assert false; return
+        }
+        assert xml_doc.kind == "xml"
+        assert xml_doc.title == "Release Check"
+
+        // Oversized input must be rejected by max_bytes safety cap.
+        assert extract_attachment_markdown(html_bytes, "pricing.html", "text/html", 16u64) is .Err(_)
+
+        // Extracted HTML attachment is immediately searchable via hybrid FTS5 search.
+        let empty_vec: Vec<u8> = []
+        let .Ok(found) = search_hybrid_memories(mut db, "inbox", "audit logs", empty_vec.view_of(), 5u64) else {
+            assert false; return
+        }
+        assert found.len() == 1u64
+        assert found[0u64].id == "att/pricing"
+        assert found[0u64].title == "Pricing Notes"
+    }
+}

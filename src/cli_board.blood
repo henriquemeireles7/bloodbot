@@ -301,7 +301,7 @@ priv fn cmd_board(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sy
     2u8
 }
 
-priv fn cmd_usage(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } {
+priv fn cmd_usage(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
     let limit = parse_i64_or(flag_str(opts.rest, "--limit", "20"), 20)
     let db = try { open_store_ro(opts.db_path)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
     defer bsqlite.Database.close(move db)
@@ -319,7 +319,7 @@ priv fn cmd_usage(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sy
     0u8
 }
 
-priv fn cmd_traces(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } {
+priv fn cmd_traces(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
     let trace_id = flag_str(opts.rest, "--trace", "")
     let agent_id = flag_str(opts.rest, "--agent", "")
     let limit = parse_i64_or(flag_str(opts.rest, "--limit", "50"), 50)

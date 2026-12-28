@@ -361,6 +361,7 @@ priv fn cmd_doctor(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys
     defer bsqlite.Database.close(move db)
 
     let rep = build_doctor_report(mut db, opts.db_path, opts.repo_dir)
+    let hybrid_ok = self_check_memory_hybrid()
     if opts.json {
         write_stdout("${std.json.encode(rep)}\n")
     } else {
@@ -378,7 +379,7 @@ priv fn cmd_doctor(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys
             write_stdout("    - ${p.name}: ${st} (${auth}) ${p.binary_path} ${p.note}\n")
         }
     }
-    if rep.ok { 0u8 } else { 1u8 }
+    if rep.ok && hybrid_ok { 0u8 } else { 1u8 }
 }
 
 priv fn cmd_agent_list(mut db: bsqlite.Database, opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } {

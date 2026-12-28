@@ -423,7 +423,7 @@ priv fn wrk_safe_key(raw: str) -> str {
 }
 
 // Lock key: the run's thread (or the run itself when it has none yet).
-priv fn wrk_lock_key(db_path: str, run_id: str) -> str needs { std.sys.Fs, std.sys.Random } {
+priv fn wrk_lock_key(db_path: str, run_id: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let tid: str = try {
         let db = open_store_ro(db_path)?
         let run_opt = try get_active_run(mut db, run_id)

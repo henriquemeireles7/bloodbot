@@ -16,7 +16,7 @@ priv fn store_has_fast_guard(mut db: bsqlite.Database) -> bool needs { std.sys.F
     !rs.rows.is_empty() && row_i64(rs.rows[0u64], 0u64) >= 11i64
 }
 
-priv fn open_store_migrate(db_path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error } {
+priv fn open_store_migrate(db_path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
     let db = bloodkit.sqlite.open_wal_db(db_path)?
     let res = try init_schema_tx(mut db)
     if res is .Err(e) {
@@ -26,7 +26,7 @@ priv fn open_store_migrate(db_path: str) -> bsqlite.Database needs { std.sys.Fs,
     db
 }
 
-pub fn open_store(db_path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error } {
+pub fn open_store(db_path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
     let db = bloodkit.sqlite.open_wal_db(db_path)?
     let res = try init_schema(mut db)
     if res is .Err(e) {
@@ -40,7 +40,7 @@ pub fn open_store(db_path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.
 // db_exec_retry, db_exec_params_retry, db_query_retry, db_query_params_retry)
 // live in src/store_concurrency.blood.
 
-pub fn open_store_ro(db_path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error } {
+pub fn open_store_ro(db_path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
     let exists: bool = try { std.sys.Fs.exists(db_path)? } catch { std.sys.IoError { .. } => false }
     if exists {
         match move try bsqlite.Database.open(db_path) {
