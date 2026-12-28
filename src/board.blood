@@ -69,7 +69,7 @@ priv fn board_count_scalar_param(mut db: bsqlite.Database, sql: str, val: str) -
 }
 
 pub fn board_open(mut db: bsqlite.Database, task: BoardTask) -> BoardTask needs { std.sys.Fs } fails { bsqlite.Error } {
-    let sql = "INSERT OR REPLACE INTO bb_board_tasks (${BOARD_TASK_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    let sql = "INSERT INTO bb_board_tasks (${BOARD_TASK_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET parent_id=excluded.parent_id, title=excluded.title, project=excluded.project, owner=excluded.owner, kind=excluded.kind, status=excluded.status, tags_csv=excluded.tags_csv, priority=excluded.priority, why=excluded.why, proof_plan=excluded.proof_plan, result=excluded.result, proof_ref=excluded.proof_ref, what_changed=excluded.what_changed, unchecked=excluded.unchecked, lesson=excluded.lesson, speed_note=excluded.speed_note, created_ms=excluded.created_ms, updated_ms=excluded.updated_ms, closed_ms=excluded.closed_ms"
     let params: Vec<bsqlite.OwnedVal> = [
         sql_text(task.id),
         sql_text(task.parent_id),
@@ -172,18 +172,7 @@ pub fn board_get(mut db: bsqlite.Database, id: str) -> Option<BoardTask> needs {
 }
 
 pub fn board_search(mut db: bsqlite.Database, query: str, limit: i64) -> Vec<BoardTask> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let lim = if limit <= 0i64 { 50i64 } else { limit }
-    let pat = "%${query}%"
-    let params: Vec<bsqlite.OwnedVal> = [
-        sql_text(pat),
-        sql_text(pat),
-        sql_text(pat),
-        sql_text(pat),
-        sql_text(pat),
-        sql_text(pat),
-        sql_int(lim),
-    ]
-    let rs = db.query_params("SELECT ${BOARD_TASK_COLS} FROM bb_board_tasks WHERE title LIKE ? OR why LIKE ? OR result LIKE ? OR lesson LIKE ? OR tags_csv LIKE ? OR id LIKE ? ORDER BY updated_ms DESC LIMIT ?", params)?
+    let rs = board_search_rows(mut db, query, limit)?
     let out: Vec<BoardTask> = []
     for row in rs.rows {
         out.push(board_decode_task(row))

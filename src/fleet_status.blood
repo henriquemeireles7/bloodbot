@@ -64,6 +64,7 @@ pub fn ensure_agent_skills_table(mut db: bsqlite.Database) needs { std.sys.Fs } 
         CREATE INDEX IF NOT EXISTS idx_bb_active_runs_agent ON bb_active_runs(agent_id, status, started_ms DESC);
         CREATE INDEX IF NOT EXISTS idx_bb_approvals_status_agent ON bb_approvals(status, agent_id);
     """)?
+    ensure_fleet_status_indexes(mut db)?
 }
 
 // ---------------------------------------------------------------------------
@@ -144,52 +145,50 @@ priv fn fs_bump_max(mut m: std.Map<str, i64>, key: str, ts: i64) {
 }
 
 priv fn fs_load_runs_agg(mut db: bsqlite.Database, mut agg: FleetAgg) needs { std.sys.Fs } fails { bsqlite.Error } {
-    if db.query("SELECT 1 FROM bb_active_runs LIMIT 1")?.rows.is_empty() { return }
-    let live = db.query("SELECT agent_id, id, status, started_ms FROM bb_active_runs WHERE status IN ('running', 'queued') ORDER BY started_ms DESC, rowid DESC")?
-    for row in live.rows {
+    // Separate equality queries hit idx_bb_active_runs_status(status, started_ms)
+    // directly instead of IN(...) scanning historical 'done' runs.
+    let running = db.query("SELECT agent_id, id, started_ms FROM bb_active_runs WHERE status = 'running' ORDER BY started_ms DESC, rowid DESC")?
+    for row in running.rows {
         let aid = row_str(row, 0u64)
         if aid.is_empty() { continue }
         agg.working.insert(aid.clone(), true)
-        if row_str(row, 2u64) == "running" {
-            if !agg.active_run.contains_str(aid) {
-                agg.active_run.insert(aid.clone(), row_str(row, 1u64))
-                agg.turn_started.insert(aid.clone(), row_i64(row, 3u64))
-            }
-        } else {
-            fs_bump_map(mut agg.queued_runs, aid, 1i64)
+        if !agg.active_run.contains_str(aid) {
+            agg.active_run.insert(aid.clone(), row_str(row, 1u64))
+            agg.turn_started.insert(aid.clone(), row_i64(row, 2u64))
         }
     }
-    let act = db.query("SELECT agent_id, COALESCE(MAX(updated_ms), 0), COALESCE(MAX(ended_ms), 0), COALESCE(MAX(started_ms), 0) FROM bb_active_runs GROUP BY agent_id")?
-    for row in act.rows {
-        let best = fs_max_i64(fs_max_i64(row_i64(row, 1u64), row_i64(row, 2u64)), row_i64(row, 3u64))
-        fs_bump_max(mut agg.last_act, row_str(row, 0u64), best)
+    let queued = db.query("SELECT agent_id FROM bb_active_runs WHERE status = 'queued'")?
+    for row in queued.rows {
+        let aid = row_str(row, 0u64)
+        if aid.is_empty() { continue }
+        agg.working.insert(aid.clone(), true)
+        fs_bump_map(mut agg.queued_runs, aid, 1i64)
     }
 }
 
-priv fn fs_load_msg_activity(mut db: bsqlite.Database, mut agg: FleetAgg) needs { std.sys.Fs } fails { bsqlite.Error } {
-    // Covering-index GROUP BY over idx_bb_messages_agent_created avoids N per-agent prepares.
-    let msgs = db.query("SELECT agent_id, COALESCE(MAX(created_ms), 0) FROM bb_messages GROUP BY agent_id")?
-    for row in msgs.rows { fs_bump_max(mut agg.last_act, row_str(row, 0u64), row_i64(row, 1u64)) }
-    if db.query("SELECT 1 FROM bb_board_tasks LIMIT 1")?.rows.is_empty() { return }
-    let tasks = db.query("SELECT lower(owner), COALESCE(MAX(updated_ms), 0), COALESCE(MAX(closed_ms), 0), COALESCE(MAX(created_ms), 0) FROM bb_board_tasks WHERE owner != '' GROUP BY lower(owner)")?
-    for row in tasks.rows {
-        let best = fs_max_i64(fs_max_i64(row_i64(row, 1u64), row_i64(row, 2u64)), row_i64(row, 3u64))
-        fs_bump_max(mut agg.last_act_ci, row_str(row, 0u64), best)
+priv fn fs_load_agent_activity_indexed(mut db: bsqlite.Database, mut agg: FleetAgg) needs { std.sys.Fs } fails { bsqlite.Error } {
+    // O(agents) read from trigger-maintained bb_fleet_activity + indexed unread
+    // mailbox scan (idx_bb_mailbox_status); 0 full-table scans on 85k+ rows.
+    let fa = db.query("SELECT src, key_val, last_ts, dirty FROM bb_fleet_activity")?
+    for row in fa.rows {
+        let src = row_str(row, 0u64)
+        let key = row_str(row, 1u64)
+        if key.is_empty() { continue }
+        let ts = if row_i64(row, 3u64) != 0i64 { fa_recompute_dirty(mut db, src, key)? } else { row_i64(row, 2u64) }
+        if src == "msg" || src == "run" {
+            fs_bump_max(mut agg.last_act, key, ts)
+        } else {
+            fs_bump_max(mut agg.last_act_ci, key, ts)
+        }
+    }
+    let unread_rs = db.query("SELECT to_agent FROM bb_mailbox WHERE status = 'unread'")?
+    for row in unread_rs.rows {
+        fs_bump_map(mut agg.unread_mail, std.text.ascii_lower_str(row_str(row, 0u64)), 1i64)
     }
 }
 
 priv fn fs_load_queues_agg(mut db: bsqlite.Database, mut agg: FleetAgg) needs { std.sys.Fs } fails { bsqlite.Error } {
-    fs_load_msg_activity(mut db, mut agg)?
-    if !db.query("SELECT 1 FROM bb_mailbox LIMIT 1")?.rows.is_empty() {
-        let mail_to = db.query("SELECT lower(to_agent), COALESCE(SUM(CASE WHEN status = 'unread' THEN 1 ELSE 0 END), 0), COALESCE(MAX(created_ms), 0) FROM bb_mailbox GROUP BY lower(to_agent)")?
-        for row in mail_to.rows {
-            let key = row_str(row, 0u64)
-            fs_bump_map(mut agg.unread_mail, key, row_i64(row, 1u64))
-            fs_bump_max(mut agg.last_act_ci, key, row_i64(row, 2u64))
-        }
-        let mail_from = db.query("SELECT lower(from_agent), COALESCE(MAX(created_ms), 0) FROM bb_mailbox WHERE from_agent != '' GROUP BY lower(from_agent)")?
-        for row in mail_from.rows { fs_bump_max(mut agg.last_act_ci, row_str(row, 0u64), row_i64(row, 1u64)) }
-    }
+    fs_load_agent_activity_indexed(mut db, mut agg)?
     if db.query("SELECT 1 FROM bb_steer_queue WHERE delivered = 0 LIMIT 1")?.rows.is_empty() { return }
     let steers = db.query("""
         SELECT CASE WHEN r.agent_id IS NOT NULL AND r.agent_id != '' THEN r.agent_id ELSE COALESCE(t.agent_id, '') END AS aid, COUNT(*)
@@ -210,9 +209,11 @@ priv fn fs_load_waits_agg(mut db: bsqlite.Database, mut agg: FleetAgg, now: i64)
         fs_bump_map(mut agg.pending_approvals, aid, cnt)
         fs_bump_map(mut agg.open_waits, aid, cnt)
     }
-    let w_res = try db.query_params("SELECT agent_id, COUNT(*) FROM bb_waits WHERE status IN ('open', 'waiting', 'pending') AND (COALESCE(expires_ms, 0) = 0 OR expires_ms > ?) GROUP BY agent_id", [sql_int(now)])
-    if w_res is .Ok(rs) {
-        for row in rs.rows { fs_bump_map(mut agg.open_waits, row_str(row, 0u64), row_i64(row, 1u64)) }
+    for wst in ["open", "waiting", "pending"] {
+        let w_res = try db.query_params("SELECT agent_id FROM bb_waits WHERE status = ? AND (COALESCE(expires_ms, 0) = 0 OR expires_ms > ?)", [sql_text(wst), sql_int(now)])
+        if w_res is .Ok(rs) {
+            for row in rs.rows { fs_bump_map(mut agg.open_waits, row_str(row, 0u64), 1i64) }
+        }
     }
     let has_ew = db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bb_event_waits' LIMIT 1")?
     if !has_ew.rows.is_empty() {

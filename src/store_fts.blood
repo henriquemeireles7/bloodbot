@@ -1,0 +1,219 @@
+namespace bloodbot
+
+// FTS5 full-text search indexes for bb_memories and bb_board_tasks, plus
+// covering indexes and trigger-maintained bb_fleet_activity for O(agents)
+// /api/agents/status (zero full-table scans).
+
+priv const STORE_MEMORY_M_COLS: str = "m.id, m.agent_id, m.scope, m.inclusion, m.label, m.content, m.created_ms, m.updated_ms"
+priv const BOARD_TASK_T_COLS: str = "t.id, t.parent_id, t.title, t.project, t.owner, t.kind, t.status, t.tags_csv, t.priority, t.why, t.proof_plan, t.result, t.proof_ref, t.what_changed, t.unchecked, t.lesson, t.speed_note, t.created_ms, t.updated_ms, t.closed_ms"
+
+priv fn init_memories_fts(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let existed = db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bb_memories_fts' LIMIT 1")?
+    if bloodkit.sqlite.fts5_create_table(mut db, "bb_memories_fts", ["label", "content"], "bb_memories", "rowid") is .Err(_) {
+        fail bsqlite.Error.Io
+    }
+    let triggers = """
+        CREATE TRIGGER IF NOT EXISTS bb_memories_ai AFTER INSERT ON bb_memories BEGIN
+            INSERT INTO bb_memories_fts(rowid, label, content) VALUES (new.rowid, new.label, new.content);
+        END;
+        CREATE TRIGGER IF NOT EXISTS bb_memories_ad AFTER DELETE ON bb_memories BEGIN
+            INSERT INTO bb_memories_fts(bb_memories_fts, rowid, label, content) VALUES('delete', old.rowid, old.label, old.content);
+        END;
+        CREATE TRIGGER IF NOT EXISTS bb_memories_au AFTER UPDATE ON bb_memories BEGIN
+            INSERT INTO bb_memories_fts(bb_memories_fts, rowid, label, content) VALUES('delete', old.rowid, old.label, old.content);
+            INSERT INTO bb_memories_fts(rowid, label, content) VALUES (new.rowid, new.label, new.content);
+        END;
+    """
+    let _ = db.exec(triggers)?
+    if existed.rows.is_empty() {
+        let has_rows = db.query("SELECT 1 FROM bb_memories LIMIT 1")?
+        if !has_rows.rows.is_empty() {
+            let _ = db.exec("INSERT INTO bb_memories_fts(rowid, label, content) SELECT rowid, label, content FROM bb_memories")?
+        }
+    }
+}
+
+priv fn init_board_tasks_fts(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let existed = db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bb_board_tasks_fts' LIMIT 1")?
+    if bloodkit.sqlite.fts5_create_table(mut db, "bb_board_tasks_fts", ["id", "title", "why", "result", "lesson", "tags_csv"], "bb_board_tasks", "rowid") is .Err(_) {
+        fail bsqlite.Error.Io
+    }
+    let triggers = """
+        CREATE TRIGGER IF NOT EXISTS bb_board_tasks_ai AFTER INSERT ON bb_board_tasks BEGIN
+            INSERT INTO bb_board_tasks_fts(rowid, id, title, why, result, lesson, tags_csv) VALUES (new.rowid, new.id, new.title, new.why, new.result, new.lesson, new.tags_csv);
+        END;
+        CREATE TRIGGER IF NOT EXISTS bb_board_tasks_ad AFTER DELETE ON bb_board_tasks BEGIN
+            INSERT INTO bb_board_tasks_fts(bb_board_tasks_fts, rowid, id, title, why, result, lesson, tags_csv) VALUES('delete', old.rowid, old.id, old.title, old.why, old.result, old.lesson, old.tags_csv);
+        END;
+        CREATE TRIGGER IF NOT EXISTS bb_board_tasks_au AFTER UPDATE ON bb_board_tasks BEGIN
+            INSERT INTO bb_board_tasks_fts(bb_board_tasks_fts, rowid, id, title, why, result, lesson, tags_csv) VALUES('delete', old.rowid, old.id, old.title, old.why, old.result, old.lesson, old.tags_csv);
+            INSERT INTO bb_board_tasks_fts(rowid, id, title, why, result, lesson, tags_csv) VALUES (new.rowid, new.id, new.title, new.why, new.result, new.lesson, new.tags_csv);
+        END;
+    """
+    let _ = db.exec(triggers)?
+    if existed.rows.is_empty() {
+        let has_rows = db.query("SELECT 1 FROM bb_board_tasks LIMIT 1")?
+        if !has_rows.rows.is_empty() {
+            let _ = db.exec("INSERT INTO bb_board_tasks_fts(rowid, id, title, why, result, lesson, tags_csv) SELECT rowid, id, title, why, result, lesson, tags_csv FROM bb_board_tasks")?
+        }
+    }
+}
+
+priv fn ensure_fleet_status_indexes(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let existed = db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bb_fleet_activity' LIMIT 1")?
+    let _ = db.exec("""
+        CREATE INDEX IF NOT EXISTS idx_bb_active_runs_agent_upd ON bb_active_runs(agent_id, updated_ms DESC);
+        CREATE INDEX IF NOT EXISTS idx_bb_active_runs_agent_end ON bb_active_runs(agent_id, ended_ms DESC);
+        CREATE INDEX IF NOT EXISTS idx_bb_active_runs_agent_start ON bb_active_runs(agent_id, started_ms DESC);
+        CREATE INDEX IF NOT EXISTS idx_bb_tasks_owner_nc_upd ON bb_board_tasks(owner COLLATE NOCASE, updated_ms DESC);
+        CREATE INDEX IF NOT EXISTS idx_bb_mailbox_to_nc_cre ON bb_mailbox(to_agent COLLATE NOCASE, created_ms DESC);
+        CREATE INDEX IF NOT EXISTS idx_bb_mailbox_from_nc_cre ON bb_mailbox(from_agent COLLATE NOCASE, created_ms DESC);
+        CREATE TABLE IF NOT EXISTS bb_fleet_activity (
+            src TEXT NOT NULL,
+            key_val TEXT NOT NULL,
+            last_ts INTEGER NOT NULL DEFAULT 0,
+            dirty INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (src, key_val)
+        );
+        CREATE TRIGGER IF NOT EXISTS bb_fa_msg_ai AFTER INSERT ON bb_messages BEGIN
+            INSERT OR REPLACE INTO bb_fleet_activity(src, key_val, last_ts, dirty) VALUES ('msg', new.agent_id, 0, 1);
+        END;
+        CREATE TRIGGER IF NOT EXISTS bb_fa_msg_au AFTER UPDATE ON bb_messages BEGIN
+            INSERT OR REPLACE INTO bb_fleet_activity(src, key_val, last_ts, dirty) VALUES ('msg', old.agent_id, 0, 1);
+            INSERT OR REPLACE INTO bb_fleet_activity(src, key_val, last_ts, dirty) VALUES ('msg', new.agent_id, 0, 1);
+        END;
+        CREATE TRIGGER IF NOT EXISTS bb_fa_msg_ad AFTER DELETE ON bb_messages BEGIN
+            INSERT OR REPLACE INTO bb_fleet_activity(src, key_val, last_ts, dirty) VALUES ('msg', old.agent_id, 0, 1);
+        END;
+        CREATE TRIGGER IF NOT EXISTS bb_fa_run_ai AFTER INSERT ON bb_active_runs BEGIN
+            INSERT OR REPLACE INTO bb_fleet_activity(src, key_val, last_ts, dirty) VALUES ('run', new.agent_id, 0, 1);
+        END;
+        CREATE TRIGGER IF NOT EXISTS bb_fa_run_au AFTER UPDATE ON bb_active_runs BEGIN
+            INSERT OR REPLACE INTO bb_fleet_activity(src, key_val, last_ts, dirty) VALUES ('run', old.agent_id, 0, 1);
+            INSERT OR REPLACE INTO bb_fleet_activity(src, key_val, last_ts, dirty) VALUES ('run', new.agent_id, 0, 1);
+        END;
+        CREATE TRIGGER IF NOT EXISTS bb_fa_run_ad AFTER DELETE ON bb_active_runs BEGIN
+            INSERT OR REPLACE INTO bb_fleet_activity(src, key_val, last_ts, dirty) VALUES ('run', old.agent_id, 0, 1);
+        END;
+        CREATE TRIGGER IF NOT EXISTS bb_fa_task_ai AFTER INSERT ON bb_board_tasks BEGIN
+            INSERT OR REPLACE INTO bb_fleet_activity(src, key_val, last_ts, dirty) VALUES ('task', lower(new.owner), 0, 1);
+        END;
+        CREATE TRIGGER IF NOT EXISTS bb_fa_task_au AFTER UPDATE ON bb_board_tasks BEGIN
+            INSERT OR REPLACE INTO bb_fleet_activity(src, key_val, last_ts, dirty) VALUES ('task', lower(old.owner), 0, 1);
+            INSERT OR REPLACE INTO bb_fleet_activity(src, key_val, last_ts, dirty) VALUES ('task', lower(new.owner), 0, 1);
+        END;
+        CREATE TRIGGER IF NOT EXISTS bb_fa_task_ad AFTER DELETE ON bb_board_tasks BEGIN
+            INSERT OR REPLACE INTO bb_fleet_activity(src, key_val, last_ts, dirty) VALUES ('task', lower(old.owner), 0, 1);
+        END;
+        CREATE TRIGGER IF NOT EXISTS bb_fa_mb_ai AFTER INSERT ON bb_mailbox BEGIN
+            INSERT OR REPLACE INTO bb_fleet_activity(src, key_val, last_ts, dirty) VALUES ('mb_to', lower(new.to_agent), 0, 1);
+            INSERT OR REPLACE INTO bb_fleet_activity(src, key_val, last_ts, dirty) VALUES ('mb_from', lower(new.from_agent), 0, 1);
+        END;
+        CREATE TRIGGER IF NOT EXISTS bb_fa_mb_au AFTER UPDATE ON bb_mailbox BEGIN
+            INSERT OR REPLACE INTO bb_fleet_activity(src, key_val, last_ts, dirty) VALUES ('mb_to', lower(old.to_agent), 0, 1);
+            INSERT OR REPLACE INTO bb_fleet_activity(src, key_val, last_ts, dirty) VALUES ('mb_to', lower(new.to_agent), 0, 1);
+            INSERT OR REPLACE INTO bb_fleet_activity(src, key_val, last_ts, dirty) VALUES ('mb_from', lower(old.from_agent), 0, 1);
+            INSERT OR REPLACE INTO bb_fleet_activity(src, key_val, last_ts, dirty) VALUES ('mb_from', lower(new.from_agent), 0, 1);
+        END;
+        CREATE TRIGGER IF NOT EXISTS bb_fa_mb_ad AFTER DELETE ON bb_mailbox BEGIN
+            INSERT OR REPLACE INTO bb_fleet_activity(src, key_val, last_ts, dirty) VALUES ('mb_to', lower(old.to_agent), 0, 1);
+            INSERT OR REPLACE INTO bb_fleet_activity(src, key_val, last_ts, dirty) VALUES ('mb_from', lower(old.from_agent), 0, 1);
+        END;
+    """)?
+    if existed.rows.is_empty() {
+        let _ = db.exec("""
+            INSERT OR REPLACE INTO bb_fleet_activity(src, key_val, last_ts, dirty)
+            SELECT 'msg', agent_id, COALESCE(MAX(created_ms), 0), 0 FROM bb_messages WHERE agent_id != '' GROUP BY agent_id;
+            INSERT OR REPLACE INTO bb_fleet_activity(src, key_val, last_ts, dirty)
+            SELECT 'run', agent_id, max(max(COALESCE(MAX(updated_ms), 0), COALESCE(MAX(ended_ms), 0)), COALESCE(MAX(started_ms), 0)), 0 FROM bb_active_runs WHERE agent_id != '' GROUP BY agent_id;
+            INSERT OR REPLACE INTO bb_fleet_activity(src, key_val, last_ts, dirty)
+            SELECT 'task', lower(owner), max(max(COALESCE(MAX(updated_ms), 0), COALESCE(MAX(closed_ms), 0)), COALESCE(MAX(created_ms), 0)), 0 FROM bb_board_tasks WHERE owner != '' GROUP BY lower(owner);
+            INSERT OR REPLACE INTO bb_fleet_activity(src, key_val, last_ts, dirty)
+            SELECT 'mb_to', lower(to_agent), COALESCE(MAX(created_ms), 0), 0 FROM bb_mailbox WHERE to_agent != '' GROUP BY lower(to_agent);
+            INSERT OR REPLACE INTO bb_fleet_activity(src, key_val, last_ts, dirty)
+            SELECT 'mb_from', lower(from_agent), COALESCE(MAX(created_ms), 0), 0 FROM bb_mailbox WHERE from_agent != '' GROUP BY lower(from_agent);
+        """)?
+    }
+}
+
+priv fn fa_max_one(mut db: bsqlite.Database, sql: str, key: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    if key.is_empty() { return 0i64 }
+    let rs = db.query_params(sql, [sql_text(key)])?
+    if rs.rows.is_empty() { 0i64 } else { row_i64(rs.rows[0u64], 0u64) }
+}
+
+priv fn fa_recompute_dirty(mut db: bsqlite.Database, src: str, key_val: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let ts = if src == "msg" {
+        fa_max_one(mut db, "SELECT created_ms FROM bb_messages WHERE agent_id = ? ORDER BY created_ms DESC LIMIT 1", key_val)?
+    } else if src == "run" {
+        let a = fa_max_one(mut db, "SELECT updated_ms FROM bb_active_runs WHERE agent_id = ? ORDER BY updated_ms DESC LIMIT 1", key_val)?
+        let b = fa_max_one(mut db, "SELECT ended_ms FROM bb_active_runs WHERE agent_id = ? ORDER BY ended_ms DESC LIMIT 1", key_val)?
+        let c = fa_max_one(mut db, "SELECT started_ms FROM bb_active_runs WHERE agent_id = ? ORDER BY started_ms DESC LIMIT 1", key_val)?
+        fs_max_i64(fs_max_i64(a, b), c)
+    } else if src == "task" {
+        let rs = db.query_params("SELECT COALESCE(MAX(updated_ms), 0), COALESCE(MAX(closed_ms), 0), COALESCE(MAX(created_ms), 0) FROM bb_board_tasks WHERE owner = ? COLLATE NOCASE", [sql_text(key_val)])?
+        if rs.rows.is_empty() { 0i64 } else { fs_max_i64(fs_max_i64(row_i64(rs.rows[0u64], 0u64), row_i64(rs.rows[0u64], 1u64)), row_i64(rs.rows[0u64], 2u64)) }
+    } else if src == "mb_to" {
+        fa_max_one(mut db, "SELECT created_ms FROM bb_mailbox WHERE to_agent = ? COLLATE NOCASE ORDER BY created_ms DESC LIMIT 1", key_val)?
+    } else if src == "mb_from" {
+        fa_max_one(mut db, "SELECT created_ms FROM bb_mailbox WHERE from_agent = ? COLLATE NOCASE ORDER BY created_ms DESC LIMIT 1", key_val)?
+    } else {
+        0i64
+    }
+    if ts > 0i64 {
+        let _u = try db.exec_params("INSERT OR REPLACE INTO bb_fleet_activity(src, key_val, last_ts, dirty) VALUES (?, ?, ?, 0)", [sql_text(src), sql_text(key_val), sql_int(ts)])
+    } else {
+        let _d = try db.exec_params("DELETE FROM bb_fleet_activity WHERE src = ? AND key_val = ?", [sql_text(src), sql_text(key_val)])
+    }
+    ts
+}
+
+priv fn store_search_memories_rows(mut db: bsqlite.Database, agent_id: str, query: str, limit: i64) -> bsqlite.RowSet needs { std.sys.Fs } fails { bsqlite.Error } {
+    let lim = if limit <= 0i64 { 50i64 } else { limit }
+    let pat = "%${query}%"
+    let fts_q = th_fts_query(query)
+    if !fts_q.is_empty() {
+        let fts_res = if agent_id.is_empty() {
+            let params: Vec<bsqlite.OwnedVal> = [sql_text(fts_q), sql_text(pat), sql_text(pat), sql_int(lim)]
+            try db.query_params(
+                "SELECT ${STORE_MEMORY_M_COLS} FROM bb_memories_fts f JOIN bb_memories m ON m.rowid = f.rowid WHERE bb_memories_fts MATCH ? AND (m.label LIKE ? OR m.content LIKE ?) ORDER BY m.updated_ms DESC LIMIT ?",
+                params,
+            )
+        } else {
+            let params: Vec<bsqlite.OwnedVal> = [sql_text(fts_q), sql_text(agent_id), sql_text(pat), sql_text(pat), sql_int(lim)]
+            try db.query_params(
+                "SELECT ${STORE_MEMORY_M_COLS} FROM bb_memories_fts f JOIN bb_memories m ON m.rowid = f.rowid WHERE bb_memories_fts MATCH ? AND (m.agent_id = ? OR m.scope = 'shared') AND (m.label LIKE ? OR m.content LIKE ?) ORDER BY m.updated_ms DESC LIMIT ?",
+                params,
+            )
+        }
+        if fts_res is .Ok(rows) { return rows }
+    }
+    if agent_id.is_empty() {
+        let params: Vec<bsqlite.OwnedVal> = [sql_text(pat), sql_text(pat), sql_int(lim)]
+        return db.query_params("SELECT ${STORE_MEMORY_COLS} FROM bb_memories WHERE label LIKE ? OR content LIKE ? ORDER BY updated_ms DESC LIMIT ?", params)?
+    }
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(agent_id), sql_text(pat), sql_text(pat), sql_int(lim)]
+    db.query_params("SELECT ${STORE_MEMORY_COLS} FROM bb_memories WHERE (agent_id = ? OR scope = 'shared') AND (label LIKE ? OR content LIKE ?) ORDER BY updated_ms DESC LIMIT ?", params)?
+}
+
+priv fn board_search_rows(mut db: bsqlite.Database, query: str, limit: i64) -> bsqlite.RowSet needs { std.sys.Fs } fails { bsqlite.Error } {
+    let lim = if limit <= 0i64 { 50i64 } else { limit }
+    let pat = "%${query}%"
+    let fts_q = th_fts_query(query)
+    if !fts_q.is_empty() {
+        let fts_params: Vec<bsqlite.OwnedVal> = [
+            sql_text(fts_q), sql_text(pat), sql_text(pat), sql_text(pat),
+            sql_text(pat), sql_text(pat), sql_text(pat), sql_int(lim),
+        ]
+        let fts_res = try db.query_params(
+            "SELECT ${BOARD_TASK_T_COLS} FROM bb_board_tasks_fts f JOIN bb_board_tasks t ON t.rowid = f.rowid WHERE bb_board_tasks_fts MATCH ? AND (t.title LIKE ? OR t.why LIKE ? OR t.result LIKE ? OR t.lesson LIKE ? OR t.tags_csv LIKE ? OR t.id LIKE ?) ORDER BY t.updated_ms DESC LIMIT ?",
+            fts_params,
+        )
+        if fts_res is .Ok(rows) { return rows }
+    }
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(pat), sql_text(pat), sql_text(pat), sql_text(pat),
+        sql_text(pat), sql_text(pat), sql_int(lim),
+    ]
+    db.query_params("SELECT ${BOARD_TASK_COLS} FROM bb_board_tasks WHERE title LIKE ? OR why LIKE ? OR result LIKE ? OR lesson LIKE ? OR tags_csv LIKE ? OR id LIKE ? ORDER BY updated_ms DESC LIMIT ?", params)?
+}

@@ -366,7 +366,7 @@ test "sec-b speed wins: schema v4 creates bb_routine_runs + bb_reactive_wakes, u
             let db = open_store(db_path)?
             defer bsqlite.Database.close(move db)
             let v_rs = db.query("PRAGMA user_version")?
-            assert !v_rs.rows.is_empty() && row_i64(v_rs.rows[0u64], 0u64) == 4i64
+            assert !v_rs.rows.is_empty() && row_i64(v_rs.rows[0u64], 0u64) == STORE_SCHEMA_VERSION
             let tbl_rs = db.query("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('bb_routine_runs', 'bb_reactive_wakes')")?
             assert !tbl_rs.rows.is_empty() && row_i64(tbl_rs.rows[0u64], 0u64) == 2i64
 
@@ -384,7 +384,7 @@ test "sec-b speed wins: schema v4 creates bb_routine_runs + bb_reactive_wakes, u
         let db2 = open_store(db_path)?
         defer bsqlite.Database.close(move db2)
         let v2_rs = db2.query("PRAGMA user_version")?
-        assert !v2_rs.rows.is_empty() && row_i64(v2_rs.rows[0u64], 0u64) == 4i64
+        assert !v2_rs.rows.is_empty() && row_i64(v2_rs.rows[0u64], 0u64) == STORE_SCHEMA_VERSION
         let tbl2_rs = db2.query("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('bb_routine_runs', 'bb_reactive_wakes')")?
         assert !tbl2_rs.rows.is_empty() && row_i64(tbl2_rs.rows[0u64], 0u64) == 2i64
     }

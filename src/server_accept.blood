@@ -16,6 +16,7 @@ priv const ROUTINE_TICK_MS: i64 = 60_000i64
 priv struct IdleConn {
     raw: i32,
     since_ms: i64,
+    rd: ConnReadBuf = ConnReadBuf {},
 }
 
 /// Index of the waiting socket `raw`, or none.
@@ -28,25 +29,38 @@ priv fn idle_index(idle: [IdleConn], raw: i32) -> Option<u64> {
     .None
 }
 
-/// Waiting sockets older than the limit, oldest first, plus the oldest ones
-/// over the cap. Pure, so a test can check it.
+/// Waiting sockets older than the limit (idle timeout or active read deadline),
+/// oldest first, plus the oldest ones over the cap. Pure, so a test can check it.
 priv fn idle_expired(idle: [IdleConn], now: i64) -> Vec<i32> {
     let out = Vec.new<i32>()
     let over = if idle.len() > IDLE_CONN_CAP { idle.len() - IDLE_CONN_CAP } else { 0u64 }
     let i = 0u64
     while i < idle.len() {
-        if i < over || now - idle[i].since_ms >= IDLE_CONN_MAX_MS { out.push(idle[i].raw) }
+        let expired = if idle[i].rd.reading {
+            now >= idle[i].rd.deadline_ms
+        } else {
+            now - idle[i].since_ms >= IDLE_CONN_MAX_MS
+        }
+        if i < over || expired { out.push(idle[i].raw) }
         i = i + 1u64
     }
     out
 }
 
 /// How long the loop may sleep: forever-ish when nothing waits, else until
-/// the oldest silent socket expires, and never past the next routine tick.
+/// the earliest silent socket or partial-request deadline expires, and never
+/// past the next routine tick.
 priv fn wait_budget_ns(idle: [IdleConn], now: i64, last_tick: i64) -> u64 {
-    let until_tick = std.num.max(1i64, ROUTINE_TICK_MS - (now - last_tick))
-    let ms = if idle.is_empty() { until_tick } else {
-        std.num.min(until_tick, std.num.max(1i64, IDLE_CONN_MAX_MS - (now - idle[0u64].since_ms)))
+    let ms = std.num.max(1i64, ROUTINE_TICK_MS - (now - last_tick))
+    let i = 0u64
+    while i < idle.len() {
+        let rem = if idle[i].rd.reading {
+            idle[i].rd.deadline_ms - now
+        } else {
+            IDLE_CONN_MAX_MS - (now - idle[i].since_ms)
+        }
+        ms = std.num.min(ms, std.num.max(1i64, rem))
+        i = i + 1u64
     }
     ms.to_u64() * 1_000_000u64
 }
@@ -58,8 +72,8 @@ priv fn drop_idle(mut p: std.sys.Poller, mut idle: Vec<IdleConn>, raw: i32) need
     }
 }
 
-priv fn park_conn(
-    mut p: std.sys.Poller, mut idle: Vec<IdleConn>, move conn: std.os.Fd,
+priv fn park_conn_state(
+    mut p: std.sys.Poller, mut idle: Vec<IdleConn>, move conn: std.os.Fd, move rd: ConnReadBuf,
 ) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
     let raw = std.os.into_raw(move conn)
     let tok = std.sys.Token { raw: raw.to_u64() + 1u64 }
@@ -68,72 +82,42 @@ priv fn park_conn(
         true
     } catch { std.sys.IoError { .. } => false }
     if parked {
-        idle.push(IdleConn { raw: raw, since_ms: now_ms() })
+        idle.push(IdleConn { raw: raw, since_ms: now_ms(), rd: move rd })
         return
     }
     std.sys.Net.close_quiet(std.os.from_raw(raw))
-}
-
-priv fn serve_conn_ka(
-    mut db: bsqlite.Database, mut cache: ServerCache, mut p: std.sys.Poller, mut idle: Vec<IdleConn>,
-    move conn: std.os.Fd, db_path: str, repo_dir: str,
-) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Poll } {
-    let bursts = 0i64
-    loop {
-        let keep = handle_connection_step(mut db, mut cache, conn, db_path, repo_dir, true)
-        if !keep {
-            std.sys.Net.close_quiet(move conn)
-            return
-        }
-        bursts += 1i64
-        let more = try { std.sys.Net.readable(conn)? } catch { std.sys.IoError { .. } => 0u64 }
-        if more == 0u64 || bursts >= 16i64 {
-            park_conn(mut p, mut idle, move conn)
-            return
-        }
-    }
 }
 
 priv fn serve_ready(
     mut db: bsqlite.Database, mut cache: ServerCache, mut p: std.sys.Poller, mut idle: Vec<IdleConn>,
     raw: i32, db_path: str, repo_dir: str,
 ) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Poll } {
-    // Keep the fd registered in Poller across keep-alive turns (0 epoll_ctl
-    // syscalls on the hot reuse path); only deregister when the socket closes.
+    let .Some(idx) = idle_index(idle.view_of(), raw) else { return }
     let conn = std.os.from_raw(raw)
-    let bursts = 0i64
-    loop {
-        let keep = handle_connection_step(mut db, mut cache, conn, db_path, repo_dir, true)
-        if !keep {
-            drop_idle(mut p, mut idle, raw)
-            std.sys.Net.close_quiet(move conn)
-            return
-        }
-        bursts += 1i64
-        let more = try { std.sys.Net.readable(conn)? } catch { std.sys.IoError { .. } => 0u64 }
-        if more == 0u64 || bursts >= 16i64 {
-            let _keep_raw = std.os.into_raw(move conn)
-            if idle_index(idle.view_of(), raw) is .Some(idx) {
-                idle[idx].since_ms = now_ms()
-            }
-            return
-        }
+    let keep = conn_drive_nb(mut db, mut cache, conn, mut idle[idx].rd, db_path, repo_dir)
+    if !keep {
+        drop_idle(mut p, mut idle, raw)
+        std.sys.Net.close_quiet(move conn)
+        return
     }
+    let _keep_raw = std.os.into_raw(move conn)
+    idle[idx].since_ms = now_ms()
 }
 
-/// Takes a new socket: answers at once when its request is already here,
-/// else parks it until it has one.
+/// Takes a new socket: drives non-blocking reads immediately (serving fast
+/// requests with zero Poll overhead) and parks partial/idle sockets in Poller.
 priv fn take_conn(
     mut db: bsqlite.Database, mut cache: ServerCache, mut p: std.sys.Poller, mut idle: Vec<IdleConn>,
     move conn: std.os.Fd, db_path: str, repo_dir: str,
 ) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Poll } {
     let _nb = try std.sys.Net.set_nonblocking(conn, true)
-    let ready = try { std.sys.Net.readable(conn)? } catch { std.sys.IoError { .. } => 1u64 }
-    if ready > 0u64 {
-        serve_conn_ka(mut db, mut cache, mut p, mut idle, move conn, db_path, repo_dir)
+    let rd = ConnReadBuf {}
+    let keep = conn_drive_nb(mut db, mut cache, conn, mut rd, db_path, repo_dir)
+    if !keep {
+        std.sys.Net.close_quiet(move conn)
         return
     }
-    park_conn(mut p, mut idle, move conn)
+    park_conn_state(mut p, mut idle, move conn, move rd)
 }
 
 priv fn routine_tick_at(mut db: bsqlite.Database, mut cache: ServerCache, db_path: str, now: i64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random } {
@@ -188,8 +172,14 @@ priv fn serve_poll_loop(
         }
         tick_now = now_ms()
         for raw in idle_expired(idle.view_of(), tick_now) {
+            let send_408 = match idle_index(idle.view_of(), raw) {
+                .Some(idx) => idle[idx].rd.reading
+                .None => false
+            }
             drop_idle(mut p, mut idle, raw)
-            std.sys.Net.close_quiet(std.os.from_raw(raw))
+            let conn = std.os.from_raw(raw)
+            if send_408 { let _ = conn_send_reply(conn, http_error(408u16, "Request read timed out"), false) }
+            std.sys.Net.close_quiet(move conn)
         }
         routine_tick_at(mut db, mut cache, db_path, tick_now)
     }

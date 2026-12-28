@@ -1,0 +1,181 @@
+namespace bloodbot
+
+// Non-blocking incremental HTTP/1.1 connection reader for the single-threaded
+// Poll loop. Each socket keeps its own ConnReadBuf so partial headers or
+// partial POST bodies park in std.sys.Poller on WouldBlock without blocking
+// healthy clients (zero std.time.sleep in the event loop).
+
+priv const CONN_READ_MAX_CHUNKS: i64 = 8i64
+
+priv struct ConnReadBuf {
+    buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(0u64)
+    have_headers: bool = false
+    hdr_end: u64 = 0u64
+    meta: HeaderMeta = HeaderMeta {}
+    last_event_id: str = ""
+    reading: bool = false
+    deadline_ms: i64 = 0i64
+}
+
+priv enum ConnReadStep {
+    NeedMore
+    Ready(HttpRequest, bool)
+    Error(HttpResponse)
+    Closed
+}
+
+/// O(N) incremental scan for `\r\n\r\n` starting at `start`.
+priv fn find_crlf_crlf_from(bs: [u8], start: u64) -> Option<u64> {
+    if start >= bs.len() { return .None }
+    match find_crlf_crlf(bs[start..bs.len()]) {
+        .Some(rel) => .Some(start + rel)
+        .None => .None
+    }
+}
+
+priv fn conn_read_reset(mut st: ConnReadBuf, leftover: [u8], now: i64) {
+    let next = std.bytes.Bytes.with_capacity(leftover.len)
+    for b in leftover { next.push_byte(b) }
+    st.buf = move next
+    st.have_headers = false
+    st.hdr_end = 0u64
+    st.meta = HeaderMeta {}
+    st.last_event_id = ""
+    st.reading = leftover.len > 0u64
+    st.deadline_ms = if leftover.len > 0u64 { now + HTTP_READ_TIMEOUT_MS } else { 0i64 }
+}
+
+priv fn conn_try_parse_headers(
+    fd: std.os.Fd, mut st: ConnReadBuf, prev_len: u64, cache: ServerCache,
+) -> Option<HttpResponse> needs { std.sys.Net, std.sys.Clock, std.sys.Env } {
+    let scan_from = if prev_len >= 3u64 { prev_len - 3u64 } else { 0u64 }
+    if find_crlf_crlf_from(st.buf.view_of(), scan_from) is .Some(pos) {
+        st.have_headers = true
+        st.hdr_end = pos + 4u64
+        let hdr_block = std.text.from_utf8_lossy(st.buf.view_of()[0u64..pos])
+        st.last_event_id = srv_extract_last_event_id(hdr_block)
+        match validate_http_head(fd, hdr_block, st.buf.len(), st.hdr_end, cache) {
+            .Ok(m) => { st.meta = m; return .None }
+            .Err(e) => return .Some(e)
+        }
+    }
+    if st.buf.len() >= MAX_HTTP_HEADER_BYTES {
+        return .Some(http_error(400u16, "HTTP headers too large"))
+    }
+    .None
+}
+
+priv fn conn_finish_ready(mut st: ConnReadBuf, now: i64) -> ConnReadStep {
+    let req_len = st.hdr_end + st.meta.clen
+    let view = st.buf.view_of()
+    let body = if st.meta.clen > 0u64 { std.text.from_utf8_lossy(view[st.hdr_end..req_len]) } else { "" }
+    let guarded = st.meta.guarded
+    let req = HttpRequest {
+        method: st.meta.method.clone(), path: st.meta.path.clone(), query: st.meta.query.clone(),
+        auth_header: st.meta.auth.clone(), host_header: st.meta.host.clone(),
+        origin_header: st.meta.origin.clone(), referer_header: st.meta.referer.clone(),
+        fetch_site: st.meta.fetch_site.clone(), if_none_match: st.meta.if_none_match.clone(),
+        last_event_id: st.last_event_id.clone(), freewill_sig: st.meta.freewill_sig.clone(),
+        webhook_secret: st.meta.webhook_secret.clone(), webhook_sig: st.meta.webhook_sig.clone(),
+        cookie_header: st.meta.cookie.clone(), forwarded_proto: st.meta.forwarded_proto.clone(),
+        forwarded_for: st.meta.forwarded_for.clone(), accept_gzip: st.meta.accept_gzip,
+        keep_alive: st.meta.keep_alive, content_length: st.meta.clen, body: move body,
+    }
+    let tail_len = if view.len() > req_len { view.len() - req_len } else { 0u64 }
+    let leftover = std.bytes.Bytes.with_capacity(tail_len)
+    for i in req_len..view.len() { leftover.push_byte(view[i]) }
+    conn_read_reset(mut st, leftover.view_of(), now)
+    .Ready(move req, guarded)
+}
+
+priv fn conn_read_once(
+    fd: std.os.Fd, mut st: ConnReadBuf, cache: ServerCache, now: i64, max_total: u64,
+) -> Option<ConnReadStep> needs { std.sys.Net, std.sys.Clock, std.sys.Env } {
+    if st.buf.len() >= max_total { return .Some(.Error(http_error(413u16, "Request too large"))) }
+    let prev_len = st.buf.len()
+    let want = std.num.min(32_768u64, max_total - prev_len)
+    let got: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.recv_upto(fd, mut st.buf, want)?) } catch { e => .Err(e) }
+    match got {
+        .Ok(0u64) => {
+            if st.buf.is_empty() { return .Some(.Closed) }
+            return .Some(.Error(http_error(400u16, "Malformed HTTP request")))
+        }
+        .Ok(_) => {
+            if !st.reading { st.reading = true; st.deadline_ms = now + HTTP_READ_TIMEOUT_MS }
+            if !st.have_headers {
+                if conn_try_parse_headers(fd, mut st, prev_len, cache) is .Some(err) { return .Some(.Error(err)) }
+            }
+            if st.have_headers && st.buf.len() >= st.hdr_end + st.meta.clen {
+                return .Some(conn_finish_ready(mut st, now))
+            }
+            .None
+        }
+        .Err(std.sys.IoError { kind, .. }) => {
+            if kind is .WouldBlock {
+                if st.reading && now >= st.deadline_ms {
+                    return .Some(.Error(http_error(408u16, "Request read timed out")))
+                }
+                return .Some(.NeedMore)
+            }
+            .Some(.Closed)
+        }
+    }
+}
+
+priv fn conn_read_step(
+    fd: std.os.Fd, mut st: ConnReadBuf, cache: ServerCache, now: i64,
+) -> ConnReadStep needs { std.sys.Net, std.sys.Clock, std.sys.Env } {
+    if !st.have_headers && !st.buf.is_empty() {
+        if conn_try_parse_headers(fd, mut st, 0u64, cache) is .Some(err) { return .Error(err) }
+    }
+    if st.have_headers && st.buf.len() >= st.hdr_end + st.meta.clen {
+        return conn_finish_ready(mut st, now)
+    }
+    let max_total = MAX_HTTP_HEADER_BYTES + MAX_HTTP_BODY_BYTES
+    let chunks = 0i64
+    while chunks < CONN_READ_MAX_CHUNKS {
+        if conn_read_once(fd, mut st, cache, now, max_total) is .Some(done) { return done }
+        chunks += 1i64
+    }
+    .NeedMore
+}
+
+priv fn conn_send_reply(conn: std.os.Fd, res: HttpResponse, ka: bool) -> bool needs { std.sys.Net } {
+    let ok: bool = try {
+        send_http_response(conn, res, ka)?
+        if !ka { std.sys.Net.shutdown_write(conn)? }
+        true
+    } catch { std.sys.IoError { .. } => false }
+    ok && ka
+}
+
+/// Drive non-blocking reads and HTTP/1.1 keep-alive responses on `conn`.
+/// Returns true if the socket must stay parked in the poller, false if it must close.
+priv fn conn_drive_nb(
+    mut db: bsqlite.Database, mut cache: ServerCache, conn: std.os.Fd, mut st: ConnReadBuf,
+    db_path: str, repo_dir: str,
+) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
+    let bursts = 0i64
+    while bursts < 16i64 {
+        let now = now_ms()
+        match move conn_read_step(conn, mut st, cache, now) {
+            .NeedMore => return true
+            .Closed => return false
+            .Error(err_res) => {
+                let _ = conn_send_reply(conn, err_res, false)
+                return false
+            }
+            .Ready(req, guarded) => {
+                let want_ka = req.keep_alive
+                let out = srv_respond(mut db, mut cache, req, db_path, repo_dir, guarded)
+                let can_ka = want_ka && !out.is_sse && out.status != 400u16 && out.status != 408u16 && out.status != 413u16
+                if !conn_send_reply(conn, out, can_ka) { return false }
+                bursts += 1i64
+                if !st.buf.is_empty() { continue }
+                let more = try { std.sys.Net.readable(conn)? } catch { std.sys.IoError { .. } => 0u64 }
+                if more == 0u64 { return true }
+            }
+        }
+    }
+    true
+}

@@ -1,0 +1,159 @@
+namespace bloodbot
+
+// Round-3 10WH tests: non-blocking Poll incremental reader, indexed
+// /api/agents/status covering indexes, and FTS5 memories/board search.
+
+test "r3: incremental find_crlf_crlf_from and reading deadline scheduling" {
+    let raw: [u8] = "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:7777\r\n\r\n"
+    assert find_crlf_crlf_from(raw, 0u64) == .Some(46u64)
+    // Boundary split: previous length was 49 ("\r\n\r"), scan starts at 46
+    assert find_crlf_crlf_from(raw, 46u64) == .Some(46u64)
+    assert find_crlf_crlf_from(raw, 47u64) == .None
+    assert find_crlf_crlf_from(raw, 100u64) == .None
+
+    let slots: Vec<IdleConn> = [
+        IdleConn { raw: 10i32, since_ms: 100_000i64 },
+        IdleConn { raw: 11i32, since_ms: 100_000i64, rd: ConnReadBuf { reading: true, deadline_ms: 105_000i64 } },
+    ]
+    // Budget wakes at reading deadline (5 s), not idle timeout (15 s)
+    assert wait_budget_ns(slots.view_of(), 100_000i64, 100_000i64) == 5_000_000_000u64
+    assert idle_expired(slots.view_of(), 104_999i64).is_empty()
+    let exp = idle_expired(slots.view_of(), 105_000i64)
+    assert exp.len() == 1u64 && exp[0u64] == 11i32
+}
+
+priv fn r3_bind_loopback() -> (std.os.Fd, u16) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let seed = (std.sys.Clock.wall().ns / 1000i64).to_u64()
+    let base = 32000u16 + (seed % 16000u64).to_u16()
+    let i = 0u16
+    while i < 16u16 {
+        let port = base + i
+        match move try std.sys.Net.listen(std.sys.SocketAddr.V4 { ip: parse_ipv4("127.0.0.1"), port: port }, std.sys.ListenOptions {}) {
+            .Ok(fd) => return (move fd, port)
+            .Err(_) => i = i + 1u16
+        }
+    }
+    let port = base + 16u16
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.V4 { ip: parse_ipv4("127.0.0.1"), port: port }, std.sys.ListenOptions {})?
+    (move fd, port)
+}
+
+test "r3: non-blocking conn_read_step parks on WouldBlock, handles split CRLF, partial POST, pipelining, and 408" {
+    provide { std.sys.Host } {
+        let (listener, port) = r3_bind_loopback()?
+        defer std.sys.Net.close_quiet(move listener)
+        let cache = ServerCache { port: port, bind_host: "127.0.0.1" }
+        srv_init_cache(mut cache)
+
+        let to: Option<std.os.Timespec> = .Some(std.os.Timespec { sec: 2, nsec: 0 })
+        // 1. Split header across 2 chunks (including \r\n\r | \n split) returns NeedMore immediately (0 sleep)
+        let cli1 = std.sys.Net.connect(std.sys.SocketAddr.V4 { ip: parse_ipv4("127.0.0.1"), port: port }, to)?
+        defer std.sys.Net.close_quiet(move cli1)
+        let srv1 = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move srv1)
+        let _nb1 = try std.sys.Net.set_nonblocking(srv1, true)
+        let st1 = ConnReadBuf {}
+        let p1a: [u8] = "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n\r"
+        let _s1a = std.sys.Net.send(cli1, p1a)?
+        let t0 = std.sys.Clock.wall().ns
+        let r1a = conn_read_step(srv1, mut st1, cache, 10_000i64)
+        let dt_ms = (std.sys.Clock.wall().ns - t0) / 1_000_000i64
+        assert r1a is .NeedMore && st1.reading && st1.deadline_ms == 15_000i64 && dt_ms < 200i64
+
+        // Deadline exceeded on WouldBlock returns 408 without blocking
+        let r1_to = conn_read_step(srv1, mut st1, cache, 15_000i64)
+        assert r1_to is .Error(e408) && e408.status == 408u16
+
+        // Sending the final \n completes the split header cleanly
+        let p1b: [u8] = "\n"
+        let _s1b = std.sys.Net.send(cli1, p1b)?
+        let r1b = conn_read_step(srv1, mut st1, cache, 10_100i64)
+        assert r1b is .Ready(req1, _) && req1.method == "GET" && req1.path == "/api/health" && !st1.reading
+
+        // 2. Partial POST body parks, then completes when rest arrives; pipelined second GET also decoded
+        let cli2 = std.sys.Net.connect(std.sys.SocketAddr.V4 { ip: parse_ipv4("127.0.0.1"), port: port }, to)?
+        defer std.sys.Net.close_quiet(move cli2)
+        let srv2 = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move srv2)
+        let _nb2 = try std.sys.Net.set_nonblocking(srv2, true)
+        let st2 = ConnReadBuf {}
+        let p2a: [u8] = "POST /api/board HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nContent-Length: 14\r\n\r\n{\"title\":"
+        let _s2a = std.sys.Net.send(cli2, p2a)?
+        assert conn_read_step(srv2, mut st2, cache, 20_000i64) is .NeedMore && st2.have_headers
+        let p2b: [u8] = "\"ok\"}GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n\r\n"
+        let _s2b = std.sys.Net.send(cli2, p2b)?
+        assert conn_read_step(srv2, mut st2, cache, 20_050i64) is .Ready(req2, _) && req2.body == "{\"title\":\"ok\"}"
+        assert conn_read_step(srv2, mut st2, cache, 20_060i64) is .Ready(req3, _) && req3.path == "/api/health"
+
+        // 3. Dropped mid-request (EOF after partial header) yields 400 immediately
+        let srv3 = {
+            let cli3 = std.sys.Net.connect(std.sys.SocketAddr.V4 { ip: parse_ipv4("127.0.0.1"), port: port }, to)?
+            defer std.sys.Net.close_quiet(move cli3)
+            let s3 = std.sys.Net.accept(listener)?
+            let p3: [u8] = "GET /api/health HTTP/1.1\r\nX-Cut:"
+            let _s3 = try std.sys.Net.send(cli3, p3)
+            move s3
+        }
+        defer std.sys.Net.close_quiet(move srv3)
+        let _nb3 = try std.sys.Net.set_nonblocking(srv3, true)
+        let st3 = ConnReadBuf {}
+        let r3 = conn_read_step(srv3, mut st3, cache, 30_000i64)
+        let r3_final = if r3 is .NeedMore { conn_read_step(srv3, mut st3, cache, 30_010i64) } else { move r3 }
+        assert r3_final is .Error(e400) && e400.status == 400u16
+    }
+}
+
+test "r3: FTS5 memories and board search stay synced, backfill on v4->v5 upgrade, and fallback on punctuation/non-ASCII" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bb-r3-fts")?
+        let db_path = "${dir.path()}/r3.db"
+        defer std.test.TempDir.close_quiet(move dir)
+
+        // Seed and test live insert / upsert-update / delete / fallback
+        {
+            let db = open_store(db_path)?
+            defer bsqlite.Database.close(move db)
+
+            add_memory(mut db, Memory { id: "m1", agent_id: "ag1", scope: "agent", label: "billing_needle_lbl", content: "first body", created_ms: 10, updated_ms: 10 })?
+            add_memory(mut db, Memory { id: "m2", agent_id: "ag2", scope: "shared", label: "café_note", content: "--- special shared policy", created_ms: 20, updated_ms: 20 })?
+            assert search_memories(mut db, "ag1", "billing_needle", 10)?.len() == 1u64
+            assert search_memories(mut db, "ag1", "café", 10)?.len() == 1u64
+            assert search_memories(mut db, "ag1", "---", 10)?.len() == 1u64
+
+            // Upsert updates existing memory in-place and refreshes FTS5
+            add_memory(mut db, Memory { id: "m1", agent_id: "ag1", scope: "agent", label: "renamed_lbl", content: "updated_token_99", created_ms: 10, updated_ms: 30 })?
+            assert search_memories(mut db, "ag1", "billing_needle", 10)?.is_empty()
+            assert search_memories(mut db, "ag1", "updated_token_99", 10)?.len() == 1u64
+
+            let _ = board_open(mut db, BoardTask { id: "j_r3_1", title: "Fix billing_needle bug", why: "slow query", tags_csv: "perf", created_ms: 10, updated_ms: 10 })?
+            let _ = board_open(mut db, BoardTask { id: "j_r3_2", title: "Café --- task", why: "unicode", tags_csv: "ops", created_ms: 20, updated_ms: 20 })?
+            assert board_search(mut db, "billing_needle", 10)?.len() == 1u64
+            assert board_search(mut db, "j_r3_1", 10)?.len() == 1u64
+            assert board_search(mut db, "Café", 10)?.len() == 1u64
+            assert board_search(mut db, "---", 10)?.len() == 1u64
+
+            // Simulate v4 DB missing new FTS tables & covering indexes -> upgrade backfills cleanly
+            let _ = db.exec("DROP TABLE bb_memories_fts; DROP TABLE bb_board_tasks_fts; DROP TABLE bb_fleet_activity; DROP INDEX idx_bb_tasks_owner_nc_upd; PRAGMA user_version = 4")?
+        }
+
+        let db2 = open_store(db_path)?
+        defer bsqlite.Database.close(move db2)
+        let ver = db2.query("PRAGMA user_version")?
+        assert !ver.rows.is_empty() && row_i64(ver.rows[0u64], 0u64) == STORE_SCHEMA_VERSION
+        assert search_memories(mut db2, "ag1", "updated_token_99", 10)?.len() == 1u64
+        assert board_search(mut db2, "billing_needle", 10)?.len() == 1u64
+        assert delete_memory(mut db2, "m1")?
+        assert search_memories(mut db2, "ag1", "updated_token_99", 10)?.is_empty()
+
+        let idx_rs = db2.query("SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name IN ('idx_bb_active_runs_agent_upd', 'idx_bb_active_runs_agent_end', 'idx_bb_active_runs_agent_start', 'idx_bb_tasks_owner_nc_upd', 'idx_bb_mailbox_to_nc_cre', 'idx_bb_mailbox_from_nc_cre')")?
+        assert !idx_rs.rows.is_empty() && row_i64(idx_rs.rows[0u64], 0u64) == 6i64
+
+        // Verify bb_fleet_activity dirty recompute on DELETE stays exact
+        upsert_agent(mut db2, Agent { id: "ag_fa", name: "FleetBot", provider: "mock", updated_ms: 100 })?
+        add_message(mut db2, Message { id: "mf1", thread_id: "th1", agent_id: "ag_fa", role: "user", content: "old", created_ms: 500 })?
+        add_message(mut db2, Message { id: "mf2", thread_id: "th1", agent_id: "ag_fa", role: "user", content: "new", created_ms: 900 })?
+        assert list_agents_live_status_at(mut db2, 1000i64)?[0u64].last_activity_at == 900i64
+        let _ = db2.exec("DELETE FROM bb_messages WHERE id = 'mf2'")?
+        assert list_agents_live_status_at(mut db2, 1000i64)?[0u64].last_activity_at == 500i64
+    }
+}
