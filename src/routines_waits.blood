@@ -53,6 +53,7 @@ pub struct WaitEmitReport {
     pub match_key: str = ""
     pub woken_count: i64 = 0
     pub woken: Vec<EventWait> = []
+    pub woken_run_ids: Vec<str> = []
 }
 
 priv struct GateOutcome {
@@ -89,6 +90,7 @@ pub fn ensure_waits_table(mut db: bsqlite.Database) needs { std.sys.Fs } fails {
         CREATE INDEX IF NOT EXISTS idx_bb_routines_agent ON bb_routines(agent_id, name);
     """
     let _ = db.exec(ddl)?
+    ensure_reactive_wakes_table(mut db)?
 }
 
 priv fn rw_decode_wait(row: bsqlite.OutRow) -> EventWait {
@@ -463,6 +465,7 @@ pub fn trigger_matching_waits(
             ww.payload_json = payload.clone()
             ww.woken_ms = ts
             rw_deliver_wake(mut db, ww.clone(), payload, ts)
+            let _rec = rw_record_pending_wake(mut db, ww.clone(), payload, ts)
             woken.push(ww)
         }
     }
@@ -664,7 +667,7 @@ priv fn rw_emit_payload(args: Option<std.json.Cursor>) -> str {
     got
 }
 
-priv fn rw_http_emit(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> HttpResponse needs { std.sys.Fs, std.sys.Clock } {
+priv fn rw_http_emit(mut db: bsqlite.Database, db_path: str, args: Option<std.json.Cursor>) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let kind = match rw_clean_event_kind(arg_str(args, "event_kind", "")) {
         .Err(m) => return http_error(400u16, m)
         .Ok(k) => k
@@ -675,8 +678,13 @@ priv fn rw_http_emit(mut db: bsqlite.Database, args: Option<std.json.Cursor>) ->
     }
     let payload = rw_emit_payload(args)
     if rw_has_nul(payload) { return http_error(400u16, "payload may not contain NUL bytes") }
-    let woken = trigger_matching_waits(mut db, kind, mkey, payload, now_ms())
-    let rep = WaitEmitReport { ok: true, event_kind: kind, match_key: mkey, woken_count: woken.len().to_i64(), woken: woken }
+    let now = now_ms()
+    let woken = trigger_matching_waits(mut db, kind, mkey, payload, now)
+    let woken_run_ids = rw_dispatch_woken_waits(mut db, db_path, woken.view_of(), now)
+    let rep = WaitEmitReport {
+        ok: true, event_kind: kind, match_key: mkey,
+        woken_count: woken.len().to_i64(), woken: woken, woken_run_ids: woken_run_ids,
+    }
     http_json(200u16, "OK", std.json.encode(rep))
 }
 
@@ -720,7 +728,7 @@ priv fn rw_http_waits_counts(mut db: bsqlite.Database) -> HttpResponse needs { s
     http_json(200u16, "OK", w.finish())
 }
 
-priv fn rw_http_waits(mut db: bsqlite.Database, req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+priv fn rw_http_waits(mut db: bsqlite.Database, req: HttpRequest, db_path: str) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
     if req.method == "GET" && req.path == "/api/waits" {
         let aid = query_param(req.query, "agent_id")
         let st = query_param(req.query, "status")
@@ -737,7 +745,7 @@ priv fn rw_http_waits(mut db: bsqlite.Database, req: HttpRequest) -> Option<Http
         return .Some(rw_http_res(rw_t_await_event(mut db, args, now_ms())))
     }
     if req.path == "/api/waits/emit" {
-        return .Some(rw_http_emit(mut db, args))
+        return .Some(rw_http_emit(mut db, db_path, args))
     }
     if s04_seg_between(req.path, "/api/waits/", "/close") is .Some(id) {
         return .Some(rw_http_res(rw_t_close_wait(mut db, id, arg_str(args, "note", ""), now_ms())))
@@ -749,5 +757,5 @@ pub fn handle_routines_waits_route(
     mut db: bsqlite.Database, req: HttpRequest, db_path: str,
 ) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
     match move rw_http_routines(mut db, req, db_path)? { .Some(r) => return .Some(r), .None => {} }
-    rw_http_waits(mut db, req)
+    rw_http_waits(mut db, req, db_path)
 }

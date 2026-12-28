@@ -366,3 +366,118 @@ test "perf: routines and waits benchmark across 200 waits and 200 routines" {
         assert _elapsed_ns >= 0i64
     }
 }
+
+priv layer RwTestEnv(skip_spawn: bool, home_dir: str): std.sys.Env needs { std.sys.Env } {
+    fn var(name: str) -> Option<str> {
+        if name == "BLOODBOT_SKIP_REACTIVE_SPAWN" && skip_spawn { return .Some("1") }
+        if name == "BLOODBOT_HOME" && !home_dir.is_empty() { return .Some(home_dir.clone()) }
+        std.sys.Env.var(name)
+    }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> {
+        if name == "BLOODBOT_SKIP_REACTIVE_SPAWN" && skip_spawn { return .Some(std.bytes.Bytes.from_vec(std.bytes.of_str("1"))) }
+        if name == "BLOODBOT_HOME" && !home_dir.is_empty() { return .Some(std.bytes.Bytes.from_vec(std.bytes.of_str(home_dir))) }
+        std.sys.Env.var_bytes(name)
+    }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { std.sys.Env.vars_bytes() }
+    fn arg(i: u64) -> Option<str> { std.sys.Env.arg(i) }
+    fn arg0_bytes() -> Option<std.bytes.Bytes> { std.sys.Env.arg0_bytes() }
+    fn arg_bytes(i: u64) -> Option<std.bytes.Bytes> { std.sys.Env.arg_bytes(i) }
+    fn hostname() -> str fails { std.sys.IoError } { std.sys.Env.hostname()? }
+}
+
+test "reactive wake: fired wait records pending wake, steers active turn, handles paused agent, and stays idempotent" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        upsert_agent(mut db, rwtest_mock_agent("ag_live", "LiveBot"))?
+        upsert_agent(mut db, Agent { id: "ag_paused", name: "PausedBot", provider: "mock", paused: true, created_ms: 100, updated_ms: 100 })?
+        create_thread(mut db, Thread { id: "th_live", agent_id: "ag_live", title: "LiveThread", created_ms: 100, updated_ms: 100 })?
+        create_active_run(mut db, ActiveRun { id: "run_active_1", thread_id: "th_live", agent_id: "ag_live", status: "running", started_ms: 500 })?
+
+        // 1. Wait fired while agent has a running turn on wait.thread_id -> inserts steer row instead of duplicate run
+        let w_res = rwtest_call(mut db, "await_event", r#"{"event_kind":"webhook","match_key":"deploy.ok","thread_id":"th_live","reason":"watch deploy","agent_id":"ag_live"}"#, 1000)
+        assert w_res.0
+        let wid_steer = rwtest_json_id(w_res.1)
+
+        let em = handle_v04_route(mut db, rwtest_req("POST", "/api/waits/emit", "", r#"{"event_kind":"webhook","match_key":"deploy.ok","payload":{"sha":"abc123"}}"#), "", ".")?
+        assert em is .Some(em_r) && em_r.status == 200u16 && em_r.body.contains("\"woken_count\":1") && em_r.body.contains("steered:run_active_1")
+
+        let steers = list_steers(mut db, "th_live")?
+        assert steers.len() == 1u64 && steers[0u64].run_id == "run_active_1" && steers[0u64].content.contains("abc123")
+        assert get_reactive_wake(mut db, wid_steer)? is .Some(rk1) && rk1.status == "steered" && rk1.wake_run_id == "steered:run_active_1"
+
+        // Re-ticking / re-dispatching is strictly idempotent (never double-steers or spawns)
+        assert rw_tick_pending_wakes(mut db, "", 1500).is_empty()
+        let again = rw_dispatch_wait_wake(mut db, "", EventWait { id: wid_steer.clone(), agent_id: "ag_live", thread_id: "th_live", event_kind: "webhook", match_key: "deploy.ok" }, "{}", 1600)
+        assert again.deduplicated && again.wake_run_id == "steered:run_active_1"
+        assert list_steers(mut db, "th_live")?.len() == 1u64
+        assert list_active_runs(mut db, "running", "", 20)?.len() == 1u64
+
+        // 2. Paused agent -> wake recorded as queued_paused without spawning any run
+        let wp = rwtest_call(mut db, "await_event", r#"{"event_kind":"custom","match_key":"p1","agent_id":"ag_paused"}"#, 1000)
+        assert wp.0
+        let wid_p = rwtest_json_id(wp.1)
+        let woken_p = trigger_matching_waits(mut db, "custom", "p1", "{\"msg\":\"wake\"}", 2000)
+        assert woken_p.len() == 1u64
+        assert get_reactive_wake(mut db, wid_p)? is .Some(rp0) && rp0.status == "pending"
+        let out_p = rw_dispatch_wait_wake(mut db, "", woken_p[0u64].clone(), woken_p[0u64].payload_json, 2100)
+        assert out_p.status == "queued_paused" && out_p.wake_run_id == "queued_paused" && !out_p.spawned
+        assert get_reactive_wake(mut db, wid_p)? is .Some(rp1) && rp1.status == "queued_paused" && rp1.wake_run_id == "queued_paused"
+        assert rw_tick_pending_wakes(mut db, "", 2200).is_empty()
+
+        // 3. close_wait prevents future wakeups (no reactive wake row created)
+        let wc = rwtest_call(mut db, "await_event", r#"{"event_kind":"custom","match_key":"closed_topic","agent_id":"ag_live"}"#, 1000)
+        assert wc.0
+        let wid_c = rwtest_json_id(wc.1)
+        assert rwtest_call(mut db, "close_wait", "{\"wait_id\":\"${wid_c}\",\"note\":\"abort\"}", 1100).0
+        assert rwtest_call(mut db, "close_wait", "{\"wait_id\":\"${wid_c}\"}", 1200).0
+        assert trigger_matching_waits(mut db, "custom", "closed_topic", "{\"late\":1}", 1300).is_empty()
+        assert get_reactive_wake(mut db, wid_c)? is .None
+    }
+}
+
+test "reactive wake: load guard, skip env, real async wake_run_id dispatch, and tick recovery" {
+    provide { std.sys.Host } {
+        let base_dir = "/tmp/bloodbot_rwtest_${make_id("d")}"
+        std.sys.Fs.make_dir_all(base_dir)?
+        defer { try { std.sys.Fs.remove_tree(base_dir)? } catch { std.sys.IoError { .. } => () } }
+        let db_path = "${base_dir}/wakes.db"
+        let db = open_store(db_path)?
+        defer bsqlite.Database.close(move db)
+        upsert_agent(mut db, rwtest_mock_agent("ag_idle", "IdleBot"))?
+
+        let w_res = rwtest_call(mut db, "await_event", r#"{"event_kind":"mailbox","match_key":"ag_idle","reason":"await reply","agent_id":"ag_idle"}"#, 1000)
+        assert w_res.0
+        let wid = rwtest_json_id(w_res.1)
+        send_mailbox(mut db, MailboxMessage { id: "mbx_rw1", from_agent: "founder", to_agent: "ag_idle", subject: "Go", body: "Ship now", created_ms: 2000 })?
+        assert get_reactive_wake(mut db, wid)? is .Some(rk_pend) && rk_pend.status == "pending"
+
+        // High load defers dispatch cleanly without losing pending wake
+        assert rw_tick_pending_wakes_opts(mut db, "true", db_path, 2100, true, 14.5).is_empty()
+        assert get_reactive_wake(mut db, wid)? is .Some(rk_hl) && rk_hl.status == "pending"
+
+        // BLOODBOT_SKIP_REACTIVE_SPAWN=1 defers spawn cleanly
+        provide { RwTestEnv(true, base_dir.clone()) } {
+            assert rw_skip_spawn_env()
+            assert !rw_default_task_run(db_path)
+            assert rw_tick_pending_wakes_opts(mut db, "true", db_path, 2150, true, 1.0).is_empty()
+            assert get_reactive_wake(mut db, wid)? is .Some(rk_sk) && rk_sk.status == "pending"
+        }
+
+        // Normal load on live DB dispatches a real wait_wake async run and records wake_run_id
+        provide { RwTestEnv(false, base_dir.clone()) } {
+            assert rw_default_task_run(db_path)
+            assert !rw_default_task_run(":memory:")
+            assert !rw_default_task_run("")
+            let ids = rw_tick_pending_wakes_opts(mut db, "true", db_path, 2200, true, 1.0)
+            assert ids.len() == 1u64
+            let run_id = ids[0u64].clone()
+            assert get_reactive_wake(mut db, wid)? is .Some(rk_done) && rk_done.status == "dispatched" && rk_done.wake_run_id == run_id && rk_done.dispatched_ms == 2200
+            assert get_active_run(mut db, run_id)? is .Some(run) && run.role == "wait_wake" && run.agent_id == "ag_idle" && run.prompt.contains("Ship now")
+
+            // Second tick never double-dispatches
+            assert rw_tick_pending_wakes_opts(mut db, "true", db_path, 2300, true, 1.0).is_empty()
+            assert list_active_runs(mut db, "all", "", 20)?.len() == 1u64
+        }
+    }
+}

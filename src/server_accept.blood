@@ -142,6 +142,7 @@ priv fn routine_tick(mut db: bsqlite.Database, mut cache: ServerCache, db_path: 
     cache.last_routine_check_ms = now
     let _ran = tick_due_routines_async(mut db, db_path)
     let _reaped = reap_dead_runs(mut db)
+    let _woken = rw_tick_pending_wakes(mut db, db_path, now)
 }
 
 /// Serves one poll event. Returns false when the listener is closed.

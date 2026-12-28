@@ -113,16 +113,10 @@ pub fn ensure_agent_tasks_table(mut db: bsqlite.Database) needs { std.sys.Fs } f
 
 priv fn th_decode_task(row: bsqlite.OutRow) -> AgentTask {
     AgentTask {
-        id: row_str(row, 0u64),
-        thread_id: row_str(row, 1u64),
-        owner_agent_id: row_str(row, 2u64),
-        target_agent_id: row_str(row, 3u64),
-        title: row_str(row, 4u64),
-        status: row_str(row, 5u64),
-        summary: row_str(row, 6u64),
-        created_ms: row_i64(row, 7u64),
-        updated_ms: row_i64(row, 8u64),
-        closed_ms: row_i64(row, 9u64),
+        id: row_str(row, 0u64), thread_id: row_str(row, 1u64), owner_agent_id: row_str(row, 2u64),
+        target_agent_id: row_str(row, 3u64), title: row_str(row, 4u64), status: row_str(row, 5u64),
+        summary: row_str(row, 6u64), created_ms: row_i64(row, 7u64),
+        updated_ms: row_i64(row, 8u64), closed_ms: row_i64(row, 9u64),
     }
 }
 
@@ -261,7 +255,7 @@ pub fn message_agent_task(
         id: msg_id.clone(),
         thread_id: task.thread_id.clone(),
         agent_id: task.target_agent_id.clone(),
-        role: role,
+        role: role.clone(),
         content: content.clone(),
         created_ms: ts,
     })?
@@ -289,6 +283,7 @@ pub fn message_agent_task(
 
     let _ = db.exec_params("UPDATE bb_threads SET updated_ms = ? WHERE id = ?", [sql_int(ts), sql_text(task.thread_id)])?
     let _ = db.exec_params("UPDATE bb_agent_tasks SET status = ?, updated_ms = ? WHERE id = ?", [sql_text(status), sql_int(ts), sql_text(task.id)])?
+    rw_notify_task_message(mut db, db_path, task.id, task.thread_id, msg_id, role, status, content, ts)
     .Ok(MessageTaskResult {
         task_id: task.id, thread_id: task.thread_id, message_id: msg_id,
         status: status, run_id: run_id, steered: steered,
@@ -296,16 +291,11 @@ pub fn message_agent_task(
 }
 
 pub fn close_agent_task(
-    mut db: bsqlite.Database,
-    task_id: str,
-    raw_summary: str,
-    ts: i64,
+    mut db: bsqlite.Database, task_id: str, raw_summary: str, ts: i64,
 ) -> Result<CloseTaskResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { bsqlite.Error } {
     let key = task_id.trim()
     if key.is_empty() { return .Err("missing required argument: task_id") }
-    let .Some(task) = get_agent_task(mut db, key)? else {
-        return .Err("No task ${key}")
-    }
+    let .Some(task) = get_agent_task(mut db, key)? else { return .Err("No task ${key}") }
     if th_check_task_auth(mut db, task.clone(), "") is .Err(m) { return .Err(m) }
     let stopped: Vec<str> = []
     let live_rs = db.query_params("SELECT id FROM bb_active_runs WHERE thread_id = ? AND status IN ('running', 'queued')", [sql_text(task.thread_id)])?
@@ -315,13 +305,14 @@ pub fn close_agent_task(
         if stop_active_run(mut db, rid) { stopped.push(rid) }
     }
     let summary = raw_summary.trim()
+    let eff_summary = if summary.is_empty() { task.summary.clone() } else { summary.clone() }
     let closed_at = if task.status == "closed" && task.closed_ms > 0i64 { task.closed_ms } else { ts }
     let _ = db.exec_params("UPDATE bb_agent_tasks SET status = 'closed', summary = CASE WHEN ? != '' THEN ? ELSE summary END, updated_ms = ?, closed_ms = ? WHERE id = ?", [sql_text(summary), sql_text(summary), sql_int(ts), sql_int(closed_at), sql_text(task.id)])?
     let _ = db.exec_params("UPDATE bb_threads SET status = 'idle', updated_ms = ? WHERE id = ?", [sql_int(ts), sql_text(task.thread_id)])?
+    rw_notify_task_closed(mut db, task.id, task.thread_id, eff_summary, stopped.len().to_i64(), ts)
     .Ok(CloseTaskResult {
         task_id: task.id, thread_id: task.thread_id, status: "closed",
-        summary: if summary.is_empty() { task.summary } else { summary },
-        stopped_runs: stopped,
+        summary: eff_summary, stopped_runs: stopped,
     })
 }
 
@@ -683,9 +674,9 @@ pub fn history_read(
 // ---------------------------------------------------------------------------
 
 pub fn th_push_tools(mut w: Vec<ToolSpec>) {
-    push_tool_spec(mut w, "start_task", "Start a background task thread for an agent (optionally triggers an async run when run:true)", r#"{"type":"object","properties":{"agent_id":{"type":"string"},"title":{"type":"string"},"prompt":{"type":"string"},"run":{"type":"boolean"}},"required":["prompt"]}"#)
-    push_tool_spec(mut w, "message_task", "Send a follow-up message into an existing open background task thread (refused if closed)", r#"{"type":"object","properties":{"task_id":{"type":"string"},"message":{"type":"string"},"content":{"type":"string"},"role":{"type":"string"},"run":{"type":"boolean"}},"required":["task_id"]}"#)
-    push_tool_spec(mut w, "close_task", "Close a background task, stopping any live runs on its thread and recording an optional summary", r#"{"type":"object","properties":{"task_id":{"type":"string"},"summary":{"type":"string"}},"required":["task_id"]}"#)
+    push_tool_spec(mut w, "start_task", "Start a background task thread for an agent (wakes the agent automatically on live servers; pass run:false to queue passively)", r#"{"type":"object","properties":{"agent_id":{"type":"string"},"title":{"type":"string"},"prompt":{"type":"string"},"run":{"type":"boolean"}},"required":["prompt"]}"#)
+    push_tool_spec(mut w, "message_task", "Send a follow-up message into an open background task (steers active run or wakes idle agent; refused if closed)", r#"{"type":"object","properties":{"task_id":{"type":"string"},"message":{"type":"string"},"content":{"type":"string"},"role":{"type":"string"},"run":{"type":"boolean"}},"required":["task_id"]}"#)
+    push_tool_spec(mut w, "close_task", "Close a background task, stopping live runs, waking any task event waits, and recording an optional summary", r#"{"type":"object","properties":{"task_id":{"type":"string"},"summary":{"type":"string"}},"required":["task_id"]}"#)
     push_tool_spec(mut w, "history_search", "Search across chat threads and messages (omitting query lists recent chats with previews and task_id)", r#"{"type":"object","properties":{"query":{"type":"string"},"agent_id":{"type":"string"},"limit":{"type":"integer"},"offset":{"type":"integer"}}}"#)
     push_tool_spec(mut w, "history_read", "Read paginated messages from a chat thread by thread_id or task_id", r#"{"type":"object","properties":{"thread_id":{"type":"string"},"task_id":{"type":"string"},"limit":{"type":"integer"},"offset":{"type":"integer"},"before_ms":{"type":"integer"}}}"#)
 }
@@ -694,7 +685,7 @@ priv fn th_t_start(mut db: bsqlite.Database, db_path: str, args: Option<std.json
     let owner = fleet_caller(mut db, .None).0
     let target = arg_str(args, "agent_id", owner)
     let prompt = arg_str(args, "prompt", arg_str(args, "message", ""))
-    let r = try { start_agent_task(mut db, db_path, owner, target, arg_str(args, "title", ""), prompt, arg_bool(args, "run", false), ts)? } catch { e => return mcp04_db_res(e) }
+    let r = try { start_agent_task(mut db, db_path, owner, target, arg_str(args, "title", ""), prompt, arg_bool(args, "run", rw_default_task_run(db_path)), ts)? } catch { e => return mcp04_db_res(e) }
     st_res(move r)
 }
 
@@ -704,12 +695,13 @@ priv fn th_t_message(mut db: bsqlite.Database, db_path: str, args: Option<std.js
         return (false, "MCP message_task only allows role 'user'")
     }
     let body = arg_str(args, "message", arg_str(args, "content", ""))
-    let r = try { message_agent_task(mut db, db_path, arg_str(args, "task_id", ""), body, "user", arg_bool(args, "run", false), ts)? } catch { e => return mcp04_db_res(e) }
+    let r = try { message_agent_task(mut db, db_path, arg_str(args, "task_id", ""), body, "user", arg_bool(args, "run", rw_default_task_run(db_path)), ts)? } catch { e => return mcp04_db_res(e) }
     st_res(move r)
 }
 
-priv fn th_t_close(mut db: bsqlite.Database, args: Option<std.json.Cursor>, ts: i64) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+priv fn th_t_close(mut db: bsqlite.Database, db_path: str, args: Option<std.json.Cursor>, ts: i64) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let r = try { close_agent_task(mut db, arg_str(args, "task_id", ""), arg_str(args, "summary", ""), ts)? } catch { e => return mcp04_db_res(e) }
+    if r is .Ok(res) { let _w = rw_dispatch_pending_for_key(mut db, db_path, "task", res.task_id, ts) }
     st_res(move r)
 }
 
@@ -732,7 +724,7 @@ pub fn th_call_tool(
 ) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
     if tool_name == "start_task" { return .Some(th_t_start(mut db, db_path, args, ts)) }
     if tool_name == "message_task" { return .Some(th_t_message(mut db, db_path, args, ts)) }
-    if tool_name == "close_task" { return .Some(th_t_close(mut db, args, ts)) }
+    if tool_name == "close_task" { return .Some(th_t_close(mut db, db_path, args, ts)) }
     if tool_name == "history_search" { return .Some(th_t_search(mut db, args)) }
     if tool_name == "history_read" { return .Some(th_t_read(mut db, args)) }
     .None
@@ -768,18 +760,20 @@ priv fn th_http_get(mut db: bsqlite.Database, req: HttpRequest) -> Option<HttpRe
 
 priv fn th_http_post(mut db: bsqlite.Database, req: HttpRequest, db_path: str) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
     let ts = now_ms()
+    let def_run = rw_default_task_run(db_path)
     if req.path == "/api/tasks" {
         let prompt = json_str(req.body, "prompt", json_str(req.body, "message", ""))
-        let r = start_agent_task(mut db, db_path, json_str(req.body, "owner_agent_id", "founder"), json_str(req.body, "agent_id", ""), json_str(req.body, "title", ""), prompt, json_bool(req.body, "run", false), ts)?
+        let r = start_agent_task(mut db, db_path, json_str(req.body, "owner_agent_id", "founder"), json_str(req.body, "agent_id", ""), json_str(req.body, "title", ""), prompt, json_bool(req.body, "run", def_run), ts)?
         return .Some(st_http(st_res(move r)))
     }
     if seg_between(req.path, "/api/tasks/", "/message") is .Some(id) {
         let body = json_str(req.body, "message", json_str(req.body, "content", ""))
-        let r = message_agent_task(mut db, db_path, id, body, json_str(req.body, "role", "user"), json_bool(req.body, "run", false), ts)?
+        let r = message_agent_task(mut db, db_path, id, body, json_str(req.body, "role", "user"), json_bool(req.body, "run", def_run), ts)?
         return .Some(st_http(st_res(move r)))
     }
     if seg_between(req.path, "/api/tasks/", "/close") is .Some(id) {
         let r = close_agent_task(mut db, id, json_str(req.body, "summary", ""), ts)?
+        if r is .Ok(res) { let _w = rw_dispatch_pending_for_key(mut db, db_path, "task", res.task_id, ts) }
         return .Some(st_http(st_res(move r)))
     }
     .None

@@ -184,3 +184,62 @@ test "history_search handles 200 messages cleanly" {
         assert per_call_us < 500_000i64
     }
 }
+
+test "background tasks message_task and close_task fire task event waits and wake owner agent" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        upsert_agent(mut db, Agent { id: "ag_owner", name: "Owner", provider: "mock" })?
+        upsert_agent(mut db, Agent { id: "ag_worker", name: "Worker", provider: "mock" })?
+        create_thread(mut db, Thread { id: "th_owner", agent_id: "ag_owner", title: "OwnerChat", created_ms: 100, updated_ms: 100 })?
+
+        // Start a background task owned by ag_owner targeting ag_worker
+        let st = match start_agent_task(mut db, ":memory:", "ag_owner", "ag_worker", "Build report", "Generate Q4 summary", false, 200)? {
+            .Ok(s) => s
+            .Err(_) => { assert false; return }
+        }
+
+        // 1. Owner awaits task event on active turn -> message_task wakes & steers owner immediately!
+        create_active_run(mut db, ActiveRun { id: "run_owner_1", thread_id: "th_owner", agent_id: "ag_owner", status: "running", started_ms: 250 })?
+        let wm_raw = std.bytes.of_str("{\"event_kind\":\"task\",\"match_key\":\"${st.task_id}\",\"thread_id\":\"th_owner\",\"reason\":\"wait for worker update\",\"agent_id\":\"ag_owner\"}")
+        let wm = mcp04_call_tool(mut db, ":memory:", "await_event", .Some(std.json.Cursor.new(wm_raw.view_of())), 300) ?? (false, "")
+        assert wm.0
+        let wid_msg = json_str(wm.1, "id", "")
+
+        let m_res = thtest_call(mut db, "message_task", "{\"task_id\":\"${st.task_id}\",\"message\":\"Draft ready for review\"}")
+        assert m_res.0
+        assert get_wait(mut db, wid_msg)? is .Some(w_done) && w_done.status == "woken" && w_done.payload_json.contains("Draft ready for review")
+        assert get_reactive_wake(mut db, wid_msg)? is .Some(rw_m) && rw_m.status == "steered" && rw_m.wake_run_id == "steered:run_owner_1"
+        assert list_steers(mut db, "th_owner")?.len() == 1u64
+
+        // 2. Owner registers another task wait + worker has an open wait scoped to task.thread_id
+        //    close_task fires the owner's task wait with status=closed AND closes the task thread's open wait!
+        let wc_raw = std.bytes.of_str("{\"event_kind\":\"task\",\"match_key\":\"${st.task_id}\",\"reason\":\"wait for task close\",\"agent_id\":\"ag_owner\"}")
+        let wc = mcp04_call_tool(mut db, ":memory:", "await_event", .Some(std.json.Cursor.new(wc_raw.view_of())), 400) ?? (false, "")
+        assert wc.0
+        let wid_close = json_str(wc.1, "id", "")
+
+        let w_inner_raw = std.bytes.of_str("{\"event_kind\":\"custom\",\"match_key\":\"worker_sub\",\"thread_id\":\"${st.thread_id}\",\"agent_id\":\"ag_worker\"}")
+        let w_inner = mcp04_call_tool(mut db, ":memory:", "await_event", .Some(std.json.Cursor.new(w_inner_raw.view_of())), 410) ?? (false, "")
+        assert w_inner.0
+        let wid_inner = json_str(w_inner.1, "id", "")
+
+        let cl_res = thtest_call(mut db, "close_task", "{\"task_id\":\"${st.task_id}\",\"summary\":\"Report shipped\"}")
+        assert cl_res.0 && cl_res.1.contains("\"status\":\"closed\"")
+
+        // Owner's task wait woke with status:closed & summary, delivered to mailbox, and recorded reactive wake
+        assert get_wait(mut db, wid_close)? is .Some(w_cl) && w_cl.status == "woken" && w_cl.payload_json.contains("\"status\":\"closed\"") && w_cl.payload_json.contains("Report shipped")
+        assert get_reactive_wake(mut db, wid_close)? is .Some(rw_cl) && rw_cl.status == "pending" && rw_cl.prompt.contains("Report shipped")
+        let owner_inbox = list_mailbox(mut db, "ag_owner", true)?
+        let got_close_mbx = false
+        for msg in owner_inbox {
+            if msg.from_agent == "system:wait" && msg.reply_to_id == wid_close && msg.body.contains("Report shipped") {
+                got_close_mbx = true
+            }
+        }
+        assert got_close_mbx
+
+        // Open wait scoped to the closed task's own thread was cleanly closed
+        assert get_wait(mut db, wid_inner)? is .Some(wi_done) && wi_done.status == "closed" && wi_done.payload_json.contains("task closed")
+    }
+}
