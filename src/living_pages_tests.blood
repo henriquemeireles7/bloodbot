@@ -278,3 +278,20 @@ test "living pages: enforces max 8 live sources and 256 KB refresh byte cap" {
         assert ref_pay.sources[0u64].rows.len() > 0u64 && ref_pay.sources[0u64].rows.len() < 11u64
     }
 }
+
+test "the page version in a pulse reveals no path or row contents and stays stable on reads" {
+    provide { std.sys.Host } {
+        let path = "/tmp/bb-page-pulse-${make_id("db")}"
+        defer atest_rm_tree(path)
+        std.sys.Fs.make_dir_all(path)?
+        let db_path = "${path}/store"
+        std.sys.Fs.write_atomic(db_path, std.bytes.of_str("private page").view_of())?
+        let first = srv_page_pulse("{}", db_path)
+        assert first.is_sse && first.body.contains("event: pulse") && first.body.contains("event: page_version")
+        assert !first.body.contains(path) && !first.body.contains("private page")
+        assert srv_page_pulse("{}", db_path).body == first.body
+        std.sys.Fs.write_atomic("${db_path}-wal", std.bytes.of_str("private write").view_of())?
+        let next = srv_page_pulse("{}", db_path)
+        assert next.body != first.body && !next.body.contains("private write")
+    }
+}

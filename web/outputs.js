@@ -513,3 +513,46 @@ async function emitWaitEventUI() {
   loadWaits();
   if (typeof uiRefreshFleetStatus === 'function') uiRefreshFleetStatus();
 }
+
+// Living page updates from the shared event stream.
+// Many changes during a source's refresh window require just one read.
+function rkPageSignal(version) {
+  if (version && version === RK.pageVersion) return;
+  RK.pageVersion = version || '';
+  if (!rkPageVisible() || RK.pageTimer) return;
+  const sources = _rkJson(RK.curPage.live_sources_json, []);
+  if (!Array.isArray(sources) || !sources.length) return;
+  const minSecs = Math.max(15, Math.min(...sources.map(s => Number(s.refresh_secs) || 60)));
+  const delay = Math.max(0, RK.pageReadAt + minSecs * 1000 - Date.now());
+  RK.pageTimer = setTimeout(() => {
+    RK.pageTimer = null;
+    if (rkPageVisible()) rkRefreshPageLive(true);
+  }, delay);
+}
+
+async function rkRefreshPageLive(silent) {
+  const page = RK.curPage;
+  if (!page) return;
+  clearTimeout(RK.pageTimer);
+  RK.pageTimer = null;
+  const read = ++RK.pageRead;
+  RK.pageReadAt = Date.now();
+  const r = await api(`/api/pages/${encodeURIComponent(page.id)}/refresh`).catch(() => null);
+  if (RK.curPage !== page || read !== RK.pageRead) return;
+  const slot = _rkEl('rk-pg-live');
+  if (!r?.ok || r.error || r.page_id !== page.id || r.rev_num !== page.rev_num) {
+    const msg = r?.ok && !r.error ? 'Page changed. Reopen it for the latest revision.' : 'Refresh failed. Showing the last saved data.';
+    if (slot) slot.innerHTML = '<div class="rk-page-banner">' + msg + '</div>' + rkRenderLiveSources();
+    if (!silent) _rkToast(msg);
+    return;
+  }
+  const previous = new Map((RK.pageRefresh?.sources || []).map(s => [s.id, s]));
+  r.sources = (r.sources || []).map(s => {
+    const prior = previous.get(s.id);
+    return !s.ok && prior?.ok ? { ...prior, stale: true, error: s.error } : s;
+  });
+  RK.pageRefresh = r;
+  // Leave notes, record forms and the selected historical revision untouched.
+  if (slot) slot.innerHTML = rkRenderLiveSources();
+  if (!silent) _rkToast(r.used_fallback ? 'Showing the last available data' : 'Live sources refreshed');
+}

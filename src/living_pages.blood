@@ -692,3 +692,16 @@ pub fn handle_living_pages_route(
     if req.method == "PUT" { return lp_handle_put(mut db, req)? }
     .None
 }
+
+// Piggyback an opaque change hint on the existing authenticated pulse.
+// Include the WAL to catch worker writes before their next checkpoint.
+priv fn srv_page_pulse(data: str, db_path: str) -> HttpResponse needs { std.sys.Fs } {
+    let res = http_sse("pulse", data)
+    if db_path.is_empty() || db_path == ":memory:" { return res }
+    let file = try { std.sys.Fs.stat(db_path)?.modified.ns } catch { _ => return res }
+    let wal = try { std.sys.Fs.stat("${db_path}-wal")?.modified.ns } catch { _ => 0 }
+    let marker = remote_sha256_hex("${file}/${wal}")
+    let hint = bloodkit.http.encode_sse_event("page_version", marker, "")
+    res.body = "${res.body}${hint}"
+    res
+}

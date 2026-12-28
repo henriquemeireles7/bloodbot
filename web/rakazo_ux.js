@@ -24,7 +24,8 @@ const RK = {
   pageNotes: { notes_text: '', checks: {} },
   pageRefresh: null,
   pageTab: 'records',
-  pageTimer: null,
+  pageTimer: null, pageVersion: '', pageReadAt: 0,
+  pageEpoch: 0, pageRead: 0,
   pageFormOpen: false,
   showComposerModel: localStorage.getItem('bb_show_composer_model') === '1',
 };
@@ -470,48 +471,39 @@ async function rkLoadPages(selectKey) {
   if (want) await rkOpenPage(want);
 }
 
-function rkStopPageAutoRefresh() {
-  if (RK.pageTimer) { clearInterval(RK.pageTimer); RK.pageTimer = null; }
-}
-
-function rkSchedulePageAutoRefresh(page) {
-  rkStopPageAutoRefresh();
-  const sources = _rkJson(page?.live_sources_json, []);
-  if (!Array.isArray(sources) || !sources.length) return;
-  const minSecs = Math.max(15, Math.min(...sources.map((s) => Number(s.refresh_secs || 60))));
-  RK.pageTimer = setInterval(() => {
-    if (document.hidden || S.tab !== 'pages' || !RK.curPage || RK.curPage.id !== page.id) return;
-    rkRefreshPageLive(true);
-  }, minSecs * 1000);
+function rkPageVisible() {
+  return !document.hidden && S.tab === 'pages' && !!RK.curPage;
 }
 
 async function rkOpenPage(idOrSlug) {
+  const epoch = ++RK.pageEpoch;
+  clearTimeout(RK.pageTimer);
+  RK.pageTimer = null;
+  RK.pageRead++;
   const p = await api(`/api/pages/${encodeURIComponent(idOrSlug)}`).catch(() => null);
+  if (epoch !== RK.pageEpoch) return;
   if (!p || !p.id) { _rkToast('Could not load page'); return; }
   RK.curPage = p;
   RK.pageRefresh = null;
+  RK.pageRevs = [];
+  RK.pageComments = [];
+  RK.pageNotes = { notes_text: '', checks: {} };
+  const box = _rkEl('rk-pg-detail');
+  if (box) box.innerHTML = `<div class="card"><strong>${_rkEsc(p.title)}</strong><div class="rk-page-body">${rkRenderPageBody(p.content_format, p.snapshot_body)}</div></div>`;
   const [revs, cmts, notes] = await Promise.all([
     api(`/api/pages/${encodeURIComponent(p.id)}/revisions`).catch(() => []),
     api(`/api/pages/${encodeURIComponent(p.id)}/comments`).catch(() => []),
     api(`/api/pages/${encodeURIComponent(p.id)}/notes`).catch(() => ({ notes_text: '', checks_json: '{}' })),
   ]);
+  if (epoch !== RK.pageEpoch) return;
   RK.pageRevs = Array.isArray(revs) ? revs : [];
   RK.pageComments = Array.isArray(cmts) ? cmts : [];
   RK.pageNotes = { notes_text: notes?.notes_text || '', checks: _rkJson(notes?.checks_json, {}) };
   document.querySelectorAll('#rk-pg-list .rk-page-item').forEach((n, i) => n.classList.toggle('on', RK.pages[i]?.id === p.id));
   rkRenderPageDetail();
-  rkSchedulePageAutoRefresh(p);
-  const sources = _rkJson(p.live_sources_json, []);
-  if (Array.isArray(sources) && sources.length) rkRefreshPageLive(true);
-}
 
-async function rkRefreshPageLive(silent) {
-  if (!RK.curPage) return;
-  const r = await api(`/api/pages/${encodeURIComponent(RK.curPage.id)}/refresh`).catch(() => null);
-  if (!r || !r.ok) { if (!silent) _rkToast('Refresh failed — showing saved snapshot'); return; }
-  RK.pageRefresh = r;
-  rkRenderPageDetail();
-  if (!silent) _rkToast(r.used_fallback ? 'Refreshed with fallback to saved snapshot' : 'Live sources refreshed');
+  const sources = _rkJson(p.live_sources_json, []);
+  if (rkPageVisible() && Array.isArray(sources) && sources.length) rkRefreshPageLive(true);
 }
 
 function rkRenderPageBody(fmt, body) {
@@ -527,7 +519,7 @@ function rkRenderLiveSources() {
     if (!s.ok) return `<div class="card"><div class="row sp"><strong>${_rkEsc(s.label || s.id)}</strong><span class="badge wr">fallback</span></div><div class="muted">${_rkEsc(s.error || 'Unavailable')}</div></div>`;
     const head = (s.columns || []).map((c) => `<th>${_rkEsc(c)}</th>`).join('');
     const rows = (s.rows || []).map((r) => `<tr>${r.map((v) => `<td>${_rkEsc(v)}</td>`).join('')}</tr>`).join('');
-    return `<div class="card"><div class="row sp"><strong>${_rkEsc(s.label || s.id)}</strong><span class="badge ok">${(s.rows || []).length} rows${s.truncated ? ' (capped)' : ''}</span></div>`
+    return `<div class="card"><div class="row sp"><strong>${_rkEsc(s.label || s.id)}</strong><span class="badge ${s.stale ? 'wr' : 'ok'}">${s.stale ? 'Last available · ' : ''}${(s.rows || []).length} rows${s.truncated ? ' (capped)' : ''}</span></div>`
       + `<div class="tblwrap"><table class="rk-mini-tbl"><thead><tr>${head}</tr></thead><tbody>${rows || '<tr><td class="muted">No rows</td></tr>'}</tbody></table></div></div>`;
   }).join('');
   return `${warn}<div class="col">${cards}</div>`;
@@ -546,7 +538,7 @@ function rkRenderPageDetail(viewRevNum) {
     + `<div class="row"><select style="width:auto;padding:3px 8px;font-size:12px" onchange="rkRenderPageDetail(this.value)">${revOpts}</select>`
     + '<button type="button" class="sm" onclick="rkRefreshPageLive(false)">↻ Refresh live</button></div></div>'
     + `<div class="rk-page-body">${rkRenderPageBody(shownFmt, shownBody)}</div></div>`
-    + rkRenderLiveSources()
+    + `<div id="rk-pg-live">${rkRenderLiveSources()}</div>`
     + '<div class="card"><div class="rk-sub-tabs">'
     + `<button type="button" class="${RK.pageTab === 'records' ? 'on' : ''}" onclick="rkSetPageTab('records')">Table Records</button>`
     + `<button type="button" class="${RK.pageTab === 'comments' ? 'on' : ''}" onclick="rkSetPageTab('comments')">Comments (${RK.pageComments.length})</button>`
@@ -767,7 +759,7 @@ function rkWireHooks() {
     if (e.key === 'Escape' && RK.scOpen) rkCloseSideChat();
   });
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden && S.tab === 'pages' && RK.curPage) rkRefreshPageLive(true);
+    if (rkPageVisible()) rkPageSignal('');
   });
 }
 

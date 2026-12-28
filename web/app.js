@@ -766,6 +766,9 @@ function startSSE() {
   const es = _sse = new EventSource('/api/events');
   window.addEventListener('pagehide', stopSSE, { once: true });
   es.onopen = () => { el('sse-dot').classList.add('live'); el('sse-txt').textContent = 'Live pulse active'; };
+  es.addEventListener('page_version', (e) => {
+    if (typeof rkPageSignal === 'function') rkPageSignal(e.data);
+  });
   es.addEventListener('pulse', (e) => { lastPulse = Date.now(); el('sse-dot').classList.add('live'); el('sse-txt').textContent = 'Live pulse active'; try { renderPulse(JSON.parse(e.data)); } catch {} if (typeof uiRefreshFleetStatus === 'function') uiRefreshFleetStatus(false); });
   es.onerror = () => { if (Date.now() - lastPulse > 10000) { el('sse-dot').classList.remove('live'); el('sse-txt').textContent = 'Reconnecting…'; } };
 }
