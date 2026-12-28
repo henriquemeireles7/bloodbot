@@ -1,0 +1,337 @@
+namespace bloodbot
+
+// ---------------------------------------------------------------------------
+// OpenBot Channel Lead & Workflow Tools (Founder To-Do, Assign, Transfer,
+// Reply, Result, Lead Configuration) — isolated module ready for 2-line hooks
+// ---------------------------------------------------------------------------
+
+priv const OBT_LEAD_COLS: str = "channel_id, lead_agent_id, updated_ms"
+priv const OBT_CHAN_HIST_LIMIT: i64 = 12i64
+
+@derive(std.Json, Eq, Show)
+pub struct ChannelLead {
+    pub channel_id: str
+    pub lead_agent_id: str = ""
+    pub updated_ms: i64 = 0
+}
+
+// ---------------------------------------------------------------------------
+// Channel Lead Store (bb_channel_lead)
+// ---------------------------------------------------------------------------
+
+pub fn ensure_channel_lead_table(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let ddl = "CREATE TABLE IF NOT EXISTS bb_channel_lead (channel_id TEXT PRIMARY KEY, lead_agent_id TEXT NOT NULL DEFAULT '', updated_ms INTEGER NOT NULL DEFAULT 0);"
+    let _ = db.exec(ddl)?
+}
+
+pub fn get_channel_lead(mut db: bsqlite.Database, cid: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let clean = cid.trim()
+    if clean.is_empty() { return "" }
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(clean)]
+    let rs = match try db.query_params("SELECT lead_agent_id FROM bb_channel_lead WHERE channel_id = ? LIMIT 1", p) {
+        .Ok(rows) => rows
+        .Err(_) => {
+            ensure_channel_lead_table(mut db)?
+            return ""
+        }
+    }
+    if rs.rows.is_empty() { "" } else { row_str(rs.rows[0u64], 0u64) }
+}
+
+pub fn set_channel_lead(
+    mut db: bsqlite.Database, cid: str, lead_id: str, ts: i64,
+) -> Result<ChannelLead, str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let clean_cid = cid.trim()
+    if clean_cid.is_empty() { return .Err("channel_id is required") }
+    ensure_channel_lead_table(mut db)?
+    let raw_lead = lead_id.trim()
+    let resolved = if raw_lead.is_empty() {
+        ""
+    } else {
+        match agt_resolve(mut db, raw_lead)? {
+            .Some(ag) => ag.id
+            .None => raw_lead.clone()
+        }
+    }
+    let sql = "INSERT OR REPLACE INTO bb_channel_lead (${OBT_LEAD_COLS}) VALUES (?, ?, ?)"
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(clean_cid), sql_text(resolved), sql_int(ts)]
+    let _ = db_exec_params_retry(mut db, sql, params.view_of())?
+    .Ok(ChannelLead { channel_id: clean_cid, lead_agent_id: resolved, updated_ms: ts })
+}
+
+// ---------------------------------------------------------------------------
+// Argument Helpers & Direct Target Wake
+// ---------------------------------------------------------------------------
+
+priv fn obt_ch_arg2(args: Option<std.json.Cursor>, k1: str, k2: str) -> str {
+    let v1 = arg_str(args, k1, "").trim()
+    if !v1.is_empty() { return v1 }
+    arg_str(args, k2, "").trim()
+}
+
+priv fn obt_ch_arg3(args: Option<std.json.Cursor>, k1: str, k2: str, k3: str) -> str {
+    let v = obt_ch_arg2(args, k1, k2)
+    if !v.is_empty() { return v }
+    arg_str(args, k3, "").trim()
+}
+
+priv fn obt_ch_default_author(mut db: bsqlite.Database, args: Option<std.json.Cursor>, fallback: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let explicit = arg_str(args, "author", "").trim()
+    if !explicit.is_empty() { return explicit }
+    let caller_name = fleet_caller(mut db, .None).1.trim()
+    if !caller_name.is_empty() { caller_name } else { fallback.clone() }
+}
+
+priv fn obt_ch_build_action_prompt(
+    ch_name: str, instructions: str, history: [ChannelMessage], msg: ChannelMessage, action_note: str,
+) -> str {
+    let base = cw_build_prompt(ch_name, instructions, history, msg)
+    if action_note.trim().is_empty() { return base }
+    "${base}\n\nRouting note: ${action_note}"
+}
+
+priv fn obt_ch_load_prompt(
+    mut db: bsqlite.Database, ch_name: str, msg: ChannelMessage, action_note: str,
+) -> str needs { std.sys.Fs } {
+    let instructions = try { get_channel_meta(mut db, msg.channel_id)?.instructions } catch { _ => "" }
+    let history: Vec<ChannelMessage> = try { list_channel_messages(mut db, msg.channel_id, OBT_CHAN_HIST_LIMIT)? } catch { _ => [] }
+    obt_ch_build_action_prompt(ch_name, instructions, history.view_of(), msg, action_note)
+}
+
+priv fn obt_ch_wake_target(
+    mut db: bsqlite.Database, db_path: str, ag: Agent, msg: ChannelMessage, action_note: str, opts: ChannelWakeOpts,
+) -> ChannelWakeOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if cw_launch_guard(mut db, db_path, opts.clone()) is .Some(why) {
+        return ChannelWakeOutcome { skipped_reason: why }
+    }
+    let ch_name = cw_channel_display_name(mut db, msg.channel_id)
+    let prompt = obt_ch_load_prompt(mut db, ch_name, msg.clone(), action_note)
+    match cw_dispatch_one(mut db, db_path, ag, msg.channel_id, ch_name, prompt, opts) {
+        .Some(w) => ChannelWakeOutcome { woken: [w], skipped_reason: "" }
+        .None => ChannelWakeOutcome { skipped_reason: "dispatch_failed" }
+    }
+}
+
+priv fn obt_ch_resp(msg: ChannelMessage, outcome: ChannelWakeOutcome) -> (bool, str) {
+    let resp = ChannelPostResponse {
+        id: msg.id.clone(),
+        channel_id: msg.channel_id.clone(),
+        author: msg.author.clone(),
+        body: msg.body.clone(),
+        created_ms: msg.created_ms,
+        woken: outcome.woken.clone(),
+        skipped_reason: outcome.skipped_reason.clone(),
+    }
+    (true, std.json.encode(resp))
+}
+
+priv fn obt_ch_resolve_active_agent(mut db: bsqlite.Database, key: str) -> Result<Agent, str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    match agt_resolve(mut db, key)? {
+        .None => .Err("No agent ${key}")
+        .Some(ag) => if ag.paused { .Err("Agent ${ag.name} is paused") } else { .Ok(ag) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Channel Tool Implementations
+// ---------------------------------------------------------------------------
+
+priv fn obt_ch_maybe_wake_lead(
+    mut db: bsqlite.Database, db_path: str, msg: ChannelMessage, outcome: ChannelWakeOutcome, opts: ChannelWakeOpts,
+) -> ChannelWakeOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if opts.note || !outcome.woken.is_empty() { return outcome.clone() }
+    if outcome.skipped_reason != "no_mentions" && outcome.skipped_reason != "no_matching_agents" {
+        return outcome.clone()
+    }
+    let lead_id = try { get_channel_lead(mut db, msg.channel_id)? } catch { _ => "" }
+    if lead_id.is_empty() { return outcome.clone() }
+    let lead_opt = try { agt_resolve(mut db, lead_id)? } catch { _ => .None }
+    let .Some(lead) = lead_opt else { return outcome.clone() }
+    if lead.paused || cw_agent_matches(lead.clone(), std.text.ascii_lower_str(msg.author.trim())) {
+        return outcome.clone()
+    }
+    obt_ch_wake_target(mut db, db_path, lead, msg, "You were woken automatically as the lead for this channel.", opts)
+}
+
+priv fn obt_t_send_to_channel(
+    mut db: bsqlite.Database, db_path: str, args: Option<std.json.Cursor>, ts: i64, base_opts: ChannelWakeOpts,
+) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let cid = obt_ch_arg2(args, "channelId", "channel_id")
+    let text = obt_ch_arg2(args, "text", "body")
+    if cid.is_empty() || text.is_empty() {
+        return (false, "missing required arguments: channelId and text")
+    }
+    let author = obt_ch_default_author(mut db, args, "founder")
+    let note = arg_bool(args, "note", false)
+    let ak = obt_ch_arg2(args, "author_kind", "authorKind")
+    let msg = ChannelMessage { id: make_id("chm"), channel_id: cid, author: author, body: text, created_ms: ts }
+    try { post_channel_message(mut db, msg.clone())? } catch { e => return mcp04_db_res(e) }
+    let opts = base_opts
+    opts.note = note
+    opts.depth = arg_i64(args, "depth", 0i64)
+    opts.author_kind = ak
+    let first = channel_wake_on_post_opts(mut db, db_path, msg.clone(), opts.clone())
+    let final_out = obt_ch_maybe_wake_lead(mut db, db_path, msg.clone(), first, opts)
+    obt_ch_resp(msg, final_out)
+}
+
+priv fn obt_ch_post_and_wake(
+    mut db: bsqlite.Database, db_path: str, cid: str, author: str, body: str,
+    ag: Agent, action_note: str, ts: i64, base_opts: ChannelWakeOpts,
+) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let msg = ChannelMessage {
+        id: make_id("chm"), channel_id: cid.clone(), author: author.clone(), body: body.clone(), created_ms: ts,
+    }
+    try { post_channel_message(mut db, msg.clone())? } catch { e => return mcp04_db_res(e) }
+    let opts = base_opts
+    opts.note = false
+    opts.depth = 0i64
+    let outcome = obt_ch_wake_target(mut db, db_path, ag, msg.clone(), action_note, opts)
+    obt_ch_resp(msg, outcome)
+}
+
+priv fn obt_t_channel_assign(
+    mut db: bsqlite.Database, db_path: str, args: Option<std.json.Cursor>, ts: i64, base_opts: ChannelWakeOpts,
+) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let cid = obt_ch_arg2(args, "channelId", "channel_id")
+    let target = obt_ch_arg3(args, "agentId", "agent_id", "agent")
+    let task = obt_ch_arg3(args, "text", "instruction", "task")
+    if cid.is_empty() || target.is_empty() || task.is_empty() {
+        return (false, "missing required arguments: channelId, agentId, and text")
+    }
+    let ag = match try obt_ch_resolve_active_agent(mut db, target) {
+        .Ok(.Ok(a)) => a
+        .Ok(.Err(m)) => return (false, m)
+        .Err(e) => return mcp04_db_res(e)
+    }
+    let author = obt_ch_default_author(mut db, args, "lead")
+    obt_ch_post_and_wake(mut db, db_path, cid, author, "[Assigned to ${ag.name}] ${task}", ag, "Assigned task: ${task}", ts, base_opts)
+}
+
+priv fn obt_t_channel_reply(
+    mut db: bsqlite.Database, db_path: str, args: Option<std.json.Cursor>, ts: i64, base_opts: ChannelWakeOpts,
+) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let cid = obt_ch_arg2(args, "channelId", "channel_id")
+    let text = obt_ch_arg2(args, "text", "body")
+    if cid.is_empty() || text.is_empty() {
+        return (false, "missing required arguments: channelId and text")
+    }
+    let author = obt_ch_default_author(mut db, args, "agent")
+    let msg = ChannelMessage { id: make_id("chm"), channel_id: cid, author: author, body: text, created_ms: ts }
+    try { post_channel_message(mut db, msg.clone())? } catch { e => return mcp04_db_res(e) }
+    let opts = base_opts
+    opts.note = false
+    opts.depth = 1i64
+    opts.author_kind = "agent"
+    opts.allow_agent_wake = false
+    let outcome = channel_wake_on_post_opts(mut db, db_path, msg.clone(), opts)
+    obt_ch_resp(msg, outcome)
+}
+
+priv fn obt_t_channel_transfer(
+    mut db: bsqlite.Database, db_path: str, args: Option<std.json.Cursor>, ts: i64, base_opts: ChannelWakeOpts,
+) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let cid = obt_ch_arg2(args, "channelId", "channel_id")
+    let target = obt_ch_arg3(args, "toAgentId", "to_agent", "to_agent_id")
+    if target.is_empty() { target = obt_ch_arg2(args, "agentId", "agent_id") }
+    if cid.is_empty() || target.is_empty() {
+        return (false, "missing required arguments: channelId and toAgentId")
+    }
+    let ag = match try obt_ch_resolve_active_agent(mut db, target) {
+        .Ok(.Ok(a)) => a
+        .Ok(.Err(m)) => return (false, m)
+        .Err(e) => return mcp04_db_res(e)
+    }
+    let reason = obt_ch_arg3(args, "text", "reason", "body")
+    let body = if reason.is_empty() { "[Transferred to ${ag.name}]" } else { "[Transferred to ${ag.name}] ${reason}" }
+    let author = obt_ch_default_author(mut db, args, "agent")
+    let note = if reason.is_empty() { "Channel item transferred to you." } else { "Transferred to you: ${reason}" }
+    obt_ch_post_and_wake(mut db, db_path, cid, author, body, ag, note, ts, base_opts)
+}
+
+priv fn obt_t_channel_result(
+    mut db: bsqlite.Database, db_path: str, args: Option<std.json.Cursor>, ts: i64, base_opts: ChannelWakeOpts,
+) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let cid = obt_ch_arg2(args, "channelId", "channel_id")
+    let text = obt_ch_arg3(args, "text", "result", "body")
+    if cid.is_empty() || text.is_empty() {
+        return (false, "missing required arguments: channelId and text")
+    }
+    let status = arg_str(args, "status", "done").trim()
+    let label = if status.is_empty() { "done" } else { status }
+    let author = obt_ch_default_author(mut db, args, "agent")
+    let msg = ChannelMessage {
+        id: make_id("chm"), channel_id: cid, author: author,
+        body: "[Result · ${label}] ${text}", created_ms: ts,
+    }
+    try { post_channel_message(mut db, msg.clone())? } catch { e => return mcp04_db_res(e) }
+    let opts = base_opts
+    opts.note = true
+    opts.depth = 1i64
+    let outcome = channel_wake_on_post_opts(mut db, db_path, msg.clone(), opts)
+    obt_ch_resp(msg, outcome)
+}
+
+priv fn obt_t_channel_set_lead(
+    mut db: bsqlite.Database, args: Option<std.json.Cursor>, ts: i64,
+) -> (bool, str) needs { std.sys.Fs, std.sys.Clock } {
+    let cid = obt_ch_arg2(args, "channelId", "channel_id")
+    if cid.is_empty() { return (false, "missing required argument: channelId") }
+    let raw_lead = obt_ch_arg3(args, "leadAgentId", "lead_agent_id", "agentId")
+    if raw_lead.is_empty() { raw_lead = arg_str(args, "agent_id", "").trim() }
+    if !raw_lead.is_empty() {
+        let found = try { agt_resolve(mut db, raw_lead)? } catch { e => return mcp04_db_res(e) }
+        if found.is_none() { return (false, "No agent ${raw_lead}") }
+    }
+    match try set_channel_lead(mut db, cid, raw_lead, ts) {
+        .Ok(.Ok(rec)) => (true, std.json.encode(rec))
+        .Ok(.Err(m)) => (false, m)
+        .Err(e) => mcp04_db_res(e)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public Dispatcher & Tool Specs
+// ---------------------------------------------------------------------------
+
+pub fn obt_call_channel_tool_opts(
+    mut db: bsqlite.Database,
+    db_path: str,
+    tool_name: str,
+    args: Option<std.json.Cursor>,
+    ts: i64,
+    opts: ChannelWakeOpts,
+) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if tool_name == "send_to_channel" { return .Some(obt_t_send_to_channel(mut db, db_path, args, ts, opts)) }
+    if tool_name == "channel_assign" { return .Some(obt_t_channel_assign(mut db, db_path, args, ts, opts)) }
+    if tool_name == "channel_reply" { return .Some(obt_t_channel_reply(mut db, db_path, args, ts, opts)) }
+    if tool_name == "channel_transfer" { return .Some(obt_t_channel_transfer(mut db, db_path, args, ts, opts)) }
+    if tool_name == "channel_result" { return .Some(obt_t_channel_result(mut db, db_path, args, ts, opts)) }
+    if tool_name == "channel_set_lead" { return .Some(obt_t_channel_set_lead(mut db, args, ts)) }
+    .None
+}
+
+pub fn obt_call_channel_tool(
+    mut db: bsqlite.Database,
+    db_path: str,
+    tool_name: str,
+    args: Option<std.json.Cursor>,
+    ts: i64,
+) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let opts = ChannelWakeOpts {
+        dispatch_run: true,
+        stage_only: false,
+        self_bin: resolve_self_bin(),
+        load_1m: host_load_1m(),
+    }
+    obt_call_channel_tool_opts(mut db, db_path, tool_name, args, ts, opts)
+}
+
+pub fn obt_push_channel_tool_specs(mut w: Vec<ToolSpec>) {
+    push_tool_spec(mut w, "send_to_channel", "Post a message to a channel; when note is false and no explicit @mention wakes someone, wakes the configured channel lead agent", r#"{"type":"object","properties":{"channelId":{"type":"string"},"channel_id":{"type":"string"},"text":{"type":"string"},"body":{"type":"string"},"author":{"type":"string"},"note":{"type":"boolean"}},"required":[]}"#)
+    push_tool_spec(mut w, "channel_assign", "Post an assignment note in a channel and immediately wake the assigned agent with recent channel history", r#"{"type":"object","properties":{"channelId":{"type":"string"},"channel_id":{"type":"string"},"agentId":{"type":"string"},"agent_id":{"type":"string"},"text":{"type":"string"},"instruction":{"type":"string"},"task":{"type":"string"},"author":{"type":"string"}},"required":[]}"#)
+    push_tool_spec(mut w, "channel_reply", "Post an agent reply into a channel with depth=1 anti-loop guard", r#"{"type":"object","properties":{"channelId":{"type":"string"},"channel_id":{"type":"string"},"text":{"type":"string"},"body":{"type":"string"},"author":{"type":"string"}},"required":[]}"#)
+    push_tool_spec(mut w, "channel_transfer", "Hand off an active channel item to another agent and immediately wake them", r#"{"type":"object","properties":{"channelId":{"type":"string"},"channel_id":{"type":"string"},"toAgentId":{"type":"string"},"to_agent":{"type":"string"},"text":{"type":"string"},"reason":{"type":"string"},"author":{"type":"string"}},"required":[]}"#)
+    push_tool_spec(mut w, "channel_result", "Record a structured final result in a channel (note=true, anti-loop)", r#"{"type":"object","properties":{"channelId":{"type":"string"},"channel_id":{"type":"string"},"text":{"type":"string"},"result":{"type":"string"},"status":{"type":"string"},"author":{"type":"string"}},"required":[]}"#)
+    push_tool_spec(mut w, "channel_set_lead", "Set or clear the lead agent for a channel (auto-woken on non-note human posts)", r#"{"type":"object","properties":{"channelId":{"type":"string"},"channel_id":{"type":"string"},"leadAgentId":{"type":"string"},"lead_agent_id":{"type":"string"}},"required":[]}"#)
+}

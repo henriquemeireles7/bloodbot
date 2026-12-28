@@ -1,0 +1,469 @@
+namespace bloodbot
+
+// ---------------------------------------------------------------------------
+// OpenBot Compatibility Tools: Parameterized Shared SQLite Tables, Thread
+// Archiving, Agent/Profile/Settings Aliases & HTTP Route Helpers
+// ---------------------------------------------------------------------------
+
+pub const OBT_MAX_SQL_PARAMS: u64 = 128u64
+priv const OBT_MAX_ARCHIVE_IDS: u64 = 500u64
+
+// ---------------------------------------------------------------------------
+// Parameterized Shared SQLite Tables
+// ---------------------------------------------------------------------------
+
+priv fn obt_is_float_literal(raw: str) -> bool {
+    raw.contains(".") || raw.contains("e") || raw.contains("E")
+}
+
+priv fn obt_parse_num_param(raw: str) -> Result<bsqlite.OwnedVal, str> {
+    if obt_is_float_literal(raw) {
+        return try {
+            .Ok(sql_real(std.num.parse_f64(raw)?))
+        } catch {
+            std.Malformed { .. } => .Err("invalid numeric SQL parameter: ${raw}")
+        }
+    }
+    try {
+        .Ok(sql_int(std.num.parse_i64(raw)?))
+    } catch {
+        std.Overflow { .. } => try {
+            .Ok(sql_real(std.num.parse_f64(raw)?))
+        } catch {
+            std.Malformed { .. } => .Err("invalid numeric SQL parameter: ${raw}")
+        }
+        std.Malformed { .. } => .Err("invalid numeric SQL parameter: ${raw}")
+    }
+}
+
+priv fn obt_parse_one_param(el: std.json.Cursor) -> Result<bsqlite.OwnedVal, str> {
+    try {
+        match el.kind()? {
+            .Null => .Ok(bsqlite.OwnedVal.Null)
+            .Bool => .Ok(sql_bool(el.as_bool()?))
+            .Str => .Ok(sql_text(el.as_str()?))
+            .Number => obt_parse_num_param(std.text.from_utf8_lossy(el.raw()?))
+            .Array | .Object => .Err("SQL parameters must be scalar JSON values (string, number, boolean, or null)")
+        }
+    } catch {
+        std.json.Bad { .. } => .Err("malformed SQL parameter value")
+    }
+}
+
+pub fn parse_sql_params_json(params_json: str) -> Result<Vec<bsqlite.OwnedVal>, str> {
+    let trimmed = params_json.trim()
+    if trimmed.is_empty() || !trimmed.starts_with("[") {
+        return .Err("SQL params must be a JSON array")
+    }
+    let raw_bytes = std.bytes.of_str(trimmed)
+    let c = std.json.Cursor.new(raw_bytes.view_of())
+    let valid_arr: bool = try {
+        (c.kind()? is .Array) && c.raw()?.len() == trimmed.len()
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if !valid_arr { return .Err("SQL params must be a valid JSON array") }
+    let out: Vec<bsqlite.OwnedVal> = []
+    let arr = std.json.Cursor.new(raw_bytes.view_of())
+    loop {
+        let next = try { arr.next_elem()? } catch { std.json.Bad { .. } => return .Err("malformed JSON array in SQL params") }
+        let .Some(el) = next else { break }
+        if out.len() >= OBT_MAX_SQL_PARAMS {
+            return .Err("too many SQL parameters (max ${OBT_MAX_SQL_PARAMS})")
+        }
+        match obt_parse_one_param(el) {
+            .Ok(v) => out.push(v)
+            .Err(msg) => return .Err(msg)
+        }
+    }
+    .Ok(out)
+}
+
+priv fn obt_validate_readonly_query(trimmed: str) -> Result<bool, str> {
+    if trimmed.is_empty() { return .Err("empty SQL query") }
+    if tbl_starts_with_pragma(trimmed) {
+        let tokens = match tbl_tokenize_sql(trimmed) {
+            .Ok(t) => t
+            .Err(msg) => return .Err(msg)
+        }
+        return tbl_validate_query_tokens(trimmed, tokens)
+    }
+    if bloodkit.sqlite.validate_readonly_sql(trimmed) is .Err(msg) {
+        return .Err(msg)
+    }
+    if tbl_has_system_ident(trimmed) {
+        return .Err("blocked: cannot query system tables (bb_*)")
+    }
+    .Ok(true)
+}
+
+priv fn obt_row_cells(row: bsqlite.OutRow) -> Vec<str> {
+    let cells = Vec.with_capacity<str>(row.vals.len())
+    for v in row.vals { cells.push(val_to_str(v)) }
+    cells
+}
+
+priv fn obt_rowset_to_result(rs: bsqlite.RowSet) -> QueryResult {
+    let cols = Vec.with_capacity<str>(rs.columns.len())
+    for c in rs.columns { cols.push(c.name.clone()) }
+    let rows = Vec.with_capacity<Vec<str>>(rs.rows.len())
+    for r in rs.rows { rows.push(obt_row_cells(r)) }
+    QueryResult { ok: true, columns: cols, rows: rows, changes: 0i64, error: "" }
+}
+
+pub fn query_table_sql_params(
+    mut db: bsqlite.Database, sql: str, params_json: str,
+) -> QueryResult needs { std.sys.Fs } {
+    let pt = params_json.trim()
+    if pt.is_empty() || pt == "[]" {
+        return query_table_sql(mut db, sql)
+    }
+    let trimmed = sql.trim()
+    if obt_validate_readonly_query(trimmed) is .Err(msg) {
+        return QueryResult { ok: false, error: msg }
+    }
+    let params = match parse_sql_params_json(pt) {
+        .Ok(p) => p
+        .Err(msg) => return QueryResult { ok: false, error: msg }
+    }
+    if params.is_empty() {
+        return query_table_sql(mut db, trimmed)
+    }
+    match try db.query_params(trimmed, params) {
+        .Ok(rs) => obt_rowset_to_result(rs)
+        .Err(e) => QueryResult { ok: false, error: bsqlite.error_text(e) }
+    }
+}
+
+priv fn obt_validate_exec_sql(trimmed: str) -> Result<bool, str> {
+    if trimmed.is_empty() { return .Err("empty SQL statement") }
+    let tokens = match tbl_tokenize_sql(trimmed) {
+        .Ok(t) => t
+        .Err(msg) => return .Err(msg)
+    }
+    if tokens.is_empty() { return .Err("empty SQL statement") }
+    if tbl_has_trailing_stmt(tokens) {
+        return .Err("blocked: execute_data allows a single SQL statement only")
+    }
+    if !tbl_is_allowed_exec_verb(tokens[0u64]) {
+        return .Err("blocked: statement must be CREATE, INSERT, UPDATE, DELETE, DROP, ALTER, or REPLACE")
+    }
+    if tbl_has_forbidden_exec_kw(tokens) is .Some(err_msg) {
+        return .Err(err_msg)
+    }
+    if tbl_refs_system_table(tokens) {
+        return .Err("blocked: cannot modify or target system tables (bb_*)")
+    }
+    .Ok(true)
+}
+
+pub fn execute_table_sql_params(
+    mut db: bsqlite.Database, sql: str, params_json: str,
+) -> QueryResult needs { std.sys.Fs, std.sys.Clock } {
+    let pt = params_json.trim()
+    if pt.is_empty() || pt == "[]" {
+        return execute_table_sql(mut db, sql)
+    }
+    let trimmed = sql.trim()
+    if obt_validate_exec_sql(trimmed) is .Err(msg) {
+        return QueryResult { ok: false, error: msg }
+    }
+    let params = match parse_sql_params_json(pt) {
+        .Ok(p) => p
+        .Err(msg) => return QueryResult { ok: false, error: msg }
+    }
+    if params.is_empty() {
+        return execute_table_sql(mut db, trimmed)
+    }
+    match try db_exec_params_retry(mut db, trimmed, params.view_of()) {
+        .Ok(n) => QueryResult { ok: true, columns: [], rows: [], changes: n, error: "" }
+        .Err(e) => QueryResult { ok: false, error: bsqlite.error_text(e) }
+    }
+}
+
+pub fn list_tables_openbot_json(
+    mut db: bsqlite.Database, include_system: bool,
+) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let tables = list_user_tables(mut db, include_system)?
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("tables")
+    w.begin_array()
+    for t in tables {
+        w.begin_object()
+        w.field_str("name", t.name)
+        w.field_i64("rowCount", t.row_count)
+        w.key("columns")
+        w.begin_array()
+        for col in t.columns { w.str(col) }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+// ---------------------------------------------------------------------------
+// JSON Extraction Helpers for Params & Thread IDs
+// ---------------------------------------------------------------------------
+
+priv fn obt_extract_params_raw(args: Option<std.json.Cursor>) -> str {
+    let .Some(c) = args else { return "" }
+    try {
+        match c.get_field("params")? {
+            .Some(f) => match f.kind()? {
+                .Null => ""
+                .Str => f.as_str()?
+                _ => std.text.from_utf8_lossy(f.raw()?)
+            }
+            .None => c.str_or("params_json", "")?
+        }
+    } catch {
+        std.json.Bad { .. } => ""
+    }
+}
+
+priv fn obt_push_unique_id(mut out: Vec<str>, raw: str) {
+    let t = raw.trim()
+    if t.is_empty() { return }
+    for cur in out { if cur == t { return } }
+    out.push(t)
+}
+
+priv fn obt_read_id_array_field(c: std.json.Cursor, key: str, mut out: Vec<str>) {
+    let _ok: bool = try {
+        let .Some(f) = c.get_field(key)? else { return }
+        if !(f.kind()? is .Array) { return }
+        let arr = f
+        while arr.next_elem()? is .Some(el) {
+            if el.kind()? is .Str { obt_push_unique_id(mut out, el.as_str()?) }
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+}
+
+priv fn obt_extract_thread_ids(args: Option<std.json.Cursor>) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(c) = args else { return out }
+    obt_read_id_array_field(c, "threadIds", mut out)
+    obt_read_id_array_field(c, "thread_ids", mut out)
+    obt_push_unique_id(mut out, arg_str(args, "thread_id", ""))
+    obt_push_unique_id(mut out, arg_str(args, "threadId", ""))
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Thread Archiving & OpenBot MCP Compatibility Aliases
+// ---------------------------------------------------------------------------
+
+pub fn archive_threads_by_ids(
+    mut db: bsqlite.Database, ids: [str], ts: i64,
+) -> Result<(i64, Vec<str>), str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if ids.is_empty() { return .Err("missing required argument: threadIds or thread_id") }
+    if ids.len() > OBT_MAX_ARCHIVE_IDS {
+        return .Err("cannot archive more than ${OBT_MAX_ARCHIVE_IDS} threads per call")
+    }
+    let archived_ids: Vec<str> = []
+    let count: i64 = 0i64
+    for tid in ids {
+        let clean = tid.trim()
+        if clean.is_empty() { continue }
+        let p: Vec<bsqlite.OwnedVal> = [sql_int(ts), sql_text(clean)]
+        let n = db_exec_params_retry(mut db, "UPDATE bb_threads SET archived = 1, updated_ms = ? WHERE id = ?", p.view_of())?
+        if n > 0i64 {
+            count += 1i64
+            archived_ids.push(clean)
+        }
+    }
+    .Ok((count, archived_ids))
+}
+
+priv fn obt_encode_archive_result(count: i64, ids: [str]) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_i64("archived", count)
+    w.key("threadIds")
+    w.begin_array()
+    for id in ids { w.str(id) }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn obt_t_archive_threads(
+    mut db: bsqlite.Database, args: Option<std.json.Cursor>, ts: i64,
+) -> (bool, str) needs { std.sys.Fs, std.sys.Clock } {
+    let ids = obt_extract_thread_ids(args)
+    match try archive_threads_by_ids(mut db, ids.view_of(), ts) {
+        .Ok(.Ok((count, archived_ids))) => (true, obt_encode_archive_result(count, archived_ids.view_of()))
+        .Ok(.Err(msg)) => (false, msg)
+        .Err(e) => mcp04_db_res(e)
+    }
+}
+
+priv fn obt_resolve_agent_arg(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> str needs { std.sys.Fs, std.sys.Env } {
+    let k1 = obt_ch_arg3(args, "agentId", "agent_id", "id")
+    if !k1.is_empty() { return k1 }
+    let by_name = arg_str(args, "name", "").trim()
+    if !by_name.is_empty() { return by_name }
+    fleet_caller(mut db, args).0
+}
+
+priv fn obt_t_read_agent(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> (bool, str) needs { std.sys.Fs, std.sys.Env } {
+    let key = obt_resolve_agent_arg(mut db, args)
+    if key.is_empty() { return (false, "missing argument: agentId, id, or name") }
+    let found = try { agt_resolve(mut db, key)? } catch { e => return mcp04_db_res(e) }
+    match move found {
+        .Some(a) => try { (true, fs_encode_agent_with_skills(mut db, a, ".")?) } catch { e => mcp04_db_res(e) }
+        .None => (false, "No agent ${key}")
+    }
+}
+
+priv fn obt_t_update_profile(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let key = obt_ch_arg3(args, "agentId", "agent_id", "id")
+    let caller = fleet_caller(mut db, args).0
+    let target = if key.is_empty() { caller.clone() } else { key }
+    agt_update_key_as(mut db, target, args, true, caller)
+}
+
+pub fn obt_t_query_data(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> (bool, str) needs { std.sys.Fs } {
+    let sql = arg_str(args, "sql", "")
+    if sql.trim().is_empty() { return (false, "missing required argument: sql") }
+    let res = query_table_sql_params(mut db, sql, obt_extract_params_raw(args))
+    (res.ok, std.json.encode(res))
+}
+
+pub fn obt_t_execute_data(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> (bool, str) needs { std.sys.Fs, std.sys.Clock } {
+    let sql = arg_str(args, "sql", "")
+    if sql.trim().is_empty() { return (false, "missing required argument: sql") }
+    let res = execute_table_sql_params(mut db, sql, obt_extract_params_raw(args))
+    (res.ok, std.json.encode(res))
+}
+
+pub fn obt_t_list_tables_openbot(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> (bool, str) needs { std.sys.Fs } {
+    try {
+        (true, list_tables_openbot_json(mut db, arg_bool(args, "include_system", false))?)
+    } catch {
+        e => mcp04_db_res(e)
+    }
+}
+
+priv fn obt_call_section_alias(
+    mut db: bsqlite.Database, tool_name: str, args: Option<std.json.Cursor>,
+) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if tool_name == "list_sections" || tool_name == "create_section" {
+        return agt_call_tool(mut db, tool_name, args)
+    }
+    if tool_name == "assign_agent_section" {
+        let key = obt_ch_arg2(args, "agent_id", "agentId")
+        let target = if key.is_empty() { fleet_caller(mut db, args).0 } else { key }
+        return .Some(agt_assign_key(mut db, target, arg_str(args, "section", "")))
+    }
+    .None
+}
+
+priv fn obt_call_settings_alias(
+    mut db: bsqlite.Database, tool_name: str, args: Option<std.json.Cursor>,
+) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    if tool_name == "list_api_keys" || tool_name == "save_api_key" || tool_name == "remove_api_key" {
+        return st_call_keys(mut db, tool_name, args)
+    }
+    if tool_name == "set_commit_co_author" {
+        let co = obt_ch_arg2(args, "co_author", "coAuthor")
+        return .Some(try { st_res(st_set_co_author(mut db, co)?) } catch { e => mcp04_db_res(e) })
+    }
+    .None
+}
+
+priv fn obt_call_data_compat(
+    mut db: bsqlite.Database, tool_name: str, args: Option<std.json.Cursor>,
+) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Clock } {
+    if tool_name == "query_data" { return .Some(obt_t_query_data(mut db, args)) }
+    if tool_name == "execute_data" { return .Some(obt_t_execute_data(mut db, args)) }
+    if tool_name == "list_tables" { return .Some(obt_t_list_tables_openbot(mut db, args)) }
+    .None
+}
+
+pub fn obt_call_compat_tool(
+    mut db: bsqlite.Database,
+    db_path: str,
+    tool_name: str,
+    args: Option<std.json.Cursor>,
+    ts: i64,
+) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if tool_name == "archive_threads" { return .Some(obt_t_archive_threads(mut db, args, ts)) }
+    if tool_name == "read_agent" { return .Some(obt_t_read_agent(mut db, args)) }
+    if tool_name == "update_profile" { return .Some(obt_t_update_profile(mut db, args)) }
+    if obt_call_data_compat(mut db, tool_name, args) is .Some(r) { return .Some(r) }
+    if obt_call_section_alias(mut db, tool_name, args) is .Some(r) { return .Some(r) }
+    if obt_call_settings_alias(mut db, tool_name, args) is .Some(r) { return .Some(r) }
+    obt_call_channel_tool(mut db, db_path, tool_name, args, ts)
+}
+
+pub fn obt_push_tool_specs(mut w: Vec<ToolSpec>) {
+    push_tool_spec(mut w, "archive_threads", "Archive one or more chat threads by threadIds array or thread_id", r#"{"type":"object","properties":{"threadIds":{"type":"array","items":{"type":"string"}},"thread_ids":{"type":"array","items":{"type":"string"}},"thread_id":{"type":"string"}},"required":[]}"#)
+    obt_push_channel_tool_specs(mut w)
+}
+
+// ---------------------------------------------------------------------------
+// HTTP Route Helpers
+// ---------------------------------------------------------------------------
+
+pub fn obt_tables_http_with_params(
+    mut db: bsqlite.Database, req: HttpRequest,
+) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Clock } {
+    if req.method != "POST" { return .None }
+    if req.path != "/api/tables/query" && req.path != "/api/tables/exec" { return .None }
+    let raw = std.bytes.of_str(if req.body.trim().is_empty() { "{}" } else { req.body })
+    let args: Option<std.json.Cursor> = .Some(std.json.Cursor.new(raw.view_of()))
+    let sql = arg_str(args, "sql", "")
+    let params_raw = obt_extract_params_raw(args)
+    if req.path == "/api/tables/query" {
+        return .Some(ok_json(query_table_sql_params(mut db, sql, params_raw)))
+    }
+    .Some(ok_json(execute_table_sql_params(mut db, sql, params_raw)))
+}
+
+priv fn obt_http_patch_channel_lead(
+    mut db: bsqlite.Database, cid: str, body: str, ts: i64,
+) -> HttpResponse needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let raw = std.bytes.of_str(if body.trim().is_empty() { "{}" } else { body })
+    let args: Option<std.json.Cursor> = .Some(std.json.Cursor.new(raw.view_of()))
+    let lead = obt_ch_arg3(args, "lead_agent_id", "leadAgentId", "agent_id")
+    if lead.is_empty() { lead = arg_str(args, "agentId", "").trim() }
+    if !lead.is_empty() && agt_resolve(mut db, lead)?.is_none() {
+        return http_error(404u16, "No agent ${lead}")
+    }
+    match set_channel_lead(mut db, cid, lead, ts)? {
+        .Ok(rec) => ok_json(rec)
+        .Err(msg) => http_error(400u16, msg)
+    }
+}
+
+pub fn handle_openbot_tools_route(
+    mut db: bsqlite.Database, req: HttpRequest, _db_path: str,
+) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if obt_tables_http_with_params(mut db, req.clone()) is .Some(res) { return .Some(res) }
+    if req.method == "POST" && req.path == "/api/threads/archive" {
+        let raw = std.bytes.of_str(if req.body.trim().is_empty() { "{}" } else { req.body })
+        let args: Option<std.json.Cursor> = .Some(std.json.Cursor.new(raw.view_of()))
+        let r = obt_t_archive_threads(mut db, args, now_ms())
+        return .Some(if r.0 { http_json(200u16, "OK", r.1) } else { http_error(400u16, r.1) })
+    }
+    if req.method == "PATCH" {
+        if seg_between(req.path, "/api/channels/", "/lead") is .Some(cid) {
+            return .Some(obt_http_patch_channel_lead(mut db, cid, req.body, now_ms())?)
+        }
+    }
+    if req.method == "GET" {
+        if seg_between(req.path, "/api/channels/", "/lead") is .Some(cid) {
+            let lead = get_channel_lead(mut db, cid)?
+            return .Some(ok_json(ChannelLead { channel_id: cid, lead_agent_id: lead }))
+        }
+    }
+    .None
+}

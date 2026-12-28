@@ -1,0 +1,391 @@
+namespace bloodbot
+
+// ---------------------------------------------------------------------------
+// OpenBot Tools & Parameterized Tables Tests (cl-f249)
+// ---------------------------------------------------------------------------
+
+priv fn obt_test_seed_agent(mut db: bsqlite.Database, id: str, name: str, paused: bool) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    upsert_agent(mut db, Agent {
+        id: id.clone(),
+        name: name.clone(),
+        title: "Role ${name}",
+        description: "Desc ${name}",
+        provider: "mock",
+        model: "mock-v1",
+        workspace: ".",
+        instructions: "Be concise.",
+        section: "0 · Core",
+        paused: paused,
+        browser_enabled: false,
+        created_ms: 1000i64,
+        updated_ms: 1000i64,
+    })?
+}
+
+priv fn obt_stage_opts() -> ChannelWakeOpts {
+    ChannelWakeOpts {
+        note: false,
+        depth: 0i64,
+        author_kind: "",
+        allow_agent_wake: false,
+        dispatch_run: true,
+        stage_only: true,
+        self_bin: "",
+        load_1m: 0.0,
+    }
+}
+
+priv fn obt_test_ch(
+    mut db: bsqlite.Database, tool: str, json_str: str, ts: i64,
+) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let raw = std.bytes.of_str(json_str)
+    obt_call_channel_tool_opts(mut db, ":memory:", tool, .Some(std.json.Cursor.new(raw.view_of())), ts, obt_stage_opts())
+}
+
+priv fn obt_test_compat(
+    mut db: bsqlite.Database, tool: str, json_str: str, ts: i64,
+) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let raw = std.bytes.of_str(json_str)
+    obt_call_compat_tool(mut db, ":memory:", tool, .Some(std.json.Cursor.new(raw.view_of())), ts)
+}
+
+priv fn obt_thread_archived(mut db: bsqlite.Database, tid: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    match get_thread(mut db, tid)? {
+        .Some(t) => t.archived
+        .None => false
+    }
+}
+
+test "openbot_tools parse_sql_params_json parses scalars and rejects invalid or oversized" {
+    let .Ok(vals) = parse_sql_params_json("[\"open\", 42, -7, 3.14, true, false, null]") else { assert false; return }
+    assert vals.len() == 7u64
+    assert val_to_str(vals[0u64]) == "open"
+    assert val_to_str(vals[1u64]) == "42"
+    assert val_to_str(vals[2u64]) == "-7"
+    assert val_to_str(vals[3u64]).starts_with("3.14")
+    assert val_to_str(vals[4u64]) == "1"
+    assert val_to_str(vals[5u64]) == "0"
+    assert val_to_str(vals[6u64]) == ""
+
+    // Empty array parses to 0 params.
+    let .Ok(empty_vals) = parse_sql_params_json("[]") else { assert false; return }
+    assert empty_vals.is_empty()
+
+    // Non-arrays, nested containers, and trailing tokens fail closed.
+    assert parse_sql_params_json("").is_err()
+    assert parse_sql_params_json("{}").is_err()
+    assert parse_sql_params_json("42").is_err()
+    assert parse_sql_params_json("\"str\"").is_err()
+    assert parse_sql_params_json("[1] trailing").is_err()
+    assert parse_sql_params_json("[{\"a\":1}]").is_err()
+    assert parse_sql_params_json("[[1,2]]").is_err()
+
+    // Oversized array (> 128 params) rejected.
+    let b = std.text.Builder.new()
+    b.push_str("[")
+    for i in 0i64..129i64 {
+        if i > 0i64 { b.push_str(",") }
+        b.push_str("1")
+    }
+    b.push_str("]")
+    let over = parse_sql_params_json(b.finish())
+    assert over.is_err()
+}
+
+test "openbot_tools parameterized table exec query injection guard and openbot list json" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+
+        // Create table with empty params delegates cleanly.
+        let r_create = execute_table_sql_params(
+            mut db,
+            "CREATE TABLE deals (id TEXT PRIMARY KEY, title TEXT, amount REAL, seats INTEGER, active INTEGER, notes TEXT)",
+            "",
+        )
+        assert r_create.ok
+
+        // Insert with all scalar parameter types (text, real, int, bool, null).
+        let r_ins1 = execute_table_sql_params(
+            mut db,
+            "INSERT INTO deals (id, title, amount, seats, active, notes) VALUES (?, ?, ?, ?, ?, ?)",
+            "[\"d1\", \"Acme Renewal\", 99.5, 10, true, null]",
+        )
+        assert r_ins1.ok && r_ins1.changes == 1i64
+
+        // SQL injection payload in parameter is stored verbatim, never executed.
+        let r_ins2 = execute_table_sql_params(
+            mut db,
+            "INSERT INTO deals (id, title, amount, seats, active, notes) VALUES (?, ?, ?, ?, ?, ?)",
+            "[\"d2\", \"x'; DROP TABLE deals; --\", 12.25, 2, false, \"safe\"]",
+        )
+        assert r_ins2.ok && r_ins2.changes == 1i64
+
+        // Parameterized SELECT returns exact row; SQLi string in WHERE matches nothing.
+        let q_exact = query_table_sql_params(
+            mut db,
+            "SELECT id, title, seats, active, notes FROM deals WHERE active = ? AND seats >= ?",
+            "[true, 5]",
+        )
+        assert q_exact.ok && q_exact.rows.len() == 1u64
+        assert q_exact.rows[0u64][0u64] == "d1"
+        assert q_exact.rows[0u64][1u64] == "Acme Renewal"
+        assert q_exact.rows[0u64][4u64] == ""
+
+        let q_sqli = query_table_sql_params(
+            mut db,
+            "SELECT id FROM deals WHERE id = ?",
+            "[\"d1' OR '1'='1\"]",
+        )
+        assert q_sqli.ok && q_sqli.rows.is_empty()
+
+        // Parameterized UPDATE and null lookup.
+        let r_upd = execute_table_sql_params(
+            mut db,
+            "UPDATE deals SET notes = ? WHERE id = ?",
+            "[\"approved\", \"d1\"]",
+        )
+        assert r_upd.ok && r_upd.changes == 1i64
+
+        let q_all = query_table_sql_params(mut db, "SELECT COUNT(*) FROM deals", "[]")
+        assert q_all.ok && q_all.rows[0u64][0u64] == "2"
+
+        // System tables (bb_* and sqlite_*) STILL blocked even with params!
+        let b1 = query_table_sql_params(mut db, "SELECT id FROM bb_agents WHERE id = ?", "[\"ag_1\"]")
+        assert !b1.ok && b1.error.contains("bb_")
+        let b2 = query_table_sql_params(mut db, "SELECT name FROM sqlite_master WHERE type = ?", "[\"table\"]")
+        assert !b2.ok
+        let b3 = execute_table_sql_params(mut db, "DELETE FROM bb_agents WHERE id = ?", "[\"ag_1\"]")
+        assert !b3.ok && b3.error.contains("bb_")
+        let b4 = execute_table_sql_params(mut db, "UPDATE \"BB_THREADS\" SET archived = ? WHERE id = ?", "[1, \"th_1\"]")
+        assert !b4.ok
+        let b5 = query_table_sql_params(mut db, "DELETE FROM deals WHERE id = ?", "[\"d1\"]")
+        assert !b5.ok
+        let b6 = execute_table_sql_params(mut db, "INSERT INTO deals (id) VALUES (?); DROP TABLE deals", "[\"d3\"]")
+        assert !b6.ok
+
+        // OpenBot-compatible list_tables JSON format.
+        let tbl_json = list_tables_openbot_json(mut db, false)?
+        assert tbl_json.contains("\"tables\"")
+        assert tbl_json.contains("\"name\":\"deals\"")
+        assert tbl_json.contains("\"rowCount\":2")
+        assert tbl_json.contains("\"columns\"")
+        assert !tbl_json.contains("bb_agents")
+    }
+}
+
+test "openbot_tools channel lead wake note suppression and explicit mention priority" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+
+        obt_test_seed_agent(mut db, "ag_ceo", "CEO", false)?
+        obt_test_seed_agent(mut db, "ag_cgo", "CGO", false)?
+        upsert_channel(mut db, Channel {
+            id: "ch_founder", name: "Founder To-Do", description: "Approvals", created_ms: 100i64,
+        })?
+
+        // Configure CEO as channel lead via channel_set_lead tool (by name).
+        let set_res = obt_test_ch(mut db, "channel_set_lead", "{\"channelId\":\"ch_founder\",\"leadAgentId\":\"CEO\"}", 200i64)
+        assert set_res is .Some((true, body)) && body.contains("\"lead_agent_id\":\"ag_ceo\"")
+        assert get_channel_lead(mut db, "ch_founder")? == "ag_ceo"
+
+        // Unknown agent rejected by channel_set_lead.
+        let bad_lead = obt_test_ch(mut db, "channel_set_lead", "{\"channelId\":\"ch_founder\",\"leadAgentId\":\"nobody\"}", 201i64)
+        assert bad_lead is .Some((false, _))
+
+        // 1. note: true posts silently without waking lead.
+        let r_note = obt_test_ch(mut db, "send_to_channel", "{\"channelId\":\"ch_founder\",\"text\":\"[CGO · APPROVAL] Test\",\"author\":\"CGO\",\"note\":true}", 210i64)
+        assert r_note is .Some((true, nb)) && nb.contains("\"woken\":[]") && nb.contains("\"skipped_reason\":\"note\"")
+
+        // 2. Human post without @mention automatically wakes channel lead (CEO).
+        let r_human = obt_test_ch(mut db, "send_to_channel", "{\"channelId\":\"ch_founder\",\"text\":\"Approved, go ahead.\",\"author\":\"founder\",\"note\":false}", 220i64)
+        assert r_human is .Some((true, hb)) && hb.contains("\"agent_id\":\"ag_ceo\"") && hb.contains("\"skipped_reason\":\"\"")
+
+        // 3. Human post with explicit @CGO wakes CGO only (not lead CEO).
+        let r_mention = obt_test_ch(mut db, "send_to_channel", "{\"channelId\":\"ch_founder\",\"text\":\"@CGO launch the campaign\",\"author\":\"founder\"}", 230i64)
+        assert r_mention is .Some((true, mb)) && mb.contains("\"agent_id\":\"ag_cgo\"") && !mb.contains("\"agent_id\":\"ag_ceo\"")
+
+        // 4. Agent post without note hits anti_loop and does NOT wake lead.
+        let r_ag = obt_test_ch(mut db, "send_to_channel", "{\"channelId\":\"ch_founder\",\"text\":\"FYI update\",\"author\":\"CGO\"}", 240i64)
+        assert r_ag is .Some((true, ab)) && ab.contains("\"woken\":[]") && ab.contains("\"skipped_reason\":\"anti_loop\"")
+    }
+}
+
+test "openbot_tools channel_assign channel_reply channel_transfer and channel_result" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+
+        obt_test_seed_agent(mut db, "ag_ceo", "CEO", false)?
+        obt_test_seed_agent(mut db, "ag_cto", "CTO", false)?
+        obt_test_seed_agent(mut db, "ag_coo", "COO", false)?
+        obt_test_seed_agent(mut db, "ag_sleep", "Paused", true)?
+        upsert_channel(mut db, Channel { id: "ch_ops", name: "#ops", created_ms: 100i64 })?
+        post_channel_message(mut db, ChannelMessage {
+            id: "chm_hist", channel_id: "ch_ops", author: "founder", body: "Earlier context line", created_ms: 150i64,
+        })?
+
+        // channel_assign wakes target agent and embeds channel history + task in active run prompt.
+        let r_asg = obt_test_ch(mut db, "channel_assign", "{\"channelId\":\"ch_ops\",\"agentId\":\"CTO\",\"text\":\"Audit migration\",\"author\":\"CEO\"}", 300i64)
+        assert r_asg is .Some((true, ab)) && ab.contains("\"agent_id\":\"ag_cto\"") && ab.contains("[Assigned to CTO]")
+        let runs = list_active_runs(mut db, "running", "", 10)?
+        assert runs.len() == 1u64
+        assert runs[0u64].agent_id == "ag_cto"
+        assert runs[0u64].prompt.contains("Earlier context line") && runs[0u64].prompt.contains("Audit migration")
+
+        // Paused agent cannot be assigned.
+        let r_paused = obt_test_ch(mut db, "channel_assign", "{\"channelId\":\"ch_ops\",\"agentId\":\"Paused\",\"text\":\"Wake up\"}", 305i64)
+        assert r_paused is .Some((false, _))
+
+        // channel_reply enforces depth=1 anti-loop even with @mention.
+        let r_rep = obt_test_ch(mut db, "channel_reply", "{\"channelId\":\"ch_ops\",\"text\":\"@CEO checked and clean\",\"author\":\"CTO\"}", 310i64)
+        assert r_rep is .Some((true, rb)) && rb.contains("\"woken\":[]") && rb.contains("\"skipped_reason\":\"anti_loop\"")
+
+        // channel_transfer hands off and wakes COO.
+        let r_xfr = obt_test_ch(mut db, "channel_transfer", "{\"channelId\":\"ch_ops\",\"toAgentId\":\"COO\",\"text\":\"Deploy to prod\",\"author\":\"CTO\"}", 320i64)
+        assert r_xfr is .Some((true, xb)) && xb.contains("\"agent_id\":\"ag_coo\"") && xb.contains("[Transferred to COO]")
+
+        // channel_result posts structured final result with note=true anti-loop.
+        let r_fin = obt_test_ch(mut db, "channel_result", "{\"channelId\":\"ch_ops\",\"text\":\"Deployed cleanly\",\"status\":\"shipped\",\"author\":\"COO\"}", 330i64)
+        assert r_fin is .Some((true, fb)) && fb.contains("[Result · shipped] Deployed cleanly") && fb.contains("\"skipped_reason\":\"note\"")
+    }
+}
+
+test "openbot_tools compat archive_threads read_agent update_profile and aliases" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+
+        obt_test_seed_agent(mut db, "ag_ceo", "CEO", false)?
+        create_thread(mut db, Thread { id: "th_1", agent_id: "ag_ceo", title: "One", created_ms: 100i64, updated_ms: 100i64 })?
+        create_thread(mut db, Thread { id: "th_2", agent_id: "ag_ceo", title: "Two", created_ms: 101i64, updated_ms: 101i64 })?
+        create_thread(mut db, Thread { id: "th_3", agent_id: "ag_ceo", title: "Three", created_ms: 102i64, updated_ms: 102i64 })?
+
+        // archive_threads with array threadIds.
+        let a1 = obt_test_compat(mut db, "archive_threads", "{\"threadIds\":[\"th_1\",\"th_2\",\"th_missing\"]}", 400i64)
+        assert a1 is .Some((true, b1)) && b1.contains("\"archived\":2") && b1.contains("th_1") && b1.contains("th_2")
+        assert obt_thread_archived(mut db, "th_1")?
+        assert obt_thread_archived(mut db, "th_2")?
+        assert !obt_thread_archived(mut db, "th_3")?
+
+        // archive_threads with single thread_id.
+        let a2 = obt_test_compat(mut db, "archive_threads", "{\"thread_id\":\"th_3\"}", 405i64)
+        assert a2 is .Some((true, b2)) && b2.contains("\"archived\":1") && b2.contains("th_3")
+        assert obt_thread_archived(mut db, "th_3")?
+
+        // read_agent by agentId, id, and name.
+        let ra1 = obt_test_compat(mut db, "read_agent", "{\"agentId\":\"ag_ceo\"}", 410i64)
+        assert ra1 is .Some((true, rb1)) && rb1.contains("\"name\":\"CEO\"")
+        let ra2 = obt_test_compat(mut db, "read_agent", "{\"name\":\"ceo\"}", 411i64)
+        assert ra2 is .Some((true, rb2)) && rb2.contains("\"id\":\"ag_ceo\"")
+
+        // update_profile updates title/description/instructions.
+        let up = obt_test_compat(mut db, "update_profile", "{\"agentId\":\"ag_ceo\",\"title\":\"Chief Exec\",\"description\":\"Runs HQ\",\"instructions\":\"Lead fast\"}", 420i64)
+        assert up is .Some((true, _))
+        let .Some(updated) = get_agent(mut db, "ag_ceo")? else { assert false; return }
+        assert updated.title == "Chief Exec" && updated.description == "Runs HQ" && updated.instructions == "Lead fast"
+
+        // Section + Settings aliases delegate cleanly.
+        let cs = obt_test_compat(mut db, "create_section", "{\"name\":\"Growth\"}", 430i64)
+        assert cs is .Some((true, _))
+        let asg = obt_test_compat(mut db, "assign_agent_section", "{\"agentId\":\"ag_ceo\",\"section\":\"Growth\"}", 431i64)
+        assert asg is .Some((true, _))
+        let ls = obt_test_compat(mut db, "list_sections", "{}", 432i64)
+        assert ls is .Some((true, lsb)) && lsb.contains("Growth")
+
+        let sk = obt_test_compat(mut db, "save_api_key", "{\"name\":\"DEMO_SVC_KEY\",\"value\":\"demo-test-val-1234\"}", 440i64)
+        assert sk is .Some((true, skb)) && skb.contains("DEMO_SVC_KEY") && !skb.contains("demo-test-val-1234")
+        let lk = obt_test_compat(mut db, "list_api_keys", "{}", 441i64)
+        assert lk is .Some((true, lkb)) && lkb.contains("DEMO_SVC_KEY") && !lkb.contains("demo-test-val-1234")
+        let rk = obt_test_compat(mut db, "remove_api_key", "{\"name\":\"DEMO_SVC_KEY\",\"confirm\":true}", 442i64)
+        assert rk is .Some((true, _))
+
+        let co = obt_test_compat(mut db, "set_commit_co_author", "{\"coAuthor\":\"OpenBot <bot@example.com>\"}", 450i64)
+        assert co is .Some((true, cob)) && cob.contains("OpenBot <bot@example.com>")
+
+        // Data tools via obt_call_compat_tool with parameterized JSON arrays & OpenBot table list.
+        let dc = obt_test_compat(mut db, "execute_data", "{\"sql\":\"CREATE TABLE notes (k TEXT, v INTEGER)\"}", 460i64)
+        assert dc is .Some((true, _))
+        let di = obt_test_compat(mut db, "execute_data", "{\"sql\":\"INSERT INTO notes (k, v) VALUES (?, ?)\",\"params\":[\"alpha\", 7]}", 461i64)
+        assert di is .Some((true, dib)) && dib.contains("\"changes\":1")
+        let dq = obt_test_compat(mut db, "query_data", "{\"sql\":\"SELECT k, v FROM notes WHERE k = ?\",\"params\":[\"alpha\"]}", 462i64)
+        assert dq is .Some((true, dqb)) && dqb.contains("\"7\"")
+        let dl = obt_test_compat(mut db, "list_tables", "{}", 463i64)
+        assert dl is .Some((true, dlb)) && dlb.contains("\"rowCount\":1") && dlb.contains("\"name\":\"notes\"")
+
+        // Tool spec schemas parse cleanly for MCP catalog registration.
+        let specs: Vec<ToolSpec> = []
+        obt_push_tool_specs(mut specs)
+        assert specs.len() == 7u64
+        for sp in specs {
+            let _parsed = mcp.Schema.parse(sp.schema)?
+        }
+    }
+}
+
+test "openbot_tools http routes archive threads parameterized tables and channel lead" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+
+        obt_test_seed_agent(mut db, "ag_ceo", "CEO", false)?
+        create_thread(mut db, Thread { id: "th_h1", agent_id: "ag_ceo", title: "H1", created_ms: 100i64, updated_ms: 100i64 })?
+        create_thread(mut db, Thread { id: "th_h2", agent_id: "ag_ceo", title: "H2", created_ms: 101i64, updated_ms: 101i64 })?
+
+        // POST /api/threads/archive
+        let r_arc = handle_openbot_tools_route(
+            mut db,
+            HttpRequest { method: "POST", path: "/api/threads/archive", query: "", body: "{\"thread_ids\":[\"th_h1\",\"th_h2\"]}" },
+            ":memory:",
+        )?
+        assert r_arc is .Some(resp) && resp.status == 200u16 && resp.body.contains("\"archived\":2")
+        assert obt_thread_archived(mut db, "th_h1")?
+        assert obt_thread_archived(mut db, "th_h2")?
+
+        // POST /api/tables/exec and POST /api/tables/query with params array.
+        let r_t1 = handle_openbot_tools_route(
+            mut db,
+            HttpRequest { method: "POST", path: "/api/tables/exec", query: "", body: "{\"sql\":\"CREATE TABLE metrics (k TEXT, v INTEGER)\"}" },
+            ":memory:",
+        )?
+        assert r_t1 is .Some(resp) && resp.status == 200u16 && resp.body.contains("\"ok\":true")
+
+        let r_t2 = handle_openbot_tools_route(
+            mut db,
+            HttpRequest { method: "POST", path: "/api/tables/exec", query: "", body: "{\"sql\":\"INSERT INTO metrics (k, v) VALUES (?, ?)\",\"params\":[\"mrr\", 500]}" },
+            ":memory:",
+        )?
+        assert r_t2 is .Some(resp) && resp.status == 200u16 && resp.body.contains("\"changes\":1")
+
+        let r_t3 = handle_openbot_tools_route(
+            mut db,
+            HttpRequest { method: "POST", path: "/api/tables/query", query: "", body: "{\"sql\":\"SELECT k, v FROM metrics WHERE k = ?\",\"params\":[\"mrr\"]}" },
+            ":memory:",
+        )?
+        assert r_t3 is .Some(resp) && resp.status == 200u16 && resp.body.contains("\"500\"")
+
+        // PATCH /api/channels/<id>/lead and GET /api/channels/<id>/lead.
+        let r_lead = handle_openbot_tools_route(
+            mut db,
+            HttpRequest { method: "PATCH", path: "/api/channels/ch_todo/lead", query: "", body: "{\"leadAgentId\":\"CEO\"}" },
+            ":memory:",
+        )?
+        assert r_lead is .Some(resp) && resp.status == 200u16 && resp.body.contains("\"lead_agent_id\":\"ag_ceo\"")
+
+        let r_get = handle_openbot_tools_route(
+            mut db,
+            HttpRequest { method: "GET", path: "/api/channels/ch_todo/lead", query: "" },
+            ":memory:",
+        )?
+        assert r_get is .Some(resp) && resp.status == 200u16 && resp.body.contains("\"lead_agent_id\":\"ag_ceo\"")
+
+        // Unknown agent on PATCH returns 404.
+        let r_404 = handle_openbot_tools_route(
+            mut db,
+            HttpRequest { method: "PATCH", path: "/api/channels/ch_todo/lead", query: "", body: "{\"leadAgentId\":\"ghost\"}" },
+            ":memory:",
+        )?
+        assert r_404 is .Some(resp) && resp.status == 404u16
+    }
+}
