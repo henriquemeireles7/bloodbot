@@ -123,6 +123,7 @@ priv fn codex_once(call: CodexCall, prompt: str, session_id: str, mut sink: Live
     let model = call.model
     let cmd = std.sys.command(call.bin)
     cmd.env = .Some(call.env.clone())
+    apply_account_env_to_cmd(mut cmd, call.opts)
     arg2(mut cmd, "exec", "--json")
     std.sys.arg(mut cmd, "--skip-git-repo-check")
     if !call.cwd.is_empty() { arg2(mut cmd, "-C", call.cwd) }

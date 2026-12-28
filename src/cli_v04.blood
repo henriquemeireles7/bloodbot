@@ -73,7 +73,7 @@ priv fn cliv4_thread_ctl(
     .Some(cliv4_finish(opts.json, ok, "ok", tid, "Updated thread ${tid} (${sub})", "thread not found: ${tid}"))
 }
 
-priv fn cliv4_exec_run(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random } {
+priv fn cliv4_exec_run(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
     let run_id = flag_str(opts.rest, "--run-id", "")
     if run_id.trim().is_empty() {
         let pos = positional_args(opts.rest, 1u64)

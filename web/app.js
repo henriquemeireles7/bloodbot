@@ -280,13 +280,13 @@ async function loadChatTab() {
   const keep = S.curAgent && S.agents.some((a) => a.id === S.curAgent);
   sel.value = keep ? S.curAgent : (S.agents[0]?.id || '');
   S.curAgent = sel.value; renderAgentList(); await loadThreads();
-  if (typeof uiSyncInspector === 'function') uiSyncInspector();
+  if (typeof uiSyncInspector === 'function') uiSyncInspector(); if (typeof cxSyncModelBar === 'function') cxSyncModelBar();
 }
 function pickAgent(id) {
   S.curAgent = id; S.curThread = ''; el('c-agent').value = id;
   if (typeof uiMarkAgentSeen === 'function') uiMarkAgentSeen(id);
   renderAgentList(); loadThreads();
-  if (typeof uiSyncInspector === 'function') uiSyncInspector();
+  if (typeof uiSyncInspector === 'function') uiSyncInspector(); if (typeof cxSyncModelBar === 'function') cxSyncModelBar();
   if (window.innerWidth <= 820) toggleSide(false);
 }
 // keepCur: stay on the current chat even when the list filter hides it.
@@ -452,7 +452,7 @@ async function openThread(id) {
   const msgTime = (ms) => (typeof uiFmtChatTime === 'function' ? uiFmtChatTime(ms) : fmtT(ms));
   let html = (msgs || []).length ? msgs.map((m) => `<div class="msg ${m.role === 'user' ? 'user' : ''}" data-mid="${esc(m.id)}" data-role="${esc(m.role)}"><div class="meta"><strong>${m.role === 'user' ? 'You' : esc(ag ? ag.name : m.role)}</strong><span>${esc(msgTime(m.created_ms))}</span>${m.trace_id ? `<a href="#" class="muted" title="Inspect trace" onclick="event.preventDefault();jumpTrace(${ja(m.trace_id)})">⋯</a>` : ''}</div>${msgBody(m)}</div>`).join('') : `<div class="msgs-empty">${ag && typeof uiAvatarSvg === 'function' ? uiAvatarSvg(ag, 48) : ''}<strong>${esc(ag ? ag.name : 'BloodBot')}</strong><div class="muted">${esc(ag?.title || 'Send a message below to start.')}</div></div>`;
   if (inlineAprs.length) html += inlineAprs.map((a) => renderApprovalCard(a, true)).join('');
-  el('c-msgs').innerHTML = html; paintReacts(reacts); el('c-msgs').scrollTop = el('c-msgs').scrollHeight;
+  el('c-msgs').innerHTML = html; paintReacts(reacts); if (typeof cxDecorateMessages === 'function') cxDecorateMessages(); if (typeof cxLoadPins === 'function') cxLoadPins(id); if (typeof cxSyncModelBar === 'function') cxSyncModelBar(); el('c-msgs').scrollTop = el('c-msgs').scrollHeight;
   if (typeof uiUpdateJumpBtn === 'function') uiUpdateJumpBtn();
   if (S.pendingAtts.some((a) => a.thread_id !== id)) { S.pendingAtts = S.pendingAtts.filter((a) => a.thread_id === id); renderPending(); }
 }
@@ -470,20 +470,20 @@ function setComposerStreaming(on) {
   if (typeof uiRenderTopTabs === 'function') uiRenderTopTabs();
 }
 function finishActiveStream() {
-  if (S.activeRunTimer) { clearInterval(S.activeRunTimer); S.activeRunTimer = null; }
+  if (typeof cxStopRunSSE === 'function') cxStopRunSSE(); if (S.activeRunTimer) { clearInterval(S.activeRunTimer); S.activeRunTimer = null; }
   S.activeRunId = ''; S.activeRunSeq = 0; S.activeSegs = []; S.activeSteers = []; setComposerStreaming(false);
 }
 async function stopActiveChatRun() { if (!S.activeRunId) return; await stopRunById(S.activeRunId); if (S.curThread) openThread(S.curThread); }
 async function sendOrSteer() {
   window.bbNotify?.askOnce();
-  const prompt = el('c-in').value.trim(); if (!prompt && (S.activeRunId || !S.pendingAtts.length)) return;
+  const prompt = el('c-in').value.trim(); if (!prompt && (S.activeRunId || !S.pendingAtts.length)) return; if (!S.activeRunId && typeof cxRunSlash === 'function' && cxRunSlash(prompt)) return;
   if (S.uploading && !S.activeRunId) { toast('Wait for the upload to finish'); return; }
   if (S.activeRunId) {
     el('c-in').value = '';
     const r = await api('/api/chat/steer', { method: 'POST', body: JSON.stringify({ run_id: S.activeRunId, thread_id: S.curThread, content: prompt }) });
     if (r.ok === false) { toast(r.error || 'Steer failed'); return; }
     S.activeSteers.push(prompt); toast('Steer queued for active run');
-    const sb = el('stream-steers'); if (sb) sb.innerHTML = S.activeSteers.map((st) => `<span class="badge wr">steer: ${esc(st)}</span>`).join(' ');
+    if (typeof cxRefreshSteers === 'function') cxRefreshSteers(S.activeRunId); else { const sb = el('stream-steers'); if (sb) sb.innerHTML = S.activeSteers.map((st) => `<span class="badge wr">steer: ${esc(st)}</span>`).join(' '); }
     return;
   }
   const th = S.threads.find((x) => x.id === S.curThread), ag = th?.agent_id || el('c-agent').value || S.agents[0]?.id;
@@ -508,7 +508,7 @@ async function sendOrSteer() {
   const nowStr = typeof uiFmtChatTime === 'function' ? uiFmtChatTime(Date.now()) : fmtT(Date.now());
   box.insertAdjacentHTML('beforeend', `<div class="msg user"><div class="meta"><strong>You</strong><span>${esc(nowStr)}</span></div>${prompt ? `<div class="utext">${esc(prompt)}</div>` : ''}${attChips(sent)}</div><div class="msg stream" id="stream-msg"><div class="meta"><span class="stream-dot"></span><strong>${esc(agObj ? agObj.name : 'Agent')}</strong><span class="muted" id="stream-st">working…</span></div><div id="stream-steers" class="row" style="margin-bottom:4px"></div><div id="stream-body" class="muted">Thinking…</div></div>`);
   box.scrollTop = box.scrollHeight;
-  S.activeRunTimer = setInterval(pollActiveRun, 250);
+  if (typeof cxStartRunSSE === 'function') cxStartRunSSE(run.id); else S.activeRunTimer = setInterval(pollActiveRun, 250);
 }
 // A tool call as a collapsible card: name, input, output and a status dot.
 function toolCard(t) {
@@ -527,7 +527,7 @@ function msgToolCards(m) {
 function parseMeta(m) { try { return m ? JSON.parse(m) : {}; } catch { return {}; } }
 // Fold one run event into the live segments (text runs and tool cards, in order).
 function foldStreamEvent(segs, ev) {
-  const addText = (t) => { const last = segs[segs.length - 1]; if (last && last.t === 'text') last.s += t; else segs.push({ t: 'text', s: t }); };
+  if (typeof cxFoldEvent === 'function' && cxFoldEvent(segs, ev)) return; const addText = (t) => { const last = segs[segs.length - 1]; if (last && last.t === 'text') last.s += t; else segs.push({ t: 'text', s: t }); };
   if (ev.kind === 'delta' || ev.kind === 'chunk' || ev.kind === 'reply') addText(ev.text || '');
   else if (ev.kind === 'tool_start') { const m = parseMeta(ev.meta); segs.push({ t: 'tool', id: m.id || '', name: m.name || ev.text, input: m.input || '', output: '', status: 'running' }); }
   else if (ev.kind === 'tool_done') {
@@ -566,12 +566,12 @@ function renderStreamSegs(body, segs) {
     else grouped.push(x);
   }
   grouped.forEach((x, i) => {
-    const key = x.t === 'text' ? 'T' + x.s.length : 'G' + x.list.map((c) => c.status + (c.output || '').length).join(',');
+    const key = x.t === 'text' ? 'T' + x.s.length : x.t === 'thinking' ? 'K' + x.s.length + ':' + (x.endedAt ? 1 : 0) : 'G' + x.list.map((c) => c.status + (c.output || '').length).join(',');
     let node = body.children[i];
     if (!node) { node = document.createElement('div'); body.appendChild(node); }
     if (node.dataset.k === key) return;
     node.dataset.k = key;
-    if (x.t === 'text') { patchMarkdown(node, renderMarkdownParts(x.s)); return; }
+    if (x.t === 'text') { patchMarkdown(node, renderMarkdownParts(x.s)); return; } if (x.t === 'thinking' && typeof cxRenderThinking === 'function') { cxRenderThinking(node, x); return; }
     const wasOpen = !!node.querySelector('details[open]');
     node.innerHTML = typeof uiRenderToolGroup === 'function' ? uiRenderToolGroup(x.list) : x.list.map(toolCard).join('');
     if (wasOpen) node.querySelector('details').open = true;
@@ -640,7 +640,7 @@ async function saveChannel() {
 async function openChannel(id) {
   S.curChannel = id; const ch = S.channels.find((c) => c.id === id);
   el('ch-head').textContent = ch ? '#' + String(ch.name || '').replace(/^#+/, '') : id; el('ch-members').textContent = ch?.members_csv ? 'members: ' + ch.members_csv : '';
-  await loadChannelMsgs();
+  await loadChannelMsgs(); if (typeof cxOpenChannelSettings === 'function') cxOpenChannelSettings(false); if (typeof cxPollChannelWakes === 'function') cxPollChannelWakes(id);
 }
 async function loadChannelMsgs() {
   if (!S.curChannel) return;
@@ -652,8 +652,8 @@ async function postChannelMsg() {
   if (!S.curChannel) { toast('Select a channel first'); return; }
   const body = el('ch-in').value.trim(); if (!body) return;
   el('ch-in').value = '';
-  await api(`/api/channels/${encodeURIComponent(S.curChannel)}/messages`, { method: 'POST', body: JSON.stringify({ author: el('ch-author').value || 'founder', body }) });
-  loadChannelMsgs();
+  const r = await api(`/api/channels/${encodeURIComponent(S.curChannel)}/messages`, { method: 'POST', body: JSON.stringify({ author: el('ch-author').value || 'founder', body }) });
+  loadChannelMsgs(); if (typeof cxPollChannelWakes === 'function' && r?.woken?.length) cxPollChannelWakes(S.curChannel, r.woken);
 }
 
 // 4. AGENTS: page, sections and model picker live in agents.js

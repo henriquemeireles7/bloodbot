@@ -442,7 +442,7 @@ priv fn mcp04_call_domain_tool(
     tool_name: str,
     args: Option<std.json.Cursor>,
     ts: i64,
-) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
     if lib_call_tool(mut db, tool_name, args) is .Some(lib_res) { return .Some(lib_res) }
     if agt_call_tool(mut db, tool_name, args) is .Some(agt_res) { return .Some(agt_res) }
     if pu_call_tool(mut db, tool_name, args) is .Some(pu_res) { return .Some(pu_res) }
@@ -465,7 +465,7 @@ priv fn mcp04_call_tool(
     tool_name: str,
     args: Option<std.json.Cursor>,
     ts: i64,
-) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
     if mcp04_call_domain_tool(mut db, db_path, tool_name, args, ts) is .Some(dom_r) { return .Some(dom_r) }
     if tool_name == "attach_files_to_response" { return .Some(att_t_attach(mut db, args)) }
     if tool_name == "react_to_user_message" { return .Some(react_t_react(mut db, args)) }

@@ -573,6 +573,7 @@ pub fn run_claude_turn(prompt: str, system_prompt: str, cwd: str, model: str, se
     let start_ms = now_ms()
     let cmd = std.sys.command(bin)
     scrub_child_env(mut cmd)
+    apply_account_env_to_cmd(mut cmd, opts)
     arg2(mut cmd, "-p", "--verbose")
     arg2(mut cmd, "--output-format", "stream-json")
     if live_active(sink) { std.sys.arg(mut cmd, "--include-partial-messages") }

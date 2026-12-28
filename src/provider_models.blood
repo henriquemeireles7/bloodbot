@@ -498,20 +498,46 @@ priv fn pm_list_opencode_models_in(data_dir: str, refresh: bool, now: i64) -> Ve
     merge_model_lists(out, pm_parse_model_lines_src(raw, src))
 }
 
+const PM_CATALOG_CACHE_TTL_MS: i64 = 30_000i64
+
+priv fn pm_read_cat_cache(path: str, now: i64) -> Option<Vec<ModelInfo>> needs { std.sys.Fs } {
+    let raw = read_file_quiet(path)
+    let nl = try { raw.find("\n")? } catch { std.NotFound { .. } => return .None }
+    let ts = s04_parse_i64_or(raw[0u64..nl].trim(), 0i64)
+    if ts <= 0 || now - ts > PM_CATALOG_CACHE_TTL_MS || now < ts { return .None }
+    let body = raw[nl + 1u64..raw.len()]
+    try { .Some(std.json.decode<Vec<ModelInfo>>(body)?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn pm_write_cat_cache(data_dir: str, path: str, now: i64, models: [ModelInfo]) needs { std.sys.Fs } {
+    let list: Vec<ModelInfo> = []
+    for m in models { list.push(m.clone()) }
+    try {
+        std.sys.Fs.make_dir_all(std.path.join(data_dir, "cache"))?
+        std.sys.write_text(path, "${now}\n${std.json.encode(list)}")?
+    } catch { std.sys.IoError { .. } => {} }
+}
+
+priv fn pm_cached_catalog(data_dir: str, home: str, id: str, refresh: bool, now: i64) -> Vec<ModelInfo> needs { std.sys.Fs } {
+    let cache_path = std.path.join(data_dir, "cache/models-cat-${id}.json")
+    if !refresh {
+        if pm_read_cat_cache(cache_path, now) is .Some(hit) { return hit }
+    }
+    let out = if id == "claude" {
+        merge_model_lists(claude_catalog_models(), parse_claude_settings_models(read_file_quiet("${home}/.claude/settings.json")))
+    } else if id == "codex" {
+        let step1 = merge_model_lists(codex_catalog_models(), parse_codex_models_cache(read_file_quiet("${home}/.codex/models_cache.json")))
+        merge_model_lists(step1, parse_codex_config_toml_models(read_file_quiet("${home}/.codex/config.toml")))
+    } else {
+        merge_model_lists(gemini_catalog_models(), parse_gemini_settings_models(read_file_quiet("${home}/.gemini/settings.json")))
+    }
+    pm_write_cat_cache(data_dir, cache_path, now, out.view_of())
+    out
+}
+
 pub fn list_provider_models_in(data_dir: str, home: str, id: str, refresh: bool, now: i64) -> Vec<ModelInfo> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
-    if id == "claude" {
-        let discovered = parse_claude_settings_models(read_file_quiet("${home}/.claude/settings.json"))
-        return merge_model_lists(claude_catalog_models(), discovered)
-    }
-    if id == "codex" {
-        let from_cache = parse_codex_models_cache(read_file_quiet("${home}/.codex/models_cache.json"))
-        let from_toml = parse_codex_config_toml_models(read_file_quiet("${home}/.codex/config.toml"))
-        let step1 = merge_model_lists(codex_catalog_models(), from_cache)
-        return merge_model_lists(step1, from_toml)
-    }
-    if id == "gemini" {
-        let discovered = parse_gemini_settings_models(read_file_quiet("${home}/.gemini/settings.json"))
-        return merge_model_lists(gemini_catalog_models(), discovered)
+    if id == "claude" || id == "codex" || id == "gemini" {
+        return pm_cached_catalog(data_dir, home, id, refresh, now)
     }
     if id == "opencode" {
         return pm_list_opencode_models_in(data_dir, refresh, now)

@@ -306,7 +306,7 @@ pub fn run_due_routines_safe(
     mut db: bsqlite.Database,
     mcp_config_path: str,
     allow_shell_gates: bool,
-) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
     let now = now_ms()
     let now_secs = now / 1_000
     let cur_minute = now_secs / 60
@@ -330,6 +330,6 @@ pub fn run_due_routines_safe(
 pub fn run_due_routines(
     mut db: bsqlite.Database,
     mcp_config_path: str,
-) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
     run_due_routines_safe(mut db, mcp_config_path, true)
 }

@@ -73,15 +73,17 @@ priv fn build_effective_system_prompt(
     std.text.from_utf8_lossy(out.view_of())
 }
 
-priv fn dispatch_provider(
+pub fn dispatch_cli_provider_opts(
+    base_prov: str,
     agent: Agent,
+    opts: TurnOpts,
     user_prompt: str,
     system_prompt: str,
     existing_session_id: str,
     mcp_config_path: str,
     mut sink: LiveSink,
 ) -> ProviderTurnResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
-    match agent.provider {
+    match base_prov {
         "claude" => run_claude_turn(
             user_prompt,
             system_prompt,
@@ -89,7 +91,7 @@ priv fn dispatch_provider(
             agent.model,
             existing_session_id,
             mcp_config_path,
-            turn_opts_for(agent),
+            opts,
             mut sink,
         )
         "codex" => run_codex_turn(
@@ -99,7 +101,7 @@ priv fn dispatch_provider(
             agent.model,
             existing_session_id,
             mcp_config_path,
-            turn_opts_for(agent),
+            opts,
             mut sink,
         )
         "gemini" | "antigravity" => run_gemini_turn_with_opts(
@@ -109,7 +111,7 @@ priv fn dispatch_provider(
             agent.model,
             existing_session_id,
             mcp_config_path,
-            turn_opts_for(agent),
+            opts,
             mut sink,
         )
         "opencode" => run_opencode_turn(
@@ -119,7 +121,7 @@ priv fn dispatch_provider(
             agent.model,
             existing_session_id,
             mcp_config_path,
-            turn_opts_for(agent),
+            opts,
             mut sink,
         )
         "mock" => run_mock_turn(
@@ -149,6 +151,18 @@ priv fn dispatch_provider(
             }
         }
     }
+}
+
+priv fn dispatch_provider(
+    agent: Agent,
+    user_prompt: str,
+    system_prompt: str,
+    existing_session_id: str,
+    mcp_config_path: str,
+    mut sink: LiveSink,
+) -> ProviderTurnResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let resolved = resolve_turn_opts_with_account(agent, default_data_dir())
+    dispatch_cli_provider_opts(resolved.0, agent, resolved.1, user_prompt, system_prompt, existing_session_id, mcp_config_path, mut sink)
 }
 
 priv fn rt_load_agent(mut db: bsqlite.Database, agent_id: str) -> Result<Agent, str> needs { std.sys.Fs } {
@@ -222,7 +236,7 @@ pub fn run_agent_turn(
     user_prompt: str,
     mcp_config_path: str,
     extra_system_prompt: str,
-) -> TurnOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+) -> TurnOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
     let sink = live_off()
     run_agent_turn_live(mut db, agent_id, thread_id, user_prompt, mcp_config_path, extra_system_prompt, mut sink)
 }
@@ -236,7 +250,7 @@ pub fn run_agent_turn_live(
     mcp_config_path: str,
     extra_system_prompt: str,
     mut sink: LiveSink,
-) -> TurnOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+) -> TurnOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
     let start_ms = now_ms()
     let trace_id = make_id("tr")
 
@@ -311,7 +325,7 @@ pub fn run_agent_turn_live(
     let root_span_id = make_id("sp")
     let provider_span_id = make_id("sp")
     let provider_start_ms = now_ms()
-    let primary_res = dispatch_provider(agent, user_prompt, sys_prompt, existing_sid, mcp_config_path, mut sink)
+    let primary_res = dispatch_provider_with_db(mut db, agent, eff_tid, user_msg_id, user_prompt, sys_prompt, existing_sid, mcp_config_path, mut sink)
     let fo = try_provider_failover(
         mut db,
         FailoverCtx {
@@ -471,7 +485,7 @@ pub fn dispatch_agent_mailbox(
     mut db: bsqlite.Database,
     agent_id: str,
     mcp_config_path: str,
-) -> Vec<TurnOutcome> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+) -> Vec<TurnOutcome> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
     let unread: Vec<MailboxMessage> = try {
         list_mailbox(mut db, agent_id, true)?
     } catch {

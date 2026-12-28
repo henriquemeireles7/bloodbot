@@ -1,5 +1,5 @@
-const CACHE_NAME = 'bloodbot-shell-v087';
-const SHELL_ASSETS = ['/', '/tokens.css', '/layout.css', '/views.css', '/chrome.js', '/inspector.js', '/ux.js', '/history.js', '/auth.js', '/app.js', '/blocks.js', '/library.js', '/agents.js', '/settings.js', '/skills.js', '/outputs.js', '/onboard.js', '/notify.js', '/manifest.webmanifest'];
+const CACHE_NAME = 'bloodbot-shell-v088';
+const SHELL_ASSETS = ['/', '/tokens.css', '/layout.css', '/views.css', '/chat_extras.css', '/providers_ui.css', '/chrome.js', '/inspector.js', '/ux.js', '/history.js', '/auth.js', '/app.js', '/chat_extras.js', '/blocks.js', '/library.js', '/agents.js', '/settings.js', '/skills.js', '/outputs.js', '/providers_ui.js', '/onboard.js', '/notify.js', '/manifest.webmanifest'];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(

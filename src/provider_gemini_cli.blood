@@ -216,6 +216,7 @@ priv fn gemini_cli_once(bin: str, prompt: str, cwd: str, model: str, session_id:
     for a in gemini_cli_args(prompt, model, session_id, opts) { std.sys.arg(mut cmd, a) }
     if !cwd.is_empty() && path_exists(cwd) { std.sys.in_dir(mut cmd, cwd) }
     cmd.env = .Some(env.to_vec())
+    apply_account_env_to_cmd(mut cmd, opts)
     std.sys.timeout(mut cmd, DEFAULT_TURN_TIMEOUT_NS)
     match run_cli_live(cmd, "gemini", mut sink) {
         .Err(msg) => err_turn("gemini", model, now_ms() - start_ms, msg)

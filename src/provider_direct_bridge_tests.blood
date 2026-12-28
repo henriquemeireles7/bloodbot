@@ -1,0 +1,68 @@
+namespace bloodbot
+
+test "apply_account_env_to_cmd injects and overrides isolated provider config env var" {
+    let cmd = std.sys.command("claude")
+    cmd.env = .Some(["PATH=/usr/bin", "CLAUDE_CONFIG_DIR=/old/dir"])
+    let opts = TurnOpts {
+        account_env_key: "CLAUDE_CONFIG_DIR",
+        account_env_val: "/tmp/bb/provider-accounts/claude/work",
+    }
+    apply_account_env_to_cmd(mut cmd, opts)
+    match cmd.env {
+        .Some(vars) => {
+            assert vars.len() == 2u64
+            assert vars.contains("PATH=/usr/bin")
+            assert vars.contains("CLAUDE_CONFIG_DIR=/tmp/bb/provider-accounts/claude/work")
+        }
+        .None => assert false
+    }
+}
+
+test "resolve_turn_opts_with_account resolves claude@work to isolated CLAUDE_CONFIG_DIR" {
+    provide { std.sys.Host } {
+        let tmp = "/tmp/bb-bridge-acct-${make_id("t")}"
+        let _mk: bool = try { std.sys.Fs.make_dir_all(tmp)?; true } catch { _ => false }
+        let created = create_provider_account_in(tmp, "claude", "work", "Work Claude", now_ms())
+        assert created is .Ok(_)
+        let ag = Agent { id: "a1", name: "Builder", provider: "claude@work", model: "sonnet", workspace: "." }
+        let resolved = resolve_turn_opts_with_account(ag, tmp)
+        assert resolved.0 == "claude"
+        assert resolved.1.account_env_key == "CLAUDE_CONFIG_DIR"
+        assert resolved.1.account_env_val.ends_with("/provider-accounts/claude/work")
+        let _rm: bool = try { std.sys.Fs.remove_tree(tmp)?; true } catch { _ => false }
+    }
+}
+
+test "merge_provider_cards_json appends direct API cards into cached provider JSON array" {
+    let base = "[{\"id\":\"claude\",\"label\":\"Claude\"}]"
+    let extra: Vec<ProviderCard> = [
+        ProviderCard { id: "api:ollama", label: "Ollama Local", installed: true, signed_in: true, ready: true },
+    ]
+    let merged = merge_provider_cards_json(base, extra.clone())
+    assert merged.starts_with("[{\"id\":\"claude\"")
+    assert merged.contains("\"id\":\"api:ollama\"")
+    assert merged.ends_with("]")
+    let empty_base = merge_provider_cards_json("[]", extra)
+    assert empty_base.contains("\"id\":\"api:ollama\"")
+}
+
+test "handle_providers_with_db serves direct presets and merges direct API cards" {
+    provide { std.sys.Host } {
+        let tmp = "/tmp/bb-bridge-http-${make_id("t")}"
+        let _mk: bool = try { std.sys.Fs.make_dir_all(tmp)?; true } catch { _ => false }
+        let db_path = "${tmp}/bloodbot.db"
+        let db = open_store(db_path)?
+        defer bsqlite.Database.close(move db)
+        let req = HttpRequest { method: "GET", path: "/api/providers/direct/presets", query: "", body: "" }
+        let resp = handle_providers_with_db(mut db, req)
+        match resp {
+            .Some(r) => {
+                assert r.status == 200u16
+                assert r.body.contains("\"id\":\"ollama\"")
+                assert r.body.contains("\"id\":\"openrouter\"")
+            }
+            .None => assert false
+        }
+        let _rm: bool = try { std.sys.Fs.remove_tree(tmp)?; true } catch { _ => false }
+    }
+}

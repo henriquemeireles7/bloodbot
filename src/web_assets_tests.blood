@@ -3,7 +3,7 @@ namespace bloodbot
 // Fails when web/ changed but `bun tools/gen-web-assets.ts` was not re-run.
 test "baked web assets match web/ on disk" {
     provide { std.sys.Host } {
-        let names: Vec<str> = ["index.html", "tokens.css", "layout.css", "views.css", "chrome.js", "inspector.js", "ux.js", "history.js", "auth.js", "app.js", "blocks.js", "library.js", "agents.js", "settings.js", "skills.js", "outputs.js", "onboard.js", "notify.js", "sw.js", "manifest.webmanifest"]
+        let names: Vec<str> = ["index.html", "tokens.css", "layout.css", "views.css", "chat_extras.css", "providers_ui.css", "chrome.js", "inspector.js", "ux.js", "history.js", "auth.js", "app.js", "chat_extras.js", "blocks.js", "library.js", "agents.js", "settings.js", "skills.js", "outputs.js", "providers_ui.js", "onboard.js", "notify.js", "sw.js", "manifest.webmanifest"]
         for n in names {
             let rel = "web/${n}"
             let disk = try { std.sys.Fs.read_text(rel)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
@@ -253,4 +253,30 @@ test "history search reader, live fleet sse, routine crud, folder approval cards
     assert st.contains("/exec") && st.contains("companionAction") && st.contains("'health'") && st.contains("'list'") && st.contains("'screenshot'")
     assert st.contains("CM_SAFE_IMG_RE") && st.contains("createElement('img')")
     assert css.contains(".hist-box") && css.contains(".cm-shot-img") && css.contains("min-height: 44px")
+}
+
+test "providers, onboarding, and chat extras parity modules are baked and wired" {
+    let index = embedded_web_asset("web/index.html")
+    let cx = embedded_web_asset("web/chat_extras.js")
+    let cx_css = embedded_web_asset("web/chat_extras.css")
+    let pui = embedded_web_asset("web/providers_ui.js")
+    let pui_css = embedded_web_asset("web/providers_ui.css")
+    let sw = embedded_web_asset("web/sw.js")
+
+    assert index.contains("<script src=\"/chat_extras.js\"></script>")
+    assert index.contains("<script src=\"/providers_ui.js\"></script>")
+    assert index.contains("href=\"/chat_extras.css\"") && index.contains("href=\"/providers_ui.css\"")
+    assert sw.contains("'/chat_extras.js'") && sw.contains("'/providers_ui.js'")
+
+    // Chat extras: model/effort switcher, pins, compact slash, SSE, thinking, steps, editable steers, @mention wakes
+    assert cx.contains("cxSyncModelBar") && cx.contains("cxTogglePin") && cx.contains("/compact")
+    assert cx.contains("EventSource") && cx.contains("/sse") && cx.contains("cxRenderThinking")
+    assert cx.contains("cxRenderSteps") && cx.contains("cxRefreshSteers") && cx.contains("cxPollChannelWakes")
+    assert cx_css.contains(".cx-think") && cx_css.contains(".cx-steps")
+
+    // Providers & onboarding UI: diagnostics, ACP presets, multi-account, direct API, starter team templates
+    assert pui.contains("puiDiagnosticHtml") && pui.contains("/api/providers/acp/presets")
+    assert pui.contains("/api/providers/accounts") && pui.contains("/api/providers/direct")
+    assert pui.contains("/api/templates/apply") && pui.contains("puiSyncAllProviderSelects")
+    assert pui_css.contains(".pui-diag")
 }

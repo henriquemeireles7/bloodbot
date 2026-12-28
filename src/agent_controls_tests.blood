@@ -10,7 +10,7 @@ namespace bloodbot
 // 4. add_agent_folders approval round-trip (symlink/secret block, pending card metadata,
 //    POST /api/approvals/:id/decide with decision/status approved & rejected).
 
-priv fn actest_call(mut db: bsqlite.Database, tool: str, json: str) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+priv fn actest_call(mut db: bsqlite.Database, tool: str, json: str) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
     let raw = std.bytes.of_str(json)
     call_mcp_tool(mut db, ":memory:", tool, .Some(std.json.Cursor.new(raw.view_of())))
 }

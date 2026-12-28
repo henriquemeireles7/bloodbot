@@ -143,6 +143,34 @@ pub fn acp_builtin_presets_in(data_dir: str) -> Vec<AcpPreset> needs { std.sys.F
     out
 }
 
+const ACP_PRESETS_CACHE_TTL_MS: i64 = 10_000i64
+
+pub fn invalidate_acp_presets_cache() needs { std.sys.Fs, std.sys.Env } {
+    let p = std.path.join(default_data_dir(), "cache/acp-presets.json")
+    try { std.sys.Fs.remove(p)? } catch { std.sys.IoError { .. } => {} }
+}
+
+pub fn acp_builtin_presets_json_at(refresh: bool, now: i64) -> str needs { std.sys.Fs, std.sys.Env } {
+    let data_dir = default_data_dir()
+    let p = std.path.join(data_dir, "cache/acp-presets.json")
+    if !refresh {
+        let raw = read_file_quiet(p)
+        let nl_opt: Option<u64> = try { .Some(raw.find("\n")?) } catch { std.NotFound { .. } => .None }
+        if nl_opt is .Some(nl) {
+            let ts = s04_parse_i64_or(raw[0u64..nl].trim(), 0i64)
+            if ts > 0 && now >= ts && now - ts <= ACP_PRESETS_CACHE_TTL_MS {
+                return raw[nl + 1u64..raw.len()].clone()
+            }
+        }
+    }
+    let encoded = std.json.encode(acp_builtin_presets_in(data_dir))
+    try {
+        std.sys.Fs.make_dir_all(std.path.join(data_dir, "cache"))?
+        std.sys.write_text(p, "${now}\n${encoded}")?
+    } catch { std.sys.IoError { .. } => {} }
+    encoded
+}
+
 pub fn acp_builtin_presets() -> Vec<AcpPreset> needs { std.sys.Fs, std.sys.Env } {
     acp_builtin_presets_in(default_data_dir())
 }

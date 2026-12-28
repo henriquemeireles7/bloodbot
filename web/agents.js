@@ -180,6 +180,7 @@ function agAddFormFolder() {
 }
 function agDelFormFolder(f) { AG.formFolders = AG.formFolders.filter((x) => x !== f); agRenderFormFolders(); }
 function agSyncProviderSelect(cards) {
+  if (typeof puiSyncAllProviderSelects === 'function') { puiSyncAllProviderSelects(cards); return; }
   const sel = el('af-prov'); if (!sel) return;
   const prev = sel.value;
   const builtins = new Set(['claude', 'codex', 'gemini', 'opencode', 'mock']);
@@ -281,6 +282,7 @@ function agResetForm() {
   if (el('af-acc')) el('af-acc').value = 'workspace';
   if (el('af-cu')) el('af-cu').checked = false;
   if (el('af-nt')) el('af-nt').checked = true;
+  if (typeof puiSyncAllProviderSelects === 'function') puiSyncAllProviderSelects();
   if (el('af-hue-auto')) el('af-hue-auto').checked = true;
   if (el('af-bp')) el('af-bp').value = 'shared';
   AG.formFolders = []; AG.formBackups = [];

@@ -381,9 +381,9 @@ priv fn parse_acp_body(body: str) -> Result<AcpProviderConfig, str> {
     } catch { std.json.Bad { .. } => .Err("invalid ACP provider payload") }
 }
 
-priv fn handle_acp_presets_route(req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env } {
+priv fn handle_acp_presets_route(req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     if req.method == "GET" && req.path == "/api/providers/acp/presets" {
-        return .Some(ok_json(acp_builtin_presets()))
+        return .Some(http_json(200u16, "OK", acp_builtin_presets_json_at(query_param(req.query, "refresh") == "1", now_ms())))
     }
     if req.method == "POST" && req.path.starts_with("/api/providers/acp/presets/") {
         let preset_id = req.path[27u64..req.path.len()].clone()
@@ -391,7 +391,7 @@ priv fn handle_acp_presets_route(req: HttpRequest) -> Option<HttpResponse> needs
             return .Some(http_error(400u16, "invalid acp preset id"))
         }
         return match add_acp_preset(preset_id) {
-            .Ok(saved) => { invalidate_provider_cards_cache(); .Some(ok_json(saved)) }
+            .Ok(saved) => { invalidate_provider_cards_cache(); invalidate_acp_presets_cache(); .Some(ok_json(saved)) }
             .Err(msg) => {
                 let code = if msg.starts_with("unknown acp preset") { 404u16 } else { 400u16 }
                 .Some(http_error(code, msg))
@@ -401,7 +401,7 @@ priv fn handle_acp_presets_route(req: HttpRequest) -> Option<HttpResponse> needs
     .None
 }
 
-priv fn handle_acp_providers_route(req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env } {
+priv fn handle_acp_providers_route(req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     if handle_acp_presets_route(req) is .Some(r) { return .Some(r) }
     if req.method == "GET" && req.path == "/api/providers/acp" {
         return .Some(ok_json(list_acp_providers()))
@@ -409,7 +409,7 @@ priv fn handle_acp_providers_route(req: HttpRequest) -> Option<HttpResponse> nee
     if req.method == "POST" && req.path == "/api/providers/acp" {
         let cfg = match parse_acp_body(req.body) { .Ok(v) => v, .Err(m) => return .Some(http_error(400u16, m)) }
         return match upsert_acp_provider(cfg) {
-            .Ok(saved) => { invalidate_provider_cards_cache(); .Some(ok_json(saved)) }
+            .Ok(saved) => { invalidate_provider_cards_cache(); invalidate_acp_presets_cache(); .Some(ok_json(saved)) }
             .Err(msg) => .Some(http_error(400u16, msg))
         }
     }
@@ -420,7 +420,7 @@ priv fn handle_acp_providers_route(req: HttpRequest) -> Option<HttpResponse> nee
     } else { "" }
     if !del_slug.is_empty() {
         return match delete_acp_provider(del_slug) {
-            .Ok(deleted) => if deleted { invalidate_provider_cards_cache(); .Some(http_json(200u16, "OK", "{\"ok\":true,\"deleted\":true}")) } else { .Some(http_error(404u16, "acp provider not found: ${del_slug}")) }
+            .Ok(deleted) => if deleted { invalidate_provider_cards_cache(); invalidate_acp_presets_cache(); .Some(http_json(200u16, "OK", "{\"ok\":true,\"deleted\":true}")) } else { .Some(http_error(404u16, "acp provider not found: ${del_slug}")) }
             .Err(msg) => .Some(http_error(400u16, msg))
         }
     }

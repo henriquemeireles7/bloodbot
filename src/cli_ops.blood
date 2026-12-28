@@ -87,7 +87,7 @@ priv fn cmd_routines_add(mut db: bsqlite.Database, opts: CliOpts) -> u8 needs { 
     0u8
 }
 
-priv fn cmd_routines_run_due(mut db: bsqlite.Database, opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random } {
+priv fn cmd_routines_run_due(mut db: bsqlite.Database, opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net } {
     if opts.dry_run {
         write_stdout("{\"dry_run\":true,\"action\":\"routines_run_due\"}\n")
         return 0u8
@@ -107,7 +107,7 @@ priv fn cmd_routines_run_due(mut db: bsqlite.Database, opts: CliOpts) -> u8 need
     0u8
 }
 
-priv fn cmd_routines(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random } {
+priv fn cmd_routines(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net } {
     if opts.rest.len() < 2u64 {
         write_stderr("usage: bloodbot routines <list|add|run-due> ...")
         return 2u8
@@ -233,7 +233,7 @@ priv fn cmd_mailbox_read(mut db: bsqlite.Database, opts: CliOpts) -> u8 needs { 
     if ok { 0u8 } else { 1u8 }
 }
 
-priv fn cmd_mailbox_dispatch(mut db: bsqlite.Database, opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random } {
+priv fn cmd_mailbox_dispatch(mut db: bsqlite.Database, opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net } {
     let pos = positional_args(opts.rest, 2u64)
     if pos.is_empty() {
         write_stderr("usage: bloodbot mailbox dispatch <agent_id>")
@@ -250,7 +250,7 @@ priv fn cmd_mailbox_dispatch(mut db: bsqlite.Database, opts: CliOpts) -> u8 need
     0u8
 }
 
-priv fn cmd_mailbox(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random } {
+priv fn cmd_mailbox(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net } {
     if opts.rest.len() < 2u64 {
         write_stderr("usage: bloodbot mailbox <list|send|read> ...")
         return 2u8

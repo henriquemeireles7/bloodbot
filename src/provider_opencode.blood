@@ -269,6 +269,7 @@ priv fn opencode_once(call: OpencodeCall, prompt: str, session_id: str, mut sink
     // OpenCode 1.x takes its project folder from $$PWD, which the child would
     // inherit from the server, and 2.x has no --dir flag, so PWD is set.
     cmd.env = .Some(call.env.clone())
+    apply_account_env_to_cmd(mut cmd, call.opts)
     for a in opencode_run_args(model, session_id, call.standalone, call.opts, prompt) { std.sys.arg(mut cmd, a) }
     if !call.cwd.is_empty() { std.sys.in_dir(mut cmd, call.cwd) }
     std.sys.timeout(mut cmd, DEFAULT_TURN_TIMEOUT_NS)

@@ -25,6 +25,7 @@ function obOpen(step) {
   el('onb').classList.add('on');
   obRender();
   if (OB.step === 'providers' || OB.step === 'import') obLoadCards(false);
+  if ((OB.step === 'providers' || OB.step === 'agent') && typeof puiLoadAll === 'function') puiLoadAll(false);
   if (OB.step === 'import' && !OB.ob) obScan().then(obRender);
 }
 function obClose(done) {
@@ -32,12 +33,14 @@ function obClose(done) {
   el('onb').classList.remove('on');
   Object.values(OB.timers).forEach(clearTimeout);
   OB.timers = {};
+  if (typeof puiCleanup === 'function') puiCleanup();
 }
 async function obLoadCards(refresh) {
   const url = refresh ? '/api/providers?refresh=1' : '/api/providers';
   const r = await api(url);
   OB.cards = Array.isArray(r) ? r : [];
   if (typeof agSyncProviderSelect === 'function') agSyncProviderSelect(OB.cards);
+  if (typeof puiLoadAll === 'function') puiLoadAll(!!refresh);
   if (OB.step === 'providers' || OB.step === 'import') obRender();
 }
 
@@ -165,12 +168,14 @@ function obCardHtml(c) {
   }
   actionBtns.push(`<button class="sm" ${c.installed && !t.pending ? '' : 'disabled'} onclick="obTest(${ja(c.id)})">Test a reply</button>`);
   actionBtns.push(`<button class="sm ${canUse ? 'pri' : ''}" ${canUse ? '' : 'disabled'} onclick="obUse(${ja(c.id)})">Use ${esc(c.label)} →</button>`);
+  if (typeof puiDefaultProviderBtn === 'function') { const db = puiDefaultProviderBtn(c); if (db) actionBtns.push(db); }
   if (c.is_acp) {
     actionBtns.push(`<button class="xs bad" onclick="obDelAcp(${ja(c.id)})">Remove</button>`);
   }
   return `<div class="card ob-card ${OB.pick === c.id ? 'sel' : ''}">
     <div class="row sp"><strong>${esc(c.label)}</strong><div class="row">${obCardBadgesHtml(c)}</div></div>
     <div class="muted">${esc(c.blurb)}</div>
+    ${typeof puiDiagnosticHtml === 'function' ? puiDiagnosticHtml(c) : ''}
     ${obActionPanelHtml(c, 'install')}
     ${obActionPanelHtml(c, 'login')}
     ${obManualCmdsHtml(c)}
@@ -212,10 +217,11 @@ async function obCancelAction(kind, id) {
 }
 
 function obAcpSectionHtml() {
+  const presets = typeof puiAcpPresetsHtml === 'function' ? puiAcpPresetsHtml() : '';
   if (!OB.acpOpen) {
-    return `<div class="row sp ob-acp-bar"><span class="muted">Have another ACP-compatible CLI (Goose, Zed adapter, custom agent)?</span><button class="sm" onclick="OB.acpOpen=true;obRender()">+ Add ACP provider</button></div>`;
+    return `${presets}<div class="row sp ob-acp-bar"><span class="muted">Have another ACP-compatible CLI (Goose, Zed adapter, custom agent)?</span><button class="sm" onclick="OB.acpOpen=true;obRender()">+ Add ACP provider</button></div>`;
   }
-  return `<div class="card ob-acp-box">
+  return `${presets}<div class="card ob-acp-box">
     <div class="row sp"><strong>Add an ACP provider</strong><button class="xs" onclick="OB.acpOpen=false;obRender()">Close</button></div>
     <p class="muted">Connect any CLI that speaks the Agent Client Protocol (ACP) over stdio.</p>
     <div class="ob-acp-form">
@@ -302,22 +308,31 @@ function obRender() {
   } else if (OB.step === 'import') {
     h = obImportHtml();
   } else if (OB.step === 'providers') {
+    const cliCards = OB.cards.filter((c) => !String(c.id || '').startsWith('api:'));
     const ready = OB.cards.filter((c) => c.ready).length;
     h = `<h2>Connect a provider</h2>
       <p class="muted">${OB.cards.length ? `${ready} of ${OB.cards.length} ready on this computer. Install and sign in right from these cards.` : 'Checking installed providers and sign-in status…'}</p>
-      <div class="ob-grid">${OB.cards.map(obCardHtml).join('')}</div>
+      <div class="ob-grid">${cliCards.map(obCardHtml).join('')}</div>
       ${obAcpSectionHtml()}
+      ${typeof puiAccountsSectionHtml === 'function' ? puiAccountsSectionHtml() : ''}
+      ${typeof puiDirectSectionHtml === 'function' ? puiDirectSectionHtml() : ''}
+      ${typeof puiCompanionStatusHtml === 'function' ? puiCompanionStatusHtml() : ''}
       <div class="row sp"><button onclick="obOpen('welcome')">← Back</button><div class="row"><button onclick="obLoadCards(true)">↻ Check again</button><button onclick="obClose(true)">Close</button></div></div>`;
+  } else if (typeof PUI !== 'undefined' && PUI.agentTab === 'team' && typeof puiTeamStepHtml === 'function') {
+    h = puiTeamStepHtml();
   } else {
     const c = OB.cards.find((x) => x.id === OB.pick) || { label: OB.pick };
-    const opts = OB.models.length ? OB.models.map((m) => `<option value="${esc(m.id)}">${esc(m.label || m.id)}</option>`).join('') : '<option value="">Loading models…</option>';
+    const opts = OB.models.length ? OB.models.map((m) => `<option value="${esc(m.id)}">${esc(typeof puiRichModelLabel === 'function' ? puiRichModelLabel(m) : (m.label || m.id))}</option>`).join('') : '<option value="">Loading models…</option>';
     h = `<h2>Create your first agent</h2>
+      ${typeof puiAgentModeTabsHtml === 'function' ? puiAgentModeTabsHtml() : ''}
       <p class="muted">Runs on ${esc(c.label)}. You can add backup models and switch providers later.</p>
       <label>Name<input id="ob-name" value="Assistant"></label>
-      <label>Model<div class="row nw"><select id="ob-model" onchange="el('ob-model-c').style.display=this.value==='__custom'?'':'none'">${opts}<option value="__custom">Other (type a model id)…</option></select>${OB.pick === 'opencode' ? '<button class="sm" onclick="obRefreshModels()" title="Ask OpenCode for its current model list">↻</button>' : ''}</div></label>
+      <label>Model<div class="row nw"><select id="ob-model" onchange="el('ob-model-c').style.display=this.value==='__custom'?'':'none';if(typeof puiUpdateModelMeta==='function')puiUpdateModelMeta(this.value)">${opts}<option value="__custom">Other (type a model id)…</option></select>${OB.pick === 'opencode' || String(OB.pick || '').startsWith('api:') ? '<button class="sm" onclick="obRefreshModels()" title="Refresh live model list">↻</button>' : ''}</div></label>
+      ${typeof puiModelMetaHtml === 'function' ? puiModelMetaHtml(OB.models, '') : ''}
       <input id="ob-model-c" placeholder="${OB.pick === 'opencode' ? 'provider/model, e.g. anthropic/claude-sonnet-4' : 'model id'}" style="display:none">
       <label>Workspace folder<input id="ob-ws" value="." placeholder="Folder the agent works in"></label>
       <label>Instructions (optional)<textarea id="ob-inst" placeholder="How should this agent behave?"></textarea></label>
+      ${typeof puiCompanionStatusHtml === 'function' ? puiCompanionStatusHtml() : ''}
       <div class="row sp"><button onclick="obOpen('providers')">← Back</button><button class="pri" onclick="obCreate()">Create and open chat →</button></div>`;
   }
   box.innerHTML = `<div class="ob-dots">${dots}</div>${h}`;

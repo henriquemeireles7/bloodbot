@@ -77,30 +77,41 @@ priv fn ca_decode_message(row: bsqlite.OutRow) -> Message {
     msg
 }
 
-pub fn chat_messages_with_pins(mut db: bsqlite.Database, thread_id: str) -> Vec<Message> needs { std.sys.Fs } fails { bsqlite.Error } {
-    ensure_chat_message_pin_col(mut db)?
-    let params: Vec<bsqlite.OwnedVal> = [sql_text(thread_id)]
-    let rs = db.query_params("SELECT ${CA_MSG_PIN_COLS} FROM bb_messages WHERE thread_id = ? ORDER BY created_ms ASC, rowid ASC", params)?
+priv fn ca_query_msgs_retry(mut db: bsqlite.Database, sql: str, thread_id: str) -> Vec<Message> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p1: Vec<bsqlite.OwnedVal> = [sql_text(thread_id)]
+    let rs = match try db.query_params(sql, p1) {
+        .Ok(r) => r
+        .Err(_) => {
+            ensure_chat_message_pin_col(mut db)?
+            let p2: Vec<bsqlite.OwnedVal> = [sql_text(thread_id)]
+            db.query_params(sql, p2)?
+        }
+    }
     let out: Vec<Message> = []
     for row in rs.rows { out.push(ca_decode_message(row)) }
     out
 }
 
+pub fn chat_messages_with_pins(mut db: bsqlite.Database, thread_id: str) -> Vec<Message> needs { std.sys.Fs } fails { bsqlite.Error } {
+    ca_query_msgs_retry(mut db, "SELECT ${CA_MSG_PIN_COLS} FROM bb_messages WHERE thread_id = ? ORDER BY created_ms ASC, rowid ASC", thread_id)?
+}
+
 pub fn list_pinned_messages(mut db: bsqlite.Database, thread_id: str) -> Vec<Message> needs { std.sys.Fs } fails { bsqlite.Error } {
-    ensure_chat_message_pin_col(mut db)?
-    let params: Vec<bsqlite.OwnedVal> = [sql_text(thread_id)]
-    let rs = db.query_params("SELECT ${CA_MSG_PIN_COLS} FROM bb_messages WHERE thread_id = ? AND pinned = 1 ORDER BY created_ms ASC, rowid ASC", params)?
-    let out: Vec<Message> = []
-    for row in rs.rows { out.push(ca_decode_message(row)) }
-    out
+    ca_query_msgs_retry(mut db, "SELECT ${CA_MSG_PIN_COLS} FROM bb_messages WHERE thread_id = ? AND pinned = 1 ORDER BY created_ms ASC, rowid ASC", thread_id)?
 }
 
 pub fn set_message_pinned(
     mut db: bsqlite.Database, msg_id: str, pinned_opt: Option<bool>,
 ) -> Result<PinMessagePayload, str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
-    ensure_chat_message_pin_col(mut db)?
-    let q_params: Vec<bsqlite.OwnedVal> = [sql_text(msg_id)]
-    let rs = db.query_params("SELECT pinned FROM bb_messages WHERE id = ? LIMIT 1", q_params)?
+    let q1: Vec<bsqlite.OwnedVal> = [sql_text(msg_id)]
+    let rs = match try db.query_params("SELECT pinned FROM bb_messages WHERE id = ? LIMIT 1", q1) {
+        .Ok(r) => r
+        .Err(_) => {
+            ensure_chat_message_pin_col(mut db)?
+            let q2: Vec<bsqlite.OwnedVal> = [sql_text(msg_id)]
+            db.query_params("SELECT pinned FROM bb_messages WHERE id = ? LIMIT 1", q2)?
+        }
+    }
     if rs.rows.is_empty() { return .Err("Message not found: ${msg_id}") }
     let cur = row_bool(rs.rows[0u64], 0u64)
     let target = match pinned_opt { .Some(v) => v, .None => !cur }

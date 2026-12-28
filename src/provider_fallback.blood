@@ -275,19 +275,20 @@ priv fn turn_succeeded(res: ProviderTurnResult) -> bool {
 }
 
 priv fn attempt_backup_target(
+    mut db: bsqlite.Database,
     ctx: FailoverCtx,
     target: BackupTarget,
     reason: str,
     cross: bool,
     prior_ctx: str,
     mut sink: LiveSink,
-) -> (ProviderTurnResult, TraceSpan) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+) -> (ProviderTurnResult, TraceSpan) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
     let fb_start = now_ms()
     live_emit(mut sink, "status", "Switching to backup ${target.provider} (${reason})...", "")
     let backup_sid = if cross { "" } else { ctx.existing_sid.clone() }
     let backup_sys = if cross { prepend_failover_context(prior_ctx, ctx.effective_sys) } else { ctx.effective_sys.clone() }
     let backup_agent = backup_agent_for(ctx.agent, target)
-    let bak_res = dispatch_provider(backup_agent, ctx.user_prompt, backup_sys, backup_sid, ctx.mcp_config_path, mut sink)
+    let bak_res = dispatch_provider_with_db(mut db, backup_agent, ctx.thread_id, ctx.user_msg_id, ctx.user_prompt, backup_sys, backup_sid, ctx.mcp_config_path, mut sink)
     if bak_res.provider.is_empty() { bak_res.provider = target.provider.clone() }
     if bak_res.model.is_empty() && !target.model.is_empty() { bak_res.model = target.model.clone() }
     let span = make_fallback_span(ctx, target, reason, fb_start, now_ms())
@@ -300,7 +301,7 @@ pub fn try_provider_failover(
     ctx: FailoverCtx,
     primary_res: ProviderTurnResult,
     mut sink: LiveSink,
-) -> FailoverOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+) -> FailoverOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
     if turn_succeeded(primary_res) || ctx.agent.backup_models.is_empty() {
         return FailoverOutcome { res: primary_res.clone() }
     }
@@ -313,7 +314,7 @@ pub fn try_provider_failover(
         if reason.is_empty() { continue }
         let cross = target.provider != primary_low
         let prior = if cross { ensure_prior_ctx(mut db, ctx, mut prior_loaded, mut prior_ctx) } else { "" }
-        let (bak_res, span) = attempt_backup_target(ctx, target, reason, cross, prior, mut sink)
+        let (bak_res, span) = attempt_backup_target(mut db, ctx, target, reason, cross, prior, mut sink)
         spans.push(span)
         if turn_succeeded(bak_res) {
             return FailoverOutcome { res: bak_res, switched_provider: cross, fallback_spans: spans }

@@ -1,0 +1,376 @@
+/* BloodBot Chat Extras: Model/Effort Bar, Message Actions & Pins, Slash Palette,
+   Thinking Blocks, Live Step Checklist, Steer Queue, and @mention Channels.
+   Uses BloodBot semantic tokens for >= 4.5:1 WCAG AA contrast in dark & light themes. */
+
+.cx-comp-host { position: relative; }
+
+/* 1. In-Chat Model & Effort Switcher */
+.cx-model-bar {
+  display: none;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  max-width: 860px;
+  margin: 0 auto;
+  padding: 0 4px;
+  flex-wrap: wrap;
+}
+.cx-prov-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 25px;
+  padding: 0 9px;
+  border-radius: 99px;
+  background: var(--bg-surf2);
+  border: 1px solid var(--bd);
+  color: var(--tx2);
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.cx-sel {
+  width: auto;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 7px;
+  border: 1px solid var(--bd);
+  background: var(--bg-surf);
+  color: var(--tx);
+  font-size: 12px;
+  max-width: 240px;
+  cursor: pointer;
+}
+.cx-sel:hover { border-color: var(--bd2); background: var(--bg-surf2); }
+.cx-sel:focus-visible { outline: 2px solid var(--bd-focus); outline-offset: 1px; }
+.cx-sel-eff { max-width: 155px; color: var(--tx2); }
+
+/* 2. Message Actions & Pinned Messages Strip */
+.msg { position: relative; transition: background 0.18s ease, border-color 0.18s ease; }
+.msg.cx-pinned {
+  border-left: 3px solid var(--wr);
+  background: var(--wrg);
+}
+.msg.user.cx-pinned {
+  border-left: 3px solid var(--wr);
+}
+.cx-pin-tag {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--wr-tx);
+  background: var(--wrg);
+  border: 1px solid var(--wr-bd);
+  border-radius: 99px;
+  padding: 0 7px;
+  line-height: 1.5;
+}
+.cx-msg-acts {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+  margin-top: 6px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.12s ease;
+}
+.msg.user .cx-msg-acts { justify-content: flex-end; }
+.msg:hover .cx-msg-acts,
+.msg:focus-within .cx-msg-acts {
+  opacity: 1;
+  pointer-events: auto;
+}
+.cx-act {
+  padding: 2px 8px;
+  font-size: 11.5px;
+  border-radius: 6px;
+  border: 1px solid var(--bd);
+  background: var(--bg-surf);
+  color: var(--tx2);
+  font-weight: 500;
+}
+.cx-act:hover { background: var(--bg-surf2); border-color: var(--bd2); color: var(--tx); }
+.cx-act:focus-visible { outline: 2px solid var(--bd-focus); outline-offset: 1px; }
+.cx-act.on { background: var(--wrg); border-color: var(--wr-bd); color: var(--wr-tx); }
+.cx-act.ok { background: var(--okg); border-color: var(--ok-bd); color: var(--ok-tx); }
+
+@keyframes cxFlash {
+  0% { box-shadow: 0 0 0 2px var(--wr); background: var(--wrg); }
+  100% { box-shadow: 0 0 0 0 transparent; }
+}
+.msg.cx-flash { animation: cxFlash 1.6s ease-out; }
+
+.cx-pins-bar {
+  display: none;
+  flex-direction: column;
+  border-bottom: 1px solid var(--bd);
+  background: var(--bg-subbar);
+  z-index: 8;
+}
+.cx-pins-bar.show { display: flex; }
+.cx-pins-hdr {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 6px max(16px, calc(50% - 410px));
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--tx);
+  font-size: 12px;
+  text-align: left;
+  justify-content: space-between;
+}
+.cx-pins-hdr:hover { background: var(--bg-hover); }
+.cx-pins-lbl { color: var(--wr-tx); font-weight: 600; white-space: nowrap; }
+.cx-pins-prev {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--tx2);
+  font-weight: 400;
+}
+.cx-pins-chev { color: var(--tx2); font-size: 12px; }
+.cx-pins-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px max(16px, calc(50% - 410px)) 10px;
+  border-top: 1px solid var(--bd);
+  max-height: 210px;
+  overflow-y: auto;
+  background: var(--bg-surf);
+}
+.cx-pin-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--bd);
+  background: var(--bg-canvas);
+  cursor: pointer;
+}
+.cx-pin-item:hover { border-color: var(--bd2); background: var(--bg-hover); }
+.cx-pin-main { display: flex; align-items: center; gap: 7px; min-width: 0; flex: 1; }
+.cx-pin-txt {
+  font-size: 12.5px;
+  color: var(--tx);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 3. Floating Slash Palette & @mention Menu */
+.cx-float-menu {
+  display: none;
+  flex-direction: column;
+  gap: 2px;
+  position: absolute;
+  left: 50%;
+  transform: translateX(-50%);
+  bottom: calc(100% - 2px);
+  width: min(860px, calc(100% - 28px));
+  max-height: 250px;
+  overflow-y: auto;
+  padding: 5px;
+  border-radius: 12px;
+  border: 1px solid var(--bd2);
+  background: var(--bg-popover);
+  box-shadow: var(--shadow-pop);
+  z-index: 42;
+}
+.cx-float-menu.open { display: flex; }
+.cx-menu-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  padding: 7px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--tx);
+  text-align: left;
+  font-size: 12.5px;
+}
+.cx-menu-item:hover,
+.cx-menu-item.on { background: var(--bg-active); }
+.cx-menu-cmd { font-weight: 600; color: var(--tx); white-space: nowrap; }
+.cx-menu-desc {
+  color: var(--tx2);
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 4. Thinking Block, Live Step Checklist & Editable Steer Queue */
+.cx-think {
+  border: 1px solid var(--bd);
+  border-radius: 10px;
+  background: var(--bg-surf);
+  margin: 6px 0;
+  overflow: hidden;
+}
+.cx-think > summary {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 11px;
+  cursor: pointer;
+  list-style: none;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--tx2);
+  user-select: none;
+}
+.cx-think > summary::-webkit-details-marker { display: none; }
+.cx-think > summary:hover { background: var(--bg-hover); color: var(--tx); }
+.cx-think-chev { transition: transform 0.14s ease; font-size: 14px; line-height: 1; }
+.cx-think[open] > summary .cx-think-chev { transform: rotate(90deg); }
+.cx-think-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--tx3);
+  flex: 0 0 7px;
+}
+.cx-think-live .cx-think-dot { background: var(--in); animation: pulse 1.1s infinite; }
+.cx-think-live > summary { color: var(--in-tx); }
+.cx-think-body {
+  padding: 8px 12px 10px;
+  border-top: 1px solid var(--bd);
+  background: var(--bg-code);
+  color: var(--tx2);
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  max-height: 260px;
+  overflow-y: auto;
+}
+
+.cx-steps-bar {
+  display: none;
+  flex-direction: column;
+  width: 100%;
+  max-width: 860px;
+  margin: 0 auto;
+  border: 1px solid var(--bd2);
+  border-radius: 12px;
+  background: var(--bg-surf);
+  overflow: hidden;
+}
+.cx-steps-bar.show { display: flex; }
+.cx-steps-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 11px;
+  cursor: pointer;
+  font-size: 12px;
+}
+.cx-steps-hdr:hover { background: var(--bg-hover); }
+.cx-steps-title { font-size: 12px; color: var(--tx); }
+.cx-steps-prog {
+  width: 88px;
+  height: 5px;
+  border-radius: 99px;
+  background: var(--bg-surf2);
+  overflow: hidden;
+}
+.cx-steps-fill { height: 100%; background: var(--ok); transition: width 0.2s ease; }
+.cx-steps-list {
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 11px 9px;
+  border-top: 1px solid var(--bd);
+  max-height: 170px;
+  overflow-y: auto;
+}
+.cx-step { display: flex; align-items: flex-start; gap: 7px; font-size: 12.5px; color: var(--tx2); }
+.cx-step-ico { width: 14px; text-align: center; flex: 0 0 14px; font-weight: 700; }
+.cx-step-active { color: var(--tx); font-weight: 500; }
+.cx-step-active .cx-step-ico { color: var(--in-tx); animation: pulse 1.1s infinite; }
+.cx-step-done .cx-step-ico { color: var(--ok-tx); }
+.cx-step-done .cx-step-txt { color: var(--tx2); }
+.cx-step-failed { color: var(--bad-tx); }
+.cx-step-failed .cx-step-ico { color: var(--bad-tx); }
+
+.cx-steer-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 5px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--wr-bd);
+  background: var(--wrg);
+  color: var(--tx);
+  font-size: 12px;
+}
+.cx-steer-card.done { border-color: var(--ok-bd); background: var(--okg); }
+.cx-steer-txt { flex: 1; min-width: 0; word-break: break-word; color: var(--tx); }
+.cx-steer-in { flex: 1; min-width: 0; padding: 4px 8px; font-size: 12px; background: var(--bg-canvas); }
+
+/* 5. Group Channels @mention, Live Wakes & Settings */
+.cx-ch-input-row { position: relative; }
+.cx-mention-menu { left: 0; transform: none; width: min(360px, 100%); bottom: calc(100% + 6px); }
+.cx-ch-wakes {
+  display: none;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 10px;
+  margin-bottom: 6px;
+  border-radius: 8px;
+  background: var(--ing);
+  border: 1px solid var(--bd2);
+  color: var(--in-tx);
+  font-size: 12px;
+  font-weight: 500;
+}
+.cx-ch-wakes.show { display: flex; }
+.cx-wake-dots { display: inline-flex; gap: 3px; align-items: center; }
+.cx-wake-dots span {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: currentColor;
+  animation: pulse 1s infinite;
+}
+.cx-wake-dots span:nth-child(2) { animation-delay: 0.2s; }
+.cx-wake-dots span:nth-child(3) { animation-delay: 0.4s; }
+
+.cx-ch-settings {
+  display: none;
+  padding: 10px 12px;
+  margin: 8px 0 4px;
+  border-radius: 10px;
+  border: 1px solid var(--bd2);
+  background: var(--bg-surf);
+}
+.cx-ch-settings.open { display: block; }
+.cx-fld { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--tx2); }
+.cx-fld span { font-weight: 600; color: var(--tx); }
+.cx-mem-chip.on { background: var(--okg); border-color: var(--ok-bd); color: var(--ok-tx); }
+
+/* Touch & Mobile Responsiveness */
+@media (hover: none) {
+  .cx-msg-acts { opacity: 1; pointer-events: auto; }
+}
+@media (max-width: 820px) {
+  .cx-model-bar { gap: 5px; }
+  .cx-sel { flex: 1 1 130px; max-width: none; min-height: 36px; }
+  .cx-act { min-height: 32px; padding: 4px 10px; }
+  .cx-menu-item { min-height: 40px; }
+}
