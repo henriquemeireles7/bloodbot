@@ -415,6 +415,7 @@ priv fn ca_handle_steer_mutate(mut db: bsqlite.Database, req: HttpRequest) -> Op
 pub fn handle_chat_actions_route(
     mut db: bsqlite.Database, req: HttpRequest,
 ) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    if handle_side_chats_route(mut db, req)? is .Some(res) { return .Some(res) }
     if req.method == "GET" { return ca_handle_get(mut db, req)? }
     if req.method == "POST" { return ca_handle_post(mut db, req)? }
     if req.method == "PATCH" || req.method == "DELETE" { return ca_handle_steer_mutate(mut db, req)? }

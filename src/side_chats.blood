@@ -1,0 +1,513 @@
+namespace bloodbot
+
+// ---------------------------------------------------------------------------
+// Side Chats (/btw) & Unified Activity Feed
+// ---------------------------------------------------------------------------
+
+const SC_COLS: str = "id, thread_id, anchor_message_id, agent_id, title, created_ms, updated_ms"
+const SC_MSG_COLS: str = "id, side_chat_id, role, content, created_ms"
+const SC_MAX_TITLE_BYTES: u64 = 120u64
+const SC_ACTIVITY_DEFAULT_LIMIT: i64 = 40i64
+const SC_ACTIVITY_MAX_LIMIT: i64 = 200i64
+
+@derive(std.Json, Eq, Show)
+pub struct SideChat {
+    pub id: str
+    pub thread_id: str
+    pub anchor_message_id: str = ""
+    pub agent_id: str = ""
+    pub title: str = "Side chat"
+    pub message_count: i64 = 0
+    pub created_ms: i64 = 0
+    pub updated_ms: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SideChatMessage {
+    pub id: str
+    pub side_chat_id: str
+    pub role: str = "user"
+    pub content: str = ""
+    pub created_ms: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SideChatDraft {
+    pub thread_id: str
+    pub anchor_message_id: str = ""
+    pub content: str = ""
+    pub updated_ms: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SideChatCreatePayload {
+    pub ok: bool = true
+    pub side_chat: SideChat
+    pub messages: Vec<SideChatMessage> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SideChatDeletePayload {
+    pub ok: bool = true
+    pub deleted: bool = false
+    pub id: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BtwParsed {
+    pub is_btw: bool = false
+    pub question: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ActivityItem {
+    pub id: str
+    pub kind: str
+    pub title: str
+    pub subtitle: str = ""
+    pub status: str = ""
+    pub agent_id: str = ""
+    pub agent_name: str = ""
+    pub thread_id: str = ""
+    pub ts_ms: i64 = 0
+}
+
+// ---------------------------------------------------------------------------
+// Idempotent Schema Setup
+// ---------------------------------------------------------------------------
+
+pub fn ensure_side_chats_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let ddl = """
+        CREATE TABLE IF NOT EXISTS bb_side_chats (
+            id TEXT PRIMARY KEY,
+            thread_id TEXT NOT NULL,
+            anchor_message_id TEXT NOT NULL DEFAULT '',
+            agent_id TEXT NOT NULL DEFAULT '',
+            title TEXT NOT NULL DEFAULT 'Side chat',
+            created_ms INTEGER NOT NULL DEFAULT 0,
+            updated_ms INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_bb_side_chats_thread
+            ON bb_side_chats(thread_id, updated_ms DESC);
+        CREATE TABLE IF NOT EXISTS bb_side_chat_messages (
+            id TEXT PRIMARY KEY,
+            side_chat_id TEXT NOT NULL,
+            role TEXT NOT NULL DEFAULT 'user',
+            content TEXT NOT NULL,
+            created_ms INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_bb_side_chat_msgs
+            ON bb_side_chat_messages(side_chat_id, created_ms ASC);
+        CREATE TABLE IF NOT EXISTS bb_side_chat_drafts (
+            thread_id TEXT NOT NULL,
+            anchor_message_id TEXT NOT NULL DEFAULT '',
+            content TEXT NOT NULL DEFAULT '',
+            updated_ms INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (thread_id, anchor_message_id)
+        );
+    """
+    let _ = db.exec(ddl)?
+}
+
+// ---------------------------------------------------------------------------
+// /btw Slash Command Parser
+// ---------------------------------------------------------------------------
+
+priv fn sc_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+pub fn parse_btw_command(raw: str) -> BtwParsed {
+    let trimmed = raw.trim()
+    if trimmed.len() < 4u64 { return BtwParsed {} }
+    let head = ascii_lower_str(trimmed[0u64..4u64].clone())
+    if head != "/btw" { return BtwParsed {} }
+    if trimmed.len() == 4u64 { return BtwParsed { is_btw: true, question: "" } }
+    if !sc_is_ws(trimmed.byte(4u64)) { return BtwParsed {} }
+    BtwParsed { is_btw: true, question: trimmed[4u64..trimmed.len()].trim() }
+}
+
+priv fn sc_strip_btw(raw: str) -> str {
+    let parsed = parse_btw_command(raw)
+    if parsed.is_btw { parsed.question } else { raw.trim() }
+}
+
+priv fn sc_clean_title(raw_title: str, prompt: str) -> str {
+    let t = raw_title.trim()
+    let base = if !t.is_empty() { t } else if !prompt.trim().is_empty() { prompt.trim() } else { "Side chat" }
+    let collapsed = ca_collapse_ws(base)
+    if collapsed.is_empty() { return "Side chat" }
+    if collapsed.len() <= SC_MAX_TITLE_BYTES { collapsed } else { truncate_preview(collapsed, 64u64) }
+}
+
+// ---------------------------------------------------------------------------
+// Side Chats CRUD & Draft Persistence
+// ---------------------------------------------------------------------------
+
+priv fn sc_decode_chat(row: bsqlite.OutRow) -> SideChat {
+    SideChat {
+        id: row_str(row, 0u64),
+        thread_id: row_str(row, 1u64),
+        anchor_message_id: row_str(row, 2u64),
+        agent_id: row_str(row, 3u64),
+        title: row_str(row, 4u64),
+        created_ms: row_i64(row, 5u64),
+        updated_ms: row_i64(row, 6u64),
+        message_count: row_i64(row, 7u64),
+    }
+}
+
+priv fn sc_decode_msg(row: bsqlite.OutRow) -> SideChatMessage {
+    SideChatMessage {
+        id: row_str(row, 0u64),
+        side_chat_id: row_str(row, 1u64),
+        role: row_str(row, 2u64),
+        content: row_str(row, 3u64),
+        created_ms: row_i64(row, 4u64),
+    }
+}
+
+pub fn list_side_chats(mut db: bsqlite.Database, thread_id: str, anchor_message_id: str) -> Vec<SideChat> needs { std.sys.Fs } fails { bsqlite.Error } {
+    ensure_side_chats_schema(mut db)?
+    let tid = thread_id.trim()
+    let aid = anchor_message_id.trim()
+    let rs = if aid.is_empty() {
+        db.query_params("SELECT s.id, s.thread_id, s.anchor_message_id, s.agent_id, s.title, s.created_ms, s.updated_ms, (SELECT COUNT(*) FROM bb_side_chat_messages m WHERE m.side_chat_id = s.id) FROM bb_side_chats s WHERE s.thread_id = ? ORDER BY s.updated_ms DESC, s.created_ms DESC", [sql_text(tid)])?
+    } else {
+        db.query_params("SELECT s.id, s.thread_id, s.anchor_message_id, s.agent_id, s.title, s.created_ms, s.updated_ms, (SELECT COUNT(*) FROM bb_side_chat_messages m WHERE m.side_chat_id = s.id) FROM bb_side_chats s WHERE s.thread_id = ? AND s.anchor_message_id = ? ORDER BY s.updated_ms DESC, s.created_ms DESC", [sql_text(tid), sql_text(aid)])?
+    }
+    let out: Vec<SideChat> = []
+    for row in rs.rows { out.push(sc_decode_chat(row)) }
+    out
+}
+
+pub fn get_side_chat(mut db: bsqlite.Database, side_chat_id: str) -> Option<SideChat> needs { std.sys.Fs } fails { bsqlite.Error } {
+    ensure_side_chats_schema(mut db)?
+    let sid = side_chat_id.trim()
+    if sid.is_empty() { return .None }
+    let rs = db.query_params("SELECT s.id, s.thread_id, s.anchor_message_id, s.agent_id, s.title, s.created_ms, s.updated_ms, (SELECT COUNT(*) FROM bb_side_chat_messages m WHERE m.side_chat_id = s.id) FROM bb_side_chats s WHERE s.id = ? LIMIT 1", [sql_text(sid)])?
+    if rs.rows.is_empty() { .None } else { .Some(sc_decode_chat(rs.rows[0u64])) }
+}
+
+priv fn sc_clear_draft_row(mut db: bsqlite.Database, thread_id: str, anchor_message_id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params("DELETE FROM bb_side_chat_drafts WHERE thread_id = ? AND anchor_message_id = ?", [sql_text(thread_id), sql_text(anchor_message_id)])?
+}
+
+pub fn create_side_chat(
+    mut db: bsqlite.Database, thread_id: str, anchor_message_id: str, raw_title: str, raw_prompt: str, now: i64,
+) -> Result<SideChatCreatePayload, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    ensure_side_chats_schema(mut db)?
+    let tid = thread_id.trim()
+    if tid.is_empty() { return .Err("thread_id is required") }
+    let .Some(th) = get_thread(mut db, tid)? else { return .Err("Thread not found: ${tid}") }
+    let anchor = anchor_message_id.trim()
+    let prompt = sc_strip_btw(raw_prompt)
+    let title = sc_clean_title(raw_title, prompt)
+    let sid = make_id("sc")
+    let ins: Vec<bsqlite.OwnedVal> = [
+        sql_text(sid), sql_text(tid), sql_text(anchor),
+        sql_text(th.agent_id), sql_text(title), sql_int(now), sql_int(now),
+    ]
+    let _ = db.exec_params("INSERT INTO bb_side_chats (${SC_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?)", ins)? // clot-ok: compile-time const column list (SC_COLS)
+    let msgs: Vec<SideChatMessage> = []
+    if !prompt.is_empty() {
+        let mid = make_id("scm")
+        let mins: Vec<bsqlite.OwnedVal> = [sql_text(mid), sql_text(sid), sql_text("user"), sql_text(prompt), sql_int(now)]
+        let _ = db.exec_params("INSERT INTO bb_side_chat_messages (${SC_MSG_COLS}) VALUES (?, ?, ?, ?, ?)", mins)? // clot-ok: compile-time const column list (SC_MSG_COLS)
+        msgs.push(SideChatMessage { id: mid, side_chat_id: sid.clone(), role: "user", content: prompt, created_ms: now })
+        sc_clear_draft_row(mut db, tid, anchor)?
+    }
+    let chat = SideChat {
+        id: sid, thread_id: tid, anchor_message_id: anchor, agent_id: th.agent_id,
+        title: title, message_count: msgs.len().to_i64(), created_ms: now, updated_ms: now,
+    }
+    .Ok(SideChatCreatePayload { ok: true, side_chat: chat, messages: msgs })
+}
+
+pub fn delete_side_chat(mut db: bsqlite.Database, side_chat_id: str) -> SideChatDeletePayload needs { std.sys.Fs } fails { bsqlite.Error } {
+    ensure_side_chats_schema(mut db)?
+    let sid = side_chat_id.trim()
+    if sid.is_empty() { return SideChatDeletePayload { ok: true, deleted: false, id: "" } }
+    let _ = db.exec_params("DELETE FROM bb_side_chat_messages WHERE side_chat_id = ?", [sql_text(sid)])?
+    let n = db.exec_params("DELETE FROM bb_side_chats WHERE id = ?", [sql_text(sid)])?
+    SideChatDeletePayload { ok: true, deleted: n > 0i64, id: sid }
+}
+
+pub fn list_side_chat_messages(mut db: bsqlite.Database, side_chat_id: str) -> Result<Vec<SideChatMessage>, str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    ensure_side_chats_schema(mut db)?
+    let sid = side_chat_id.trim()
+    if get_side_chat(mut db, sid)?.is_none() { return .Err("Side chat not found: ${sid}") }
+    let rs = db.query_params("SELECT ${SC_MSG_COLS} FROM bb_side_chat_messages WHERE side_chat_id = ? ORDER BY created_ms ASC, rowid ASC", [sql_text(sid)])? // clot-ok: compile-time const column list (SC_MSG_COLS)
+    let out: Vec<SideChatMessage> = []
+    for row in rs.rows { out.push(sc_decode_msg(row)) }
+    .Ok(out)
+}
+
+pub fn post_side_chat_message(
+    mut db: bsqlite.Database, side_chat_id: str, raw_role: str, raw_content: str, now: i64,
+) -> Result<SideChatMessage, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    ensure_side_chats_schema(mut db)?
+    let sid = side_chat_id.trim()
+    let .Some(sc) = get_side_chat(mut db, sid)? else { return .Err("Side chat not found: ${sid}") }
+    let role = if raw_role.trim() == "assistant" { "assistant" } else { "user" }
+    let content = if role == "user" { sc_strip_btw(raw_content) } else { raw_content.trim() }
+    if content.is_empty() { return .Err("content is required") }
+    let mid = make_id("scm")
+    let ins: Vec<bsqlite.OwnedVal> = [sql_text(mid), sql_text(sid), sql_text(role), sql_text(content), sql_int(now)]
+    let _ = db.exec_params("INSERT INTO bb_side_chat_messages (${SC_MSG_COLS}) VALUES (?, ?, ?, ?, ?)", ins)? // clot-ok: compile-time const column list (SC_MSG_COLS)
+    let _ = db.exec_params("UPDATE bb_side_chats SET updated_ms = ? WHERE id = ?", [sql_int(now), sql_text(sid)])?
+    if role == "user" { sc_clear_draft_row(mut db, sc.thread_id, sc.anchor_message_id)? }
+    .Ok(SideChatMessage { id: mid, side_chat_id: sid, role: role, content: content, created_ms: now })
+}
+
+pub fn get_side_chat_draft(mut db: bsqlite.Database, thread_id: str, anchor_message_id: str) -> SideChatDraft needs { std.sys.Fs } fails { bsqlite.Error } {
+    ensure_side_chats_schema(mut db)?
+    let tid = thread_id.trim()
+    let anchor = anchor_message_id.trim()
+    let rs = db.query_params("SELECT content, updated_ms FROM bb_side_chat_drafts WHERE thread_id = ? AND anchor_message_id = ? LIMIT 1", [sql_text(tid), sql_text(anchor)])?
+    if rs.rows.is_empty() {
+        return SideChatDraft { thread_id: tid, anchor_message_id: anchor, content: "", updated_ms: 0 }
+    }
+    SideChatDraft {
+        thread_id: tid, anchor_message_id: anchor,
+        content: row_str(rs.rows[0u64], 0u64), updated_ms: row_i64(rs.rows[0u64], 1u64),
+    }
+}
+
+pub fn save_side_chat_draft(
+    mut db: bsqlite.Database, thread_id: str, anchor_message_id: str, content: str, now: i64,
+) -> Result<SideChatDraft, str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    ensure_side_chats_schema(mut db)?
+    let tid = thread_id.trim()
+    if tid.is_empty() { return .Err("thread_id is required") }
+    let anchor = anchor_message_id.trim()
+    if content.trim().is_empty() {
+        sc_clear_draft_row(mut db, tid, anchor)?
+        return .Ok(SideChatDraft { thread_id: tid, anchor_message_id: anchor, content: "", updated_ms: now })
+    }
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(tid), sql_text(anchor), sql_text(content), sql_int(now)]
+    let _ = db.exec_params("INSERT OR REPLACE INTO bb_side_chat_drafts (thread_id, anchor_message_id, content, updated_ms) VALUES (?, ?, ?, ?)", params)?
+    .Ok(SideChatDraft { thread_id: tid, anchor_message_id: anchor, content: content.clone(), updated_ms: now })
+}
+
+// ---------------------------------------------------------------------------
+// Unified Chronological Activity Feed (Runs + Approvals + Routines + Threads)
+// ---------------------------------------------------------------------------
+
+priv fn sc_agent_name_for(agents: [Agent], agent_id: str) -> str {
+    let target = agent_id.trim()
+    if target.is_empty() { return "Workspace" }
+    for a in agents {
+        if a.id == target { return a.name.clone() }
+    }
+    "Agent"
+}
+
+priv fn sc_clean_preview(raw: str, max_len: u64) -> str {
+    let stripped = match try raw.find("<attachments>") {
+        .Ok(pos) => raw[0u64..pos].clone()
+        .Err(_) => raw.clone()
+    }
+    let clean = clot.lib.redact.redact(ca_collapse_ws(stripped))
+    truncate_preview(clean, max_len)
+}
+
+priv fn sc_max_ts(a: i64, b: i64) -> i64 { if a >= b { a } else { b } }
+
+priv fn sc_collect_runs(mut db: bsqlite.Database, agents: [Agent], lim: i64, mut out: Vec<ActivityItem>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query_params("SELECT id, thread_id, agent_id, prompt, status, reply_preview, started_ms, updated_ms, ended_ms FROM bb_active_runs ORDER BY CASE WHEN ended_ms > updated_ms THEN ended_ms ELSE updated_ms END DESC, started_ms DESC LIMIT ?", [sql_int(lim)])?
+    for row in rs.rows {
+        let aid = row_str(row, 2u64)
+        let prompt = sc_clean_preview(row_str(row, 3u64), 80u64)
+        let preview = sc_clean_preview(row_str(row, 5u64), 110u64)
+        let ts = sc_max_ts(row_i64(row, 8u64), sc_max_ts(row_i64(row, 7u64), row_i64(row, 6u64)))
+        let status = row_str(row, 4u64)
+        out.push(ActivityItem {
+            id: row_str(row, 0u64), kind: "run",
+            title: if prompt.is_empty() { "Agent run" } else { prompt },
+            subtitle: if preview.is_empty() { "Status: ${status}" } else { preview },
+            status: status, agent_id: aid.clone(), agent_name: sc_agent_name_for(agents, aid),
+            thread_id: row_str(row, 1u64), ts_ms: ts,
+        })
+    }
+}
+
+priv fn sc_collect_approvals(mut db: bsqlite.Database, agents: [Agent], lim: i64, mut out: Vec<ActivityItem>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query_params("SELECT id, agent_id, thread_id, kind, title, detail, status, created_ms, decided_ms FROM bb_approvals ORDER BY CASE WHEN decided_ms > created_ms THEN decided_ms ELSE created_ms END DESC LIMIT ?", [sql_int(lim)])?
+    for row in rs.rows {
+        let aid = row_str(row, 1u64)
+        let detail = sc_clean_preview(row_str(row, 5u64), 110u64)
+        let akind = row_str(row, 3u64)
+        let ts = sc_max_ts(row_i64(row, 8u64), row_i64(row, 7u64))
+        out.push(ActivityItem {
+            id: row_str(row, 0u64), kind: "approval",
+            title: sc_clean_preview(row_str(row, 4u64), 90u64),
+            subtitle: if detail.is_empty() { "Approval (${akind})" } else { detail },
+            status: row_str(row, 6u64), agent_id: aid.clone(), agent_name: sc_agent_name_for(agents, aid),
+            thread_id: row_str(row, 2u64), ts_ms: ts,
+        })
+    }
+}
+
+priv fn sc_collect_routines(mut db: bsqlite.Database, agents: [Agent], lim: i64, mut out: Vec<ActivityItem>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query_params("SELECT id, agent_id, name, schedule, last_status, last_run_ms, created_ms FROM bb_routines WHERE enabled = 1 OR last_run_ms > 0 ORDER BY CASE WHEN last_run_ms > 0 THEN last_run_ms ELSE created_ms END DESC LIMIT ?", [sql_int(lim)])?
+    for row in rs.rows {
+        let aid = row_str(row, 1u64)
+        let last_ms = row_i64(row, 5u64)
+        let ts = if last_ms > 0i64 { last_ms } else { row_i64(row, 6u64) }
+        let sched = row_str(row, 3u64)
+        let st = row_str(row, 4u64)
+        out.push(ActivityItem {
+            id: row_str(row, 0u64), kind: "routine",
+            title: sc_clean_preview(row_str(row, 2u64), 90u64),
+            subtitle: "Schedule: ${sched} · ${st}",
+            status: st, agent_id: aid.clone(), agent_name: sc_agent_name_for(agents, aid),
+            thread_id: "", ts_ms: ts,
+        })
+    }
+}
+
+priv fn sc_collect_threads(mut db: bsqlite.Database, agents: [Agent], lim: i64, mut out: Vec<ActivityItem>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query_params("SELECT id, agent_id, title, status, created_ms, updated_ms FROM bb_threads WHERE archived = 0 ORDER BY updated_ms DESC, created_ms DESC LIMIT ?", [sql_int(lim)])?
+    for row in rs.rows {
+        let aid = row_str(row, 1u64)
+        let tid = row_str(row, 0u64)
+        let ts = sc_max_ts(row_i64(row, 5u64), row_i64(row, 4u64))
+        let name = sc_agent_name_for(agents, aid)
+        out.push(ActivityItem {
+            id: tid.clone(), kind: "thread",
+            title: sc_clean_preview(row_str(row, 2u64), 90u64),
+            subtitle: "Chat with ${name}",
+            status: row_str(row, 3u64), agent_id: aid, agent_name: name,
+            thread_id: tid, ts_ms: ts,
+        })
+    }
+}
+
+priv fn sc_sort_activity_desc(mut items: Vec<ActivityItem>) {
+    let n = items.len()
+    for i in 1u64..n {
+        let cur = items[i].clone()
+        let j = i
+        while j > 0u64 && items[j - 1u64].ts_ms < cur.ts_ms {
+            items[j] = items[j - 1u64].clone()
+            j -= 1u64
+        }
+        items[j] = cur
+    }
+}
+
+pub fn list_unified_activity(mut db: bsqlite.Database, limit: i64, kind_filter: str) -> Vec<ActivityItem> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let lim = if limit <= 0i64 { SC_ACTIVITY_DEFAULT_LIMIT } else if limit > SC_ACTIVITY_MAX_LIMIT { SC_ACTIVITY_MAX_LIMIT } else { limit }
+    let kf = ascii_lower_str(kind_filter.trim())
+    let agents = list_agents(mut db)?
+    let out: Vec<ActivityItem> = []
+    if kf.is_empty() || kf == "run" { sc_collect_runs(mut db, agents.view_of(), lim, mut out)? }
+    if kf.is_empty() || kf == "approval" { sc_collect_approvals(mut db, agents.view_of(), lim, mut out)? }
+    if kf.is_empty() || kf == "routine" { sc_collect_routines(mut db, agents.view_of(), lim, mut out)? }
+    if kf.is_empty() || kf == "thread" { sc_collect_threads(mut db, agents.view_of(), lim, mut out)? }
+    sc_sort_activity_desc(mut out)
+    let want = lim.to_u64()
+    if out.len() <= want { return out }
+    let trimmed: Vec<ActivityItem> = []
+    for i in 0u64..want { trimmed.push(out[i].clone()) }
+    trimmed
+}
+
+// ---------------------------------------------------------------------------
+// HTTP Route Dispatch (hooked into handle_chat_actions_route)
+// ---------------------------------------------------------------------------
+
+priv fn sc_http_err(msg: str) -> HttpResponse {
+    if msg.contains("not found") || msg.contains("Not found") { return http_error(404u16, msg) }
+    http_error(400u16, msg)
+}
+
+priv fn sc_handle_get(mut db: bsqlite.Database, req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if req.path == "/rakazo_ux.js" {
+        return .Some(serve_static_asset("", "web/rakazo_ux.js", "application/javascript; charset=utf-8", ""))
+    }
+    if req.path == "/rakazo_ux.css" {
+        return .Some(serve_static_asset("", "web/rakazo_ux.css", "text/css; charset=utf-8", ""))
+    }
+    if req.path == "/api/activity" {
+        let lim = srv_parse_i64_or(query_param(req.query, "limit"), SC_ACTIVITY_DEFAULT_LIMIT)
+        return .Some(ok_json(list_unified_activity(mut db, lim, query_param(req.query, "kind"))?))
+    }
+    if seg_between(req.path, "/api/threads/", "/side-chats") is .Some(tid) {
+        return .Some(ok_json(list_side_chats(mut db, tid, query_param(req.query, "anchor_message_id"))?))
+    }
+    if seg_between(req.path, "/api/threads/", "/side-chat-draft") is .Some(tid) {
+        return .Some(ok_json(get_side_chat_draft(mut db, tid, query_param(req.query, "anchor_message_id"))?))
+    }
+    if seg_between(req.path, "/api/side-chats/", "/messages") is .Some(sid) {
+        return match list_side_chat_messages(mut db, sid)? {
+            .Ok(msgs) => .Some(ok_json(msgs))
+            .Err(msg) => .Some(sc_http_err(msg))
+        }
+    }
+    if seg_after(req.path, "/api/side-chats/") is .Some(sid) {
+        return match get_side_chat(mut db, sid)? {
+            .Some(sc) => .Some(ok_json(sc))
+            .None => .Some(http_error(404u16, "Side chat not found: ${sid}"))
+        }
+    }
+    .None
+}
+
+priv fn sc_handle_post(mut db: bsqlite.Database, req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    if seg_between(req.path, "/api/threads/", "/side-chats") is .Some(tid) {
+        let anchor = json_str(req.body, "anchor_message_id", "")
+        let title = json_str(req.body, "title", "")
+        let p0 = json_str(req.body, "prompt", "")
+        let p1 = if !p0.is_empty() { p0 } else { json_str(req.body, "content", json_str(req.body, "question", "")) }
+        return match create_side_chat(mut db, tid, anchor, title, p1, now_ms())? {
+            .Ok(pay) => .Some(ok_json(pay))
+            .Err(msg) => .Some(sc_http_err(msg))
+        }
+    }
+    if seg_between(req.path, "/api/side-chats/", "/messages") is .Some(sid) {
+        let role = json_str(req.body, "role", "user")
+        let content = json_str(req.body, "content", json_str(req.body, "prompt", ""))
+        return match post_side_chat_message(mut db, sid, role, content, now_ms())? {
+            .Ok(m) => .Some(ok_json(m))
+            .Err(msg) => .Some(sc_http_err(msg))
+        }
+    }
+    .None
+}
+
+priv fn sc_handle_put_delete(mut db: bsqlite.Database, req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if req.method == "PUT" {
+        if seg_between(req.path, "/api/threads/", "/side-chat-draft") is .Some(tid) {
+            let anchor = json_str(req.body, "anchor_message_id", query_param(req.query, "anchor_message_id"))
+            let content = json_str(req.body, "content", "")
+            return match save_side_chat_draft(mut db, tid, anchor, content, now_ms())? {
+                .Ok(d) => .Some(ok_json(d))
+                .Err(msg) => .Some(sc_http_err(msg))
+            }
+        }
+    }
+    if req.method == "DELETE" {
+        if seg_between(req.path, "/api/threads/", "/side-chat-draft") is .Some(tid) {
+            let anchor = query_param(req.query, "anchor_message_id")
+            return match save_side_chat_draft(mut db, tid, anchor, "", now_ms())? {
+                .Ok(d) => .Some(ok_json(d))
+                .Err(msg) => .Some(sc_http_err(msg))
+            }
+        }
+        if seg_after(req.path, "/api/side-chats/") is .Some(sid) {
+            return .Some(ok_json(delete_side_chat(mut db, sid)?))
+        }
+    }
+    .None
+}
+
+pub fn handle_side_chats_route(
+    mut db: bsqlite.Database, req: HttpRequest,
+) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    if req.method == "GET" { return sc_handle_get(mut db, req)? }
+    if req.method == "POST" { return sc_handle_post(mut db, req)? }
+    if req.method == "PUT" || req.method == "DELETE" { return sc_handle_put_delete(mut db, req)? }
+    .None
+}

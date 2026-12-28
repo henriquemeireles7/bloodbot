@@ -528,6 +528,7 @@ priv fn out_handle_sites_serve(mut db: bsqlite.Database, req: HttpRequest, data_
 pub fn handle_outputs_route(
     mut db: bsqlite.Database, req: HttpRequest, db_path: str,
 ) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    if req.path.starts_with("/api/pages") { return handle_living_pages_route(mut db, req)? }
     if req.path.starts_with("/api/dashboards") { return out_handle_dashboards_http(mut db, req)? }
     let data_dir = outputs_data_dir(db_path)
     if req.path.starts_with("/api/sites") { return out_handle_sites_api(mut db, req, data_dir)? }

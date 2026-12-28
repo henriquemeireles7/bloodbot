@@ -1,0 +1,280 @@
+namespace bloodbot
+
+// ---------------------------------------------------------------------------
+// Tests for Table-Backed Living Pages: Revisions, Section Comments, Revise,
+// Private Notes, Manifest-Enforced Mini-App CRUD, bb_* Guard & Live Refresh
+// ---------------------------------------------------------------------------
+
+test "living pages: update-in-place by slug, revision history, and HTML sanitization" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        init_schema(mut db)?
+
+        ensure_living_pages_schema(mut db)?
+        ensure_living_pages_schema(mut db)?
+
+        // Create page v1
+        let r1 = route_api(mut db, HttpRequest {
+            method: "POST", path: "/api/pages", query: "",
+            body: "{\"slug\":\"q3-roadmap\",\"title\":\"Q3 Roadmap\",\"content_format\":\"markdown\",\"snapshot_body\":\"# Goals\\nShip living pages\",\"change_note\":\"Initial draft\"}",
+        }, ":memory:", ".")
+        assert r1.status == 200u16
+        let p1 = std.json.decode<LivingPage>(r1.body)?
+        assert p1.slug == "q3-roadmap" && p1.rev_num == 1 && !p1.id.is_empty()
+
+        // Update-in-place by slug -> preserves id, bumps rev_num to 2, sanitizes HTML
+        let r2 = route_api(mut db, HttpRequest {
+            method: "POST", path: "/api/pages", query: "",
+            body: "{\"slug\":\"q3-roadmap\",\"title\":\"Q3 Roadmap v2\",\"content_format\":\"html\",\"snapshot_body\":\"<h2>Goals</h2><script>alert(1)</script><p>Safe</p>\",\"change_note\":\"Added details\"}",
+        }, ":memory:", ".")
+        assert r2.status == 200u16
+        let p2 = std.json.decode<LivingPage>(r2.body)?
+        assert p2.id == p1.id && p2.rev_num == 2 && p2.title == "Q3 Roadmap v2"
+        assert !p2.snapshot_body.contains("<script") && p2.snapshot_body.contains("Safe")
+
+        // List & Get by slug or id
+        let r_list = route_api(mut db, HttpRequest { method: "GET", path: "/api/pages", query: "" }, ":memory:", ".")
+        assert r_list.status == 200u16 && std.json.decode<Vec<LivingPage>>(r_list.body)?.len() == 1u64
+        let r_get = route_api(mut db, HttpRequest { method: "GET", path: "/api/pages/q3-roadmap", query: "" }, ":memory:", ".")
+        assert r_get.status == 200u16 && std.json.decode<LivingPage>(r_get.body)?.rev_num == 2
+
+        // Revision history contains v2 and v1 in descending order
+        let r_revs = route_api(mut db, HttpRequest { method: "GET", path: "/api/pages/${p1.id}/revisions", query: "" }, ":memory:", ".")
+        assert r_revs.status == 200u16
+        let revs = std.json.decode<Vec<LivingPageRevision>>(r_revs.body)?
+        assert revs.len() == 2u64
+        assert revs[0u64].rev_num == 2 && revs[0u64].change_note == "Added details"
+        assert revs[1u64].rev_num == 1 && revs[1u64].change_note == "Initial draft"
+    }
+}
+
+test "living pages: section comments, resolve/reopen, ask-bot-to-revise, and per-user private notes" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        init_schema(mut db)?
+
+        let r_pg = route_api(mut db, HttpRequest {
+            method: "POST", path: "/api/pages", query: "",
+            body: "{\"slug\":\"launch-doc\",\"title\":\"Launch Plan\",\"snapshot_body\":\"## Checklist\\n- Verify DNS\"}",
+        }, ":memory:", ".")
+        assert r_pg.status == 200u16
+        let pg = std.json.decode<LivingPage>(r_pg.body)?
+
+        // Post section comment
+        let r_cmt = route_api(mut db, HttpRequest {
+            method: "POST", path: "/api/pages/${pg.id}/comments", query: "",
+            body: "{\"section_id\":\"checklist\",\"author\":\"henry\",\"body\":\"Add rollback step\"}",
+        }, ":memory:", ".")
+        assert r_cmt.status == 200u16
+        let cmt = std.json.decode<LivingPageComment>(r_cmt.body)?
+        assert cmt.section_id == "checklist" && cmt.rev_num == 1 && cmt.status == "open"
+
+        // Ask bot to revise payload
+        let r_revise = route_api(mut db, HttpRequest {
+            method: "POST", path: "/api/pages/${pg.id}/comments/${cmt.id}/revise", query: "",
+            body: "{\"instruction\":\"Keep it concise\"}",
+        }, ":memory:", ".")
+        assert r_revise.status == 200u16
+        let rev_pay = std.json.decode<LivingPageRevisePayload>(r_revise.body)?
+        assert rev_pay.ok && rev_pay.page_slug == "launch-doc" && rev_pay.section_id == "checklist"
+        assert rev_pay.prompt.contains("Add rollback step") && rev_pay.prompt.contains("Keep it concise")
+
+        // Resolve comment
+        let r_st = route_api(mut db, HttpRequest {
+            method: "POST", path: "/api/pages/${pg.id}/comments/${cmt.id}/status", query: "",
+            body: "{\"status\":\"resolved\"}",
+        }, ":memory:", ".")
+        assert r_st.status == 200u16
+        assert std.json.decode<LivingPageComment>(r_st.body)?.status == "resolved"
+
+        // Filter comments by status
+        let r_open = route_api(mut db, HttpRequest { method: "GET", path: "/api/pages/${pg.id}/comments", query: "status=open" }, ":memory:", ".")
+        assert std.json.decode<Vec<LivingPageComment>>(r_open.body)?.is_empty()
+        let r_res = route_api(mut db, HttpRequest { method: "GET", path: "/api/pages/${pg.id}/comments", query: "status=resolved" }, ":memory:", ".")
+        assert std.json.decode<Vec<LivingPageComment>>(r_res.body)?.len() == 1u64
+
+        // Per-user private notes & checkboxes stay separate per user and do not mutate page snapshot
+        let r_n1 = route_api(mut db, HttpRequest {
+            method: "PUT", path: "/api/pages/${pg.id}/notes", query: "",
+            body: "{\"user_key\":\"alice\",\"notes_text\":\"My private reminder\",\"checks\":{\"dns\":true}}",
+        }, ":memory:", ".")
+        assert r_n1.status == 200u16
+        let n1 = std.json.decode<LivingPageNotes>(r_n1.body)?
+        assert n1.user_key == "alice" && n1.notes_text == "My private reminder" && n1.checks_json.contains("dns")
+
+        let r_n_bob = route_api(mut db, HttpRequest { method: "GET", path: "/api/pages/${pg.id}/notes", query: "user_key=bob" }, ":memory:", ".")
+        assert r_n_bob.status == 200u16
+        assert std.json.decode<LivingPageNotes>(r_n_bob.body)?.notes_text.is_empty()
+
+        let .Some(pg_after) = get_living_page(mut db, pg.id)? else { assert false; return }
+        assert pg_after.rev_num == 1 && !pg_after.snapshot_body.contains("private reminder")
+    }
+}
+
+test "living pages: manifest-enforced table mini-app CRUD, column allowlist, and bb_* rejection" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        init_schema(mut db)?
+
+        // Create a user table with an extra column 'secret_note' NOT exposed in the page allowlist
+        let _ = execute_table_sql(mut db, "CREATE TABLE sprint_tasks (id TEXT PRIMARY KEY, title TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'todo', secret_note TEXT NOT NULL DEFAULT 'hidden')")
+
+        // Reject bb_* and sqlite_* in bound_tables manifest at creation time
+        let r_bb = route_api(mut db, HttpRequest {
+            method: "POST", path: "/api/pages", query: "",
+            body: "{\"slug\":\"bad-bb\",\"title\":\"Bad\",\"bound_tables\":[{\"table\":\"bb_agents\",\"ops\":[\"read\"],\"columns\":[\"id\"]}]}",
+        }, ":memory:", ".")
+        assert r_bb.status == 400u16
+
+        let r_sq = route_api(mut db, HttpRequest {
+            method: "POST", path: "/api/pages", query: "",
+            body: "{\"slug\":\"bad-sq\",\"title\":\"Bad\",\"bound_tables\":[{\"table\":\"sqlite_master\",\"ops\":[\"read\"],\"columns\":[\"name\"]}]}",
+        }, ":memory:", ".")
+        assert r_sq.status == 400u16
+
+        // Create valid page with read/create/update (NO delete!) and columns [id, title, status]
+        let r_ok = route_api(mut db, HttpRequest {
+            method: "POST", path: "/api/pages", query: "",
+            body: "{\"slug\":\"sprint-board\",\"title\":\"Sprint Board\",\"bound_tables\":[{\"table\":\"sprint_tasks\",\"ops\":[\"read\",\"create\",\"update\"],\"columns\":[\"id\",\"title\",\"status\"],\"primary_key\":\"id\"}]}",
+        }, ":memory:", ".")
+        assert r_ok.status == 200u16
+        let pg = std.json.decode<LivingPage>(r_ok.body)?
+
+        // Create allowed record
+        let r_ins = route_api(mut db, HttpRequest {
+            method: "POST", path: "/api/pages/${pg.id}/records", query: "",
+            body: "{\"table\":\"sprint_tasks\",\"op\":\"create\",\"values\":{\"id\":\"t1\",\"title\":\"Ship UI\",\"status\":\"todo\"}}",
+        }, ":memory:", ".")
+        assert r_ins.status == 200u16 && std.json.decode<LivingPageRecordResp>(r_ins.body)?.changes == 1
+
+        // Column NOT in allowlist -> 403 forbidden
+        let r_bad_col = route_api(mut db, HttpRequest {
+            method: "POST", path: "/api/pages/${pg.id}/records", query: "",
+            body: "{\"table\":\"sprint_tasks\",\"op\":\"create\",\"values\":{\"id\":\"t2\",\"title\":\"Leak\",\"secret_note\":\"nope\"}}",
+        }, ":memory:", ".")
+        assert r_bad_col.status == 403u16
+
+        // Update allowed record
+        let r_upd = route_api(mut db, HttpRequest {
+            method: "POST", path: "/api/pages/${pg.id}/records", query: "",
+            body: "{\"table\":\"sprint_tasks\",\"op\":\"update\",\"pk_value\":\"t1\",\"values\":{\"status\":\"done\"}}",
+        }, ":memory:", ".")
+        assert r_upd.status == 200u16 && std.json.decode<LivingPageRecordResp>(r_upd.body)?.changes == 1
+
+        // Delete NOT declared in ops -> 403 forbidden
+        let r_del = route_api(mut db, HttpRequest {
+            method: "POST", path: "/api/pages/${pg.id}/records", query: "",
+            body: "{\"table\":\"sprint_tasks\",\"op\":\"delete\",\"pk_value\":\"t1\"}",
+        }, ":memory:", ".")
+        assert r_del.status == 403u16
+
+        // Direct bb_* read attempt -> 403 forbidden
+        let r_sys = route_api(mut db, HttpRequest {
+            method: "GET", path: "/api/pages/${pg.id}/records", query: "table=bb_agents",
+        }, ":memory:", ".")
+        assert r_sys.status == 403u16
+
+        // Read allowed records returns only allowlisted columns
+        let r_rd = route_api(mut db, HttpRequest {
+            method: "GET", path: "/api/pages/${pg.id}/records", query: "table=sprint_tasks",
+        }, ":memory:", ".")
+        assert r_rd.status == 200u16
+        let rd = std.json.decode<LivingPageRecordResp>(r_rd.body)?
+        assert rd.ok && rd.columns.len() == 3u64 && rd.rows.len() == 1u64
+        assert rd.rows[0u64][0u64] == "t1" && rd.rows[0u64][2u64] == "done"
+    }
+}
+
+test "living pages: live sources validation (15s..86400s, max 8) and snapshot-first refresh fallback" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        init_schema(mut db)?
+
+        // Reject refresh_secs < 15 or > 86400
+        let r_fast = route_api(mut db, HttpRequest {
+            method: "POST", path: "/api/pages", query: "",
+            body: "{\"slug\":\"too-fast\",\"title\":\"Fast\",\"live_sources\":[{\"id\":\"s1\",\"kind\":\"table\",\"table\":\"metrics\",\"refresh_secs\":5}]}",
+        }, ":memory:", ".")
+        assert r_fast.status == 400u16
+
+        let r_slow = route_api(mut db, HttpRequest {
+            method: "POST", path: "/api/pages", query: "",
+            body: "{\"slug\":\"too-slow\",\"title\":\"Slow\",\"live_sources\":[{\"id\":\"s1\",\"kind\":\"table\",\"table\":\"metrics\",\"refresh_secs\":90000}]}",
+        }, ":memory:", ".")
+        assert r_slow.status == 400u16
+
+        // Reject bb_* live source query
+        let r_sys_q = route_api(mut db, HttpRequest {
+            method: "POST", path: "/api/pages", query: "",
+            body: "{\"slug\":\"sys-q\",\"title\":\"BadQ\",\"live_sources\":[{\"id\":\"s1\",\"kind\":\"query\",\"sql\":\"SELECT * FROM bb_vault_items\",\"refresh_secs\":60}]}",
+        }, ":memory:", ".")
+        assert r_sys_q.status == 400u16
+
+        // Create user table and living page with one valid source and one missing table (for fallback check)
+        let _ = execute_table_sql(mut db, "CREATE TABLE kpi_metrics (name TEXT, val TEXT)")
+        let _ = execute_table_sql(mut db, "INSERT INTO kpi_metrics (name, val) VALUES ('MRR', '$42k')")
+
+        let r_pg = route_api(mut db, HttpRequest {
+            method: "POST", path: "/api/pages", query: "",
+            body: "{\"slug\":\"kpi-home\",\"title\":\"KPI Home\",\"snapshot_body\":\"# Saved Snapshot\\nMRR $40k\",\"live_sources\":[{\"id\":\"kpis\",\"label\":\"Live KPIs\",\"kind\":\"table\",\"table\":\"kpi_metrics\",\"refresh_secs\":30},{\"id\":\"broken\",\"label\":\"Missing\",\"kind\":\"table\",\"table\":\"no_such_table\",\"refresh_secs\":60}]}",
+        }, ":memory:", ".")
+        assert r_pg.status == 200u16
+        let pg = std.json.decode<LivingPage>(r_pg.body)?
+
+        // Refresh returns live rows for kpi_metrics AND falls back cleanly with saved snapshot when broken source errors
+        let r_ref = route_api(mut db, HttpRequest { method: "GET", path: "/api/pages/${pg.id}/refresh", query: "" }, ":memory:", ".")
+        assert r_ref.status == 200u16
+        let ref_pay = std.json.decode<LivingPageRefreshResp>(r_ref.body)?
+        assert ref_pay.ok && ref_pay.used_fallback
+        assert ref_pay.snapshot_body.contains("Saved Snapshot")
+        assert ref_pay.sources.len() == 2u64
+        assert ref_pay.sources[0u64].ok && ref_pay.sources[0u64].rows.len() == 1u64 && ref_pay.sources[0u64].rows[0u64][1u64] == "$42k"
+        assert !ref_pay.sources[1u64].ok && !ref_pay.sources[1u64].error.is_empty()
+    }
+}
+
+test "living pages: enforces max 8 live sources and 256 KB refresh byte cap" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        init_schema(mut db)?
+
+        // 9 live sources rejected (max 8)
+        let s9 = std.text.Builder.new()
+        s9.push_str("[")
+        for i in 0u64..9u64 {
+            if i > 0u64 { s9.push_str(",") }
+            s9.push_str("{\"id\":\"s${i}\",\"kind\":\"table\",\"table\":\"big_rows\",\"refresh_secs\":60}")
+        }
+        s9.push_str("]")
+        let r_9 = route_api(mut db, HttpRequest {
+            method: "POST", path: "/api/pages", query: "",
+            body: "{\"slug\":\"too-many\",\"title\":\"Too Many\",\"live_sources\":${s9.finish()}}",
+        }, ":memory:", ".")
+        assert r_9.status == 400u16
+
+        // 256 KB refresh cap truncates oversized table payload cleanly
+        let _ = execute_table_sql(mut db, "CREATE TABLE big_rows (id INTEGER, payload TEXT)")
+        let chunk = "A".repeat(40_000u64)
+        for i in 1i64..12i64 {
+            let _ = db.exec_params("INSERT INTO big_rows (id, payload) VALUES (?, ?)", [sql_int(i), sql_text(chunk)])?
+        }
+        let r_pg = route_api(mut db, HttpRequest {
+            method: "POST", path: "/api/pages", query: "",
+            body: "{\"slug\":\"big-live\",\"title\":\"Big Live\",\"snapshot_body\":\"Snapshot\",\"live_sources\":[{\"id\":\"big\",\"kind\":\"table\",\"table\":\"big_rows\",\"limit\":20,\"refresh_secs\":30}]}",
+        }, ":memory:", ".")
+        assert r_pg.status == 200u16
+        let pg = std.json.decode<LivingPage>(r_pg.body)?
+
+        let r_ref = route_api(mut db, HttpRequest { method: "GET", path: "/api/pages/${pg.id}/refresh", query: "" }, ":memory:", ".")
+        assert r_ref.status == 200u16
+        let ref_pay = std.json.decode<LivingPageRefreshResp>(r_ref.body)?
+        assert ref_pay.ok && ref_pay.total_bytes <= 262_144i64
+        assert ref_pay.sources.len() == 1u64 && ref_pay.sources[0u64].truncated
+        assert ref_pay.sources[0u64].rows.len() > 0u64 && ref_pay.sources[0u64].rows.len() < 11u64
+    }
+}

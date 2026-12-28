@@ -1,0 +1,694 @@
+namespace bloodbot
+
+// Table-Backed Living Pages: update-in-place revisions, section comments,
+// private per-user notes, manifest-enforced mini-app CRUD & live refresh.
+
+const LP_COLS: str = "id, slug, title, summary, content_format, snapshot_body, bound_tables_json, live_sources_json, agent_id, rev_num, created_ms, updated_ms"
+const LP_REV_COLS: str = "id, page_id, rev_num, title, content_format, snapshot_body, bound_tables_json, live_sources_json, change_note, created_ms"
+const LP_CMT_COLS: str = "id, page_id, section_id, rev_num, author, body, status, created_ms, updated_ms"
+const LP_MAX_TITLE_BYTES: u64 = 200u64
+const LP_MAX_SNAPSHOT_BYTES: u64 = 524_288u64
+const LP_MAX_BOUND_TABLES: u64 = 12u64
+const LP_MAX_LIVE_SOURCES: u64 = 8u64
+const LP_MIN_REFRESH_SECS: i64 = 15i64
+const LP_MAX_REFRESH_SECS: i64 = 86_400i64
+const LP_REFRESH_CAP_BYTES: u64 = 262_144u64
+const LP_MAX_RECORD_ROWS: i64 = 200i64
+
+@derive(std.Json, Eq, Show)
+pub struct TableBinding { pub table: str = "", pub ops: Vec<str> = [], pub columns: Vec<str> = [], pub primary_key: str = "id" }
+
+@derive(std.Json, Eq, Show)
+pub struct LiveSource { pub id: str = "", pub label: str = "", pub kind: str = "table", pub table: str = "", pub sql: str = "", pub limit: i64 = 50, pub refresh_secs: i64 = 60 }
+
+@derive(std.Json, Eq, Show)
+pub struct LivingPage {
+    pub id: str = "", pub slug: str = "", pub title: str = "", pub summary: str = ""
+    pub content_format: str = "markdown", pub snapshot_body: str = ""
+    pub bound_tables_json: str = "[]", pub live_sources_json: str = "[]"
+    pub agent_id: str = "", pub rev_num: i64 = 1, pub created_ms: i64 = 0, pub updated_ms: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct LivingPageRevision {
+    pub id: str, pub page_id: str, pub rev_num: i64 = 1, pub title: str
+    pub content_format: str = "markdown", pub snapshot_body: str = ""
+    pub bound_tables_json: str = "[]", pub live_sources_json: str = "[]"
+    pub change_note: str = "", pub created_ms: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct LivingPageComment {
+    pub id: str, pub page_id: str, pub section_id: str = "general", pub rev_num: i64 = 1
+    pub author: str = "user", pub body: str = "", pub status: str = "open"
+    pub created_ms: i64 = 0, pub updated_ms: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct LivingPageRevisePayload {
+    pub ok: bool = true, pub page_id: str, pub page_slug: str, pub page_title: str
+    pub comment_id: str, pub section_id: str, pub rev_num: i64 = 1
+    pub instruction: str = "", pub prompt: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct LivingPageNotes { pub page_id: str, pub user_key: str = "local", pub notes_text: str = "", pub checks_json: str = "{}", pub updated_ms: i64 = 0 }
+
+@derive(std.Json, Eq, Show)
+pub struct LivingPageRecordResp {
+    pub ok: bool = true, pub table: str = "", pub op: str = "read"
+    pub columns: Vec<str> = [], pub rows: Vec<Vec<str>> = [], pub changes: i64 = 0, pub error: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct LiveSourceSnapshot {
+    pub id: str, pub label: str = "", pub ok: bool = true
+    pub columns: Vec<str> = [], pub rows: Vec<Vec<str>> = [], pub truncated: bool = false, pub error: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct LivingPageRefreshResp {
+    pub ok: bool = true, pub page_id: str, pub rev_num: i64 = 1, pub used_fallback: bool = false
+    pub snapshot_body: str = "", pub content_format: str = "markdown"
+    pub sources: Vec<LiveSourceSnapshot> = [], pub total_bytes: i64 = 0, pub refreshed_ms: i64 = 0, pub error: str = ""
+}
+
+// ---------------------------------------------------------------------------
+// Idempotent Schema Setup
+// ---------------------------------------------------------------------------
+
+pub fn ensure_living_pages_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let ddl = """
+        CREATE TABLE IF NOT EXISTS bb_living_pages (
+            id TEXT PRIMARY KEY, slug TEXT NOT NULL UNIQUE, title TEXT NOT NULL,
+            summary TEXT NOT NULL DEFAULT '', content_format TEXT NOT NULL DEFAULT 'markdown',
+            snapshot_body TEXT NOT NULL DEFAULT '', bound_tables_json TEXT NOT NULL DEFAULT '[]',
+            live_sources_json TEXT NOT NULL DEFAULT '[]', agent_id TEXT NOT NULL DEFAULT '',
+            rev_num INTEGER NOT NULL DEFAULT 1, created_ms INTEGER NOT NULL DEFAULT 0, updated_ms INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_bb_living_pages_updated ON bb_living_pages(updated_ms DESC);
+        CREATE TABLE IF NOT EXISTS bb_living_page_revisions (
+            id TEXT PRIMARY KEY, page_id TEXT NOT NULL, rev_num INTEGER NOT NULL, title TEXT NOT NULL,
+            content_format TEXT NOT NULL DEFAULT 'markdown', snapshot_body TEXT NOT NULL DEFAULT '',
+            bound_tables_json TEXT NOT NULL DEFAULT '[]', live_sources_json TEXT NOT NULL DEFAULT '[]',
+            change_note TEXT NOT NULL DEFAULT '', created_ms INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_bb_living_page_revs ON bb_living_page_revisions(page_id, rev_num DESC);
+        CREATE TABLE IF NOT EXISTS bb_living_page_comments (
+            id TEXT PRIMARY KEY, page_id TEXT NOT NULL, section_id TEXT NOT NULL DEFAULT 'general',
+            rev_num INTEGER NOT NULL DEFAULT 1, author TEXT NOT NULL DEFAULT 'user', body TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'open', created_ms INTEGER NOT NULL DEFAULT 0, updated_ms INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_bb_living_page_comments ON bb_living_page_comments(page_id, created_ms ASC);
+        CREATE TABLE IF NOT EXISTS bb_living_page_notes (
+            page_id TEXT NOT NULL, user_key TEXT NOT NULL DEFAULT 'local',
+            notes_text TEXT NOT NULL DEFAULT '', checks_json TEXT NOT NULL DEFAULT '{}',
+            updated_ms INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (page_id, user_key)
+        );
+    """
+    let _ = db.exec(ddl)?
+}
+
+// ---------------------------------------------------------------------------
+// Manifest Validation & System-Table Protection (bb_* / sqlite_* blocked)
+// ---------------------------------------------------------------------------
+
+pub fn lp_is_forbidden_table(name: str) -> bool {
+    let t = name.trim()
+    if t.is_empty() || !bloodkit.sqlite.is_safe_ident(t) { return true }
+    let lo = ascii_lower_str(t)
+    lo.starts_with("bb_") || lo.starts_with("sqlite_")
+}
+
+priv fn lp_is_valid_op(op: str) -> bool { op == "read" || op == "create" || op == "update" || op == "delete" }
+
+priv fn lp_has_str(list: [str], needle: str) -> bool {
+    for item in list { if item == needle { return true } }
+    false
+}
+
+priv fn lp_validate_binding(b: TableBinding) -> Result<TableBinding, str> {
+    let t = b.table.trim()
+    if lp_is_forbidden_table(t) { return .Err("Forbidden or invalid bound table: ${t}") }
+    let pk = if b.primary_key.trim().is_empty() { "id" } else { b.primary_key.trim() }
+    if !bloodkit.sqlite.is_safe_ident(pk) { return .Err("Invalid primary_key: ${pk}") }
+    if b.ops.is_empty() { return .Err("Bound table '${t}' must declare at least one op") }
+    let clean_ops: Vec<str> = []
+    for raw_op in b.ops {
+        let op = ascii_lower_str(raw_op.trim())
+        if !lp_is_valid_op(op) { return .Err("Invalid table op '${raw_op}' (allowed: read, create, update, delete)") }
+        if !lp_has_str(clean_ops.view_of(), op) { clean_ops.push(op) }
+    }
+    if b.columns.is_empty() { return .Err("Bound table '${t}' must declare column allowlist") }
+    let clean_cols: Vec<str> = []
+    for raw_col in b.columns {
+        let col = raw_col.trim()
+        if !bloodkit.sqlite.is_safe_ident(col) { return .Err("Invalid column name '${col}' in table '${t}'") }
+        if !lp_has_str(clean_cols.view_of(), col) { clean_cols.push(col) }
+    }
+    .Ok(TableBinding { table: t, ops: clean_ops, columns: clean_cols, primary_key: pk })
+}
+
+pub fn lp_parse_bindings(raw_json: str) -> Result<Vec<TableBinding>, str> {
+    let trimmed = raw_json.trim()
+    if trimmed.is_empty() || trimmed == "[]" { return .Ok([]) }
+    let parsed: Vec<TableBinding> = try { std.json.decode<Vec<TableBinding>>(trimmed)? } catch { _ => return .Err("bound_tables_json must be a JSON array of table bindings") }
+    if parsed.len() > LP_MAX_BOUND_TABLES { return .Err("At most ${LP_MAX_BOUND_TABLES} bound tables are allowed per page") }
+    let out: Vec<TableBinding> = []
+    for b in parsed {
+        match lp_validate_binding(b) { .Ok(clean) => out.push(clean), .Err(msg) => return .Err(msg) }
+    }
+    .Ok(out)
+}
+
+priv fn lp_validate_source(s: LiveSource, idx: u64) -> Result<LiveSource, str> {
+    if s.refresh_secs < LP_MIN_REFRESH_SECS || s.refresh_secs > LP_MAX_REFRESH_SECS {
+        return .Err("live source refresh_secs must be between ${LP_MIN_REFRESH_SECS} and ${LP_MAX_REFRESH_SECS}")
+    }
+    let kind = if s.kind.trim().is_empty() { "table" } else { ascii_lower_str(s.kind.trim()) }
+    if kind != "table" && kind != "query" { return .Err("live source kind must be 'table' or 'query'") }
+    let tbl = s.table.trim()
+    let sql = s.sql.trim()
+    if kind == "table" && lp_is_forbidden_table(tbl) { return .Err("Forbidden or invalid live source table: ${tbl}") }
+    if kind == "query" {
+        if sql.is_empty() { return .Err("live source query requires non-empty sql") }
+        if bloodkit.sqlite.validate_readonly_sql(sql) is .Err(msg) { return .Err(msg) }
+        if tbl_has_system_ident(sql) { return .Err("blocked: live source cannot query system tables (bb_*)") }
+    }
+    let lim = if s.limit <= 0i64 { 50i64 } else if s.limit > LP_MAX_RECORD_ROWS { LP_MAX_RECORD_ROWS } else { s.limit }
+    let sid = if s.id.trim().is_empty() { "src_${idx + 1u64}" } else { s.id.trim() }
+    let lbl = if s.label.trim().is_empty() { if !tbl.is_empty() { tbl.clone() } else { sid.clone() } } else { s.label.trim() }
+    .Ok(LiveSource { id: sid, label: lbl, kind: kind, table: tbl, sql: sql, limit: lim, refresh_secs: s.refresh_secs })
+}
+
+pub fn lp_parse_sources(raw_json: str) -> Result<Vec<LiveSource>, str> {
+    let trimmed = raw_json.trim()
+    if trimmed.is_empty() || trimmed == "[]" { return .Ok([]) }
+    let parsed: Vec<LiveSource> = try { std.json.decode<Vec<LiveSource>>(trimmed)? } catch { _ => return .Err("live_sources_json must be a JSON array of live sources") }
+    if parsed.len() > LP_MAX_LIVE_SOURCES { return .Err("At most ${LP_MAX_LIVE_SOURCES} live sources are allowed per page") }
+    let out: Vec<LiveSource> = []
+    for i in 0u64..parsed.len() {
+        match lp_validate_source(parsed[i], i) { .Ok(clean) => out.push(clean), .Err(msg) => return .Err(msg) }
+    }
+    .Ok(out)
+}
+
+priv fn lp_sanitize_body(fmt: str, raw: str) -> str {
+    if fmt == "html" { sanitize_html_fragment(raw) } else { out_sanitize_dashboard_body(raw) }
+}
+
+// ---------------------------------------------------------------------------
+// Decoders & Page CRUD (Update-in-Place with Revision History)
+// ---------------------------------------------------------------------------
+
+priv fn lp_decode_page(row: bsqlite.OutRow) -> LivingPage {
+    LivingPage {
+        id: row_str(row, 0u64), slug: row_str(row, 1u64), title: row_str(row, 2u64),
+        summary: row_str(row, 3u64), content_format: row_str(row, 4u64), snapshot_body: row_str(row, 5u64),
+        bound_tables_json: row_str(row, 6u64), live_sources_json: row_str(row, 7u64),
+        agent_id: row_str(row, 8u64), rev_num: row_i64(row, 9u64),
+        created_ms: row_i64(row, 10u64), updated_ms: row_i64(row, 11u64),
+    }
+}
+
+priv fn lp_decode_rev(row: bsqlite.OutRow) -> LivingPageRevision {
+    LivingPageRevision {
+        id: row_str(row, 0u64), page_id: row_str(row, 1u64), rev_num: row_i64(row, 2u64),
+        title: row_str(row, 3u64), content_format: row_str(row, 4u64), snapshot_body: row_str(row, 5u64),
+        bound_tables_json: row_str(row, 6u64), live_sources_json: row_str(row, 7u64),
+        change_note: row_str(row, 8u64), created_ms: row_i64(row, 9u64),
+    }
+}
+
+priv fn lp_decode_comment(row: bsqlite.OutRow) -> LivingPageComment {
+    LivingPageComment {
+        id: row_str(row, 0u64), page_id: row_str(row, 1u64), section_id: row_str(row, 2u64),
+        rev_num: row_i64(row, 3u64), author: row_str(row, 4u64), body: row_str(row, 5u64),
+        status: row_str(row, 6u64), created_ms: row_i64(row, 7u64), updated_ms: row_i64(row, 8u64),
+    }
+}
+
+pub fn list_living_pages(mut db: bsqlite.Database, agent_id: str) -> Vec<LivingPage> needs { std.sys.Fs } fails { bsqlite.Error } {
+    ensure_living_pages_schema(mut db)?
+    let aid = agent_id.trim()
+    let rs = if aid.is_empty() {
+        db.query("SELECT ${LP_COLS} FROM bb_living_pages ORDER BY updated_ms DESC, created_ms DESC")? // clot-ok: compile-time const column list (LP_COLS)
+    } else {
+        db.query_params("SELECT ${LP_COLS} FROM bb_living_pages WHERE agent_id = ? ORDER BY updated_ms DESC, created_ms DESC", [sql_text(aid)])? // clot-ok: compile-time const column list (LP_COLS)
+    }
+    let out: Vec<LivingPage> = []
+    for row in rs.rows { out.push(lp_decode_page(row)) }
+    out
+}
+
+pub fn get_living_page(mut db: bsqlite.Database, id_or_slug: str) -> Option<LivingPage> needs { std.sys.Fs } fails { bsqlite.Error } {
+    ensure_living_pages_schema(mut db)?
+    let key = id_or_slug.trim()
+    if key.is_empty() { return .None }
+    let r1 = db.query_params("SELECT ${LP_COLS} FROM bb_living_pages WHERE id = ? LIMIT 1", [sql_text(key)])? // clot-ok: compile-time const column list (LP_COLS)
+    if !r1.rows.is_empty() { return .Some(lp_decode_page(r1.rows[0u64])) }
+    let r2 = db.query_params("SELECT ${LP_COLS} FROM bb_living_pages WHERE slug = ? LIMIT 1", [sql_text(key)])? // clot-ok: compile-time const column list (LP_COLS)
+    if r2.rows.is_empty() { .None } else { .Some(lp_decode_page(r2.rows[0u64])) }
+}
+
+priv fn lp_find_existing(mut db: bsqlite.Database, id: str, slug: str) -> Option<LivingPage> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !id.is_empty() && get_living_page(mut db, id)? is .Some(p) { return .Some(p) }
+    if !slug.is_empty() { return get_living_page(mut db, slug)? }
+    .None
+}
+
+priv fn lp_save_tx(mut db: bsqlite.Database, page: LivingPage, rev_id: str, change_note: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate(|mut tx: bsqlite.Database| {
+        let p_vals: Vec<bsqlite.OwnedVal> = [
+            sql_text(page.id), sql_text(page.slug), sql_text(page.title), sql_text(page.summary),
+            sql_text(page.content_format), sql_text(page.snapshot_body),
+            sql_text(page.bound_tables_json), sql_text(page.live_sources_json),
+            sql_text(page.agent_id), sql_int(page.rev_num), sql_int(page.created_ms), sql_int(page.updated_ms),
+        ]
+        let _ = tx.exec_params("INSERT OR REPLACE INTO bb_living_pages (${LP_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", p_vals)? // clot-ok: compile-time const column list (LP_COLS)
+        let r_vals: Vec<bsqlite.OwnedVal> = [
+            sql_text(rev_id), sql_text(page.id), sql_int(page.rev_num), sql_text(page.title),
+            sql_text(page.content_format), sql_text(page.snapshot_body),
+            sql_text(page.bound_tables_json), sql_text(page.live_sources_json),
+            sql_text(change_note), sql_int(page.updated_ms),
+        ]
+        let _ = tx.exec_params("INSERT INTO bb_living_page_revisions (${LP_REV_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", r_vals)? // clot-ok: compile-time const column list (LP_REV_COLS)
+    })?
+}
+
+pub fn upsert_living_page(
+    mut db: bsqlite.Database, input: LivingPage, change_note: str, now: i64,
+) -> Result<LivingPage, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    ensure_living_pages_schema(mut db)?
+    let title = input.title.trim()
+    if title.is_empty() || title.len() > LP_MAX_TITLE_BYTES { return .Err("title is required (1..${LP_MAX_TITLE_BYTES} bytes)") }
+    if input.snapshot_body.len() > LP_MAX_SNAPSHOT_BYTES { return .Err("snapshot_body exceeds 512 KB limit") }
+    let fmt = if input.content_format.trim().is_empty() { "markdown" } else { ascii_lower_str(input.content_format.trim()) }
+    if fmt != "markdown" && fmt != "html" { return .Err("content_format must be 'markdown' or 'html'") }
+    let raw_slug = input.slug.trim()
+    if !raw_slug.is_empty() && !is_valid_site_slug(raw_slug) { return .Err("slug must be 1..48 chars of lowercase letters, digits, and hyphens") }
+    let bindings = match lp_parse_bindings(input.bound_tables_json) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let sources = match lp_parse_sources(input.live_sources_json) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let existing = lp_find_existing(mut db, input.id.trim(), raw_slug)?
+    let pid = if existing is .Some(ex) { ex.id.clone() } else if !input.id.trim().is_empty() { input.id.trim() } else { make_id("pg") }
+    let slug = if !raw_slug.is_empty() { raw_slug.clone() } else if existing is .Some(ex) { ex.slug.clone() } else { out_slugify(title, ascii_lower_str(pid).replace("_", "-")) }
+    let rev_num = if existing is .Some(ex) { ex.rev_num + 1i64 } else { 1i64 }
+    let created = if existing is .Some(ex) && ex.created_ms > 0i64 { ex.created_ms } else { now }
+    let page = LivingPage {
+        id: pid, slug: slug, title: title, summary: input.summary.trim(), content_format: fmt.clone(),
+        snapshot_body: lp_sanitize_body(fmt, input.snapshot_body),
+        bound_tables_json: std.json.encode(bindings), live_sources_json: std.json.encode(sources),
+        agent_id: input.agent_id.trim(), rev_num: rev_num, created_ms: created, updated_ms: now,
+    }
+    lp_save_tx(mut db, page.clone(), make_id("rev"), change_note.trim())?
+    .Ok(page)
+}
+
+pub fn list_living_page_revisions(mut db: bsqlite.Database, id_or_slug: str) -> Result<Vec<LivingPageRevision>, str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    ensure_living_pages_schema(mut db)?
+    let .Some(page) = get_living_page(mut db, id_or_slug)? else { return .Err("Page not found: ${id_or_slug}") }
+    let rs = db.query_params("SELECT ${LP_REV_COLS} FROM bb_living_page_revisions WHERE page_id = ? ORDER BY rev_num DESC", [sql_text(page.id)])? // clot-ok: compile-time const column list (LP_REV_COLS)
+    let out: Vec<LivingPageRevision> = []
+    for row in rs.rows { out.push(lp_decode_rev(row)) }
+    .Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Section Comments, Resolve/Reopen & "Ask bot to revise"
+// ---------------------------------------------------------------------------
+
+pub fn list_living_page_comments(mut db: bsqlite.Database, id_or_slug: str, section_id: str, status: str) -> Result<Vec<LivingPageComment>, str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    ensure_living_pages_schema(mut db)?
+    let .Some(page) = get_living_page(mut db, id_or_slug)? else { return .Err("Page not found: ${id_or_slug}") }
+    let rs = db.query_params("SELECT ${LP_CMT_COLS} FROM bb_living_page_comments WHERE page_id = ? ORDER BY created_ms ASC, rowid ASC", [sql_text(page.id)])? // clot-ok: compile-time const column list (LP_CMT_COLS)
+    let sec = section_id.trim()
+    let st = ascii_lower_str(status.trim())
+    let out: Vec<LivingPageComment> = []
+    for row in rs.rows {
+        let c = lp_decode_comment(row)
+        if !sec.is_empty() && c.section_id != sec { continue }
+        if !st.is_empty() && c.status != st { continue }
+        out.push(c)
+    }
+    .Ok(out)
+}
+
+pub fn add_living_page_comment(
+    mut db: bsqlite.Database, id_or_slug: str, section_id: str, author: str, body: str, rev_num: i64, now: i64,
+) -> Result<LivingPageComment, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    ensure_living_pages_schema(mut db)?
+    let .Some(page) = get_living_page(mut db, id_or_slug)? else { return .Err("Page not found: ${id_or_slug}") }
+    let trimmed = body.trim()
+    if trimmed.is_empty() { return .Err("comment body is required") }
+    let sec = if section_id.trim().is_empty() { "general" } else { section_id.trim() }
+    let who = if author.trim().is_empty() { "user" } else { author.trim() }
+    let rev = if rev_num > 0i64 { rev_num } else { page.rev_num }
+    let cid = make_id("cmt")
+    let vals: Vec<bsqlite.OwnedVal> = [sql_text(cid), sql_text(page.id), sql_text(sec), sql_int(rev), sql_text(who), sql_text(trimmed), sql_text("open"), sql_int(now), sql_int(now)]
+    let _ = db.exec_params("INSERT INTO bb_living_page_comments (${LP_CMT_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", vals)? // clot-ok: compile-time const column list (LP_CMT_COLS)
+    .Ok(LivingPageComment { id: cid, page_id: page.id, section_id: sec, rev_num: rev, author: who, body: trimmed, status: "open", created_ms: now, updated_ms: now })
+}
+
+pub fn set_living_page_comment_status(
+    mut db: bsqlite.Database, id_or_slug: str, comment_id: str, raw_status: str, now: i64,
+) -> Result<LivingPageComment, str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    ensure_living_pages_schema(mut db)?
+    let .Some(page) = get_living_page(mut db, id_or_slug)? else { return .Err("Page not found: ${id_or_slug}") }
+    let st = ascii_lower_str(raw_status.trim())
+    if st != "open" && st != "resolved" { return .Err("status must be 'open' or 'resolved'") }
+    let n = db.exec_params("UPDATE bb_living_page_comments SET status = ?, updated_ms = ? WHERE id = ? AND page_id = ?", [sql_text(st), sql_int(now), sql_text(comment_id), sql_text(page.id)])?
+    if n <= 0i64 { return .Err("Comment not found: ${comment_id}") }
+    let rs = db.query_params("SELECT ${LP_CMT_COLS} FROM bb_living_page_comments WHERE id = ? LIMIT 1", [sql_text(comment_id)])? // clot-ok: compile-time const column list (LP_CMT_COLS)
+    .Ok(lp_decode_comment(rs.rows[0u64]))
+}
+
+pub fn build_comment_revise_payload(
+    mut db: bsqlite.Database, id_or_slug: str, comment_id: str, extra_instruction: str,
+) -> Result<LivingPageRevisePayload, str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    ensure_living_pages_schema(mut db)?
+    let .Some(page) = get_living_page(mut db, id_or_slug)? else { return .Err("Page not found: ${id_or_slug}") }
+    let rs = db.query_params("SELECT ${LP_CMT_COLS} FROM bb_living_page_comments WHERE id = ? AND page_id = ? LIMIT 1", [sql_text(comment_id), sql_text(page.id)])? // clot-ok: compile-time const column list (LP_CMT_COLS)
+    if rs.rows.is_empty() { return .Err("Comment not found: ${comment_id}") }
+    let cmt = lp_decode_comment(rs.rows[0u64])
+    let inst = extra_instruction.trim()
+    let tail = if inst.is_empty() { "" } else { "\nAdditional direction: ${inst}" }
+    let prompt = "Revise living page \"${page.title}\" (slug: ${page.slug}, rev ${page.rev_num}) at section \"${cmt.section_id}\" to address this comment: ${cmt.body}${tail}"
+    .Ok(LivingPageRevisePayload { ok: true, page_id: page.id, page_slug: page.slug, page_title: page.title, comment_id: cmt.id, section_id: cmt.section_id, rev_num: cmt.rev_num, instruction: inst, prompt: prompt })
+}
+
+// ---------------------------------------------------------------------------
+// Per-User Private Notes & Checkboxes (separate from shared page content)
+// ---------------------------------------------------------------------------
+
+pub fn get_living_page_notes(mut db: bsqlite.Database, id_or_slug: str, user_key: str) -> Result<LivingPageNotes, str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    ensure_living_pages_schema(mut db)?
+    let .Some(page) = get_living_page(mut db, id_or_slug)? else { return .Err("Page not found: ${id_or_slug}") }
+    let ukey = if user_key.trim().is_empty() { "local" } else { user_key.trim() }
+    let rs = db.query_params("SELECT notes_text, checks_json, updated_ms FROM bb_living_page_notes WHERE page_id = ? AND user_key = ? LIMIT 1", [sql_text(page.id), sql_text(ukey)])?
+    if rs.rows.is_empty() { return .Ok(LivingPageNotes { page_id: page.id, user_key: ukey }) }
+    .Ok(LivingPageNotes { page_id: page.id, user_key: ukey, notes_text: row_str(rs.rows[0u64], 0u64), checks_json: row_str(rs.rows[0u64], 1u64), updated_ms: row_i64(rs.rows[0u64], 2u64) })
+}
+
+pub fn save_living_page_notes(
+    mut db: bsqlite.Database, id_or_slug: str, user_key: str, notes_text: str, checks_json: str, now: i64,
+) -> Result<LivingPageNotes, str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    ensure_living_pages_schema(mut db)?
+    let .Some(page) = get_living_page(mut db, id_or_slug)? else { return .Err("Page not found: ${id_or_slug}") }
+    let ukey = if user_key.trim().is_empty() { "local" } else { user_key.trim() }
+    let cj = if checks_json.trim().is_empty() { "{}" } else { checks_json.trim() }
+    let ok_obj: bool = try { std.json.Cursor.new(cj).kind()? is .Object } catch { std.json.Bad { .. } => false }
+    if !ok_obj { return .Err("checks_json must be a JSON object") }
+    let vals: Vec<bsqlite.OwnedVal> = [sql_text(page.id), sql_text(ukey), sql_text(notes_text), sql_text(cj), sql_int(now)]
+    let _ = db.exec_params("INSERT OR REPLACE INTO bb_living_page_notes (page_id, user_key, notes_text, checks_json, updated_ms) VALUES (?, ?, ?, ?, ?)", vals)?
+    .Ok(LivingPageNotes { page_id: page.id, user_key: ukey, notes_text: notes_text.clone(), checks_json: cj, updated_ms: now })
+}
+
+// ---------------------------------------------------------------------------
+// Table-Backed Mini-App CRUD (Strict Manifest Allowlist + bb_* Rejection)
+// ---------------------------------------------------------------------------
+
+priv fn lp_find_binding(bindings: [TableBinding], table: str) -> Option<TableBinding> {
+    let want = table.trim()
+    for b in bindings { if b.table == want { return .Some(b.clone()) } }
+    .None
+}
+
+priv fn lp_quote_id(ident: str) -> str { "\"${ident.replace("\"", "\"\"")}\"" }
+
+priv fn lp_cursor_to_val(v: std.json.Cursor) -> Result<bsqlite.OwnedVal, str> fails { std.json.Bad } {
+    let k = v.kind()?
+    if k is .Null { return .Ok(bsqlite.OwnedVal.Null) }
+    if k is .Str { return .Ok(sql_text(v.as_str()?)) }
+    if k is .Bool { return .Ok(sql_bool(v.as_bool()?)) }
+    if k is .Number { return .Ok(sql_int(v.as_i64()?)) }
+    .Err("Record field values must be string, integer, boolean, or null")
+}
+
+priv fn lp_extract_record_fields(body: str, allow_cols: [str]) -> Result<(Vec<str>, Vec<bsqlite.OwnedVal>), str> {
+    let raw: [u8] = body
+    let cols: Vec<str> = []
+    let vals: Vec<bsqlite.OwnedVal> = []
+    let res: Result<bool, str> = try {
+        let .Some(vcur) = std.json.Cursor.new(raw).opt_field("values")? else { return .Err("values object is required") }
+        if !(vcur.kind()? is .Object) { return .Err("values must be a JSON object") }
+        let it = vcur
+        while it.next_field()? is .Some(f) {
+            let key = std.text.from_utf8_lossy(f.key_raw)
+            if !lp_has_str(allow_cols, key) { return .Err("forbidden: column '${key}' is not in page allowlist") }
+            match lp_cursor_to_val(f.value)? { .Ok(ov) => { cols.push(key); vals.push(ov) }, .Err(e) => return .Err(e) }
+        }
+        .Ok(true)
+    } catch { std.json.Bad { .. } => .Err("Invalid JSON payload") }
+    if res is .Err(e) { return .Err(e) }
+    if cols.is_empty() { return .Err("values must include at least one allowed column") }
+    .Ok((cols, vals))
+}
+
+priv fn lp_out_row_cells(row: bsqlite.OutRow) -> Vec<str> {
+    let cells: Vec<str> = []
+    for i in 0u64..row.vals.len() { cells.push(val_to_str(row.vals[i])) }
+    cells
+}
+
+priv fn lp_read_bound_rows(mut db: bsqlite.Database, b: TableBinding, limit: i64) -> LivingPageRecordResp needs { std.sys.Fs } {
+    let lim = if limit <= 0i64 { 50i64 } else if limit > LP_MAX_RECORD_ROWS { LP_MAX_RECORD_ROWS } else { limit }
+    let col_buf = std.text.Builder.new()
+    for i in 0u64..b.columns.len() {
+        if i > 0u64 { col_buf.push_str(", ") }
+        col_buf.push_str(lp_quote_id(b.columns[i]))
+    }
+    let sql = "SELECT ${col_buf.finish()} FROM ${lp_quote_id(b.table)} LIMIT ?"
+    let rs = match try db.query_params(sql, [sql_int(lim)]) { // clot-ok: allowlisted columns and non-system table validated by lp_parse_bindings
+        .Ok(r) => r
+        .Err(e) => return LivingPageRecordResp { ok: false, table: b.table.clone(), op: "read", error: bsqlite.error_text(e) }
+    }
+    let rows: Vec<Vec<str>> = []
+    for r in rs.rows { rows.push(lp_out_row_cells(r)) }
+    LivingPageRecordResp { ok: true, table: b.table.clone(), op: "read", columns: b.columns.clone(), rows: rows }
+}
+
+priv fn lp_create_bound_row(mut db: bsqlite.Database, b: TableBinding, body: str) -> LivingPageRecordResp needs { std.sys.Fs } {
+    let (cols, vals) = match lp_extract_record_fields(body, b.columns.view_of()) {
+        .Ok(p) => p
+        .Err(e) => return LivingPageRecordResp { ok: false, table: b.table.clone(), op: "create", error: e }
+    }
+    let cbuf = std.text.Builder.new()
+    let pbuf = std.text.Builder.new()
+    for i in 0u64..cols.len() {
+        if i > 0u64 { cbuf.push_str(", "); pbuf.push_str(", ") }
+        cbuf.push_str(lp_quote_id(cols[i]))
+        pbuf.push_str("?")
+    }
+    let sql = "INSERT INTO ${lp_quote_id(b.table)} (${cbuf.finish()}) VALUES (${pbuf.finish()})"
+    match try db.exec_params(sql, vals) { // clot-ok: allowlisted columns and non-system table with bound params
+        .Ok(n) => LivingPageRecordResp { ok: true, table: b.table.clone(), op: "create", changes: n }
+        .Err(e) => LivingPageRecordResp { ok: false, table: b.table.clone(), op: "create", error: bsqlite.error_text(e) }
+    }
+}
+
+priv fn lp_update_bound_row(mut db: bsqlite.Database, b: TableBinding, pk_val: str, body: str) -> LivingPageRecordResp needs { std.sys.Fs } {
+    if pk_val.trim().is_empty() { return LivingPageRecordResp { ok: false, table: b.table.clone(), op: "update", error: "pk_value is required for update" } }
+    let (cols, vals) = match lp_extract_record_fields(body, b.columns.view_of()) {
+        .Ok(p) => p
+        .Err(e) => return LivingPageRecordResp { ok: false, table: b.table.clone(), op: "update", error: e }
+    }
+    let sbuf = std.text.Builder.new()
+    for i in 0u64..cols.len() {
+        if i > 0u64 { sbuf.push_str(", ") }
+        sbuf.push_str("${lp_quote_id(cols[i])} = ?")
+    }
+    vals.push(sql_text(pk_val))
+    let sql = "UPDATE ${lp_quote_id(b.table)} SET ${sbuf.finish()} WHERE ${lp_quote_id(b.primary_key)} = ?"
+    match try db.exec_params(sql, vals) { // clot-ok: allowlisted columns, pk, and non-system table with bound params
+        .Ok(n) => LivingPageRecordResp { ok: true, table: b.table.clone(), op: "update", changes: n }
+        .Err(e) => LivingPageRecordResp { ok: false, table: b.table.clone(), op: "update", error: bsqlite.error_text(e) }
+    }
+}
+
+priv fn lp_delete_bound_row(mut db: bsqlite.Database, b: TableBinding, pk_val: str) -> LivingPageRecordResp needs { std.sys.Fs } {
+    if pk_val.trim().is_empty() { return LivingPageRecordResp { ok: false, table: b.table.clone(), op: "delete", error: "pk_value is required for delete" } }
+    let sql = "DELETE FROM ${lp_quote_id(b.table)} WHERE ${lp_quote_id(b.primary_key)} = ?"
+    match try db.exec_params(sql, [sql_text(pk_val)]) { // clot-ok: allowlisted pk and non-system table with bound params
+        .Ok(n) => LivingPageRecordResp { ok: true, table: b.table.clone(), op: "delete", changes: n }
+        .Err(e) => LivingPageRecordResp { ok: false, table: b.table.clone(), op: "delete", error: bsqlite.error_text(e) }
+    }
+}
+
+pub fn run_living_page_record_op(
+    mut db: bsqlite.Database, id_or_slug: str, table_name: str, raw_op: str, pk_val: str, limit: i64, body: str,
+) -> (u16, LivingPageRecordResp) needs { std.sys.Fs } fails { bsqlite.Error } {
+    ensure_living_pages_schema(mut db)?
+    let .Some(page) = get_living_page(mut db, id_or_slug)? else {
+        return (404u16, LivingPageRecordResp { ok: false, table: table_name.clone(), op: raw_op.clone(), error: "Page not found: ${id_or_slug}" })
+    }
+    let tbl = table_name.trim()
+    let op = if raw_op.trim().is_empty() { "read" } else { ascii_lower_str(raw_op.trim()) }
+    if lp_is_forbidden_table(tbl) {
+        return (403u16, LivingPageRecordResp { ok: false, table: tbl, op: op, error: "forbidden: system or invalid table '${tbl}'" })
+    }
+    let bindings = match lp_parse_bindings(page.bound_tables_json) {
+        .Ok(bs) => bs
+        .Err(e) => return (400u16, LivingPageRecordResp { ok: false, table: tbl, op: op, error: e })
+    }
+    let .Some(b) = lp_find_binding(bindings.view_of(), tbl) else {
+        return (403u16, LivingPageRecordResp { ok: false, table: tbl, op: op, error: "forbidden: table '${tbl}' is not bound to this page" })
+    }
+    if !lp_has_str(b.ops.view_of(), op) {
+        return (403u16, LivingPageRecordResp { ok: false, table: tbl, op: op, error: "forbidden: op '${op}' not allowed on '${tbl}'" })
+    }
+    let res = if op == "read" { lp_read_bound_rows(mut db, b, limit) }
+        else if op == "create" { lp_create_bound_row(mut db, b, body) }
+        else if op == "update" { lp_update_bound_row(mut db, b, pk_val, body) }
+        else { lp_delete_bound_row(mut db, b, pk_val) }
+    let code: u16 = if res.ok { 200u16 } else if res.error.starts_with("forbidden:") { 403u16 } else { 400u16 }
+    (code, res)
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot-First Live Refresh (256 KB Cap + Graceful Snapshot Fallback)
+// ---------------------------------------------------------------------------
+
+priv fn lp_run_one_source(mut db: bsqlite.Database, src: LiveSource, mut budget: u64) -> LiveSourceSnapshot needs { std.sys.Fs } {
+    let qr = if src.kind == "table" {
+        if lp_is_forbidden_table(src.table) { QueryResult { ok: false, error: "forbidden: system table '${src.table}'" } }
+        else { query_table_sql(mut db, "SELECT * FROM ${lp_quote_id(src.table)} LIMIT ${src.limit}") }
+    } else {
+        query_table_sql(mut db, src.sql)
+    }
+    if !qr.ok { return LiveSourceSnapshot { id: src.id.clone(), label: src.label.clone(), ok: false, error: qr.error } }
+    let kept: Vec<Vec<str>> = []
+    let truncated = false
+    for row in qr.rows {
+        let row_bytes: u64 = 4u64
+        for cell in row { row_bytes += cell.len() + 3u64 }
+        if budget + row_bytes > LP_REFRESH_CAP_BYTES { truncated = true; break }
+        budget += row_bytes
+        kept.push(row.clone())
+    }
+    LiveSourceSnapshot { id: src.id.clone(), label: src.label.clone(), ok: true, columns: qr.columns, rows: kept, truncated: truncated }
+}
+
+pub fn refresh_living_page(mut db: bsqlite.Database, id_or_slug: str, now: i64) -> Result<LivingPageRefreshResp, str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    ensure_living_pages_schema(mut db)?
+    let .Some(page) = get_living_page(mut db, id_or_slug)? else { return .Err("Page not found: ${id_or_slug}") }
+    let sources = match lp_parse_sources(page.live_sources_json) {
+        .Ok(list) => list
+        .Err(e) => return .Ok(LivingPageRefreshResp { ok: true, page_id: page.id, rev_num: page.rev_num, used_fallback: true, snapshot_body: page.snapshot_body, content_format: page.content_format, refreshed_ms: now, error: e })
+    }
+    let snaps: Vec<LiveSourceSnapshot> = []
+    let budget: u64 = 0u64
+    let any_err = false
+    for src in sources {
+        let snap = lp_run_one_source(mut db, src, mut budget)
+        if !snap.ok { any_err = true }
+        snaps.push(snap)
+    }
+    .Ok(LivingPageRefreshResp { ok: true, page_id: page.id, rev_num: page.rev_num, used_fallback: any_err, snapshot_body: page.snapshot_body, content_format: page.content_format, sources: snaps, total_bytes: budget.to_i64(), refreshed_ms: now })
+}
+
+// ---------------------------------------------------------------------------
+// HTTP Route Dispatch (hooked into handle_outputs_route)
+// ---------------------------------------------------------------------------
+
+priv fn lp_json_field_or_raw(body: str, key: str, fallback: str) -> str {
+    if body.trim().is_empty() { return fallback.clone() }
+    let raw: [u8] = body
+    try {
+        let .Some(v) = std.json.Cursor.new(raw).opt_field(key)? else { return fallback.clone() }
+        if v.kind()? is .Str { return v.as_str()? }
+        if v.kind()? is .Null { return fallback.clone() }
+        std.text.from_utf8_lossy(v.raw()?)
+    } catch { std.json.Bad { .. } => fallback.clone() }
+}
+
+priv fn lp_http_err(msg: str) -> HttpResponse {
+    if msg.contains("not found") || msg.contains("Not found") { http_error(404u16, msg) } else { http_error(400u16, msg) }
+}
+
+priv fn lp_parse_comment_subroute(path: str, tail: str) -> Option<(str, str)> {
+    let .Some(rest) = s04_strip_prefix(path, "/api/pages/") else { return .None }
+    let .Some(head) = s04_strip_suffix(rest, tail) else { return .None }
+    let marker = "/comments/"
+    let pos: u64 = try { head.find(marker)? } catch { std.NotFound { .. } => return .None }
+    let pid = head[0u64..pos].clone()
+    let cid = head[(pos + marker.len())..head.len()].clone()
+    if pid.is_empty() || pid.contains("/") || cid.is_empty() || cid.contains("/") { return .None }
+    .Some((pid, cid))
+}
+
+priv fn lp_handle_get(mut db: bsqlite.Database, req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if req.path == "/api/pages" { return .Some(s04_ok_json(list_living_pages(mut db, query_param(req.query, "agent_id"))?)) }
+    if s04_seg_between(req.path, "/api/pages/", "/revisions") is .Some(pid) {
+        return match list_living_page_revisions(mut db, pid)? { .Ok(v) => .Some(s04_ok_json(v)), .Err(e) => .Some(lp_http_err(e)) }
+    }
+    if s04_seg_between(req.path, "/api/pages/", "/comments") is .Some(pid) {
+        return match list_living_page_comments(mut db, pid, query_param(req.query, "section_id"), query_param(req.query, "status"))? { .Ok(v) => .Some(s04_ok_json(v)), .Err(e) => .Some(lp_http_err(e)) }
+    }
+    if s04_seg_between(req.path, "/api/pages/", "/notes") is .Some(pid) {
+        return match get_living_page_notes(mut db, pid, query_param(req.query, "user_key"))? { .Ok(v) => .Some(s04_ok_json(v)), .Err(e) => .Some(lp_http_err(e)) }
+    }
+    if s04_seg_between(req.path, "/api/pages/", "/records") is .Some(pid) {
+        let (code, res) = run_living_page_record_op(mut db, pid, query_param(req.query, "table"), "read", "", s04_parse_i64_or(query_param(req.query, "limit"), 50i64), "{}")?
+        return .Some(http_json(code, bloodkit.http.status_reason(code), std.json.encode(res)))
+    }
+    if s04_seg_between(req.path, "/api/pages/", "/refresh") is .Some(pid) {
+        return match refresh_living_page(mut db, pid, now_ms())? { .Ok(v) => .Some(s04_ok_json(v)), .Err(e) => .Some(lp_http_err(e)) }
+    }
+    if s04_seg_after(req.path, "/api/pages/") is .Some(pid) {
+        return match get_living_page(mut db, pid)? { .Some(p) => .Some(s04_ok_json(p)), .None => .Some(http_error(404u16, "Page not found: ${pid}")) }
+    }
+    .None
+}
+
+priv fn lp_handle_post_page(mut db: bsqlite.Database, req: HttpRequest) -> HttpResponse needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let input = LivingPage {
+        id: s04_json_str(req.body, "id", ""), slug: s04_json_str(req.body, "slug", ""),
+        title: s04_json_str(req.body, "title", ""), summary: s04_json_str(req.body, "summary", ""),
+        content_format: s04_json_str(req.body, "content_format", "markdown"),
+        snapshot_body: s04_json_str(req.body, "snapshot_body", s04_json_str(req.body, "body", "")),
+        bound_tables_json: lp_json_field_or_raw(req.body, "bound_tables_json", lp_json_field_or_raw(req.body, "bound_tables", "[]")),
+        live_sources_json: lp_json_field_or_raw(req.body, "live_sources_json", lp_json_field_or_raw(req.body, "live_sources", "[]")),
+        agent_id: s04_json_str(req.body, "agent_id", ""),
+    }
+    match upsert_living_page(mut db, input, s04_json_str(req.body, "change_note", ""), now_ms())? {
+        .Ok(p) => s04_ok_json(p)
+        .Err(e) => lp_http_err(e)
+    }
+}
+
+priv fn lp_handle_post(mut db: bsqlite.Database, req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    if req.path == "/api/pages" { return .Some(lp_handle_post_page(mut db, req)?) }
+    if lp_parse_comment_subroute(req.path, "/status") is .Some((pid, cid)) {
+        return match set_living_page_comment_status(mut db, pid, cid, s04_json_str(req.body, "status", "resolved"), now_ms())? { .Ok(c) => .Some(s04_ok_json(c)), .Err(e) => .Some(lp_http_err(e)) }
+    }
+    if lp_parse_comment_subroute(req.path, "/revise") is .Some((pid, cid)) {
+        return match build_comment_revise_payload(mut db, pid, cid, s04_json_str(req.body, "instruction", ""))? { .Ok(r) => .Some(s04_ok_json(r)), .Err(e) => .Some(lp_http_err(e)) }
+    }
+    if s04_seg_between(req.path, "/api/pages/", "/comments") is .Some(pid) {
+        return match add_living_page_comment(mut db, pid, s04_json_str(req.body, "section_id", "general"), s04_json_str(req.body, "author", "user"), s04_json_str(req.body, "body", ""), s04_json_i64(req.body, "rev_num", 0i64), now_ms())? { .Ok(c) => .Some(s04_ok_json(c)), .Err(e) => .Some(lp_http_err(e)) }
+    }
+    if s04_seg_between(req.path, "/api/pages/", "/records") is .Some(pid) {
+        let pk = s04_json_str(req.body, "pk_value", s04_json_str(req.body, "id", ""))
+        let (code, res) = run_living_page_record_op(mut db, pid, s04_json_str(req.body, "table", ""), s04_json_str(req.body, "op", "read"), pk, s04_json_i64(req.body, "limit", 50i64), req.body)?
+        return .Some(http_json(code, bloodkit.http.status_reason(code), std.json.encode(res)))
+    }
+    .None
+}
+
+priv fn lp_handle_put(mut db: bsqlite.Database, req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if s04_seg_between(req.path, "/api/pages/", "/notes") is .Some(pid) {
+        let ukey = s04_json_str(req.body, "user_key", query_param(req.query, "user_key"))
+        let cj = lp_json_field_or_raw(req.body, "checks_json", lp_json_field_or_raw(req.body, "checks", "{}"))
+        return match save_living_page_notes(mut db, pid, ukey, s04_json_str(req.body, "notes_text", ""), cj, now_ms())? { .Ok(n) => .Some(s04_ok_json(n)), .Err(e) => .Some(lp_http_err(e)) }
+    }
+    .None
+}
+
+pub fn handle_living_pages_route(
+    mut db: bsqlite.Database, req: HttpRequest,
+) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    if req.method == "GET" { return lp_handle_get(mut db, req)? }
+    if req.method == "POST" { return lp_handle_post(mut db, req)? }
+    if req.method == "PUT" { return lp_handle_put(mut db, req)? }
+    .None
+}

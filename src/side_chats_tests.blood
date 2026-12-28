@@ -1,0 +1,212 @@
+namespace bloodbot
+
+// ---------------------------------------------------------------------------
+// Tests for Side Chats (/btw), Draft Recovery, and Unified Activity Feed
+// ---------------------------------------------------------------------------
+
+test "btw parser handles /btw prefix, case insensitivity, whitespace, and non-btw inputs" {
+    let p1 = parse_btw_command("/btw what does WAL mode do?")
+    assert p1.is_btw && p1.question == "what does WAL mode do?"
+
+    let p2 = parse_btw_command("  /BTW   quick check  ")
+    assert p2.is_btw && p2.question == "quick check"
+
+    let p3 = parse_btw_command("/btw")
+    assert p3.is_btw && p3.question.is_empty()
+
+    let p4 = parse_btw_command("/btw\nmultiline question")
+    assert p4.is_btw && p4.question == "multiline question"
+
+    assert !parse_btw_command("/btwfoo not a command").is_btw
+    assert !parse_btw_command("hello /btw mid-sentence").is_btw
+    assert !parse_btw_command("").is_btw
+}
+
+test "side chats CRUD, anchor filtering, /btw creation, messages, and deletion" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        init_schema(mut db)?
+
+        // Idempotent schema init
+        ensure_side_chats_schema(mut db)?
+        ensure_side_chats_schema(mut db)?
+
+        upsert_agent(mut db, Agent { id: "ag_sc", name: "Builder", provider: "claude", workspace: "." })?
+        create_thread(mut db, Thread { id: "th_sc1", agent_id: "ag_sc", title: "Main chat", created_ms: 100, updated_ms: 100 })?
+
+        // Create side chat via HTTP with /btw prompt anchored to msg_a
+        let r_create = route_api(mut db, HttpRequest {
+            method: "POST", path: "/api/threads/th_sc1/side-chats", query: "",
+            body: "{\"anchor_message_id\":\"msg_a\",\"prompt\":\"/btw Explain retry backoff\"}",
+        }, ":memory:", ".")
+        assert r_create.status == 200u16
+        let created = std.json.decode<SideChatCreatePayload>(r_create.body)?
+        assert created.ok
+        assert created.side_chat.thread_id == "th_sc1"
+        assert created.side_chat.anchor_message_id == "msg_a"
+        assert created.side_chat.agent_id == "ag_sc"
+        assert created.side_chat.title == "Explain retry backoff"
+        assert created.side_chat.message_count == 1
+        assert created.messages.len() == 1u64
+        assert created.messages[0u64].role == "user"
+        assert created.messages[0u64].content == "Explain retry backoff"
+        let sc_id = created.side_chat.id.clone()
+
+        // Create second side chat anchored to msg_b
+        let r_c2 = route_api(mut db, HttpRequest {
+            method: "POST", path: "/api/threads/th_sc1/side-chats", query: "",
+            body: "{\"anchor_message_id\":\"msg_b\",\"title\":\"Schema note\"}",
+        }, ":memory:", ".")
+        assert r_c2.status == 200u16
+
+        // List all side chats on thread and filtered by anchor_message_id
+        let r_all = route_api(mut db, HttpRequest { method: "GET", path: "/api/threads/th_sc1/side-chats", query: "" }, ":memory:", ".")
+        assert r_all.status == 200u16
+        let all_sc = std.json.decode<Vec<SideChat>>(r_all.body)?
+        assert all_sc.len() == 2u64
+
+        let r_filt = route_api(mut db, HttpRequest { method: "GET", path: "/api/threads/th_sc1/side-chats", query: "anchor_message_id=msg_a" }, ":memory:", ".")
+        assert r_filt.status == 200u16
+        let filt_sc = std.json.decode<Vec<SideChat>>(r_filt.body)?
+        assert filt_sc.len() == 1u64 && filt_sc[0u64].id == sc_id
+
+        // Post assistant reply & list messages
+        let r_post = route_api(mut db, HttpRequest {
+            method: "POST", path: "/api/side-chats/${sc_id}/messages", query: "",
+            body: "{\"role\":\"assistant\",\"content\":\"Exponential backoff caps retries cleanly.\"}",
+        }, ":memory:", ".")
+        assert r_post.status == 200u16
+        let m2 = std.json.decode<SideChatMessage>(r_post.body)?
+        assert m2.role == "assistant" && m2.side_chat_id == sc_id
+
+        let r_msgs = route_api(mut db, HttpRequest { method: "GET", path: "/api/side-chats/${sc_id}/messages", query: "" }, ":memory:", ".")
+        assert r_msgs.status == 200u16
+        let msgs = std.json.decode<Vec<SideChatMessage>>(r_msgs.body)?
+        assert msgs.len() == 2u64
+        assert msgs[0u64].role == "user" && msgs[1u64].role == "assistant"
+
+        // Empty content -> 400, missing side chat -> 404
+        assert route_api(mut db, HttpRequest { method: "POST", path: "/api/side-chats/${sc_id}/messages", query: "", body: "{\"content\":\"  \"}" }, ":memory:", ".").status == 400u16
+        assert route_api(mut db, HttpRequest { method: "GET", path: "/api/side-chats/sc_missing/messages", query: "" }, ":memory:", ".").status == 404u16
+        assert route_api(mut db, HttpRequest { method: "POST", path: "/api/threads/th_missing/side-chats", query: "", body: "{}" }, ":memory:", ".").status == 404u16
+
+        // Delete side chat cleans up both chat and messages
+        let r_del = route_api(mut db, HttpRequest { method: "DELETE", path: "/api/side-chats/${sc_id}", query: "" }, ":memory:", ".")
+        assert r_del.status == 200u16
+        let del = std.json.decode<SideChatDeletePayload>(r_del.body)?
+        assert del.ok && del.deleted
+        assert route_api(mut db, HttpRequest { method: "GET", path: "/api/side-chats/${sc_id}", query: "" }, ":memory:", ".").status == 404u16
+    }
+}
+
+test "side chat drafts persist per (thread, anchor), recover on reopen, and clear on send" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        init_schema(mut db)?
+
+        create_thread(mut db, Thread { id: "th_dr", agent_id: "ag_sc", title: "Draft chat", created_ms: 100, updated_ms: 100 })?
+
+        // Initial draft is empty
+        let r0 = route_api(mut db, HttpRequest { method: "GET", path: "/api/threads/th_dr/side-chat-draft", query: "anchor_message_id=m_1" }, ":memory:", ".")
+        assert r0.status == 200u16
+        let d0 = std.json.decode<SideChatDraft>(r0.body)?
+        assert d0.content.is_empty()
+
+        // Save draft for (th_dr, m_1) and separate draft for (th_dr, m_2)
+        let r_put1 = route_api(mut db, HttpRequest {
+            method: "PUT", path: "/api/threads/th_dr/side-chat-draft", query: "",
+            body: "{\"anchor_message_id\":\"m_1\",\"content\":\"Unfinished side question\"}",
+        }, ":memory:", ".")
+        assert r_put1.status == 200u16
+        let r_put2 = route_api(mut db, HttpRequest {
+            method: "PUT", path: "/api/threads/th_dr/side-chat-draft", query: "",
+            body: "{\"anchor_message_id\":\"m_2\",\"content\":\"Second anchor draft\"}",
+        }, ":memory:", ".")
+        assert r_put2.status == 200u16
+
+        // Reopen recovers exact draft per anchor
+        let r_get1 = route_api(mut db, HttpRequest { method: "GET", path: "/api/threads/th_dr/side-chat-draft", query: "anchor_message_id=m_1" }, ":memory:", ".")
+        assert std.json.decode<SideChatDraft>(r_get1.body)?.content == "Unfinished side question"
+        let r_get2 = route_api(mut db, HttpRequest { method: "GET", path: "/api/threads/th_dr/side-chat-draft", query: "anchor_message_id=m_2" }, ":memory:", ".")
+        assert std.json.decode<SideChatDraft>(r_get2.body)?.content == "Second anchor draft"
+
+        // Sending a side chat on (th_dr, m_1) clears its draft automatically without touching m_2
+        let r_send = route_api(mut db, HttpRequest {
+            method: "POST", path: "/api/threads/th_dr/side-chats", query: "",
+            body: "{\"anchor_message_id\":\"m_1\",\"prompt\":\"Finalized side question\"}",
+        }, ":memory:", ".")
+        assert r_send.status == 200u16
+        assert get_side_chat_draft(mut db, "th_dr", "m_1")?.content.is_empty()
+        assert get_side_chat_draft(mut db, "th_dr", "m_2")?.content == "Second anchor draft"
+
+        // Explicit empty PUT clears m_2 draft
+        let r_clr = route_api(mut db, HttpRequest {
+            method: "PUT", path: "/api/threads/th_dr/side-chat-draft", query: "",
+            body: "{\"anchor_message_id\":\"m_2\",\"content\":\"   \"}",
+        }, ":memory:", ".")
+        assert r_clr.status == 200u16
+        assert get_side_chat_draft(mut db, "th_dr", "m_2")?.content.is_empty()
+    }
+}
+
+test "unified activity feed combines runs, approvals, routines, and threads chronologically without clutter" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        init_schema(mut db)?
+
+        upsert_agent(mut db, Agent { id: "ag_act", name: "Ops Lead", provider: "claude", workspace: "." })?
+        create_thread(mut db, Thread { id: "th_act", agent_id: "ag_act", title: "Deploy checklist", created_ms: 1000, updated_ms: 1500 })?
+        create_thread(mut db, Thread { id: "th_arch", agent_id: "ag_act", title: "Archived noise", archived: true, created_ms: 9000, updated_ms: 9000 })?
+        create_active_run(mut db, ActiveRun {
+            id: "run_act", thread_id: "th_act", agent_id: "ag_act", status: "completed",
+            prompt: "Verify release\n<attachments>\n- [att_1] foo.txt\n</attachments>",
+            reply_preview: "All checks green", started_ms: 2000, updated_ms: 2500, ended_ms: 2500,
+        })?
+        create_approval(mut db, ApprovalItem {
+            id: "apr_act", agent_id: "ag_act", thread_id: "th_act", kind: "confirm",
+            title: "Approve staging cutover", detail: "Ready to switch traffic",
+            status: "pending", created_ms: 3000,
+        })?
+        upsert_routine(mut db, Routine {
+            id: "rtn_act", agent_id: "ag_act", name: "Nightly backup",
+            schedule: "0 2 * * *", prompt: "backup", enabled: true,
+            last_run_ms: 4000, last_status: "ok", created_ms: 500,
+        })?
+
+        let r = route_api(mut db, HttpRequest { method: "GET", path: "/api/activity", query: "limit=20" }, ":memory:", ".")
+        assert r.status == 200u16
+        let feed = std.json.decode<Vec<ActivityItem>>(r.body)?
+        assert feed.len() == 4u64
+        // Strict descending chronological order: routine (4000) > approval (3000) > run (2500) > thread (1500)
+        assert feed[0u64].kind == "routine" && feed[0u64].ts_ms == 4000 && feed[0u64].agent_name == "Ops Lead"
+        assert feed[1u64].kind == "approval" && feed[1u64].ts_ms == 3000 && feed[1u64].title == "Approve staging cutover"
+        assert feed[2u64].kind == "run" && feed[2u64].ts_ms == 2500
+        assert !feed[2u64].title.contains("<attachments>")
+        assert feed[3u64].kind == "thread" && feed[3u64].ts_ms == 1500 && feed[3u64].title == "Deploy checklist"
+
+        // Kind filter works cleanly
+        let r_runs = route_api(mut db, HttpRequest { method: "GET", path: "/api/activity", query: "kind=approval" }, ":memory:", ".")
+        assert r_runs.status == 200u16
+        let only_aprs = std.json.decode<Vec<ActivityItem>>(r_runs.body)?
+        assert only_aprs.len() == 1u64 && only_aprs[0u64].id == "apr_act"
+    }
+}
+
+test "rakazo_ux web assets are wired in index.html and served cleanly" {
+    provide { std.sys.Host } {
+        let index = embedded_web_asset("web/index.html")
+        assert index.contains("href=\"/rakazo_ux.css\"")
+        assert index.contains("<script src=\"/rakazo_ux.js\"></script>")
+
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        let r_js = route_api(mut db, HttpRequest { method: "GET", path: "/rakazo_ux.js", query: "" }, ":memory:", ".")
+        assert r_js.status == 200u16 && r_js.body.contains("rkOpenSideChat") && r_js.body.contains("rkSetSideMode")
+        assert r_js.body.contains("rkLoadPages") && r_js.body.contains("bb_show_composer_model") && r_js.body.contains("document.hidden")
+        let r_css = route_api(mut db, HttpRequest { method: "GET", path: "/rakazo_ux.css", query: "" }, ":memory:", ".")
+        assert r_css.status == 200u16 && r_css.body.contains(".rk-calm-composer") && r_css.body.contains(".rk-drawer")
+    }
+}

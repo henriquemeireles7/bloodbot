@@ -1,0 +1,255 @@
+/* BloodBot Calm UX: Side Chat (/btw) Drawer, Activity View Toggle,
+   Table-Backed Living Pages Viewer, and Calm Composer Default */
+
+/* --- Calm Composer Default (tuck model bar unless opted in) --- */
+body.rk-calm-composer #cx-model-bar { display: none !important; }
+
+/* --- Single Chats / Activity Segmented Switch --- */
+.rk-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  background: var(--bg-surf);
+  border: 1px solid var(--bd);
+  border-radius: 8px;
+}
+.rk-seg button {
+  border: 0;
+  background: transparent;
+  color: var(--tx2);
+  padding: 3px 9px;
+  font-size: 11.5px;
+  border-radius: 6px;
+  font-weight: 500;
+}
+.rk-seg button:hover { color: var(--tx); background: var(--bg-hover); }
+.rk-seg button.on { background: var(--bg-active); color: var(--tx); font-weight: 600; }
+
+/* --- Activity Feed Pane (replaces chat list cleanly) --- */
+.rk-act-pane {
+  display: none;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+}
+.rk-act-pane.on { display: flex; }
+.rk-act-filters {
+  display: flex;
+  gap: 4px;
+  padding: 6px 10px 8px;
+  border-bottom: 1px solid var(--bd);
+  overflow-x: auto;
+}
+.rk-act-filters button {
+  padding: 2px 8px;
+  font-size: 11px;
+  border-radius: 99px;
+  background: transparent;
+  color: var(--tx2);
+  border: 1px solid var(--bd);
+}
+.rk-act-filters button.on {
+  background: var(--bg-active);
+  color: var(--tx);
+  border-color: var(--bd2);
+}
+.rk-act-list {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  padding: 6px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.rk-act-item {
+  width: 100%;
+  text-align: left;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 3px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+}
+.rk-act-item:hover { background: var(--bg-hover); border-color: var(--bd); }
+.rk-act-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; width: 100%; }
+.rk-act-title { font-size: 12.5px; font-weight: 600; color: var(--tx); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rk-act-sub { font-size: 11.5px; color: var(--tx2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rk-act-meta { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 11px; color: var(--tx3); }
+
+/* --- Side Chat (/btw) Slide-Over Drawer --- */
+.rk-drawer-bg {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.36);
+  z-index: 64;
+  display: none;
+  justify-content: flex-end;
+}
+.rk-drawer-bg.on { display: flex; }
+.rk-drawer {
+  width: min(440px, 94vw);
+  height: 100%;
+  background: var(--bg-canvas);
+  border-left: 1px solid var(--bd2);
+  box-shadow: var(--shadow-pop);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.rk-drawer-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--bd);
+}
+.rk-drawer-title { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.rk-drawer-title strong { font-size: 13.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rk-drawer-tabs {
+  display: flex;
+  gap: 6px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--bd);
+  overflow-x: auto;
+  align-items: center;
+}
+.rk-sc-chip {
+  padding: 3px 9px;
+  font-size: 11.5px;
+  border-radius: 99px;
+  background: var(--bg-surf);
+  border: 1px solid var(--bd);
+  white-space: nowrap;
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.rk-sc-chip.on { background: var(--bg-active); border-color: var(--bd-focus); color: var(--tx); }
+.rk-drawer-msgs {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.rk-sc-msg {
+  padding: 9px 11px;
+  border-radius: 10px;
+  background: var(--bg-surf);
+  border: 1px solid var(--bd);
+  font-size: 13px;
+  line-height: 1.48;
+}
+.rk-sc-msg.user { background: var(--bg-msg-user); align-self: flex-end; max-width: 90%; }
+.rk-sc-meta { display: flex; justify-content: space-between; gap: 8px; font-size: 11px; color: var(--tx3); margin-bottom: 4px; }
+.rk-drawer-comp {
+  padding: 10px 12px 12px;
+  border-top: 1px solid var(--bd);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  background: var(--bg-top);
+}
+.rk-draft-hint { font-size: 11px; color: var(--tx3); min-height: 14px; }
+
+/* --- Living Pages Workspace --- */
+.rk-pages-grid {
+  display: grid;
+  grid-template-columns: 248px minmax(0, 1fr);
+  gap: 14px;
+  min-height: 0;
+  flex: 1 1 auto;
+}
+@media (max-width: 900px) {
+  .rk-pages-grid { grid-template-columns: 1fr; }
+}
+.rk-page-nav {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  overflow-y: auto;
+  max-height: 76vh;
+}
+.rk-page-item {
+  width: 100%;
+  text-align: left;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 3px;
+  padding: 9px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--bd);
+  background: var(--bg-surf);
+}
+.rk-page-item:hover { background: var(--bg-surf2); border-color: var(--bd2); }
+.rk-page-item.on { border-color: var(--bd-focus); background: var(--bg-active); }
+.rk-page-main {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  overflow-y: auto;
+  max-height: 82vh;
+  padding-right: 2px;
+}
+.rk-page-banner {
+  padding: 8px 11px;
+  border-radius: 8px;
+  border: 1px solid var(--wr-bd);
+  background: var(--wrg);
+  color: var(--wr-tx);
+  font-size: 12px;
+}
+.rk-page-body {
+  padding: 14px 16px;
+  border-radius: 10px;
+  background: var(--bg-surf);
+  border: 1px solid var(--bd);
+}
+.rk-sub-tabs {
+  display: flex;
+  gap: 6px;
+  border-bottom: 1px solid var(--bd);
+  padding-bottom: 8px;
+}
+.rk-sub-tabs button {
+  padding: 4px 10px;
+  font-size: 12px;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--tx2);
+  border: 1px solid transparent;
+}
+.rk-sub-tabs button.on { background: var(--bg-active); color: var(--tx); border-color: var(--bd2); }
+.rk-cmt-card {
+  padding: 9px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--bd);
+  background: var(--bg-surf);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.rk-cmt-card.resolved { opacity: 0.68; }
+.rk-check-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 7px;
+  background: var(--bg-surf);
+  border: 1px solid var(--bd);
+}
+.rk-check-row input[type="checkbox"] { width: auto; }
+.rk-check-row.done span { text-decoration: line-through; color: var(--tx3); }
+.rk-mini-tbl { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+.rk-mini-tbl th, .rk-mini-tbl td { padding: 6px 8px; border-bottom: 1px solid var(--bd); text-align: left; }
+.rk-mini-tbl th { background: var(--bg-th); color: var(--tx2); font-weight: 600; }
