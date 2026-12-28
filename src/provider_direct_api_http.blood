@@ -1,0 +1,599 @@
+namespace bloodbot
+
+// Pure-Blood HTTP/1.1 TCP + chunked SSE streaming client, stdin-piped HTTPS
+// TLS streaming transport, live model discovery, and 8-round agentic tool loop.
+
+const DA_MAX_TOOL_ROUNDS: i64 = 8i64
+const DA_CONNECT_TIMEOUT_S: i64 = 10i64
+const DA_READ_TIMEOUT_MS: i64 = 120_000i64
+const DA_MODEL_TIMEOUT_MS: i64 = 15_000i64
+const DA_MAX_RESP_BYTES: u64 = 4_194_304u64
+const DA_ANTHROPIC_VERSION: str = "2023-06-01"
+
+priv struct DaHttpReply {
+    status: u16 = 0u16
+    body: str = ""
+    error: str = ""
+}
+
+priv struct DaSseFeed {
+    kind: str = "openai"
+    is_sse: bool = false
+    chunked: bool = false
+    chunk_rem: i64 = -1
+    chunk_eol: bool = false
+    event_name: str = ""
+    line_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    hdr_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    body_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+// ---------------------------------------------------------------------------
+// Incremental SSE & Chunked Transfer-Encoding Feeder
+// ---------------------------------------------------------------------------
+
+priv fn da_feed_sse_line(mut feed: DaSseFeed, line: str, mut acc: DirectApiStreamAcc, mut sink: LiveSink) needs { std.sys.Fs, std.sys.Clock } {
+    let t = line.trim()
+    if t.is_empty() { feed.event_name = ""; return }
+    if t.starts_with("event:") { feed.event_name = t[6u64..t.len()].trim(); return }
+    if feed.kind == "anthropic" {
+        parse_anthropic_sse_chunk(feed.event_name, t, mut acc, mut sink)
+    } else {
+        parse_openai_sse_chunk(t, mut acc, mut sink)
+    }
+}
+
+priv fn da_feed_plain(mut feed: DaSseFeed, xs: [u8], mut acc: DirectApiStreamAcc, mut sink: LiveSink) needs { std.sys.Fs, std.sys.Clock } {
+    if !feed.is_sse {
+        if feed.body_buf.len() + xs.len <= DA_MAX_RESP_BYTES { feed.body_buf.push_bytes(xs) }
+        return
+    }
+    let i = 0u64
+    while i < xs.len {
+        let b = xs[i]
+        i += 1u64
+        if b == '\r' { continue }
+        if b != '\n' { feed.line_buf.push_byte(b); continue }
+        let line = std.text.from_utf8_lossy(feed.line_buf.view_of())
+        feed.line_buf.clear()
+        da_feed_sse_line(mut feed, line, mut acc, mut sink)
+    }
+    live_flush(mut sink)
+}
+
+priv fn da_parse_hex_size(s: str) -> i64 {
+    let clean = s.trim()
+    let semi: Option<u64> = try { .Some(clean.find(";")?) } catch { NotFound { .. } => .None }
+    let hex = if semi is .Some(si) { clean[0u64..si].trim() } else { clean }
+    if hex.is_empty() || hex.len() > 12u64 { return -1i64 }
+    let acc = 0i64
+    let i = 0u64
+    while i < hex.len() {
+        let .Some(d) = br_hex_val(hex.byte(i)) else { return -1i64 }
+        acc = (acc << 4i64) | d.to_i64()
+        i += 1u64
+    }
+    acc
+}
+
+priv fn da_feed_chunk_hdr_byte(mut feed: DaSseFeed, b: u8) -> bool {
+    if b == '\r' { return true }
+    if b != '\n' { feed.hdr_buf.push_byte(b); return true }
+    let sz = da_parse_hex_size(std.text.from_utf8_lossy(feed.hdr_buf.view_of()))
+    feed.hdr_buf.clear()
+    if sz <= 0i64 { feed.chunk_rem = 0i64; return false }
+    feed.chunk_rem = sz
+    true
+}
+
+priv fn da_feed_chunked(mut feed: DaSseFeed, xs: [u8], mut acc: DirectApiStreamAcc, mut sink: LiveSink) needs { std.sys.Fs, std.sys.Clock } {
+    let i = 0u64
+    while i < xs.len {
+        if feed.chunk_eol {
+            if xs[i] == '\n' { feed.chunk_eol = false }
+            i += 1u64
+            continue
+        }
+        if feed.chunk_rem > 0i64 {
+            let take = std.num.min(feed.chunk_rem.to_u64(), xs.len - i)
+            da_feed_plain(mut feed, xs[i..(i + take)], mut acc, mut sink)
+            feed.chunk_rem -= take.to_i64()
+            i += take
+            if feed.chunk_rem == 0i64 { feed.chunk_rem = -1i64; feed.chunk_eol = true }
+            continue
+        }
+        if !da_feed_chunk_hdr_byte(mut feed, xs[i]) { return }
+        i += 1u64
+    }
+}
+
+priv fn da_feed_bytes(mut feed: DaSseFeed, xs: [u8], mut acc: DirectApiStreamAcc, mut sink: LiveSink) needs { std.sys.Fs, std.sys.Clock } {
+    if xs.len == 0u64 { return }
+    if feed.chunked { da_feed_chunked(mut feed, xs, mut acc, mut sink) }
+    else { da_feed_plain(mut feed, xs, mut acc, mut sink) }
+}
+
+priv fn da_feed_finish(mut feed: DaSseFeed, mut acc: DirectApiStreamAcc, mut sink: LiveSink) needs { std.sys.Fs, std.sys.Clock } {
+    if !feed.is_sse || feed.line_buf.is_empty() { return }
+    let tail = std.text.from_utf8_lossy(feed.line_buf.view_of())
+    feed.line_buf.clear()
+    da_feed_sse_line(mut feed, tail, mut acc, mut sink)
+    live_flush(mut sink)
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Blood HTTP/1.1 Loopback TCP Client (Zero Subprocess)
+// ---------------------------------------------------------------------------
+
+priv fn da_build_http_wire(method: str, path: str, host_hdr: str, headers: [bloodkit.http.HttpHeader], body: str) -> Result<str, str> {
+    let b = std.bytes.Bytes.with_capacity(body.len() + 384u64)
+    b.push_str("${method} ${path} HTTP/1.1\r\nHost: ${host_hdr}\r\nUser-Agent: bloodbot/0.5\r\nConnection: close\r\n")
+    for h in headers {
+        if !bloodkit.http.is_valid_header_name(h.name) || !bloodkit.http.is_valid_header_value(h.value) {
+            return .Err("invalid HTTP header")
+        }
+        b.push_str("${h.name}: ${h.value}\r\n")
+    }
+    if method == "POST" {
+        b.push_str("Content-Type: application/json\r\nContent-Length: ")
+        b.push_u64(body.len())
+        b.push_str("\r\n")
+    }
+    b.push_str("\r\n")
+    if !body.is_empty() { b.push_str(body) }
+    .Ok(std.bytes.Bytes.into_str_lossy(move b))
+}
+
+priv fn da_parse_resp_head(head: str) -> (u16, bool, bool) {
+    let lines = head.lines()
+    let status = if lines.is_empty() { 0u16 } else { comp_parse_http_status(lines[0u64]) }
+    let chunked = false
+    let is_sse = false
+    for i in 1u64..lines.len() {
+        let low = std.text.ascii_lower_str(lines[i])
+        if low.starts_with("transfer-encoding:") && low.contains("chunked") { chunked = true }
+        if low.starts_with("content-type:") && low.contains("text/event-stream") { is_sse = true }
+    }
+    (status, chunked, is_sse)
+}
+
+priv fn da_loopback_addr(u: DirectApiParsedUrl) -> Result<std.sys.SocketAddr, str> {
+    if u.is_ipv6 && u.host == "::1" {
+        return .Ok(std.sys.SocketAddr.V6 { ip: std.sys.Ipv6Addr.LOCALHOST, port: u.port })
+    }
+    if u.host == "127.0.0.1" || u.host == "localhost" {
+        return .Ok(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: u.port })
+    }
+    .Err("plaintext http is restricted to loopback hosts")
+}
+
+priv fn da_find_head_end(bs: [u8]) -> Option<u64> {
+    if bs.len < 4u64 { return .None }
+    let i = 0u64
+    let lim = bs.len - 3u64
+    while i < lim {
+        if bs[i] == 13u8 && bs[i + 1u64] == 10u8 && bs[i + 2u64] == 13u8 && bs[i + 3u64] == 10u8 {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn da_tcp_ingest_head(mut head_buf: std.bytes.Bytes, stream_kind: str, mut feed: DaSseFeed, mut status: u16, mut acc: DirectApiStreamAcc, mut sink: LiveSink) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(sep) = da_find_head_end(head_buf.view_of()) else { return false }
+    let (st, ch, sse) = da_parse_resp_head(std.text.from_utf8_lossy(head_buf.view_of()[0u64..sep]))
+    status = st
+    feed.chunked = ch
+    feed.is_sse = sse && !stream_kind.is_empty() && st >= 200u16 && st < 300u16
+    let tail_start = sep + 4u64
+    if tail_start < head_buf.len() {
+        da_feed_bytes(mut feed, head_buf.view_of()[tail_start..head_buf.len()], mut acc, mut sink)
+    }
+    head_buf.clear()
+    true
+}
+
+priv fn da_tcp_read_loop(fd: std.os.Fd, stream_kind: str, deadline: i64, mut feed: DaSseFeed, mut acc: DirectApiStreamAcc, mut sink: LiveSink) -> (u16, str) needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let head_buf = std.bytes.Bytes.with_capacity(2048u64)
+    let chunk = std.bytes.Bytes.with_capacity(8192u64)
+    let got_head = false
+    let status = 0u16
+    loop {
+        chunk.clear()
+        let n = comp_recv_chunk_deadline(fd, mut chunk, 8192u64, deadline)
+        if n < 0i64 { return (status, "HTTP read timed out") }
+        if n == 0i64 { break }
+        if !got_head {
+            head_buf.push_bytes(chunk.view_of())
+            got_head = da_tcp_ingest_head(mut head_buf, stream_kind, mut feed, mut status, mut acc, mut sink)
+        } else {
+            da_feed_bytes(mut feed, chunk.view_of(), mut acc, mut sink)
+        }
+    }
+    da_feed_finish(mut feed, mut acc, mut sink)
+    (status, "")
+}
+
+priv fn da_http_tcp_request(u: DirectApiParsedUrl, method: str, req_path: str, headers: [bloodkit.http.HttpHeader], body: str, stream_kind: str, timeout_ms: i64, mut acc: DirectApiStreamAcc, mut sink: LiveSink) -> DaHttpReply needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let addr = match da_loopback_addr(u) { .Ok(a) => a, .Err(e) => return DaHttpReply { error: e } }
+    let wire = match da_build_http_wire(method, req_path, u.host_header, headers, body) { .Ok(w) => w, .Err(e) => return DaHttpReply { error: e } }
+    let fd = try { std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: DA_CONNECT_TIMEOUT_S, nsec: 0 }))? }
+        catch { std.sys.IoError { kind, .. } => return DaHttpReply { error: "connect failed (${kind})" } }
+    defer std.sys.Net.close_quiet(move fd)
+    let sent = try { std.sys.Net.send(fd, std.bytes.of_str(wire).view_of())?; true } catch { std.sys.IoError { .. } => false }
+    if !sent { return DaHttpReply { error: "send failed" } }
+    let _nb = try std.sys.Net.set_nonblocking(fd, true)
+    let feed = DaSseFeed { kind: stream_kind.clone() }
+    let (status, err) = da_tcp_read_loop(fd, stream_kind, now_ms() + timeout_ms, mut feed, mut acc, mut sink)
+    DaHttpReply { status: status, body: std.bytes.Bytes.into_str_lossy(move feed.body_buf), error: err }
+}
+
+// ---------------------------------------------------------------------------
+// Stdin-Piped HTTPS TLS Transport (Zero curl, Zero Argv Secrets, DNS-Pinned)
+// ---------------------------------------------------------------------------
+
+@derive(std.Json, Eq, Show)
+priv struct DaTlsWireReq {
+    host: str = ""
+    port: i64 = 443
+    path: str = "/"
+    method: str = "GET"
+    headers: Vec<Vec<str>> = []
+    body: str = ""
+    stream: bool = false
+    timeout_s: i64 = 60
+}
+
+priv const DA_TLS_PY: str = """
+import http.client, ipaddress, json, socket, ssl, sys
+req = json.loads(sys.stdin.read())
+host = req["host"]; port = int(req["port"]); allow_lo = host in ("127.0.0.1", "localhost", "::1")
+def bad_ip(s):
+    try:
+        ip = ipaddress.ip_address(s)
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None: ip = ip.ipv4_mapped
+        if allow_lo and ip.is_loopback: return False
+        return ip.is_link_local or ip.is_unspecified or ip.is_multicast or str(ip) == "100.100.100.200"
+    except Exception: return True
+try:
+    infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    if not infos or any(bad_ip(i[4][0]) for i in infos):
+        print("ERR:blocked resolved target IP", flush=True); sys.exit(0)
+    pinned = infos[0][4][0]
+    class PinnedHTTPS(http.client.HTTPSConnection):
+        def connect(self):
+            raw = socket.create_connection((pinned, self.port), self.timeout)
+            self.sock = ssl.create_default_context().wrap_socket(raw, server_hostname=host)
+    conn = PinnedHTTPS(host, port, timeout=int(req.get("timeout_s") or 60))
+    hdrs = {"User-Agent": "bloodbot/0.5", "Connection": "close"}
+    for pair in req.get("headers") or []:
+        if len(pair) == 2: hdrs[pair[0]] = pair[1]
+    body = (req.get("body") or "").encode("utf-8")
+    if req.get("method") == "POST": hdrs["Content-Type"] = "application/json"
+    conn.request(req.get("method") or "GET", req.get("path") or "/", body=body if body else None, headers=hdrs)
+    r = conn.getresponse()
+    ct = (r.getheader("Content-Type") or "").lower()
+    is_sse = bool(req.get("stream")) and ("text/event-stream" in ct) and 200 <= r.status < 300
+    print(f"STATUS:{r.status}:{'1' if is_sse else '0'}", flush=True)
+    if is_sse:
+        while True:
+            ln = r.readline()
+            if not ln: break
+            sys.stdout.write(ln.decode("utf-8", errors="replace")); sys.stdout.flush()
+    else:
+        sys.stdout.write(r.read(4194304).decode("utf-8", errors="replace")); sys.stdout.flush()
+    conn.close()
+except Exception as e:
+    print(f"ERR:{e}", flush=True)
+"""
+
+priv fn da_tls_apply_first_line(line: str, mut status: u16, mut feed: DaSseFeed, mut err: str) {
+    if line.starts_with("ERR:") { err = line[4u64..line.len()].clone(); return }
+    if !line.starts_with("STATUS:") { err = "malformed TLS bridge status"; return }
+    let rest = line[7u64..line.len()].clone()
+    let parts = rest.split(":")
+    if !parts.is_empty() {
+        let code = s04_parse_i64_or(parts[0u64], 0i64)
+        if code > 0i64 && code < 1000i64 { status = code.to_u16() }
+    }
+    if parts.len() >= 2u64 && parts[1u64] == "1" { feed.is_sse = true }
+}
+
+priv fn da_tls_ingest_head(mut head: std.bytes.Bytes, mut status: u16, mut feed: DaSseFeed, mut err: str, mut acc: DirectApiStreamAcc, mut sink: LiveSink) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let hs = std.text.from_utf8_lossy(head.view_of())
+    let nl: Option<u64> = try { .Some(hs.find("\n")?) } catch { NotFound { .. } => .None }
+    let .Some(pos) = nl else { return false }
+    da_tls_apply_first_line(hs[0u64..pos].trim(), mut status, mut feed, mut err)
+    if pos + 1u64 < head.len() {
+        da_feed_plain(mut feed, head.view_of()[(pos + 1u64)..head.len()], mut acc, mut sink)
+    }
+    head.clear()
+    true
+}
+
+priv fn da_tls_read_loop(mut child: std.sys.IoChild, deadline: i64, mut feed: DaSseFeed, mut acc: DirectApiStreamAcc, mut sink: LiveSink) -> (u16, str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let chunk = std.bytes.Bytes.with_capacity(8192u64)
+    let head = std.bytes.Bytes.with_capacity(128u64)
+    let got_status = false
+    let status = 0u16
+    let err = ""
+    while now_ms() < deadline {
+        chunk.clear()
+        let n: u64 = try { child.read_stdout_within(mut chunk, 200_000_000u64)? }
+            catch { std.sys.IoError { kind, .. } => if kind is .TimedOut { continue } else { break } }
+        if n == 0u64 { break }
+        if !got_status {
+            head.push_bytes(chunk.view_of())
+            got_status = da_tls_ingest_head(mut head, mut status, mut feed, mut err, mut acc, mut sink)
+        } else {
+            da_feed_plain(mut feed, chunk.view_of(), mut acc, mut sink)
+        }
+    }
+    da_feed_finish(mut feed, mut acc, mut sink)
+    (status, err)
+}
+
+priv fn da_https_request(u: DirectApiParsedUrl, method: str, req_path: str, headers: [bloodkit.http.HttpHeader], body: str, stream_kind: str, timeout_ms: i64, mut acc: DirectApiStreamAcc, mut sink: LiveSink) -> DaHttpReply needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let hpairs: Vec<Vec<str>> = []
+    for h in headers { hpairs.push([h.name.clone(), h.value.clone()]) }
+    let wreq = DaTlsWireReq {
+        host: u.host.clone(), port: u.port.to_i64(), path: req_path.clone(), method: method.clone(),
+        headers: hpairs, body: body.clone(), stream: !stream_kind.is_empty(), timeout_s: timeout_ms / 1000i64,
+    }
+    let cmd = std.sys.command("python3")
+    scrub_child_env(mut cmd)
+    arg2(mut cmd, "-c", DA_TLS_PY)
+    let opts = std.sys.SpawnOptions { stdin: std.sys.StdinMode.Pipe, stdout: std.sys.Stream.Capture, stderr: std.sys.Stream.Capture, own_group: true, reset_sigpipe: true }
+    let child = try { std.sys.spawn_io(cmd, opts)? } catch { std.sys.IoError { .. } => return DaHttpReply { error: "failed to start TLS transport" } }
+    let _w = try child.write_all(std.bytes.of_str(std.json.encode(wreq)).view_of())
+    child.close_stdin()
+    let feed = DaSseFeed { kind: stream_kind.clone() }
+    let (status, err) = da_tls_read_loop(mut child, now_ms() + timeout_ms, mut feed, mut acc, mut sink)
+    std.sys.IoChild.abort(move child)
+    DaHttpReply { status: status, body: std.bytes.Bytes.into_str_lossy(move feed.body_buf), error: err }
+}
+
+priv fn da_send_http(url: str, method: str, headers: [bloodkit.http.HttpHeader], body: str, stream_kind: str, timeout_ms: i64, mut acc: DirectApiStreamAcc, mut sink: LiveSink) -> DaHttpReply needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let parsed = match direct_api_parse_url(url) { .Ok(p) => p, .Err(e) => return DaHttpReply { error: e } }
+    let req_path = if parsed.path.is_empty() { "/" } else { parsed.path.clone() }
+    if parsed.scheme == "http" {
+        da_http_tcp_request(parsed, method, req_path, headers, body, stream_kind, timeout_ms, mut acc, mut sink)
+    } else {
+        da_https_request(parsed, method, req_path, headers, body, stream_kind, timeout_ms, mut acc, mut sink)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live Model Discovery (OpenAI, Ollama, Anthropic)
+// ---------------------------------------------------------------------------
+
+priv fn da_anthropic_fallback_models() -> Vec<ModelInfo> {
+    [
+        ModelInfo { id: "claude-sonnet-4-20250514", label: "Claude Sonnet 4", is_default: true },
+        ModelInfo { id: "claude-opus-4-20250514", label: "Claude Opus 4" },
+        ModelInfo { id: "claude-3-7-sonnet-20250219", label: "Claude 3.7 Sonnet" },
+        ModelInfo { id: "claude-3-5-haiku-20241022", label: "Claude 3.5 Haiku" },
+    ]
+}
+
+priv fn da_auth_headers(kind: str, api_key: str) -> Vec<bloodkit.http.HttpHeader> {
+    let hdrs: Vec<bloodkit.http.HttpHeader> = [bloodkit.http.HttpHeader { name: "Accept", value: "application/json, text/event-stream" }]
+    if kind == "anthropic" {
+        hdrs.push(bloodkit.http.HttpHeader { name: "anthropic-version", value: DA_ANTHROPIC_VERSION })
+        if !api_key.is_empty() { hdrs.push(bloodkit.http.HttpHeader { name: "x-api-key", value: api_key.clone() }) }
+    } else if !api_key.is_empty() {
+        hdrs.push(bloodkit.http.HttpHeader { name: "Authorization", value: "Bearer ${api_key}" })
+    }
+    hdrs
+}
+
+priv fn da_mark_default_model(mut models: Vec<ModelInfo>, def_id: str) {
+    if models.is_empty() { return }
+    let matched = false
+    for m in mut models {
+        if !def_id.is_empty() && m.id == def_id { m.is_default = true; matched = true }
+    }
+    if !matched { models[0u64].is_default = true }
+}
+
+priv fn da_anthropic_endpoint(base_url: str, suffix: str) -> str {
+    let clean = da_strip_trailing_slash(base_url)
+    if clean.ends_with("/v1") { "${clean}${suffix}" } else { "${clean}/v1${suffix}" }
+}
+
+pub fn direct_api_fetch_models(cfg: DirectApiConfig, api_key: str) -> Vec<ModelInfo> needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let parsed = match direct_api_parse_url(cfg.base_url) { .Ok(p) => p, .Err(_) => return [] }
+    let base = "${parsed.origin}${parsed.path}"
+    let hdrs = da_auth_headers(cfg.kind, api_key)
+    let acc = DirectApiStreamAcc {}
+    let sink = live_off()
+    if cfg.kind == "anthropic" {
+        let rep = da_send_http(da_anthropic_endpoint(base, "/models"), "GET", hdrs.view_of(), "", "", DA_MODEL_TIMEOUT_MS, mut acc, mut sink)
+        let ms = if rep.status >= 200u16 && rep.status < 300u16 { parse_anthropic_models_json(rep.body) } else { [] }
+        let out = if ms.is_empty() { da_anthropic_fallback_models() } else { ms }
+        da_mark_default_model(mut out, cfg.default_model)
+        return out
+    }
+    let rep = da_send_http("${base}/models", "GET", hdrs.view_of(), "", "", DA_MODEL_TIMEOUT_MS, mut acc, mut sink)
+    let out = if rep.status >= 200u16 && rep.status < 300u16 { parse_openai_models_json(rep.body) } else { [] }
+    if out.is_empty() && cfg.kind == "ollama" {
+        let rep2 = da_send_http("${parsed.origin}/api/tags", "GET", hdrs.view_of(), "", "", DA_MODEL_TIMEOUT_MS, mut acc, mut sink)
+        if rep2.status >= 200u16 && rep2.status < 300u16 { out = parse_ollama_tags_json(rep2.body) }
+    }
+    da_mark_default_model(mut out, cfg.default_model)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Agentic Tool Loop (Up to 8 Rounds)
+// ---------------------------------------------------------------------------
+
+priv fn da_push_history(mut msgs: Vec<str>, history_json: str) {
+    let h = history_json.trim()
+    if !h.starts_with("[") { return }
+    let _ok = try {
+        let c = std.json.Cursor.new(h)
+        while c.next_elem()? is .Some(item) {
+            let role = item.str_or("role", "")?
+            let content = item.str_or("content", "")?
+            if (role == "user" || role == "assistant") && !content.is_empty() {
+                msgs.push("{\"role\":${json_quote(role)},\"content\":${json_quote(content)}}")
+            }
+        }
+        true
+    } catch { std.json.Bad { .. } => false }
+}
+
+priv fn da_openai_tool_msg(acc: DirectApiStreamAcc) -> str {
+    let tcs: Vec<str> = []
+    for tc in acc.tool_calls {
+        let args = if tc.arguments.trim().is_empty() { "{}" } else { tc.arguments.clone() }
+        tcs.push("{\"id\":${json_quote(tc.id)},\"type\":\"function\",\"function\":{\"name\":${json_quote(tc.name)},\"arguments\":${json_quote(args)}}}")
+    }
+    "{\"role\":\"assistant\",\"content\":${json_quote(acc.text)},\"tool_calls\":[${std.text.join(tcs, ",")}]}"
+}
+
+priv fn da_valid_json_obj(raw: str) -> str {
+    let t = raw.trim()
+    if !t.starts_with("{") { return "{}" }
+    let ok = try { let _ = std.json.Cursor.new(t).raw()?; true } catch { std.json.Bad { .. } => false }
+    if ok { t } else { "{}" }
+}
+
+priv fn da_anth_assistant_msg(acc: DirectApiStreamAcc) -> str {
+    let blocks: Vec<str> = []
+    if !acc.text.is_empty() { blocks.push("{\"type\":\"text\",\"text\":${json_quote(acc.text)}}") }
+    for tc in acc.tool_calls {
+        blocks.push("{\"type\":\"tool_use\",\"id\":${json_quote(tc.id)},\"name\":${json_quote(tc.name)},\"input\":${da_valid_json_obj(tc.arguments)}}")
+    }
+    "{\"role\":\"assistant\",\"content\":[${std.text.join(blocks, ",")}]}"
+}
+
+priv fn da_exec_tools(mut db: bsqlite.Database, kind: str, acc: DirectApiStreamAcc, mut msgs: Vec<str>, mut res: ProviderTurnResult, mut sink: LiveSink) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if kind == "anthropic" { msgs.push(da_anth_assistant_msg(acc)) } else { msgs.push(da_openai_tool_msg(acc)) }
+    let anth_results: Vec<str> = []
+    for tc in acc.tool_calls {
+        let inp_prev = truncate_preview(tc.arguments, 240u64)
+        live_emit(mut sink, "tool_start", tc.name, live_tool_meta(tc.id, tc.name, inp_prev, "", "running"))
+        let (ok, out) = direct_api_exec_builtin_tool(mut db, tc.name, tc.arguments)
+        let st = if ok { "ok" } else { "error" }
+        let out_prev = truncate_preview(out, 240u64)
+        live_emit(mut sink, "tool_done", st, live_tool_meta(tc.id, tc.name, inp_prev, out_prev, st))
+        upsert_tool_call(mut res.tool_calls, tc.id, tc.name, inp_prev, out_prev, st)
+        if kind == "anthropic" {
+            let is_err = if ok { "false" } else { "true" }
+            anth_results.push("{\"type\":\"tool_result\",\"tool_use_id\":${json_quote(tc.id)},\"content\":${json_quote(out)},\"is_error\":${is_err}}")
+        } else {
+            msgs.push("{\"role\":\"tool\",\"tool_call_id\":${json_quote(tc.id)},\"content\":${json_quote(out)}}")
+        }
+    }
+    if kind == "anthropic" { msgs.push("{\"role\":\"user\",\"content\":[${std.text.join(anth_results, ",")}]}") }
+}
+
+priv fn da_round_error(rep: DaHttpReply, acc: DirectApiStreamAcc, secret: str) -> str {
+    if !rep.error.is_empty() { return direct_api_redact_error(rep.error, secret) }
+    if rep.status < 200u16 || rep.status >= 300u16 {
+        let detail = if !acc.error.is_empty() { acc.error.clone() } else { truncate_preview(rep.body.trim(), 240u64) }
+        return direct_api_redact_error("HTTP ${rep.status}: ${detail}", secret)
+    }
+    if !acc.error.is_empty() { return direct_api_redact_error(acc.error, secret) }
+    ""
+}
+
+priv fn da_parse_non_sse_fallback(kind: str, body: str, mut acc: DirectApiStreamAcc, mut sink: LiveSink) needs { std.sys.Fs, std.sys.Clock } {
+    let t = body.trim()
+    if !t.starts_with("{") { return }
+    if kind != "anthropic" { parse_openai_sse_chunk(t, mut acc, mut sink); live_flush(mut sink); return }
+    let _ok = try {
+        let c = std.json.Cursor.new(t)
+        if c.opt_field("error")? is .Some(e) { acc.error = e.str_or("message", "anthropic error")?; return }
+        if c.opt_field("content")? is .Some(arr) {
+            let it = arr
+            while it.next_elem()? is .Some(blk) {
+                if blk.str_or("type", "")? == "text" {
+                    let s = blk.str_or("text", "")?
+                    acc.text = "${acc.text}${s}"
+                    live_delta(mut sink, s)
+                }
+            }
+            live_flush(mut sink)
+        }
+        true
+    } catch { std.json.Bad { .. } => false }
+}
+
+priv fn da_init_messages(kind: str, system_prompt: str, history_json: str, user_prompt: str) -> Vec<str> {
+    let msgs: Vec<str> = []
+    if kind != "anthropic" && !system_prompt.trim().is_empty() {
+        msgs.push("{\"role\":\"system\",\"content\":${json_quote(system_prompt.trim())}}")
+    }
+    da_push_history(mut msgs, history_json)
+    msgs.push("{\"role\":\"user\",\"content\":${json_quote(user_prompt)}}")
+    msgs
+}
+
+priv fn da_run_one_round(valid: DirectApiConfig, eff_model: str, system_prompt: str, msgs_json: str, tools_json: str, hdrs: [bloodkit.http.HttpHeader], api_key: str, opts: TurnOpts, mut sink: LiveSink) -> Result<DirectApiStreamAcc, str> needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let req_body = if valid.kind == "anthropic" {
+        build_anthropic_messages_request(eff_model, system_prompt, msgs_json, tools_json, opts)
+    } else {
+        build_openai_chat_request(eff_model, msgs_json, tools_json, opts)
+    }
+    let endpoint = if valid.kind == "anthropic" { da_anthropic_endpoint(valid.base_url, "/messages") } else { "${valid.base_url}/chat/completions" }
+    let acc = DirectApiStreamAcc {}
+    let rep = da_send_http(endpoint, "POST", hdrs, req_body, valid.kind, DA_READ_TIMEOUT_MS, mut acc, mut sink)
+    if !rep.body.is_empty() && acc.text.is_empty() && acc.tool_calls.is_empty() && acc.error.is_empty() {
+        da_parse_non_sse_fallback(valid.kind, rep.body, mut acc, mut sink)
+    }
+    let err_msg = da_round_error(rep, acc, api_key)
+    if !err_msg.is_empty() { return .Err(err_msg) }
+    .Ok(acc)
+}
+
+pub fn direct_api_run_turn(
+    mut db: bsqlite.Database,
+    cfg: DirectApiConfig,
+    model: str,
+    system_prompt: str,
+    user_prompt: str,
+    history_json: str,
+    opts: TurnOpts,
+    mut sink: LiveSink,
+) -> ProviderTurnResult needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let start_ms = now_ms()
+    let valid = match validate_direct_api_config(cfg) {
+        .Ok(v) => v
+        .Err(e) => return err_turn("${DA_PREFIX}${cfg.id}", model, now_ms() - start_ms, e)
+    }
+    let pid = "${DA_PREFIX}${valid.id}"
+    let eff_model = first_nonempty(model.trim(), valid.default_model)
+    if eff_model.is_empty() { return err_turn(pid, "", now_ms() - start_ms, "no model specified for direct API provider ${valid.id}") }
+    let api_key = ""
+    if !valid.api_key_name.is_empty() {
+        let .Some(secret) = direct_api_resolve_secret_internal(mut db, valid.api_key_name) else {
+            return err_turn(pid, eff_model, now_ms() - start_ms, "missing API key in vault: ${valid.api_key_name}")
+        }
+        api_key = secret
+    }
+    let msgs = da_init_messages(valid.kind, system_prompt, history_json, user_prompt)
+    let hdrs = da_auth_headers(valid.kind, api_key)
+    let tools_json = if valid.kind == "anthropic" { direct_api_builtin_tools_anthropic() } else { direct_api_builtin_tools_openai() }
+    let res = ProviderTurnResult { ok: true, provider: pid.clone(), model: eff_model.clone() }
+    let round = 0i64
+    while round < DA_MAX_TOOL_ROUNDS {
+        round += 1i64
+        let msgs_json = "[${std.text.join(msgs, ",")}]"
+        let acc = match da_run_one_round(valid, eff_model, system_prompt, msgs_json, tools_json, hdrs.view_of(), api_key, opts, mut sink) {
+            .Ok(a) => a
+            .Err(msg) => return err_turn(pid, eff_model, now_ms() - start_ms, msg)
+        }
+        if !acc.model.is_empty() { res.model = acc.model.clone() }
+        res.input_tokens += acc.input_tokens
+        res.cached_tokens += acc.cached_tokens
+        res.output_tokens += acc.output_tokens
+        if acc.tool_calls.is_empty() { res.reply = acc.text.clone(); break }
+        da_exec_tools(mut db, valid.kind, acc, mut msgs, mut res, mut sink)
+    }
+    res.duration_ms = now_ms() - start_ms
+    res
+}

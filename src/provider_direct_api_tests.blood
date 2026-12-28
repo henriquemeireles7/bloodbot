@@ -1,0 +1,439 @@
+namespace bloodbot
+
+// Comprehensive tests for Direct HTTP API providers: SSRF URL guard, 0600
+// atomic registry CRUD & presets, OpenAI & Anthropic wire builders & SSE
+// parsers, HTTP routes & secret redaction, and live local TCP mock server
+// round-trips (model discovery + chunked SSE + 2-round agentic tool loops).
+
+priv fn dat_req(method: str, path: str, body: str) -> HttpRequest {
+    HttpRequest { method: method.clone(), path: path.clone(), query: "", content_length: body.len(), body: body.clone() }
+}
+
+priv fn dat_cfg(id: str, label: str, kind: str, base_url: str, key_name: str) -> DirectApiConfig {
+    DirectApiConfig {
+        id: id.clone(),
+        label: label.clone(),
+        blurb: "Test direct API",
+        kind: kind.clone(),
+        base_url: base_url.clone(),
+        default_model: "test-model",
+        api_key_name: key_name.clone(),
+        docs_url: "https://example.com/docs",
+    }
+}
+
+priv fn dat_spawn_mock_server(script: str, limit: i64) -> (std.sys.IoChild, u16) needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let cmd = std.sys.command("python3")
+    std.sys.arg(mut cmd, "-u")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, script)
+    std.sys.arg(mut cmd, "${limit}")
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null, stdout: std.sys.Stream.Capture, stderr: std.sys.Stream.Capture,
+        own_group: true, reset_sigpipe: true,
+    }
+    let child = std.sys.spawn_io(cmd, opts)?
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    let deadline = now_ms() + 5_000i64
+    let port = 0u16
+    while now_ms() < deadline {
+        let _n = try child.read_stdout_within(mut out, 100_000_000u64)
+        let s = std.text.from_utf8_lossy(out.view_of())
+        if s.contains("\n") {
+            let p = s04_parse_i64_or(s.trim(), 0i64)
+            if p > 0i64 && p <= 65535i64 { port = p.to_u16(); break }
+        }
+    }
+    (move child, port)
+}
+
+priv const DAT_MOCK_MODELS_PY: str = r#"
+import http.server, json, sys
+limit = int(sys.argv[1])
+served = 0
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def _send(self, code, obj):
+        raw = json.dumps(obj).encode("utf-8")
+        self.send_response(code); self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw))); self.end_headers(); self.wfile.write(raw)
+    def do_GET(self):
+        global served; served += 1
+        if self.path == "/v1/models":
+            auth = self.headers.get("Authorization", "")
+            if auth != "Bearer local_tok_99": return self._send(401, {"error": "bad auth"})
+            self._send(200, {"data": [{"id": "gpt-local-1", "name": "GPT Local 1"}, {"id": "gpt-local-2"}]})
+        elif self.path == "/ollama/v1/models":
+            self._send(404, {"error": "not found"})
+        elif self.path == "/api/tags":
+            self._send(200, {"models": [{"name": "llama3.2:latest"}, {"name": "qwen2.5:7b"}]})
+        elif self.path == "/anth/v1/models":
+            if self.headers.get("x-api-key") != "anth_tok_77" or self.headers.get("anthropic-version") != "2023-06-01":
+                return self._send(401, {"error": "bad anth headers"})
+            self._send(200, {"data": [{"id": "claude-custom-1", "display_name": "Claude Custom 1"}]})
+        else:
+            self._send(500, {"error": "down"})
+srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+print(srv.server_address[1], flush=True)
+while served < limit: srv.handle_request()
+srv.server_close()
+"#
+
+priv const DAT_MOCK_CHAT_PY: str = r#"
+import http.server, json, sys
+limit = int(sys.argv[1])
+served = 0
+class H(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *a): pass
+    def _chunk(self, text):
+        b = text.encode("utf-8")
+        self.wfile.write(f"{len(b):x}\r\n".encode("ascii") + b + b"\r\n")
+        self.wfile.flush()
+    def _send_sse(self, lines, chunked=False):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        if chunked: self.send_header("Transfer-Encoding", "chunked")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        for ln in lines:
+            if chunked: self._chunk(ln + "\n")
+            else: self.wfile.write((ln + "\n").encode("utf-8")); self.wfile.flush()
+        if chunked: self.wfile.write(b"0\r\n\r\n"); self.wfile.flush()
+    def do_POST(self):
+        global served; served += 1
+        n = int(self.headers.get("Content-Length", "0"))
+        body = json.loads(self.rfile.read(n).decode("utf-8") or "{}")
+        if self.path == "/err/chat/completions":
+            auth = self.headers.get("Authorization", "")
+            raw = json.dumps({"error": {"message": "bad key: " + auth}}).encode("utf-8")
+            self.send_response(401); self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw))); self.send_header("Connection", "close")
+            self.end_headers(); self.wfile.write(raw); return
+        if self.path == "/v1/chat/completions":
+            msgs = body.get("messages", [])
+            has_tool = any(m.get("role") == "tool" for m in msgs)
+            if not has_tool:
+                self._send_sse([
+                    'data: {"model":"gpt-mock","choices":[{"delta":{"reasoning_content":"Need to store memory."}}]}',
+                    'data: {"model":"gpt-mock","choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"remember","arguments":"{\\"content\\":\\"direct api "}}]}}]}',
+                    'data: {"model":"gpt-mock","choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"works\\",\\"label\\":\\"e2e\\"}"}}]}}]}',
+                    'data: {"model":"gpt-mock","choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":20,"completion_tokens":10}}',
+                    'data: [DONE]',
+                ], chunked=True)
+            else:
+                self._send_sse([
+                    'data: {"model":"gpt-mock","choices":[{"delta":{"content":"Saved "}}]}',
+                    'data: {"model":"gpt-mock","choices":[{"delta":{"content":"memory ok!"}}]}',
+                    'data: {"model":"gpt-mock","choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":35,"completion_tokens":8,"prompt_tokens_details":{"cached_tokens":5}}}',
+                    'data: [DONE]',
+                ], chunked=True)
+            return
+        if self.path == "/v1/messages":
+            msgs = body.get("messages", [])
+            has_res = any(isinstance(m.get("content"), list) and any(b.get("type") == "tool_result" for b in m["content"]) for m in msgs)
+            if not has_res:
+                self._send_sse([
+                    'event: message_start',
+                    'data: {"type":"message_start","message":{"model":"claude-mock","usage":{"input_tokens":18,"cache_read_input_tokens":4}}}',
+                    'event: content_block_delta',
+                    'data: {"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"Searching memories..."}}',
+                    'event: content_block_start',
+                    'data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_1","name":"search_memories","input":{}}}',
+                    'event: content_block_delta',
+                    'data: {"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"{\\"query\\":\\"direct"}}',
+                    'event: content_block_delta',
+                    'data: {"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":" api\\"}"}}',
+                    'event: content_block_stop',
+                    'data: {"type":"content_block_stop","index":1}',
+                    'event: message_delta',
+                    'data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":12}}',
+                ], chunked=False)
+            else:
+                tool_txt = json.dumps(msgs)
+                ok_found = "direct api works" in tool_txt
+                reply = "Found memory!" if ok_found else "Missing memory!"
+                self._send_sse([
+                    'event: message_start',
+                    'data: {"type":"message_start","message":{"model":"claude-mock","usage":{"input_tokens":30}}}',
+                    'event: content_block_delta',
+                    'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"' + reply + '"}}',
+                    'event: message_delta',
+                    'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":6}}',
+                ], chunked=False)
+            return
+srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+print(srv.server_address[1], flush=True)
+while served < limit: srv.handle_request()
+srv.server_close()
+"#
+
+test "direct_api_validate_url enforces strict SSRF and loopback rules" {
+    // Allowed loopback http:// and remote https:// URLs
+    assert direct_api_validate_url("http://127.0.0.1:11434/v1") == .Ok("http://127.0.0.1:11434/v1")
+    assert direct_api_validate_url("http://127.0.0.1:11434/v1/") == .Ok("http://127.0.0.1:11434/v1")
+    assert direct_api_validate_url("http://localhost:1234/v1") == .Ok("http://localhost:1234/v1")
+    assert direct_api_validate_url("http://[::1]:11434/v1") == .Ok("http://[::1]:11434/v1")
+    assert direct_api_validate_url("https://openrouter.ai/api/v1") == .Ok("https://openrouter.ai/api/v1")
+    assert direct_api_validate_url("https://api.anthropic.com") == .Ok("https://api.anthropic.com")
+    assert direct_api_validate_url("https://api.deepseek.com/v1") == .Ok("https://api.deepseek.com/v1")
+
+    // Blocked cloud metadata & dangerous hosts
+    for bad in [
+        "https://169.254.169.254/latest",
+        "http://169.254.169.254/v1",
+        "https://169.254.10.20/v1",
+        "https://100.100.100.200/v1",
+        "https://metadata.google.internal/v1",
+        "https://metadata.google.internal./v1",
+        "https://metadata.goog/v1",
+        "https://0.0.0.0/v1",
+        "http://0.0.0.0:11434/v1",
+        "https://0x7f000001/v1",
+        "https://2130706433/v1",
+        "https://0177.0.0.1/v1",
+        "https://[::ffff:169.254.169.254]/v1",
+        "https://[fe80::1]/v1",
+        "https://[::]/v1",
+    ] {
+        assert direct_api_validate_url(bad).is_err()
+    }
+
+    // Blocked plaintext remote, bad schemes, credentials, control chars, query/frag
+    for bad in [
+        "http://openrouter.ai/api/v1",
+        "http://api.openai.com/v1",
+        "http://10.0.0.5:11434/v1",
+        "file:///etc/passwd",
+        "gopher://127.0.0.1:70/",
+        "ftp://example.com/v1",
+        "https://user:pass@openrouter.ai/api/v1",
+        "http://user@127.0.0.1:11434/v1",
+        "https://openrouter.ai/v1\nX-Inject: 1",
+        "https://openrouter.ai/v1?a=1",
+        "https://openrouter.ai/v1#frag",
+        "http://127.0.0.1:0/v1",
+    ] {
+        assert direct_api_validate_url(bad).is_err()
+    }
+}
+
+test "direct_api presets, validation, 0600 CRUD, and raw-secret rejection" {
+    provide { std.sys.Host } {
+        let presets = direct_api_presets()
+        assert presets.len() == 6u64
+        for p in presets {
+            assert validate_direct_api_config(p.clone()).is_ok()
+        }
+        assert is_direct_api_provider("api:ollama")
+        assert !is_direct_api_provider("api:")
+        assert !is_direct_api_provider("claude")
+
+        // Rejects built-in collisions, invalid kinds, and raw secrets in api_key_name
+        assert validate_direct_api_config(dat_cfg("claude", "Bad", "openai", "https://api.openai.com/v1", "")).is_err()
+        assert validate_direct_api_config(dat_cfg("bad_kind", "Bad", "grpc", "https://api.openai.com/v1", "")).is_err()
+        let pfx = "sk-"
+        let fake_raw = "${pfx}live_not_allowed_key_name"
+        assert validate_direct_api_config(dat_cfg("raw_sec", "Bad", "openai", "https://api.openai.com/v1", fake_raw)).is_err()
+
+        let dir = "/tmp/bloodbot_da_reg_${make_id("d")}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer wtest_cleanup_tree(dir)
+
+        assert direct_api_list_in(dir).is_empty()
+        let saved = direct_api_save_in(dir, dat_cfg("local_oll", "Ollama", "ollama", "http://127.0.0.1:11434/v1/", ""))
+        assert saved is .Ok(v) && v.base_url == "http://127.0.0.1:11434/v1"
+        assert direct_api_save_in(dir, dat_cfg("openrouter", "OpenRouter", "openai", "https://openrouter.ai/api/v1", "OPENROUTER_API_KEY")).is_ok()
+
+        let st = std.sys.Fs.stat(direct_api_registry_path(dir))?
+        assert (st.mode & 0o777u16) == 0o600u16
+        assert direct_api_list_in(dir).len() == 2u64
+        assert direct_api_get_in(dir, "api:local_oll") == direct_api_get_in(dir, "local_oll")
+
+        // Update in place + delete
+        assert direct_api_save_in(dir, dat_cfg("local_oll", "Ollama Updated", "ollama", "http://127.0.0.1:11434/v1", "")).is_ok()
+        assert direct_api_list_in(dir).len() == 2u64
+        assert direct_api_get_in(dir, "local_oll") is .Some(u) && u.label == "Ollama Updated"
+        assert direct_api_delete_in(dir, "api:local_oll") == .Ok(true)
+        assert direct_api_delete_in(dir, "local_oll") == .Ok(false)
+        assert direct_api_list_in(dir).len() == 1u64
+    }
+}
+
+test "OpenAI and Anthropic wire builders and SSE chunk parsers emit live deltas, thinking, and tools" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/bloodbot_da_sse_${make_id("d")}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer wtest_cleanup_tree(dir)
+
+        // OpenAI wire builder + SSE parser
+        let oreq = build_openai_chat_request("gpt-4o", r#"[{"role":"user","content":"hi"}]"#, direct_api_builtin_tools_openai(), TurnOpts { effort: "high" })
+        assert oreq.contains("\"stream\":true") && oreq.contains("\"reasoning_effort\":\"high\"") && oreq.contains("\"search_memories\"")
+
+        let osink = LiveSink { path: "${dir}/openai.ndjson", run_id: "r1", thread_id: "t1" }
+        let oacc = DirectApiStreamAcc {}
+        parse_openai_sse_chunk(r#"data: {"model":"deepseek-r1","choices":[{"delta":{"reasoning_content":"Think step 1."}}]}"#, mut oacc, mut osink)
+        parse_openai_sse_chunk(r#"data: {"choices":[{"delta":{"content":"Hello "}}]}"#, mut oacc, mut osink)
+        parse_openai_sse_chunk(r#"data: {"choices":[{"delta":{"content":"world"}}]}"#, mut oacc, mut osink)
+        parse_openai_sse_chunk(r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"tc_1","function":{"name":"remember","arguments":"{\"content\":"}}]}}]}"#, mut oacc, mut osink)
+        parse_openai_sse_chunk(r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"abc\"}"}}]}}]}"#, mut oacc, mut osink)
+        parse_openai_sse_chunk(r#"data: {"usage":{"prompt_tokens":100,"completion_tokens":25,"prompt_tokens_details":{"cached_tokens":40}}}"#, mut oacc, mut osink)
+        parse_openai_sse_chunk("data: [DONE]", mut oacc, mut osink)
+        live_flush(mut osink)
+
+        assert oacc.model == "deepseek-r1" && oacc.thinking == "Think step 1." && oacc.text == "Hello world"
+        assert oacc.input_tokens == 100i64 && oacc.cached_tokens == 40i64 && oacc.output_tokens == 25i64
+        assert oacc.tool_calls.len() == 1u64 && oacc.tool_calls[0u64].id == "tc_1" && oacc.tool_calls[0u64].name == "remember"
+        assert oacc.tool_calls[0u64].arguments == "{\"content\":\"abc\"}"
+        let oevs = read_stream_events(osink.path, 0)
+        assert oevs.len() >= 2u64 && oevs[0u64].kind == "thinking" && oevs[1u64].kind == "delta" && oevs[1u64].text == "Hello world"
+
+        // Anthropic wire builder + SSE parser
+        let areq = build_anthropic_messages_request("claude-sonnet-4", "Be brief", r#"[{"role":"user","content":"hi"}]"#, direct_api_builtin_tools_anthropic(), TurnOpts { effort: "max" })
+        assert areq.contains("\"max_tokens\":8192") && areq.contains("\"system\":\"Be brief\"") && areq.contains("\"input_schema\"")
+
+        let asink = LiveSink { path: "${dir}/anth.ndjson", run_id: "r2", thread_id: "t2" }
+        let aacc = DirectApiStreamAcc {}
+        parse_anthropic_sse_chunk("message_start", r#"data: {"type":"message_start","message":{"model":"claude-sonnet-4","usage":{"input_tokens":50,"cache_read_input_tokens":10}}}"#, mut aacc, mut asink)
+        parse_anthropic_sse_chunk("content_block_delta", r#"data: {"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"Analyzing..."}}"#, mut aacc, mut asink)
+        parse_anthropic_sse_chunk("content_block_delta", r#"data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"Answer"}}"#, mut aacc, mut asink)
+        parse_anthropic_sse_chunk("content_block_start", r#"data: {"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"tu_9","name":"list_tables","input":{}}}"#, mut aacc, mut asink)
+        parse_anthropic_sse_chunk("content_block_delta", r#"data: {"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"{\"include_system\":false}"}}"#, mut aacc, mut asink)
+        parse_anthropic_sse_chunk("content_block_stop", r#"data: {"type":"content_block_stop","index":2}"#, mut aacc, mut asink)
+        parse_anthropic_sse_chunk("message_delta", r#"data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":19}}"#, mut aacc, mut asink)
+        live_flush(mut asink)
+
+        assert aacc.model == "claude-sonnet-4" && aacc.thinking == "Analyzing..." && aacc.text == "Answer"
+        assert aacc.input_tokens == 50i64 && aacc.cached_tokens == 10i64 && aacc.output_tokens == 19i64
+        assert aacc.tool_calls.len() == 1u64 && aacc.tool_calls[0u64].id == "tu_9" && aacc.tool_calls[0u64].name == "list_tables"
+        assert aacc.tool_calls[0u64].arguments == "{\"include_system\":false}"
+    }
+}
+
+test "direct_api HTTP routes CRUD, provider cards, and secret redaction" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/bloodbot_da_http_${make_id("d")}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer wtest_cleanup_tree(dir)
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+
+        let secret_val = "test_vault_direct_key_8842"
+        assert save_api_key(mut db, "MY_OR_KEY", secret_val, "global", now_ms())?.is_ok()
+
+        let pr = handle_direct_api_route_in(dir, mut db, dat_req("GET", "/api/providers/direct/presets", ""))
+        assert pr is .Some(r) && r.status == 200u16 && r.body.contains("\"ollama\"") && r.body.contains("\"anthropic-api\"")
+
+        // Rejects SSRF metadata URL
+        let bad = handle_direct_api_route_in(dir, mut db, dat_req("POST", "/api/providers/direct", r#"{"id":"evil","label":"Evil","kind":"openai","base_url":"http://169.254.169.254/latest"}"#))
+        assert bad is .Some(rb) && rb.status == 400u16
+
+        // Saves local + keyed + missing-key providers
+        let s1 = handle_direct_api_route_in(dir, mut db, dat_req("POST", "/api/providers/direct", r#"{"id":"ollama","label":"Ollama Local","kind":"ollama","base_url":"http://127.0.0.1:11434/v1","default_model":"llama3.2"}"#))
+        assert s1 is .Some(r1) && r1.status == 200u16
+        let s2 = handle_direct_api_route_in(dir, mut db, dat_req("POST", "/api/providers/direct", r#"{"id":"or","label":"OpenRouter","kind":"openai","base_url":"https://openrouter.ai/api/v1","api_key_name":"MY_OR_KEY"}"#))
+        assert s2 is .Some(r2) && r2.status == 200u16 && r2.body.contains("\"has_key\":true") && !r2.body.contains(secret_val)
+        let s3 = handle_direct_api_route_in(dir, mut db, dat_req("POST", "/api/providers/direct", r#"{"id":"ds","label":"DeepSeek","kind":"openai","base_url":"https://api.deepseek.com/v1","api_key_name":"MISSING_KEY"}"#))
+        assert s3 is .Some(r3) && r3.status == 200u16 && r3.body.contains("\"has_key\":false")
+
+        let lst = handle_direct_api_route_in(dir, mut db, dat_req("GET", "/api/providers/direct", ""))
+        assert lst is .Some(rl) && rl.status == 200u16 && rl.body.contains("****8842") && !rl.body.contains(secret_val)
+
+        // Provider cards reflect ready vs missing API key
+        let cards = direct_api_provider_cards_in(dir, mut db)
+        assert cards.len() == 3u64
+        assert cards[0u64].id == "api:ollama" && cards[0u64].ready && cards[0u64].login_optional
+        assert cards[1u64].id == "api:or" && cards[1u64].ready && cards[1u64].auth_state == "signed_in"
+        assert cards[2u64].id == "api:ds" && !cards[2u64].ready && cards[2u64].auth_state == "signed_out"
+
+        let d1 = handle_direct_api_route_in(dir, mut db, dat_req("DELETE", "/api/providers/direct/ds", ""))
+        assert d1 is .Some(rd1) && rd1.status == 200u16 && rd1.body.contains("\"deleted\":true")
+        let d2 = handle_direct_api_route_in(dir, mut db, dat_req("DELETE", "/api/providers/direct/ds", ""))
+        assert d2 is .Some(rd2) && rd2.status == 404u16
+    }
+}
+
+test "live TCP mock server: model discovery for OpenAI, Ollama tags fallback, and Anthropic" {
+    provide { std.sys.Host } {
+        let (srv, port) = dat_spawn_mock_server(DAT_MOCK_MODELS_PY, 5i64)?
+        defer std.sys.IoChild.abort(move srv)
+        assert port > 0u16
+
+        let m1 = direct_api_fetch_models(dat_cfg("oai", "OAI", "openai", "http://127.0.0.1:${port}/v1", ""), "local_tok_99")
+        assert m1.len() == 2u64 && m1[0u64].id == "gpt-local-1" && m1[0u64].label == "GPT Local 1"
+
+        // Ollama falls back from 404 /ollama/v1/models to /api/tags
+        let m2 = direct_api_fetch_models(dat_cfg("oll", "Ollama", "ollama", "http://127.0.0.1:${port}/ollama/v1", ""), "")
+        assert m2.len() == 2u64 && m2[0u64].id == "llama3.2:latest" && m2[1u64].id == "qwen2.5:7b"
+
+        // Anthropic live /v1/models + fallback on 500
+        let m3 = direct_api_fetch_models(dat_cfg("anth", "Anth", "anthropic", "http://127.0.0.1:${port}/anth", ""), "anth_tok_77")
+        assert m3.len() == 1u64 && m3[0u64].id == "claude-custom-1" && m3[0u64].label == "Claude Custom 1"
+
+        let m4 = direct_api_fetch_models(dat_cfg("anth_fb", "AnthFB", "anthropic", "http://127.0.0.1:${port}/anth-down", ""), "anth_tok_77")
+        assert m4.len() >= 3u64 && m4[0u64].id == "claude-sonnet-4-20250514"
+    }
+}
+
+test "live TCP mock server: OpenAI & Anthropic streaming 2-round tool loop and error redaction" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/bloodbot_da_e2e_${make_id("d")}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer wtest_cleanup_tree(dir)
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+
+        let secret_val = "live_loopback_secret_token_7711"
+        assert save_api_key(mut db, "LOOPBACK_API_KEY", secret_val, "global", now_ms())?.is_ok()
+
+        let (srv, port) = dat_spawn_mock_server(DAT_MOCK_CHAT_PY, 5i64)?
+        defer std.sys.IoChild.abort(move srv)
+        assert port > 0u16
+
+        // 1. OpenAI chunked SSE + 2-round tool loop (remember -> final reply)
+        let ocfg = dat_cfg("mock_oai", "Mock OAI", "openai", "http://127.0.0.1:${port}/v1", "LOOPBACK_API_KEY")
+        let osink = LiveSink { path: "${dir}/oai_live.ndjson", run_id: "ro1", thread_id: "to1" }
+        let ores = direct_api_run_turn(mut db, ocfg, "gpt-mock", "You are helpful.", "Remember this.", "", TurnOpts {}, mut osink)
+        assert ores.ok && ores.reply == "Saved memory ok!" && ores.model == "gpt-mock"
+        assert ores.input_tokens == 55i64 && ores.cached_tokens == 5i64 && ores.output_tokens == 18i64
+        assert ores.tool_calls.len() == 1u64 && ores.tool_calls[0u64].name == "remember" && ores.tool_calls[0u64].status == "ok"
+        let oevs = read_stream_events(osink.path, 0)
+        assert oevs.len() >= 4u64 && oevs[0u64].kind == "thinking" && oevs[1u64].kind == "tool_start" && oevs[2u64].kind == "tool_done"
+
+        // 2. Anthropic SSE + 2-round tool loop (search_memories reads what OpenAI saved!)
+        let acfg = dat_cfg("mock_anth", "Mock Anth", "anthropic", "http://127.0.0.1:${port}", "LOOPBACK_API_KEY")
+        let asink = LiveSink { path: "${dir}/anth_live.ndjson", run_id: "ra1", thread_id: "ta1" }
+        let ares = direct_api_run_turn(mut db, acfg, "claude-mock", "Be concise.", "Find my memory.", "", TurnOpts {}, mut asink)
+        assert ares.ok && ares.reply == "Found memory!" && ares.model == "claude-mock"
+        assert ares.input_tokens == 48i64 && ares.cached_tokens == 4i64 && ares.output_tokens == 18i64
+        assert ares.tool_calls.len() == 1u64 && ares.tool_calls[0u64].name == "search_memories" && ares.tool_calls[0u64].status == "ok"
+
+        // 3. Error redaction: echoed secret MUST be scrubbed from error message
+        let ecfg = dat_cfg("mock_err", "Mock Err", "openai", "http://127.0.0.1:${port}/err", "LOOPBACK_API_KEY")
+        let esink = live_off()
+        let eres = direct_api_run_turn(mut db, ecfg, "gpt-mock", "", "fail", "", TurnOpts {}, mut esink)
+        assert !eres.ok && eres.error.contains("401") && !eres.error.contains(secret_val)
+    }
+}
+
+test "direct_api default-data-dir wrappers isolate under BLOODBOT_HOME" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/bloodbot_dahome_${make_id("d")}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer wtest_cleanup_tree(dir)
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        provide { AcpTestHomeEnv(dir) } {
+            assert direct_api_list().is_empty()
+            assert direct_api_save(dat_cfg("home_oll", "Home Ollama", "ollama", "http://127.0.0.1:11434/v1", "")).is_ok()
+            assert direct_api_list().len() == 1u64
+            assert direct_api_get("api:home_oll") is .Some(g) && g.id == "home_oll"
+            let cards = direct_api_provider_cards(mut db)
+            assert cards.len() == 1u64 && cards[0u64].id == "api:home_oll" && cards[0u64].ready
+            let r = handle_direct_api_route(mut db, dat_req("GET", "/api/providers/direct", ""))
+            assert r is .Some(resp) && resp.status == 200u16 && resp.body.contains("\"home_oll\"")
+            assert direct_api_delete("api:home_oll") == .Ok(true)
+            assert direct_api_list().is_empty()
+        }
+    }
+}

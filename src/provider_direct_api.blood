@@ -1,0 +1,609 @@
+namespace bloodbot
+
+// Direct HTTP API provider registry (${data_dir}/direct-api-providers.json),
+// built-in presets, strict SSRF URL guard, encrypted vault key lookup,
+// provider cards, HTTP CRUD routes, and safe built-in tool execution.
+
+const DA_REGISTRY_FILE: str = "direct-api-providers.json"
+const DA_PREFIX: str = "api:"
+const DA_MAX_ID_LEN: u64 = 32u64
+const DA_MAX_LABEL_LEN: u64 = 80u64
+const DA_MAX_URL_LEN: u64 = 2048u64
+const DA_MAX_MODEL_LEN: u64 = 128u64
+const DA_MAX_META_LEN: u64 = 256u64
+
+@derive(std.Json, Eq, Show)
+pub struct DirectApiConfig {
+    pub id: str
+    pub label: str
+    pub blurb: str = ""
+    pub kind: str = "openai"
+    pub base_url: str
+    pub default_model: str = ""
+    pub api_key_name: str = ""
+    pub docs_url: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DirectApiProviderView {
+    pub id: str
+    pub label: str
+    pub blurb: str = ""
+    pub kind: str = "openai"
+    pub base_url: str
+    pub default_model: str = ""
+    pub api_key_name: str = ""
+    pub docs_url: str = ""
+    pub has_key: bool = false
+    pub key_hint: str = ""
+}
+
+@derive(Eq, Show)
+pub struct DirectApiParsedUrl {
+    pub scheme: str = "https"
+    pub host: str = ""
+    pub port: u16 = 443u16
+    pub path: str = ""
+    pub origin: str = ""
+    pub host_header: str = ""
+    pub is_ipv6: bool = false
+}
+
+// ---------------------------------------------------------------------------
+// Strict SSRF URL Guard & Authority Parser
+// ---------------------------------------------------------------------------
+
+priv fn da_has_ctrl(s: str) -> bool {
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 32u8 || b == 127u8 { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn da_has_ctrl_or_ws(s: str) -> bool {
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b <= 32u8 || b == 127u8 { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn da_parse_port_strict(s: str) -> Option<u16> {
+    if s.is_empty() || s.len() > 5u64 { return .None }
+    let acc = 0u64
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return .None }
+        acc = acc * 10u64 + (b - '0').to_u64()
+        i += 1u64
+    }
+    if acc == 0u64 || acc > 65535u64 { return .None }
+    .Some(acc.to_u16())
+}
+
+priv fn da_split_ipv6_auth(auth: str, def_port: u16) -> Result<(str, u16, bool), str> {
+    let rb = try { auth.find("]")? } catch { NotFound { .. } => return .Err("invalid IPv6 host in URL") }
+    let host = std.text.ascii_lower_str(auth[1u64..rb].clone())
+    if host.is_empty() { return .Err("empty IPv6 host in URL") }
+    if rb + 1u64 == auth.len() { return .Ok((host, def_port, true)) }
+    if auth.byte(rb + 1u64) != ':' { return .Err("invalid IPv6 authority in URL") }
+    let .Some(p) = da_parse_port_strict(auth[(rb + 2u64)..auth.len()].clone()) else {
+        return .Err("invalid port in URL")
+    }
+    .Ok((host, p, true))
+}
+
+priv fn da_split_host_port(auth: str, def_port: u16) -> Result<(str, u16, bool), str> {
+    if auth.is_empty() { return .Err("URL host is empty") }
+    if auth.contains("@") || auth.contains("\\") {
+        return .Err("credentials or backslash in URL authority are forbidden")
+    }
+    if auth.starts_with("[") { return da_split_ipv6_auth(auth, def_port) }
+    if auth.contains("]") { return .Err("malformed IPv6 bracket in URL") }
+    let col: Option<u64> = try { .Some(auth.find(":")?) } catch { NotFound { .. } => .None }
+    let .Some(ci) = col else { return .Ok((std.text.ascii_lower_str(auth), def_port, false)) }
+    let host = std.text.ascii_lower_str(auth[0u64..ci].clone())
+    if host.is_empty() { return .Err("URL host is empty") }
+    let .Some(p) = da_parse_port_strict(auth[(ci + 1u64)..auth.len()].clone()) else {
+        return .Err("invalid port in URL")
+    }
+    .Ok((host, p, false))
+}
+
+priv fn da_strip_trailing_dots(host: str) -> str {
+    let h = host.clone()
+    while h.ends_with(".") && h.len() > 1u64 {
+        h = h[0u64..(h.len() - 1u64)].clone()
+    }
+    h
+}
+
+priv fn da_is_loopback_host(host: str) -> bool {
+    let h = da_strip_trailing_dots(host)
+    h == "127.0.0.1" || h == "localhost" || h == "::1"
+}
+
+priv fn da_is_metadata_or_bad_host(host: str) -> bool {
+    let h = da_strip_trailing_dots(host)
+    if h.is_empty() { return true }
+    if h == "169.254.169.254" || h.starts_with("169.254.") || h == "100.100.100.200" { return true }
+    if h == "metadata.google.internal" || h == "metadata.goog" || h == "metadata" || h == "instance-data" { return true }
+    if h == "0.0.0.0" || h.starts_with("0.") { return true }
+    if h.contains(":") { return h != "::1" && br_is_blocked_ipv6(h) }
+    br_is_nonstandard_ip(h)
+}
+
+priv fn da_format_host_header(host: str, port: u16, def_port: u16, is_ipv6: bool) -> str {
+    let h = if is_ipv6 { "[${host}]" } else { host.clone() }
+    if port == def_port { h } else { "${h}:${port}" }
+}
+
+priv fn da_strip_trailing_slash(s: str) -> str {
+    let out = s.clone()
+    while out.ends_with("/") && out.len() > 1u64 {
+        out = out[0u64..(out.len() - 1u64)].clone()
+    }
+    if out == "/" { "" } else { out }
+}
+
+pub fn direct_api_parse_url(raw: str) -> Result<DirectApiParsedUrl, str> {
+    let u = raw.trim()
+    if u.is_empty() || u.len() > DA_MAX_URL_LEN { return .Err("base_url must be 1..2048 bytes") }
+    if da_has_ctrl_or_ws(u) { return .Err("base_url must not contain whitespace or control characters") }
+    if u.contains("#") || u.contains("?") { return .Err("base_url must not contain query or fragment") }
+    let start = br_scheme_len(u)
+    if start == 0u64 { return .Err("base_url must use https:// (or http:// for loopback only)") }
+    let is_https = start == 8u64
+    let scheme = if is_https { "https" } else { "http" }
+    let def_port: u16 = if is_https { 443u16 } else { 80u16 }
+    let auth_end = br_raw_auth_end(u, start)
+    let auth = u[start..auth_end].clone()
+    let (host, port, is_v6) = da_split_host_port(auth, def_port)?
+    if da_is_metadata_or_bad_host(host) { return .Err("blocked target host: ${host}") }
+    if !is_https && !da_is_loopback_host(host) {
+        return .Err("non-loopback direct API providers must use https://")
+    }
+    let raw_path = if auth_end < u.len() { u[auth_end..u.len()].clone() } else { "" }
+    let path = da_strip_trailing_slash(raw_path)
+    let hdr = da_format_host_header(host, port, def_port, is_v6)
+    .Ok(DirectApiParsedUrl {
+        scheme: scheme.clone(),
+        host: host,
+        port: port,
+        path: path,
+        origin: "${scheme}://${hdr}",
+        host_header: hdr,
+        is_ipv6: is_v6,
+    })
+}
+
+/// Validates and normalizes a Direct API provider base URL against SSRF.
+pub fn direct_api_validate_url(url: str) -> Result<str, str> {
+    let p = direct_api_parse_url(url)?
+    .Ok("${p.origin}${p.path}")
+}
+
+// ---------------------------------------------------------------------------
+// Config Validation & Presets
+// ---------------------------------------------------------------------------
+
+priv fn da_validate_id(id: str) -> Result<bool, str> {
+    if id.is_empty() || id.len() > DA_MAX_ID_LEN {
+        return .Err("direct api provider id must be 1..32 characters")
+    }
+    if !acp_is_alnum_lower(id.byte(0u64)) {
+        return .Err("direct api provider id must start with [a-z0-9]")
+    }
+    let i = 1u64
+    while i < id.len() {
+        if !acp_is_id_byte(id.byte(i)) {
+            return .Err("direct api provider id may only contain [a-z0-9_-]")
+        }
+        i += 1u64
+    }
+    if acp_is_builtin_id(id) {
+        return .Err("direct api provider id cannot collide with built-in provider: ${id}")
+    }
+    .Ok(true)
+}
+
+priv fn da_validate_kind(kind: str) -> Result<str, str> {
+    let k = std.text.ascii_lower_str(kind.trim())
+    if k.is_empty() { return .Ok("openai") }
+    if k == "openai" || k == "anthropic" || k == "ollama" { return .Ok(k) }
+    .Err("direct api provider kind must be openai, anthropic, or ollama")
+}
+
+priv fn da_looks_like_raw_secret(name: str) -> bool {
+    let low = std.text.ascii_lower_str(name)
+    if low.starts_with("sk-") || low.starts_with("bearer ") || low.starts_with("ghp_") || low.starts_with("xox") {
+        return true
+    }
+    clot.lib.redact.has_secret(name)
+}
+
+priv fn da_validate_key_name(raw: str) -> Result<str, str> {
+    let t = raw.trim()
+    if t.is_empty() { return .Ok("") }
+    let clean = clean_key_name(t)?
+    if da_looks_like_raw_secret(clean) {
+        return .Err("api_key_name must be a saved vault key name, never a raw secret")
+    }
+    .Ok(clean)
+}
+
+priv fn da_validate_meta(cfg: DirectApiConfig) -> Result<bool, str> {
+    if cfg.label.trim().is_empty() || cfg.label.len() > DA_MAX_LABEL_LEN || da_has_ctrl(cfg.label) {
+        return .Err("direct api provider label must be 1..80 safe bytes")
+    }
+    if cfg.blurb.len() > DA_MAX_META_LEN || da_has_ctrl(cfg.blurb) {
+        return .Err("direct api provider blurb exceeds 256 bytes or has control chars")
+    }
+    if cfg.default_model.len() > DA_MAX_MODEL_LEN || da_has_ctrl(cfg.default_model) {
+        return .Err("direct api provider default_model exceeds 128 bytes or has control chars")
+    }
+    if cfg.docs_url.len() > DA_MAX_META_LEN || da_has_ctrl(cfg.docs_url) {
+        return .Err("direct api provider docs_url exceeds 256 bytes or has control chars")
+    }
+    if !cfg.docs_url.is_empty() && !cfg.docs_url.starts_with("https://") && !cfg.docs_url.starts_with("http://") {
+        return .Err("direct api provider docs_url must start with https:// or http://")
+    }
+    .Ok(true)
+}
+
+pub fn validate_direct_api_config(cfg: DirectApiConfig) -> Result<DirectApiConfig, str> {
+    let _ = da_validate_id(cfg.id)?
+    let _ = da_validate_meta(cfg.clone())?
+    let kind = da_validate_kind(cfg.kind)?
+    let base_url = direct_api_validate_url(cfg.base_url)?
+    let key_name = da_validate_key_name(cfg.api_key_name)?
+    .Ok(DirectApiConfig {
+        id: cfg.id.clone(),
+        label: cfg.label.trim(),
+        blurb: cfg.blurb.trim(),
+        kind: kind,
+        base_url: base_url,
+        default_model: cfg.default_model.trim(),
+        api_key_name: key_name,
+        docs_url: cfg.docs_url.trim(),
+    })
+}
+
+pub fn direct_api_presets() -> Vec<DirectApiConfig> {
+    [
+        DirectApiConfig {
+            id: "ollama",
+            label: "Ollama Local",
+            blurb: "Local open-weight models via Ollama",
+            kind: "ollama",
+            base_url: "http://127.0.0.1:11434/v1",
+            default_model: "llama3.2",
+            api_key_name: "",
+            docs_url: "https://ollama.com",
+        },
+        DirectApiConfig {
+            id: "lmstudio",
+            label: "LM Studio Local",
+            blurb: "Local OpenAI-compatible server via LM Studio",
+            kind: "openai",
+            base_url: "http://127.0.0.1:1234/v1",
+            default_model: "",
+            api_key_name: "",
+            docs_url: "https://lmstudio.ai/docs",
+        },
+        DirectApiConfig {
+            id: "openrouter",
+            label: "OpenRouter",
+            blurb: "Unified API across frontier and open models",
+            kind: "openai",
+            base_url: "https://openrouter.ai/api/v1",
+            default_model: "anthropic/claude-sonnet-4",
+            api_key_name: "OPENROUTER_API_KEY",
+            docs_url: "https://openrouter.ai/docs",
+        },
+        DirectApiConfig {
+            id: "deepseek",
+            label: "DeepSeek",
+            blurb: "DeepSeek Chat and R1 reasoning models",
+            kind: "openai",
+            base_url: "https://api.deepseek.com/v1",
+            default_model: "deepseek-chat",
+            api_key_name: "DEEPSEEK_API_KEY",
+            docs_url: "https://api-docs.deepseek.com",
+        },
+        DirectApiConfig {
+            id: "anthropic-api",
+            label: "Anthropic API",
+            blurb: "Direct Anthropic Messages API",
+            kind: "anthropic",
+            base_url: "https://api.anthropic.com",
+            default_model: "claude-sonnet-4-20250514",
+            api_key_name: "ANTHROPIC_API_KEY",
+            docs_url: "https://docs.anthropic.com/en/api",
+        },
+        DirectApiConfig {
+            id: "openai-api",
+            label: "OpenAI API",
+            blurb: "Direct OpenAI Chat Completions API",
+            kind: "openai",
+            base_url: "https://api.openai.com/v1",
+            default_model: "gpt-4o",
+            api_key_name: "OPENAI_API_KEY",
+            docs_url: "https://platform.openai.com/docs",
+        },
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Prefix Helpers & Persistent 0600 Atomic JSON Registry CRUD
+// ---------------------------------------------------------------------------
+
+pub fn is_direct_api_provider(id: str) -> bool {
+    id.starts_with(DA_PREFIX) && id.len() > DA_PREFIX.len()
+}
+
+pub fn direct_api_strip_prefix(id: str) -> Option<str> {
+    if !is_direct_api_provider(id) { return .None }
+    .Some(id[DA_PREFIX.len()..id.len()].clone())
+}
+
+priv fn da_normalize_slug(id_or_prefixed: str) -> str {
+    match direct_api_strip_prefix(id_or_prefixed) {
+        .Some(slug) => slug
+        .None => id_or_prefixed.clone()
+    }
+}
+
+pub fn direct_api_registry_path(data_dir: str) -> str {
+    if data_dir.is_empty() { DA_REGISTRY_FILE } else { std.path.join(data_dir, DA_REGISTRY_FILE) }
+}
+
+priv fn da_write_registry(data_dir: str, items: Vec<DirectApiConfig>) -> Result<bool, str> needs { std.sys.Fs } {
+    if !data_dir.is_empty() {
+        try { std.sys.Fs.make_dir_all(data_dir)? }
+        catch { std.sys.IoError { .. } => return .Err("failed to create direct api registry directory") }
+    }
+    let target = direct_api_registry_path(data_dir)
+    let tmp = "${target}.tmp"
+    if !br_write_private_file(tmp, std.json.encode(items)) {
+        return .Err("failed to write direct api registry temp file")
+    }
+    try {
+        std.sys.Fs.rename(tmp, target)?
+        .Ok(true)
+    } catch {
+        std.sys.IoError { .. } => {
+            let _rm = try std.sys.Fs.remove(tmp)
+            .Err("failed to commit direct api registry file")
+        }
+    }
+}
+
+pub fn direct_api_list_in(data_dir: str) -> Vec<DirectApiConfig> needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read_text(direct_api_registry_path(data_dir))? }
+        catch { std.sys.IoError { .. } | std.Malformed { .. } => return [] }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return [] }
+    let items = match move try std.json.decode<Vec<DirectApiConfig>>(trimmed) {
+        .Ok(v) => v
+        .Err(_) => return []
+    }
+    let out: Vec<DirectApiConfig> = []
+    for item in items {
+        if validate_direct_api_config(item.clone()) is .Ok(valid) { out.push(valid) }
+    }
+    out
+}
+
+pub fn direct_api_list() -> Vec<DirectApiConfig> needs { std.sys.Fs, std.sys.Env } {
+    direct_api_list_in(default_data_dir())
+}
+
+pub fn direct_api_get_in(data_dir: str, id_or_prefixed: str) -> Option<DirectApiConfig> needs { std.sys.Fs } {
+    let slug = da_normalize_slug(id_or_prefixed)
+    if slug.is_empty() { return .None }
+    for item in direct_api_list_in(data_dir) {
+        if item.id == slug { return .Some(item.clone()) }
+    }
+    .None
+}
+
+pub fn direct_api_get(id_or_prefixed: str) -> Option<DirectApiConfig> needs { std.sys.Fs, std.sys.Env } {
+    direct_api_get_in(default_data_dir(), id_or_prefixed)
+}
+
+pub fn direct_api_save_in(data_dir: str, cfg: DirectApiConfig) -> Result<DirectApiConfig, str> needs { std.sys.Fs } {
+    let valid = validate_direct_api_config(cfg)?
+    let items = direct_api_list_in(data_dir)
+    let found = false
+    for item in mut items {
+        if item.id == valid.id {
+            item = valid.clone()
+            found = true
+            break
+        }
+    }
+    if !found { items.push(valid.clone()) }
+    let _ = da_write_registry(data_dir, items)?
+    .Ok(valid)
+}
+
+pub fn direct_api_save(cfg: DirectApiConfig) -> Result<DirectApiConfig, str> needs { std.sys.Fs, std.sys.Env } {
+    direct_api_save_in(default_data_dir(), cfg)
+}
+
+pub fn direct_api_delete_in(data_dir: str, id_or_prefixed: str) -> Result<bool, str> needs { std.sys.Fs } {
+    let slug = da_normalize_slug(id_or_prefixed)
+    if slug.is_empty() { return .Ok(false) }
+    let items = direct_api_list_in(data_dir)
+    let kept: Vec<DirectApiConfig> = []
+    let removed = false
+    for item in items {
+        if item.id == slug { removed = true } else { kept.push(item.clone()) }
+    }
+    if !removed { return .Ok(false) }
+    let _ = da_write_registry(data_dir, kept)?
+    .Ok(true)
+}
+
+pub fn direct_api_delete(id_or_prefixed: str) -> Result<bool, str> needs { std.sys.Fs, std.sys.Env } {
+    direct_api_delete_in(default_data_dir(), id_or_prefixed)
+}
+
+// ---------------------------------------------------------------------------
+// Encrypted Vault Key Lookup, Redaction & Provider Cards
+// ---------------------------------------------------------------------------
+
+pub fn direct_api_key_meta(mut db: bsqlite.Database, key_name: str) -> Option<VaultItemMeta> needs { std.sys.Fs } {
+    let name = key_name.trim()
+    if name.is_empty() { return .None }
+    let metas: Vec<VaultItemMeta> = try { list_vault_meta(mut db, "api_key")? } catch { _ => return .None }
+    for m in metas {
+        if m.name == name || m.id == name { return .Some(m.clone()) }
+    }
+    .None
+}
+
+// Internal-only API key decryption from bb_vault_items. NEVER return over HTTP/MCP.
+pub fn direct_api_resolve_secret_internal(mut db: bsqlite.Database, key_name: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
+    let .Some(meta) = direct_api_key_meta(mut db, key_name) else { return .None }
+    try { v04_read_vault_plaintext_internal(mut db, meta.id)? } catch { _ => .None }
+}
+
+pub fn direct_api_redact_error(msg: str, secret: str) -> str {
+    let s1 = scrub_secret_text(msg, secret)
+    clot.lib.redact.redact(s1)
+}
+
+priv fn da_view_from(mut db: bsqlite.Database, cfg: DirectApiConfig) -> DirectApiProviderView needs { std.sys.Fs } {
+    let meta = direct_api_key_meta(mut db, cfg.api_key_name)
+    let (has_key, hint) = match meta {
+        .Some(m) => (true, m.hint.clone())
+        .None => (false, "")
+    }
+    DirectApiProviderView {
+        id: cfg.id.clone(),
+        label: cfg.label.clone(),
+        blurb: cfg.blurb.clone(),
+        kind: cfg.kind.clone(),
+        base_url: cfg.base_url.clone(),
+        default_model: cfg.default_model.clone(),
+        api_key_name: cfg.api_key_name.clone(),
+        docs_url: cfg.docs_url.clone(),
+        has_key: has_key,
+        key_hint: hint,
+    }
+}
+
+priv fn da_card_from(mut db: bsqlite.Database, cfg: DirectApiConfig) -> ProviderCard needs { std.sys.Fs } {
+    let needs_key = !cfg.api_key_name.is_empty()
+    let has_key = if needs_key { direct_api_key_meta(mut db, cfg.api_key_name).is_some() } else { true }
+    let blurb = if cfg.blurb.is_empty() { "Direct ${cfg.kind} API (${cfg.base_url})" } else { cfg.blurb.clone() }
+    let note = if !needs_key {
+        "direct ${cfg.kind} api (${cfg.base_url})"
+    } else if has_key {
+        "direct ${cfg.kind} api ready (key: ${cfg.api_key_name})"
+    } else {
+        "missing API key: ${cfg.api_key_name}"
+    }
+    ProviderCard {
+        id: "${DA_PREFIX}${cfg.id}",
+        label: cfg.label.clone(),
+        blurb: blurb,
+        installed: true,
+        signed_in: has_key,
+        ready: has_key,
+        note: note,
+        login_optional: !needs_key,
+        docs_url: cfg.docs_url.clone(),
+        custom_models: true,
+        auth_state: if has_key { "signed_in" } else { "signed_out" },
+        is_acp: false,
+    }
+}
+
+pub fn direct_api_provider_cards_in(data_dir: str, mut db: bsqlite.Database) -> Vec<ProviderCard> needs { std.sys.Fs } {
+    let out: Vec<ProviderCard> = []
+    for cfg in direct_api_list_in(data_dir) {
+        out.push(da_card_from(mut db, cfg))
+    }
+    out
+}
+
+pub fn direct_api_provider_cards(mut db: bsqlite.Database) -> Vec<ProviderCard> needs { std.sys.Fs, std.sys.Env } {
+    direct_api_provider_cards_in(default_data_dir(), mut db)
+}
+
+// ---------------------------------------------------------------------------
+// HTTP Route Handler (/api/providers/direct*)
+// ---------------------------------------------------------------------------
+
+priv fn da_parse_config_body(body: str) -> Result<DirectApiConfig, str> {
+    let c = std.json.Cursor.new(body)
+    try {
+        .Ok(DirectApiConfig {
+            id: c.str_or("id", "")?,
+            label: c.str_or("label", "")?,
+            blurb: c.str_or("blurb", "")?,
+            kind: c.str_or("kind", "openai")?,
+            base_url: c.str_or("base_url", "")?,
+            default_model: c.str_or("default_model", "")?,
+            api_key_name: c.str_or("api_key_name", "")?,
+            docs_url: c.str_or("docs_url", "")?,
+        })
+    } catch { std.json.Bad { .. } => .Err("invalid direct API provider payload") }
+}
+
+priv fn da_delete_slug_from_req(req: HttpRequest) -> str {
+    if req.method == "DELETE" && req.path.starts_with("/api/providers/direct/") {
+        return req.path[22u64..req.path.len()].clone()
+    }
+    if req.method == "POST" {
+        if s04_seg_between(req.path, "/api/providers/direct/", "/delete") is .Some(slug) {
+            return slug
+        }
+    }
+    ""
+}
+
+pub fn handle_direct_api_route_in(data_dir: str, mut db: bsqlite.Database, req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env } {
+    if !req.path.starts_with("/api/providers/direct") { return .None }
+    if req.method == "GET" && req.path == "/api/providers/direct/presets" {
+        return .Some(ok_json(direct_api_presets()))
+    }
+    if req.method == "GET" && req.path == "/api/providers/direct" {
+        let views: Vec<DirectApiProviderView> = []
+        for cfg in direct_api_list_in(data_dir) { views.push(da_view_from(mut db, cfg)) }
+        return .Some(ok_json(views))
+    }
+    if req.method == "POST" && req.path == "/api/providers/direct" {
+        let cfg = match da_parse_config_body(req.body) { .Ok(v) => v, .Err(m) => return .Some(http_error(400u16, m)) }
+        return match direct_api_save_in(data_dir, cfg) {
+            .Ok(saved) => { invalidate_provider_cards_cache(); .Some(ok_json(da_view_from(mut db, saved))) }
+            .Err(msg) => .Some(http_error(400u16, msg))
+        }
+    }
+    let del_slug = da_delete_slug_from_req(req)
+    if !del_slug.is_empty() {
+        return match direct_api_delete_in(data_dir, del_slug) {
+            .Ok(deleted) => if deleted {
+                invalidate_provider_cards_cache()
+                .Some(http_json(200u16, "OK", "{\"ok\":true,\"deleted\":true}"))
+            } else {
+                .Some(http_error(404u16, "direct api provider not found: ${del_slug}"))
+            }
+            .Err(msg) => .Some(http_error(400u16, msg))
+        }
+    }
+    .None
+}
+
+pub fn handle_direct_api_route(mut db: bsqlite.Database, req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env } {
+    handle_direct_api_route_in(default_data_dir(), mut db, req)
+}

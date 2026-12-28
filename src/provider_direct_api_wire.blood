@@ -1,0 +1,316 @@
+namespace bloodbot
+
+// OpenAI & Anthropic wire request builders, SSE chunk parsers, model catalog
+// decoders, and safe built-in tool schemas/dispatcher for Direct API providers.
+
+@derive(std.Json, Eq, Show)
+pub struct DirectApiToolCall {
+    pub id: str = ""
+    pub name: str = ""
+    pub arguments: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DirectApiStreamAcc {
+    pub text: str = ""
+    pub thinking: str = ""
+    pub model: str = ""
+    pub finish_reason: str = ""
+    pub input_tokens: i64 = 0
+    pub cached_tokens: i64 = 0
+    pub output_tokens: i64 = 0
+    pub tool_calls: Vec<DirectApiToolCall> = []
+    pub error: str = ""
+    pub cur_tool_idx: i64 = -1
+}
+
+// ---------------------------------------------------------------------------
+// OpenAI & Anthropic Wire Request Builders
+// ---------------------------------------------------------------------------
+
+pub fn build_openai_chat_request(model: str, messages_json: str, tools_json: str, opts: TurnOpts) -> str {
+    let msgs = if messages_json.trim().is_empty() { "[]" } else { messages_json.trim() }
+    let b = std.bytes.Bytes.with_capacity(msgs.len() + tools_json.len() + 192u64)
+    b.push_str("{\"model\":")
+    b.push_str(json_quote(model))
+    b.push_str(",\"messages\":")
+    b.push_str(msgs)
+    b.push_str(",\"stream\":true,\"stream_options\":{\"include_usage\":true}")
+    let t = tools_json.trim()
+    if !t.is_empty() && t != "[]" {
+        b.push_str(",\"tools\":")
+        b.push_str(t)
+    }
+    let eff = opts.effort.trim()
+    if eff == "low" || eff == "medium" || eff == "high" {
+        b.push_str(",\"reasoning_effort\":")
+        b.push_str(json_quote(eff))
+    }
+    b.push_byte('}')
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+pub fn build_anthropic_messages_request(model: str, system_prompt: str, messages_json: str, tools_json: str, opts: TurnOpts) -> str {
+    let msgs = if messages_json.trim().is_empty() { "[]" } else { messages_json.trim() }
+    let b = std.bytes.Bytes.with_capacity(msgs.len() + system_prompt.len() + tools_json.len() + 192u64)
+    let max_tok: i64 = if opts.effort == "high" || opts.effort == "xhigh" || opts.effort == "max" { 8192i64 } else { 4096i64 }
+    b.push_str("{\"model\":")
+    b.push_str(json_quote(model))
+    b.push_str(",\"max_tokens\":")
+    b.push_u64(max_tok.to_u64())
+    b.push_str(",\"stream\":true")
+    let sys = system_prompt.trim()
+    if !sys.is_empty() {
+        b.push_str(",\"system\":")
+        b.push_str(json_quote(sys))
+    }
+    b.push_str(",\"messages\":")
+    b.push_str(msgs)
+    let t = tools_json.trim()
+    if !t.is_empty() && t != "[]" {
+        b.push_str(",\"tools\":")
+        b.push_str(t)
+    }
+    b.push_byte('}')
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+// ---------------------------------------------------------------------------
+// OpenAI & Anthropic SSE Chunk Parsers
+// ---------------------------------------------------------------------------
+
+priv fn da_strip_sse_data(line: str) -> str {
+    let t = line.trim()
+    if t.is_empty() || t.starts_with(":") { return "" }
+    if t.starts_with("data:") { return t[5u64..t.len()].trim() }
+    if t.starts_with("{") { return t }
+    ""
+}
+
+priv fn da_openai_usage(mut acc: DirectApiStreamAcc, u: std.json.Cursor) fails { std.json.Bad } {
+    let inp = u.i64_or("prompt_tokens", u.i64_or("input_tokens", 0)?)?
+    let outp = u.i64_or("completion_tokens", u.i64_or("output_tokens", 0)?)?
+    if inp > acc.input_tokens { acc.input_tokens = inp }
+    if outp > acc.output_tokens { acc.output_tokens = outp }
+    if u.opt_field("prompt_tokens_details")? is .Some(d) {
+        let c = d.i64_or("cached_tokens", 0)?
+        if c > acc.cached_tokens { acc.cached_tokens = c }
+    }
+}
+
+priv fn da_openai_ensure_tool(mut acc: DirectApiStreamAcc, idx: u64) {
+    while acc.tool_calls.len() <= idx {
+        acc.tool_calls.push(DirectApiToolCall {})
+    }
+}
+
+priv fn da_openai_tool_item(mut acc: DirectApiStreamAcc, tc: std.json.Cursor, fallback_idx: u64) fails { std.json.Bad } {
+    let raw_idx = tc.i64_or("index", fallback_idx.to_i64())?
+    let idx: u64 = if raw_idx < 0i64 || raw_idx > 64i64 { fallback_idx } else { raw_idx.to_u64() }
+    da_openai_ensure_tool(mut acc, idx)
+    let id = tc.str_or("id", "")?
+    if !id.is_empty() { acc.tool_calls[idx].id = id }
+    if tc.opt_field("function")? is .Some(f) {
+        let nm = f.str_or("name", "")?
+        let ag = f.str_or("arguments", "")?
+        if !nm.is_empty() { acc.tool_calls[idx].name = "${acc.tool_calls[idx].name}${nm}" }
+        if !ag.is_empty() { acc.tool_calls[idx].arguments = "${acc.tool_calls[idx].arguments}${ag}" }
+    }
+}
+
+priv fn da_openai_apply_delta(mut acc: DirectApiStreamAcc, mut sink: LiveSink, d: std.json.Cursor) needs { std.sys.Fs, std.sys.Clock } fails { std.json.Bad } {
+    let reason = first_nonempty(d.str_or("reasoning_content", "")?, d.str_or("reasoning", "")?)
+    if !reason.is_empty() {
+        acc.thinking = "${acc.thinking}${reason}"
+        live_emit(mut sink, "thinking", reason, "")
+    }
+    let txt = d.str_or("content", "")?
+    if !txt.is_empty() {
+        acc.text = "${acc.text}${txt}"
+        live_delta(mut sink, txt)
+    }
+    if d.opt_field("tool_calls")? is .Some(tcs) {
+        let arr = tcs
+        let pos = 0u64
+        while arr.next_elem()? is .Some(tc) {
+            da_openai_tool_item(mut acc, tc, pos)?
+            pos += 1u64
+        }
+    }
+}
+
+priv fn da_openai_chunk_inner(payload: str, mut acc: DirectApiStreamAcc, mut sink: LiveSink) needs { std.sys.Fs, std.sys.Clock } fails { std.json.Bad } {
+    let c = std.json.Cursor.new(payload)
+    let m = c.str_or("model", "")?
+    if !m.is_empty() { acc.model = m }
+    if c.opt_field("error")? is .Some(e) {
+        acc.error = e.str_or("message", "provider returned error")?
+        return
+    }
+    if c.opt_field("usage")? is .Some(u) { da_openai_usage(mut acc, u)? }
+    let .Some(choices) = c.opt_field("choices")? else { return }
+    let arr = choices
+    let .Some(ch0) = arr.next_elem()? else { return }
+    let fr = ch0.str_or("finish_reason", "")?
+    if !fr.is_empty() { acc.finish_reason = fr }
+    if ch0.opt_field("delta")? is .Some(d) {
+        da_openai_apply_delta(mut acc, mut sink, d)?
+    } else if ch0.opt_field("message")? is .Some(msg) {
+        da_openai_apply_delta(mut acc, mut sink, msg)?
+    }
+}
+
+pub fn parse_openai_sse_chunk(line: str, mut acc: DirectApiStreamAcc, mut sink: LiveSink) needs { std.sys.Fs, std.sys.Clock } {
+    let payload = da_strip_sse_data(line)
+    if payload.is_empty() || payload == "[DONE]" || !payload.starts_with("{") { return }
+    let _ok = try { da_openai_chunk_inner(payload, mut acc, mut sink)?; true } catch { std.json.Bad { .. } => false }
+}
+
+priv fn da_anth_msg_start(mut acc: DirectApiStreamAcc, c: std.json.Cursor) fails { std.json.Bad } {
+    let .Some(msg) = c.opt_field("message")? else { return }
+    let m = msg.str_or("model", "")?
+    if !m.is_empty() { acc.model = m }
+    if msg.opt_field("usage")? is .Some(u) {
+        let inp = u.i64_or("input_tokens", 0)?
+        let cached = u.i64_or("cache_read_input_tokens", 0)?
+        if inp > acc.input_tokens { acc.input_tokens = inp }
+        if cached > acc.cached_tokens { acc.cached_tokens = cached }
+    }
+}
+
+priv fn da_anth_block_start(mut acc: DirectApiStreamAcc, c: std.json.Cursor) fails { std.json.Bad } {
+    let .Some(blk) = c.opt_field("content_block")? else { return }
+    if blk.str_or("type", "")? != "tool_use" { return }
+    let id = blk.str_or("id", "")?
+    let name = blk.str_or("name", "tool")?
+    acc.tool_calls.push(DirectApiToolCall { id: id, name: name, arguments: "" })
+    acc.cur_tool_idx = (acc.tool_calls.len() - 1u64).to_i64()
+}
+
+priv fn da_anth_block_delta(mut acc: DirectApiStreamAcc, mut sink: LiveSink, c: std.json.Cursor) needs { std.sys.Fs, std.sys.Clock } fails { std.json.Bad } {
+    let .Some(d) = c.opt_field("delta")? else { return }
+    let dt = d.str_or("type", "")?
+    if dt == "text_delta" {
+        let txt = d.str_or("text", "")?
+        if !txt.is_empty() { acc.text = "${acc.text}${txt}"; live_delta(mut sink, txt) }
+    } else if dt == "thinking_delta" {
+        let th = d.str_or("thinking", "")?
+        if !th.is_empty() { acc.thinking = "${acc.thinking}${th}"; live_emit(mut sink, "thinking", th, "") }
+    } else if dt == "input_json_delta" && acc.cur_tool_idx >= 0i64 {
+        let idx = acc.cur_tool_idx.to_u64()
+        let part = d.str_or("partial_json", "")?
+        if idx < acc.tool_calls.len() && !part.is_empty() {
+            acc.tool_calls[idx].arguments = "${acc.tool_calls[idx].arguments}${part}"
+        }
+    }
+}
+
+priv fn da_anth_msg_delta(mut acc: DirectApiStreamAcc, c: std.json.Cursor) fails { std.json.Bad } {
+    if c.opt_field("delta")? is .Some(d) {
+        let sr = d.str_or("stop_reason", "")?
+        if !sr.is_empty() { acc.finish_reason = sr }
+    }
+    if c.opt_field("usage")? is .Some(u) {
+        let inp = u.i64_or("input_tokens", 0)?
+        let outp = u.i64_or("output_tokens", 0)?
+        if inp > acc.input_tokens { acc.input_tokens = inp }
+        if outp > acc.output_tokens { acc.output_tokens = outp }
+    }
+}
+
+priv fn da_anth_chunk_inner(event_name: str, payload: str, mut acc: DirectApiStreamAcc, mut sink: LiveSink) needs { std.sys.Fs, std.sys.Clock } fails { std.json.Bad } {
+    let c = std.json.Cursor.new(payload)
+    let ev = c.str_or("type", event_name.trim())?
+    if ev == "message_start" { da_anth_msg_start(mut acc, c)? }
+    else if ev == "content_block_start" { da_anth_block_start(mut acc, c)? }
+    else if ev == "content_block_delta" { da_anth_block_delta(mut acc, mut sink, c)? }
+    else if ev == "content_block_stop" { acc.cur_tool_idx = -1 }
+    else if ev == "message_delta" { da_anth_msg_delta(mut acc, c)? }
+    else if ev == "error" {
+        if c.opt_field("error")? is .Some(e) { acc.error = e.str_or("message", "anthropic error")? }
+        else { acc.error = c.str_or("message", "anthropic error")? }
+    }
+}
+
+pub fn parse_anthropic_sse_chunk(event_name: str, data: str, mut acc: DirectApiStreamAcc, mut sink: LiveSink) needs { std.sys.Fs, std.sys.Clock } {
+    let payload = da_strip_sse_data(data)
+    if payload.is_empty() || !payload.starts_with("{") { return }
+    let _ok = try { da_anth_chunk_inner(event_name, payload, mut acc, mut sink)?; true } catch { std.json.Bad { .. } => false }
+}
+
+// ---------------------------------------------------------------------------
+// Model List Decoders (OpenAI, Ollama, Anthropic)
+// ---------------------------------------------------------------------------
+
+pub fn parse_openai_models_json(body: str) -> Vec<ModelInfo> {
+    let out: Vec<ModelInfo> = []
+    let _ok = try {
+        let c = std.json.Cursor.new(body)
+        let .Some(data) = c.opt_field("data")? else { return out }
+        let arr = data
+        while arr.next_elem()? is .Some(item) {
+            let id = item.str_or("id", "")?
+            if id.is_empty() { continue }
+            let lbl = first_nonempty(item.str_or("name", "")?, id)
+            out.push(ModelInfo { id: id, label: lbl })
+        }
+        true
+    } catch { std.json.Bad { .. } => false }
+    out
+}
+
+pub fn parse_ollama_tags_json(body: str) -> Vec<ModelInfo> {
+    let out: Vec<ModelInfo> = []
+    let _ok = try {
+        let c = std.json.Cursor.new(body)
+        let .Some(ms) = c.opt_field("models")? else { return out }
+        let arr = ms
+        while arr.next_elem()? is .Some(item) {
+            let nm = item.str_or("name", "")?
+            if !nm.is_empty() { out.push(ModelInfo { id: nm.clone(), label: nm }) }
+        }
+        true
+    } catch { std.json.Bad { .. } => false }
+    out
+}
+
+pub fn parse_anthropic_models_json(body: str) -> Vec<ModelInfo> {
+    let out: Vec<ModelInfo> = []
+    let _ok = try {
+        let c = std.json.Cursor.new(body)
+        let .Some(data) = c.opt_field("data")? else { return out }
+        let arr = data
+        while arr.next_elem()? is .Some(item) {
+            let id = item.str_or("id", "")?
+            if id.is_empty() { continue }
+            let lbl = first_nonempty(item.str_or("display_name", "")?, id)
+            out.push(ModelInfo { id: id, label: lbl })
+        }
+        true
+    } catch { std.json.Bad { .. } => false }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Safe Built-in Tool Schemas & Dispatcher (for Direct API Agentic Loop)
+// ---------------------------------------------------------------------------
+
+pub fn direct_api_builtin_tools_openai() -> str {
+    r#"[{"type":"function","function":{"name":"search_memories","description":"Search persistent BloodBot memories","parameters":{"type":"object","properties":{"agent_id":{"type":"string"},"query":{"type":"string"},"limit":{"type":"integer"}}}}},{"type":"function","function":{"name":"remember","description":"Store a persistent memory entry","parameters":{"type":"object","properties":{"agent_id":{"type":"string"},"content":{"type":"string"},"label":{"type":"string"},"scope":{"type":"string"}},"required":["content"]}}},{"type":"function","function":{"name":"list_tables","description":"List SQLite user data tables","parameters":{"type":"object","properties":{"include_system":{"type":"boolean"}}}}},{"type":"function","function":{"name":"query_data","description":"Run a read-only SQL SELECT query on user data tables","parameters":{"type":"object","properties":{"sql":{"type":"string"}},"required":["sql"]}}}]"#
+}
+
+pub fn direct_api_builtin_tools_anthropic() -> str {
+    r#"[{"name":"search_memories","description":"Search persistent BloodBot memories","input_schema":{"type":"object","properties":{"agent_id":{"type":"string"},"query":{"type":"string"},"limit":{"type":"integer"}}}},{"name":"remember","description":"Store a persistent memory entry","input_schema":{"type":"object","properties":{"agent_id":{"type":"string"},"content":{"type":"string"},"label":{"type":"string"},"scope":{"type":"string"}},"required":["content"]}},{"name":"list_tables","description":"List SQLite user data tables","input_schema":{"type":"object","properties":{"include_system":{"type":"boolean"}}}},{"name":"query_data","description":"Run a read-only SQL SELECT query on user data tables","input_schema":{"type":"object","properties":{"sql":{"type":"string"}},"required":["sql"]}}]"#
+}
+
+pub fn direct_api_exec_builtin_tool(mut db: bsqlite.Database, name: str, args_json: str) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let raw = if args_json.trim().is_empty() { "{}" } else { args_json.trim() }
+    let bytes = std.bytes.of_str(raw)
+    let cur: Option<std.json.Cursor> = if raw.starts_with("{") { .Some(std.json.Cursor.new(bytes.view_of())) } else { .None }
+    let ts = now_ms()
+    if name == "search_memories" { return call_mcp_tool_search_memories(mut db, cur) }
+    if name == "remember" { return call_mcp_tool_remember(mut db, cur, ts) }
+    if name == "list_tables" { return call_mcp_tool_list_tables(mut db, cur) }
+    if name == "query_data" { return call_mcp_tool_query_data(mut db, cur) }
+    (false, "unsupported direct api tool: ${name}")
+}
