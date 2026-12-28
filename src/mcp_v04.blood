@@ -221,7 +221,7 @@ priv fn mcp04_write_if_changed(out_path: str, body: str) needs { std.sys.Fs } {
     }
 }
 
-priv fn mcp04_push_tools(mut w: std.json.Writer) {
+priv fn mcp04_push_tools(mut w: Vec<ToolSpec>) {
     lib_push_tools(mut w)
     push_tool_spec(mut w, "spawn_subagent", "Spawn an asynchronous subagent run in the background", r#"{"type":"object","properties":{"agent_id":{"type":"string"},"prompt":{"type":"string"},"role":{"type":"string"},"parent_run_id":{"type":"string"},"thread_id":{"type":"string"}},"required":["agent_id","prompt"]}"#)
     push_tool_spec(mut w, "list_subagents", "List active or recent subagent runs filtered by parent run or status", r#"{"type":"object","properties":{"parent_run_id":{"type":"string"},"status":{"type":"string"},"limit":{"type":"integer"}}}"#)

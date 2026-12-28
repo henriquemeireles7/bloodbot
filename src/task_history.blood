@@ -673,7 +673,7 @@ pub fn history_read(
 // MCP Tool Specs & Dispatch
 // ---------------------------------------------------------------------------
 
-pub fn th_push_tools(mut w: std.json.Writer) {
+pub fn th_push_tools(mut w: Vec<ToolSpec>) {
     push_tool_spec(mut w, "start_task", "Start a background task thread for an agent (optionally triggers an async run when run:true)", r#"{"type":"object","properties":{"agent_id":{"type":"string"},"title":{"type":"string"},"prompt":{"type":"string"},"run":{"type":"boolean"}},"required":["prompt"]}"#)
     push_tool_spec(mut w, "message_task", "Send a follow-up message into an existing open background task thread (refused if closed)", r#"{"type":"object","properties":{"task_id":{"type":"string"},"message":{"type":"string"},"content":{"type":"string"},"role":{"type":"string"},"run":{"type":"boolean"}},"required":["task_id"]}"#)
     push_tool_spec(mut w, "close_task", "Close a background task, stopping any live runs on its thread and recording an optional summary", r#"{"type":"object","properties":{"task_id":{"type":"string"},"summary":{"type":"string"}},"required":["task_id"]}"#)

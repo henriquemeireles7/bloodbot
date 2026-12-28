@@ -1,5 +1,9 @@
 namespace bloodbot
 
+priv fn find_static(assets: Vec<StaticAsset>, method: str, path: str, if_none_match: str, gzip: bool) -> Option<HttpResponse> {
+    find_static_slice(assets.view_of(), "", method, path, if_none_match, gzip)
+}
+
 test "asset ETags are quoted, stable and change with the content" {
     let a = asset_etag("hello")
     assert a.starts_with("\"bb")

@@ -5,6 +5,33 @@ namespace bloodbot
 // skill discovery, and the per-browser-mode MCP config file.
 // ---------------------------------------------------------------------------
 
+priv fn mcp_tools_list_result() -> str {
+    let specs = mcp_collect_tool_specs()
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("tools")
+    w.begin_array()
+    for sp in specs {
+        w.begin_object()
+        w.field_str("name", sp.name)
+        w.field_str("description", sp.desc)
+        try {
+            w.field_raw("inputSchema", sp.schema)?
+        } catch {
+            std.json.Bad { .. } => {
+                w.key("inputSchema")
+                w.begin_object()
+                w.field_str("type", "object")
+                w.end_object()
+            }
+        }
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
 priv fn perf_mock_agent(id: str) -> Agent {
     Agent {
         id: id.clone(),
@@ -226,8 +253,25 @@ test "open_store_ro upgrades legacy database missing new secondary indexes" {
     }
 }
 
-test "worker launch script omits set -m so PTY servers never deadlock on SIGTTOU" {
-    assert !WRK_LAUNCH_SH.contains("set -m")
+test "runs_last_seq_fast reads stream tail in O(1) and single-pass header parser handles keep-alive and smuggling" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bb-seq-fast")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+        let sp = std.path.join(root, "run.jsonl")
+        assert runs_last_seq_fast(sp) == 0i64
+        for s in 1i64..25i64 {
+            append_stream_event(sp, StreamEvent { seq: s, run_id: "r1", thread_id: "t1", kind: "delta", text: "chunk ${s}", ts_ms: 1000i64 + s })
+        }
+        assert runs_last_seq_fast(sp) == 24i64
+        assert s04_next_seq(sp) == 25i64
+    }
+    let ok_m = parse_headers_meta("POST /api/chat/send?lite=1 HTTP/1.1\r\nHost: 127.0.0.1:7777\r\nAccept-Encoding: gzip, br\r\nIf-None-Match: \"v1\"\r\nExpect: 100-continue\r\nContent-Length: 12")
+    assert !ok_m.bad && ok_m.method == "POST" && ok_m.path == "/api/chat/send" && ok_m.query == "lite=1"
+    assert ok_m.keep_alive && ok_m.accept_gzip && ok_m.expect_100 && ok_m.if_none_match == "\"v1\"" && ok_m.clen == 12u64
+    assert parse_headers_meta("GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:7777\r\nContent-Length: 5").bad
+    assert parse_headers_meta("POST /api/chat HTTP/1.1\r\nHost: 127.0.0.1:7777\r\nTransfer-Encoding: chunked").bad
+    assert parse_headers_meta("GET /api/health HTTP/1.1\nHost: 127.0.0.1:7777").bad
 }
 
 test "speed rounds: lazy MCP schemas, batched ACP deltas, exact redact and sanitize fast-paths" {

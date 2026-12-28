@@ -185,27 +185,11 @@ priv fn rw_bound_payload(raw: str) -> str {
 // Routine CRUD + Test Harness
 // ---------------------------------------------------------------------------
 
-priv fn rw_sort_routines_asc(mut items: Vec<Routine>) {
-    let n = items.len()
-    let i: u64 = 1u64
-    while i < n {
-        let cur = items[i].clone()
-        let j = i
-        while j > 0u64 && items[j - 1u64].name > cur.name {
-            items[j] = items[j - 1u64].clone()
-            j -= 1u64
-        }
-        items[j] = cur
-        i += 1u64
-    }
-}
-
 priv fn rw_routines_by_exact_agent(mut db: bsqlite.Database, agent_id: str) -> Vec<Routine> needs { std.sys.Fs } fails { bsqlite.Error } {
     let params: Vec<bsqlite.OwnedVal> = [sql_text(agent_id)]
-    let rs = db.query_params("SELECT ${STORE_ROUTINE_COLS} FROM bb_routines WHERE agent_id = ?", params)?
+    let rs = db.query_params("SELECT ${STORE_ROUTINE_COLS} FROM bb_routines WHERE agent_id = ? ORDER BY name ASC", params)?
     let out: Vec<Routine> = []
     for row in rs.rows { out.push(store_decode_routine(row)) }
-    rw_sort_routines_asc(mut out)
     out
 }
 
@@ -358,40 +342,24 @@ pub fn expire_overdue_waits(mut db: bsqlite.Database, now: i64) -> i64 needs { s
     db.exec_params("UPDATE bb_waits SET status = 'expired', closed_ms = ? WHERE status = 'open' AND expires_ms > 0 AND expires_ms <= ?", params)?
 }
 
-priv fn rw_sort_waits_desc(mut waits: Vec<EventWait>) {
-    let n = waits.len()
-    let i: u64 = 1u64
-    while i < n {
-        let cur = waits[i].clone()
-        let j = i
-        while j > 0u64 && (waits[j - 1u64].created_ms < cur.created_ms || (waits[j - 1u64].created_ms == cur.created_ms && waits[j - 1u64].id < cur.id)) {
-            waits[j] = waits[j - 1u64].clone()
-            j -= 1u64
-        }
-        waits[j] = cur
-        i += 1u64
-    }
-}
-
 pub fn list_waits(mut db: bsqlite.Database, agent_id: str, status: str, now: i64) -> Vec<EventWait> needs { std.sys.Fs } fails { bsqlite.Error } {
     let _exp = expire_overdue_waits(mut db, now)?
     let st = if status.is_empty() { "open" } else { status }
     let aid = agent_id.trim()
     let rs = if !aid.is_empty() && st != "all" {
         let p: Vec<bsqlite.OwnedVal> = [sql_text(st), sql_text(aid)]
-        db.query_params("SELECT ${RW_WAIT_COLS} FROM bb_waits WHERE status = ? AND agent_id = ?", p)?
+        db.query_params("SELECT ${RW_WAIT_COLS} FROM bb_waits WHERE status = ? AND agent_id = ? ORDER BY created_ms DESC, id DESC", p)?
     } else if !aid.is_empty() {
         let p: Vec<bsqlite.OwnedVal> = [sql_text(aid)]
-        db.query_params("SELECT ${RW_WAIT_COLS} FROM bb_waits WHERE agent_id = ?", p)?
+        db.query_params("SELECT ${RW_WAIT_COLS} FROM bb_waits WHERE agent_id = ? ORDER BY created_ms DESC, id DESC", p)?
     } else if st != "all" {
         let p: Vec<bsqlite.OwnedVal> = [sql_text(st)]
-        db.query_params("SELECT ${RW_WAIT_COLS} FROM bb_waits WHERE status = ?", p)?
+        db.query_params("SELECT ${RW_WAIT_COLS} FROM bb_waits WHERE status = ? ORDER BY created_ms DESC, id DESC", p)?
     } else {
-        db.query("SELECT ${RW_WAIT_COLS} FROM bb_waits")? // clot-ok: compile-time const column list (RW_WAIT_COLS)
+        db.query("SELECT ${RW_WAIT_COLS} FROM bb_waits ORDER BY created_ms DESC, id DESC")? // clot-ok: compile-time const column list (RW_WAIT_COLS)
     }
     let out: Vec<EventWait> = []
     for row in rs.rows { out.push(rw_decode_wait(row)) }
-    rw_sort_waits_desc(mut out)
     out
 }
 
@@ -556,7 +524,7 @@ priv fn rw_on_channel_posted(mut db: bsqlite.Database, m: ChannelMessage) needs 
 // MCP Tool Specs & Handlers
 // ---------------------------------------------------------------------------
 
-priv fn rw_specs(mut w: std.json.Writer) {
+priv fn rw_specs(mut w: Vec<ToolSpec>) {
     push_tool_spec(mut w, "list_routines", "List scheduled routines, optionally filtered by agent_id", r#"{"type":"object","properties":{"agent_id":{"type":"string"}}}"#)
     push_tool_spec(mut w, "create_routine", "Create a scheduled cron or webhook routine with an optional $0 gate_cmd", r#"{"type":"object","properties":{"name":{"type":"string"},"schedule":{"type":"string","description":"5-field UTC cron, shorthand (@hourly/@daily/@weekly), or 'webhook'"},"prompt":{"type":"string"},"agent_id":{"type":"string"},"gate_cmd":{"type":"string","description":"Optional $0 pre-wake gate ('board' or shell command)"},"enabled":{"type":"boolean"}},"required":["name","schedule","prompt"]}"#)
     push_tool_spec(mut w, "update_routine", "Patch an existing routine by routine_id (or id); only provided fields change", r#"{"type":"object","properties":{"routine_id":{"type":"string"},"id":{"type":"string"},"name":{"type":"string"},"schedule":{"type":"string"},"prompt":{"type":"string"},"gate_cmd":{"type":"string"},"enabled":{"type":"boolean"},"agent_id":{"type":"string"}}}"#)

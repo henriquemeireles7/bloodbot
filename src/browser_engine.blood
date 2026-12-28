@@ -622,7 +622,7 @@ pub fn list_browser_profiles(mut db: bsqlite.Database, data_dir: str) -> Browser
 // MCP Tools & HTTP /api/browser/* + /api/agents/:id/browser-profile
 // ---------------------------------------------------------------------------
 
-priv fn br_specs(mut w: std.json.Writer) {
+priv fn br_specs(mut w: Vec<ToolSpec>) {
     push_tool_spec(mut w, "set_browser_profile", "Set isolated browser profile ('shared', 'own', or named [a-zA-Z0-9_-]{1,40}) with separate cookie and storage directory", r#"{"type":"object","properties":{"profile":{"type":"string"},"agent_id":{"type":"string"}},"required":["profile"]}"#)
     push_tool_spec(mut w, "browser_open", "Open an http/https URL in the active isolated browser profile", r#"{"type":"object","properties":{"url":{"type":"string"},"profile":{"type":"string"},"agent_id":{"type":"string"}},"required":["url"]}"#)
     push_tool_spec(mut w, "browser_snapshot", "Return page title, URL, visible text, and interactive elements of the current page", r#"{"type":"object","properties":{"profile":{"type":"string"},"agent_id":{"type":"string"}}}"#)

@@ -322,7 +322,7 @@ pub fn submit_saved_login_secret(
 // MCP Tools & HTTP /api/logins Routes
 // ---------------------------------------------------------------------------
 
-priv fn login_specs(mut w: std.json.Writer) {
+priv fn login_specs(mut w: Vec<ToolSpec>) {
     push_tool_spec(mut w, "list_logins", "List saved login metadata (domain, url, username, profile). NEVER returns passwords or raw secrets.", r#"{"type":"object","properties":{"domain":{"type":"string"},"url":{"type":"string"},"profile":{"type":"string"}}}"#)
     push_tool_spec(mut w, "save_login", "Save an encrypted login in the local vault (returns metadata only, never echoes secrets)", r#"{"type":"object","properties":{"id":{"type":"string"},"name":{"type":"string"},"url":{"type":"string"},"domain":{"type":"string"},"username":{"type":"string"},"password":{"type":"string"},"totp_secret":{"type":"string"},"profile":{"type":"string"}},"required":["name","password"]}"#)
     push_tool_spec(mut w, "submit_secret", "Inject a saved login's username/password directly into the active browser page via private pipe after verifying domain match. Never reveals the secret.", r#"{"type":"object","properties":{"login_id":{"type":"string"},"selector":{"type":"string"},"field":{"type":"string","enum":["password","username","both"]},"username_selector":{"type":"string"},"password_selector":{"type":"string"},"submit":{"type":"boolean"},"profile":{"type":"string"},"agent_id":{"type":"string"}},"required":["login_id"]}"#)

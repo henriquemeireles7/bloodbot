@@ -302,7 +302,7 @@ pub fn pu_payload(mut db: bsqlite.Database, provider: str, now: i64) -> PlanUsag
     PlanUsagePayload { plans: plans, tokens: summarize_usage(mut db)?, now_ms: now }
 }
 
-pub fn pu_specs(mut w: std.json.Writer) {
+pub fn pu_specs(mut w: Vec<ToolSpec>) {
     push_tool_spec(mut w, "read_usage", "Read plan usage of each provider account: percent left and reset time of every subscription window (Claude 5-hour and weekly, Codex windows), plus token totals by provider and agent. percent_left -1 means the provider did not say; status reset means the window passed its reset time since it was last seen", r#"{"type":"object","properties":{"provider":{"type":"string","description":"claude or codex; empty reads all"}}}"#)
 }
 

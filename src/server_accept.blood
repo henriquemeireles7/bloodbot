@@ -127,6 +127,7 @@ priv fn take_conn(
     mut db: bsqlite.Database, mut cache: ServerCache, mut p: std.sys.Poller, mut idle: Vec<IdleConn>,
     move conn: std.os.Fd, db_path: str, repo_dir: str,
 ) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Poll } {
+    let _nb = try std.sys.Net.set_nonblocking(conn, true)
     let ready = try { std.sys.Net.readable(conn)? } catch { std.sys.IoError { .. } => 1u64 }
     if ready > 0u64 {
         serve_conn_ka(mut db, mut cache, mut p, mut idle, move conn, db_path, repo_dir)

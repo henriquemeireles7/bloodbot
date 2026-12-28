@@ -167,26 +167,17 @@ priv fn fs_load_runs_agg(mut db: bsqlite.Database, mut agg: FleetAgg) needs { st
     }
 }
 
-priv fn fs_load_msg_activity(mut db: bsqlite.Database, agents: [Agent], mut agg: FleetAgg) needs { std.sys.Fs } fails { bsqlite.Error } {
-    // O(log N) per-agent index seek on idx_bb_messages_agent_created(agent_id,
-    // created_ms DESC) instead of a full-table GROUP BY scan over all messages.
-    if agents.len() <= 64u64 {
-        for a in agents {
-            let rs = db.query_params("SELECT created_ms FROM bb_messages WHERE agent_id = ? ORDER BY created_ms DESC LIMIT 1", [sql_text(a.id)])?
-            if !rs.rows.is_empty() {
-                fs_bump_max(mut agg.last_act, a.id, row_i64(rs.rows[0u64], 0u64))
-            }
-        }
-        return
-    }
+priv fn fs_load_msg_activity(mut db: bsqlite.Database, mut agg: FleetAgg) needs { std.sys.Fs } fails { bsqlite.Error } {
+    // Single covering-index GROUP BY over idx_bb_messages_agent_created(agent_id,
+    // created_ms DESC) avoids N per-agent query parses and prepares.
     let msgs = db.query("SELECT agent_id, COALESCE(MAX(created_ms), 0) FROM bb_messages GROUP BY agent_id")?
     for row in msgs.rows {
         fs_bump_max(mut agg.last_act, row_str(row, 0u64), row_i64(row, 1u64))
     }
 }
 
-priv fn fs_load_queues_agg(mut db: bsqlite.Database, agents: [Agent], mut agg: FleetAgg) needs { std.sys.Fs } fails { bsqlite.Error } {
-    fs_load_msg_activity(mut db, agents, mut agg)?
+priv fn fs_load_queues_agg(mut db: bsqlite.Database, mut agg: FleetAgg) needs { std.sys.Fs } fails { bsqlite.Error } {
+    fs_load_msg_activity(mut db, mut agg)?
     let mail = db.query("SELECT lower(to_agent), COUNT(*) FROM bb_mailbox WHERE status = 'unread' GROUP BY lower(to_agent)")?
     for row in mail.rows {
         fs_bump_map(mut agg.unread_mail, row_str(row, 0u64), row_i64(row, 1u64))
@@ -276,7 +267,7 @@ pub fn list_agents_live_status(mut db: bsqlite.Database) -> Vec<AgentLiveStatus>
         last_act: std.Map.new(), open_waits: std.Map.new(),
     }
     fs_load_runs_agg(mut db, mut agg)?
-    fs_load_queues_agg(mut db, agents.view_of(), mut agg)?
+    fs_load_queues_agg(mut db, mut agg)?
     fs_load_waits_agg(mut db, mut agg)?
     let out: Vec<AgentLiveStatus> = []
     for a in move agents {
@@ -649,7 +640,7 @@ pub fn uninstall_agent_skill(
 // MCP Tool Specs & Dispatch
 // ---------------------------------------------------------------------------
 
-pub fn fs_push_tools(mut w: std.json.Writer) {
+pub fn fs_push_tools(mut w: Vec<ToolSpec>) {
     push_tool_spec(mut w, "start_new_chat", "Start a fresh chat thread with an empty provider session for an agent", r#"{"type":"object","properties":{"agent_id":{"type":"string"},"title":{"type":"string"},"initial_message":{"type":"string"}}}"#)
     push_tool_spec(mut w, "add_agent_folders", "Request human approval to grant an agent write access to extra absolute folders (never adds folders without approval)", r#"{"type":"object","properties":{"agent_id":{"type":"string"},"folders":{"type":"array","items":{"type":"string"}},"reason":{"type":"string"}},"required":["folders"]}"#)
     push_tool_spec(mut w, "install_agent_skill", "Install a discovered skill onto an agent and sync its active skills list", r#"{"type":"object","properties":{"agent_id":{"type":"string"},"skill_id":{"type":"string"},"enabled":{"type":"boolean"}},"required":["skill_id"]}"#)

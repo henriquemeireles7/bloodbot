@@ -325,6 +325,46 @@ priv fn runs_fast_seq(line: str) -> Option<i64> {
     .Some(if neg { -acc } else { acc })
 }
 
+priv fn runs_scan_tail_seq(bs: [u8]) -> Option<i64> {
+    let end = bs.len()
+    while end > 0u64 {
+        while end > 0u64 && (bs[end - 1u64] == '\n' || bs[end - 1u64] == '\r' || bs[end - 1u64] == ' ') {
+            end -= 1u64
+        }
+        if end == 0u64 { return .None }
+        let start = end
+        while start > 0u64 && bs[start - 1u64] != '\n' { start -= 1u64 }
+        let line = std.text.from_utf8_lossy(bs[start..end])
+        if runs_fast_seq(line) is .Some(seq) { return .Some(seq) }
+        end = start
+    }
+    .None
+}
+
+/// O(1) tail lookup for the last event `seq` in an NDJSON stream file, reading
+/// at most the final 8 KB instead of reading and JSON-decoding the entire file.
+pub fn runs_last_seq_fast(stream_path: str) -> i64 needs { std.sys.Fs } {
+    if stream_path.is_empty() { return 0i64 }
+    let size = try { std.sys.Fs.stat(stream_path)?.len } catch { std.sys.IoError { .. } => return 0i64 }
+    if size == 0u64 { return 0i64 }
+    let tail_cap = 8192u64
+    let offset = if size > tail_cap { size - tail_cap } else { 0u64 }
+    let want = size - offset
+    let fd = try { std.sys.Fs.open(stream_path, std.sys.OpenHow.Read)? } catch { std.sys.IoError { .. } => return 0i64 }
+    let buf = std.bytes.Bytes.with_capacity(want)
+    while buf.len() < want {
+        let got = try { std.sys.Fs.read_at(fd, offset + buf.len(), want - buf.len(), mut buf)? } catch { std.sys.IoError { .. } => 0u64 }
+        if got == 0u64 { break }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if runs_scan_tail_seq(buf.view_of()) is .Some(seq) { return seq }
+    let max_seq = 0i64
+    for ev in read_stream_events(stream_path, 0i64) {
+        if ev.seq > max_seq { max_seq = ev.seq }
+    }
+    max_seq
+}
+
 pub fn read_stream_events(stream_path: str, after_seq: i64) -> Vec<StreamEvent> needs { std.sys.Fs } {
     let out: Vec<StreamEvent> = []
     if stream_path.is_empty() { return out }

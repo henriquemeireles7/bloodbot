@@ -19,7 +19,7 @@ pub struct MemoryPage {
     pub memories: Vec<Memory> = []
 }
 
-priv fn fleet_specs(mut w: std.json.Writer) {
+priv fn fleet_specs(mut w: Vec<ToolSpec>) {
     push_tool_spec(mut w, "interrupt_agent", "Stop every running or queued turn of another agent (not your own current run). Use when the user says stop, or a teammate works on something no longer needed", r#"{"type":"object","properties":{"agent_id":{"type":"string"},"reason":{"type":"string"}},"required":["agent_id"]}"#)
     push_tool_spec(mut w, "list_memories", "Page through saved memories, newest first (yours plus shared ones)", r#"{"type":"object","properties":{"agent_id":{"type":"string"},"limit":{"type":"integer"},"offset":{"type":"integer"}}}"#)
     push_tool_spec(mut w, "forget_memory", "Delete one of your saved memories by memory_id (from list_memories or search_memories)", r#"{"type":"object","properties":{"memory_id":{"type":"string"},"agent_id":{"type":"string"}},"required":["memory_id"]}"#)

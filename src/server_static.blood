@@ -79,37 +79,46 @@ pub fn etag_matches(header: str, etag: str) -> bool {
     false
 }
 
-priv fn etag_header(etag: str) -> str {
-    if etag.is_empty() { "" } else { "ETag: ${etag}\r\n" }
+priv fn static_asset_raw(path: str, ctype: str, move body: str) -> StaticAsset {
+    let tag = if body.is_empty() { "" } else { asset_etag(body) }
+    StaticAsset { path: path.clone(), ctype: ctype.clone(), body: move body, etag: tag }
 }
 
-priv fn static_asset(path: str, res: HttpResponse) -> StaticAsset {
-    let tag = if res.body.is_empty() { "" } else { asset_etag(res.body) }
-    StaticAsset { path: path.clone(), ctype: res.content_type.clone(), body: res.body.clone(), etag: tag }
+priv fn load_asset_body(repo_dir: str, has_web_dir: bool, rel_path: str, fallback: str) -> str needs { std.sys.Fs } {
+    if has_web_dir {
+        let full = if repo_dir.is_empty() { rel_path.clone() } else { std.path.join(repo_dir, rel_path) }
+        let disk: Option<str> = try { .Some(std.sys.Fs.read_text(full)?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => .None }
+        if disk is .Some(txt) { return txt }
+    }
+    let baked = embedded_web_asset(rel_path)
+    if baked.is_empty() { fallback.clone() } else { baked }
 }
 
 priv fn load_static_assets(repo_dir: str) -> Vec<StaticAsset> needs { std.sys.Fs } {
     let js = "application/javascript; charset=utf-8"
     let css = "text/css; charset=utf-8"
+    let web_dir = if repo_dir.is_empty() { "web" } else { std.path.join(repo_dir, "web") }
+    let has_web = try { std.sys.Fs.exists(web_dir)? } catch { std.sys.IoError { .. } => false }
+    let fb_html = "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>BloodBot</title></head><body style=\"background:#090a0f;color:#eef0f6;font-family:sans-serif;padding:32px\"><h1>BloodBot v${VERSION}</h1><p>API live at <code>/api/health</code>.</p></body></html>"
     let out: Vec<StaticAsset> = []
-    out.push(static_asset("/", serve_index_html(repo_dir)))
-    out.push(static_asset("/tokens.css", serve_static_asset(repo_dir, "web/tokens.css", css, "")))
-    out.push(static_asset("/layout.css", serve_static_asset(repo_dir, "web/layout.css", css, "")))
-    out.push(static_asset("/views.css", serve_static_asset(repo_dir, "web/views.css", css, "")))
-    out.push(static_asset("/chrome.js", serve_static_asset(repo_dir, "web/chrome.js", js, "")))
-    out.push(static_asset("/inspector.js", serve_static_asset(repo_dir, "web/inspector.js", js, "")))
-    out.push(static_asset("/ux.js", serve_static_asset(repo_dir, "web/ux.js", js, "")))
-    out.push(static_asset("/app.js", serve_static_asset(repo_dir, "web/app.js", js, "")))
-    out.push(static_asset("/blocks.js", serve_static_asset(repo_dir, "web/blocks.js", js, "")))
-    out.push(static_asset("/library.js", serve_static_asset(repo_dir, "web/library.js", js, "")))
-    out.push(static_asset("/agents.js", serve_static_asset(repo_dir, "web/agents.js", js, "")))
-    out.push(static_asset("/settings.js", serve_static_asset(repo_dir, "web/settings.js", js, "")))
-    out.push(static_asset("/skills.js", serve_static_asset(repo_dir, "web/skills.js", js, "")))
-    out.push(static_asset("/outputs.js", serve_static_asset(repo_dir, "web/outputs.js", js, "")))
-    out.push(static_asset("/onboard.js", serve_static_asset(repo_dir, "web/onboard.js", js, "")))
-    out.push(static_asset("/notify.js", serve_static_asset(repo_dir, "web/notify.js", js, "")))
-    out.push(static_asset("/sw.js", serve_static_asset(repo_dir, "web/sw.js", js, "")))
-    out.push(static_asset("/manifest.webmanifest", serve_static_asset(repo_dir, "web/manifest.webmanifest", "application/manifest+json; charset=utf-8", "")))
+    out.push(static_asset_raw("/", "text/html; charset=utf-8", load_asset_body(repo_dir, has_web, "web/index.html", fb_html)))
+    out.push(static_asset_raw("/tokens.css", css, load_asset_body(repo_dir, has_web, "web/tokens.css", "")))
+    out.push(static_asset_raw("/layout.css", css, load_asset_body(repo_dir, has_web, "web/layout.css", "")))
+    out.push(static_asset_raw("/views.css", css, load_asset_body(repo_dir, has_web, "web/views.css", "")))
+    out.push(static_asset_raw("/chrome.js", js, load_asset_body(repo_dir, has_web, "web/chrome.js", "")))
+    out.push(static_asset_raw("/inspector.js", js, load_asset_body(repo_dir, has_web, "web/inspector.js", "")))
+    out.push(static_asset_raw("/ux.js", js, load_asset_body(repo_dir, has_web, "web/ux.js", "")))
+    out.push(static_asset_raw("/app.js", js, load_asset_body(repo_dir, has_web, "web/app.js", "")))
+    out.push(static_asset_raw("/blocks.js", js, load_asset_body(repo_dir, has_web, "web/blocks.js", "")))
+    out.push(static_asset_raw("/library.js", js, load_asset_body(repo_dir, has_web, "web/library.js", "")))
+    out.push(static_asset_raw("/agents.js", js, load_asset_body(repo_dir, has_web, "web/agents.js", "")))
+    out.push(static_asset_raw("/settings.js", js, load_asset_body(repo_dir, has_web, "web/settings.js", "")))
+    out.push(static_asset_raw("/skills.js", js, load_asset_body(repo_dir, has_web, "web/skills.js", "")))
+    out.push(static_asset_raw("/outputs.js", js, load_asset_body(repo_dir, has_web, "web/outputs.js", "")))
+    out.push(static_asset_raw("/onboard.js", js, load_asset_body(repo_dir, has_web, "web/onboard.js", "")))
+    out.push(static_asset_raw("/notify.js", js, load_asset_body(repo_dir, has_web, "web/notify.js", "")))
+    out.push(static_asset_raw("/sw.js", js, load_asset_body(repo_dir, has_web, "web/sw.js", "")))
+    out.push(static_asset_raw("/manifest.webmanifest", "application/manifest+json; charset=utf-8", load_asset_body(repo_dir, has_web, "web/manifest.webmanifest", "")))
     out
 }
 
@@ -138,10 +147,13 @@ pub fn ui_tag(assets: [StaticAsset]) -> str {
     if t.len() >= 2u64 && t.starts_with("\"") && t.ends_with("\"") { t[1u64..t.len() - 1u64].clone() } else { t }
 }
 
-priv fn find_static(assets: Vec<StaticAsset>, method: str, path: str, if_none_match: str, gzip: bool) -> Option<HttpResponse> {
+priv fn find_static_slice(assets: [StaticAsset], cached_ui_json: str, method: str, path: str, if_none_match: str, gzip: bool) -> Option<HttpResponse> {
     if method != "GET" { return .None }
-    // Open windows poll this to reload after a rebuild (web/app.js checkVersion).
-    if path == "/api/ui-tag" { return .Some(http_json(200u16, "OK", "{\"ui\":${std.json.encode(ui_tag(assets.view_of()))}}")) }
+    if path == "/api/ui-tag" {
+        let body = if !cached_ui_json.is_empty() { cached_ui_json.clone() } else { "{\"ui\":${std.json.encode(ui_tag(assets))}}" }
+        return .Some(http_json(200u16, "OK", body))
+    }
+    if path.starts_with("/api/") { return .None }
     let want = static_key(path)
     for i in 0u64..assets.len() {
         let a = assets[i]
@@ -152,29 +164,38 @@ priv fn find_static(assets: Vec<StaticAsset>, method: str, path: str, if_none_ma
 
 // Static web assets preloaded at startup.
 priv fn srv_static(mut cache: ServerCache, req: HttpRequest) -> Option<HttpResponse> {
-    if req.accept_gzip && req.method == "GET" {
+    if req.method != "GET" { return .None }
+    if req.path.starts_with("/api/") && req.path != "/api/ui-tag" { return .None }
+    if req.accept_gzip && req.path != "/api/ui-tag" {
         let want = static_key(req.path)
         for i in 0u64..cache.assets.len() {
-            if cache.assets[i].path == want { gzip_asset(mut cache.assets[i]) }
+            if cache.assets[i].path == want { gzip_asset(mut cache.assets[i]); break }
         }
     }
-    find_static(cache.assets, req.method, req.path, req.if_none_match, req.accept_gzip)
+    find_static_slice(cache.assets.view_of(), cache.ui_tag_json, req.method, req.path, req.if_none_match, req.accept_gzip)
 }
 
 priv struct HeaderMeta {
     method: str = ""
     path: str = ""
+    query: str = ""
+    is_http11: bool = true
+    keep_alive: bool = false
     clen: u64 = 0u64
     auth: str = ""
     host: str = ""
     origin: str = ""
     referer: str = ""
     fetch_site: str = ""
+    if_none_match: str = ""
+    accept_gzip: bool = false
+    expect_100: bool = false
+    guarded: bool = false
     bad: bool = false
     too_large: bool = false
 }
 
-priv struct HeaderSeen { cl: bool = false, host: bool = false, auth: bool = false, orig: bool = false, ref_hdr: bool = false, fs: bool = false }
+priv struct HeaderSeen { cl: bool = false, host: bool = false, auth: bool = false, orig: bool = false, ref_hdr: bool = false, fs: bool = false, conn_close: bool = false, conn_ka: bool = false }
 
 @inline
 priv fn hdr_lower_b(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32u8 } else { b } }
@@ -228,23 +249,112 @@ priv fn hdr_set_once(mut flag: bool, mut bad: bool, mut dst: str, move val: str)
     dst = move val
 }
 
+@inline
+priv fn hdr_has_ctl(bs: [u8], s: u64, e: u64, allow_tab: bool) -> bool {
+    for i in s..e {
+        let b = bs[i]
+        if (b < 32u8 && (!allow_tab || b != '\t')) || b == 127u8 { return true }
+    }
+    false
+}
+
+@inline
+priv fn hdr_valid_name(bs: [u8], s: u64, e: u64) -> bool {
+    if e <= s || e - s > 128u64 { return false }
+    for i in s..e {
+        let b = bs[i]
+        if b <= 32u8 || b >= 127u8 || b == ':' { return false }
+    }
+    true
+}
+
+@inline
+priv fn hdr_valid_method(bs: [u8], s: u64, e: u64) -> bool {
+    if e <= s || e - s > 16u64 { return false }
+    for i in s..e { if bs[i] < 'A' || bs[i] > 'Z' { return false } }
+    true
+}
+
+priv fn hdr_intern_method(raw: str, bs: [u8], s: u64, e: u64) -> str {
+    let n = e - s
+    if n == 3u64 && std.bytes.eq(bs[s..e], "GET") { return "GET" }
+    if n == 4u64 && std.bytes.eq(bs[s..e], "POST") { return "POST" }
+    if n == 3u64 && std.bytes.eq(bs[s..e], "PUT") { return "PUT" }
+    if n == 6u64 && std.bytes.eq(bs[s..e], "DELETE") { return "DELETE" }
+    if n == 7u64 && std.bytes.eq(bs[s..e], "OPTIONS") { return "OPTIONS" }
+    raw[s..e].clone()
+}
+
+priv fn parse_hdr_c_or_a(mut m: HeaderMeta, mut seen: HeaderSeen, raw: str, bs: [u8], ns: u64, ne: u64, vs: u64, ve: u64) {
+    let nlen = ne - ns
+    if hdr_lower_b(bs[ns]) == 'c' {
+        if nlen == 14u64 && hdr_eq_ci(bs, ns, ne, "content-length") { parse_cl_bytes(mut m, mut seen, bs, vs, ve); return }
+        if nlen == 10u64 && hdr_eq_ci(bs, ns, ne, "connection") {
+            let v = hdr_lower_str(bs, vs, ve)
+            if v.contains("close") { seen.conn_close = true }
+            if v.contains("keep-alive") { seen.conn_ka = true }
+        }
+        return
+    }
+    if nlen == 13u64 && hdr_eq_ci(bs, ns, ne, "authorization") {
+        let v = raw[vs..ve].clone(); hdr_set_once(mut seen.auth, mut m.bad, mut m.auth, move v)
+    } else if nlen == 15u64 && hdr_eq_ci(bs, ns, ne, "accept-encoding") {
+        let v = hdr_lower_str(bs, vs, ve)
+        if !v.is_empty() && accepts_gzip(v) { m.accept_gzip = true }
+    }
+}
+
 priv fn parse_header_line_bytes(mut m: HeaderMeta, mut seen: HeaderSeen, raw: str, bs: [u8], ls: u64, le: u64) {
     let colon = hdr_find_byte(bs, ls, le, ':')
-    if colon <= ls || colon >= le { return }
-    let (ns, ne) = hdr_trim_ws(bs, ls, colon)
-    if ns >= ne { return }
+    if colon <= ls || colon >= le || !hdr_valid_name(bs, ls, colon) { m.bad = true; return }
     let (vs, ve) = hdr_trim_ws(bs, colon + 1u64, le)
-    let nlen = ne - ns
-    match hdr_lower_b(bs[ns]) {
-        'c' => if nlen == 14u64 && hdr_eq_ci(bs, ns, ne, "content-length") { parse_cl_bytes(mut m, mut seen, bs, vs, ve) }
-        't' => if nlen == 17u64 && hdr_eq_ci(bs, ns, ne, "transfer-encoding") { m.bad = true }
-        'a' => if nlen == 13u64 && hdr_eq_ci(bs, ns, ne, "authorization") { let v = raw[vs..ve].clone(); hdr_set_once(mut seen.auth, mut m.bad, mut m.auth, move v) }
-        'h' => if nlen == 4u64 && hdr_eq_ci(bs, ns, ne, "host") { let v = hdr_lower_str(bs, vs, ve); hdr_set_once(mut seen.host, mut m.bad, mut m.host, move v) }
-        'o' => if nlen == 6u64 && hdr_eq_ci(bs, ns, ne, "origin") { let v = hdr_lower_str(bs, vs, ve); hdr_set_once(mut seen.orig, mut m.bad, mut m.origin, move v) }
-        'r' => if nlen == 7u64 && hdr_eq_ci(bs, ns, ne, "referer") { let v = hdr_lower_str(bs, vs, ve); hdr_set_once(mut seen.ref_hdr, mut m.bad, mut m.referer, move v) }
-        's' => if nlen == 14u64 && hdr_eq_ci(bs, ns, ne, "sec-fetch-site") { let v = hdr_lower_str(bs, vs, ve); hdr_set_once(mut seen.fs, mut m.bad, mut m.fetch_site, move v) }
+    if hdr_has_ctl(bs, vs, ve, true) { m.bad = true; return }
+    let nlen = colon - ls
+    match hdr_lower_b(bs[ls]) {
+        'c' | 'a' => parse_hdr_c_or_a(mut m, mut seen, raw, bs, ls, colon, vs, ve)
+        't' => if nlen == 17u64 && hdr_eq_ci(bs, ls, colon, "transfer-encoding") { m.bad = true }
+        'h' => if nlen == 4u64 && hdr_eq_ci(bs, ls, colon, "host") { let v = hdr_lower_str(bs, vs, ve); hdr_set_once(mut seen.host, mut m.bad, mut m.host, move v) }
+        'o' => if nlen == 6u64 && hdr_eq_ci(bs, ls, colon, "origin") { let v = hdr_lower_str(bs, vs, ve); hdr_set_once(mut seen.orig, mut m.bad, mut m.origin, move v) }
+        'r' => if nlen == 7u64 && hdr_eq_ci(bs, ls, colon, "referer") { let v = raw[vs..ve].clone(); hdr_set_once(mut seen.ref_hdr, mut m.bad, mut m.referer, move v) }
+        's' => if nlen == 14u64 && hdr_eq_ci(bs, ls, colon, "sec-fetch-site") { let v = hdr_lower_str(bs, vs, ve); hdr_set_once(mut seen.fs, mut m.bad, mut m.fetch_site, move v) }
+        'i' => if nlen == 13u64 && hdr_eq_ci(bs, ls, colon, "if-none-match") { m.if_none_match = raw[vs..ve].clone() }
+        'e' => if nlen == 6u64 && hdr_eq_ci(bs, ls, colon, "expect") && hdr_eq_ci(bs, vs, ve, "100-continue") { m.expect_100 = true }
         _ => {}
     }
+}
+
+priv fn parse_req_line_bytes(mut m: HeaderMeta, raw: str, bs: [u8], r0s: u64, r0e: u64) {
+    if r0s >= r0e || hdr_has_ctl(bs, r0s, r0e, false) { m.bad = true; return }
+    let sp1 = hdr_find_byte(bs, r0s, r0e, ' ')
+    if sp1 >= r0e || !hdr_valid_method(bs, r0s, sp1) { m.bad = true; return }
+    let sp2 = hdr_find_byte(bs, sp1 + 1u64, r0e, ' ')
+    if sp2 <= sp1 + 1u64 || sp2 >= r0e || hdr_find_byte(bs, sp2 + 1u64, r0e, ' ') < r0e { m.bad = true; return }
+    if bs[sp1 + 1u64] != '/' { m.bad = true; return }
+    let v_len = r0e - (sp2 + 1u64)
+    if v_len == 8u64 && std.bytes.eq(bs[(sp2 + 1u64)..r0e], "HTTP/1.1") {
+        m.is_http11 = true
+    } else if v_len == 8u64 && std.bytes.eq(bs[(sp2 + 1u64)..r0e], "HTTP/1.0") {
+        m.is_http11 = false
+    } else {
+        m.bad = true; return
+    }
+    let q = hdr_find_byte(bs, sp1 + 1u64, sp2, '?')
+    let dec = url_decode(raw[(sp1 + 1u64)..q].clone())
+    let dbs: [u8] = dec
+    if hdr_has_ctl(dbs, 0u64, dbs.len, false) { m.bad = true; return }
+    m.method = hdr_intern_method(raw, bs, r0s, sp1)
+    m.path = move dec
+    if q < sp2 { m.query = raw[(q + 1u64)..sp2].clone() }
+}
+
+priv fn hdr_next_crlf_line(bs: [u8], pos: u64, n: u64) -> Option<(u64, u64)> {
+    let lf = hdr_find_byte(bs, pos, n, '\n')
+    if lf < n {
+        if lf == pos || bs[lf - 1u64] != '\r' { return .None }
+        return .Some((lf - 1u64, lf + 1u64))
+    }
+    let le = if lf > pos && bs[lf - 1u64] == '\r' { lf - 1u64 } else { lf }
+    .Some((le, n))
 }
 
 priv fn parse_headers_meta(hdr_block: str) -> HeaderMeta {
@@ -252,22 +362,18 @@ priv fn parse_headers_meta(hdr_block: str) -> HeaderMeta {
     let seen = HeaderSeen {}
     let bs: [u8] = hdr_block
     let n = bs.len
-    let line0_end = hdr_find_byte(bs, 0u64, n, '\n')
-    let (r0s, r0e) = hdr_trim_ws(bs, 0u64, line0_end)
-    let sp1 = hdr_find_byte(bs, r0s, r0e, ' ')
-    if sp1 < r0e {
-        m.method = hdr_block[r0s..sp1].clone()
-        let sp2 = hdr_find_byte(bs, sp1 + 1u64, r0e, ' ')
-        let q = hdr_find_byte(bs, sp1 + 1u64, sp2, '?')
-        m.path = url_decode(hdr_block[(sp1 + 1u64)..q].clone())
+    if n == 0u64 { m.bad = true; return m }
+    let .Some((c0_end, pos)) = hdr_next_crlf_line(bs, 0u64, n) else { m.bad = true; return m }
+    let (r0s, r0e) = hdr_trim_ws(bs, 0u64, c0_end)
+    parse_req_line_bytes(mut m, hdr_block, bs, r0s, r0e)
+    while !m.bad && !m.too_large && pos < n {
+        let .Some((le, next)) = hdr_next_crlf_line(bs, pos, n) else { m.bad = true; return m }
+        if le > pos { parse_header_line_bytes(mut m, mut seen, hdr_block, bs, pos, le) }
+        pos = next
     }
-    let pos = if line0_end < n { line0_end + 1u64 } else { n }
-    while pos < n {
-        let lf = hdr_find_byte(bs, pos, n, '\n')
-        let (ls, le) = hdr_trim_ws(bs, pos, lf)
-        if ls < le { parse_header_line_bytes(mut m, mut seen, hdr_block, bs, ls, le) }
-        pos = if lf < n { lf + 1u64 } else { n }
-    }
+    if m.bad || m.too_large { return m }
+    if (m.method == "GET" || m.method == "HEAD") && m.clen > 0u64 { m.bad = true; return m }
+    m.keep_alive = !seen.conn_close && (m.is_http11 || seen.conn_ka)
     m
 }
 
@@ -300,7 +406,7 @@ pub fn api_host_allowed(host_header: str, port: u16, bind_host: str, extra_csv: 
     bloodkit.http.is_allowed_host(host_header, port, bind_host, extra_csv)
 }
 
-pub fn api_request_trusted(req: HttpRequest, port: u16, bind_host: str, api_tok: str, extra_hosts_csv: str) -> bool {
+priv fn api_request_trusted_cfg(req: HttpRequest, cfg: bloodkit.http.ServerConfig) -> bool {
     let bk_req = bloodkit.http.HttpRequest {
         method: req.method.clone(),
         path: req.path.clone(),
@@ -311,13 +417,17 @@ pub fn api_request_trusted(req: HttpRequest, port: u16, bind_host: str, api_tok:
         fetch_site: req.fetch_site.clone(),
         auth_header: req.auth_header.clone(),
     }
+    bloodkit.http.is_trusted_origin_or_referer(bk_req, cfg)
+}
+
+pub fn api_request_trusted(req: HttpRequest, port: u16, bind_host: str, api_tok: str, extra_hosts_csv: str) -> bool {
     let cfg = bloodkit.http.ServerConfig {
         bind_host: bind_host.clone(),
         port: port,
         api_token: api_tok.clone(),
         extra_hosts: extra_hosts_csv.clone(),
     }
-    bloodkit.http.is_trusted_origin_or_referer(bk_req, cfg)
+    api_request_trusted_cfg(req, cfg)
 }
 
 priv fn find_crlf_crlf(bs: [u8]) -> Option<u64> {
@@ -345,7 +455,9 @@ priv struct ServerCache {
     self_bin: str = ""
     api_tok: str = ""
     extra_hosts: str = ""
+    sec_cfg: bloodkit.http.ServerConfig = bloodkit.http.ServerConfig {}
     assets: Vec<StaticAsset> = []
+    ui_tag_json: str = ""
     doctor_json: str = ""
     doctor_at_ms: i64 = 0
     tables_user_json: str = ""
@@ -360,6 +472,7 @@ priv struct ServerCache {
     skill_headers: Vec<SkillInfo> = []
     skill_sig: str = ""
     skill_headers_at_ms: i64 = 0
+    default_skills_prompt: str = ""
     agents_json: str = ""
     agents_at_ms: i64 = 0
     agents_lite_json: str = ""
@@ -390,7 +503,7 @@ priv fn srv_invalidate_caches(mut cache: ServerCache, req: HttpRequest) {
     if req.path == "/api/tables/exec" || req.path.starts_with("/api/tables/") || req.path == "/api/migrate-openbot" {
         cache.tables_user_json = ""; cache.tables_all_json = ""; cache.tables_at_ms = 0
     }
-    if req.path == "/api/migrate-openbot" || req.path.starts_with("/api/skills") { cache.skills_json = ""; cache.skill_heads_json = ""; cache.skills_at_ms = 0; cache.skill_headers_at_ms = 0 }
+    if req.path == "/api/migrate-openbot" || req.path.starts_with("/api/skills") { cache.skills_json = ""; cache.skill_heads_json = ""; cache.skills_at_ms = 0; cache.skill_headers_at_ms = 0; cache.default_skills_prompt = "" }
     if req.path.starts_with("/api/agents") || req.path.starts_with("/api/approvals") || req.path == "/api/templates/apply" || req.path == "/api/migrate-openbot" {
         cache.agents_json = ""; cache.agents_at_ms = 0; cache.agents_lite_json = ""; cache.agents_lite_at_ms = 0; cache.doctor_at_ms = 0
     }
@@ -407,7 +520,12 @@ priv fn srv_guard(req: HttpRequest, cache: ServerCache) -> Option<HttpResponse> 
     }
     let needs_auth = !cache.api_tok.is_empty() && !(req.method == "GET" && req.path == "/api/health")
     if needs_auth && !comp_check_bearer(req.auth_header, cache.api_tok) { return .Some(http_error(401u16, "Unauthorized: valid Bearer token required")) }
-    if !api_request_trusted(req, cache.port, cache.bind_host, cache.api_tok, cache.extra_hosts) {
+    let trusted = if cache.sec_cfg.port == cache.port && cache.port > 0u16 {
+        api_request_trusted_cfg(req, cache.sec_cfg)
+    } else {
+        api_request_trusted(req, cache.port, cache.bind_host, cache.api_tok, cache.extra_hosts)
+    }
+    if !trusted {
         return .Some(http_error(403u16, "Forbidden: cross-origin request to the bloodbot API"))
     }
     .None

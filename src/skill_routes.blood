@@ -2,7 +2,7 @@ namespace bloodbot
 
 // MCP tools and HTTP routes over skill_tools.blood.
 
-priv fn sk_specs(mut w: std.json.Writer) {
+priv fn sk_specs(mut w: Vec<ToolSpec>) {
     push_tool_spec(mut w, "list_skills", "List skills: name, description, scope, path and whether each is on", r#"{"type":"object","properties":{}}"#)
     push_tool_spec(mut w, "read_skill", "Read one skill's full SKILL.md instructions by name", r#"{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}"#)
     push_tool_spec(mut w, "create_skill", "Save a reusable workflow as a skill (SKILL.md) that every agent can use from its next turn. Keep steps generic, with no personal data", r#"{"type":"object","properties":{"name":{"type":"string","description":"Letters, digits, - and _"},"description":{"type":"string","description":"One line: when an agent should use it"},"body":{"type":"string","description":"Markdown steps the agent follows"}},"required":["name","description","body"]}"#)

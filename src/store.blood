@@ -4,6 +4,28 @@ namespace bloodbot
 // Store Opening & Schema Initialization (all system tables prefixed bb_)
 // ---------------------------------------------------------------------------
 
+priv const STORE_SCHEMA_VERSION: i64 = 2i64
+
+priv fn store_user_version(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query("PRAGMA user_version")?
+    if rs.rows.is_empty() { 0i64 } else { row_i64(rs.rows[0u64], 0u64) }
+}
+
+priv fn store_has_fast_guard(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('bb_reactions', 'idx_bb_active_runs_started', 'idx_bb_mailbox_status')")?
+    !rs.rows.is_empty() && row_i64(rs.rows[0u64], 0u64) >= 3i64
+}
+
+priv fn open_store_migrate(db_path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error } {
+    let db = bloodkit.sqlite.open_wal_db(db_path)?
+    let res = try init_schema_tx(mut db)
+    if res is .Err(e) {
+        bsqlite.Database.close(move db)
+        fail e
+    }
+    db
+}
+
 pub fn open_store(db_path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error } {
     let db = bloodkit.sqlite.open_wal_db(db_path)?
     let res = try init_schema(mut db)
@@ -23,13 +45,20 @@ pub fn open_store_ro(db_path: str) -> bsqlite.Database needs { std.sys.Fs, std.s
     if exists {
         match move try bsqlite.Database.open(db_path) {
             .Ok(db) => {
-                // An older file (missing newest tables/indexes/FTS5) falls
-                // through to open_store, which migrates it once.
-                let probe = try db.query("SELECT COUNT(*) FROM sqlite_master WHERE (type = 'table' AND name IN ('bb_reactions', 'bb_waits', 'bb_dashboards', 'bb_sites', 'bb_agent_skills', 'bb_agent_tasks', 'bb_messages_fts')) OR (type = 'index' AND name = 'idx_bb_active_runs_started') OR (type = 'table' AND name = 'bb_agents' AND sql LIKE '%extra_json%')")
-                if probe is .Ok(rs) && !rs.rows.is_empty() && row_i64(rs.rows[0u64], 0u64) >= 9i64 {
+                // Fast-path via PRAGMA user_version (1 integer check); verify
+                // critical secondary index so legacy/partial DBs upgrade cleanly.
+                let ver = try { store_user_version(mut db)? } catch { _ => 0i64 }
+                if ver >= STORE_SCHEMA_VERSION && (try { store_has_fast_guard(mut db)? } catch { _ => false }) {
                     return db
                 }
+                if ver == 0i64 {
+                    let probe = try db.query("SELECT COUNT(*) FROM sqlite_master WHERE (type = 'table' AND name IN ('bb_reactions', 'bb_waits', 'bb_dashboards', 'bb_sites', 'bb_agent_skills', 'bb_agent_tasks', 'bb_messages_fts')) OR (type = 'index' AND name IN ('idx_bb_active_runs_started', 'idx_bb_mailbox_status')) OR (type = 'table' AND name = 'bb_agents' AND sql LIKE '%extra_json%')")
+                    if probe is .Ok(rs) && !rs.rows.is_empty() && row_i64(rs.rows[0u64], 0u64) >= 10i64 {
+                        return db
+                    }
+                }
                 bsqlite.Database.close(move db)
+                return open_store_migrate(db_path)?
             }
             .Err(_) => ()
         }
@@ -63,19 +92,30 @@ priv fn init_messages_fts(mut db: bsqlite.Database) needs { std.sys.Fs } fails {
     }
 }
 
-pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
-    // Probe the newest tables, FTS5 index, and secondary index: an older
-    // database missing any of them gets the whole (IF NOT EXISTS) schema pass.
-    let probe = db.query("SELECT COUNT(*) FROM sqlite_master WHERE (type = 'table' AND name IN ('bb_reactions', 'bb_library', 'bb_library_folders', 'bb_sections', 'bb_settings', 'bb_waits', 'bb_dashboards', 'bb_sites', 'bb_agent_skills', 'bb_agent_tasks', 'bb_messages_fts')) OR (type = 'index' AND name = 'idx_bb_active_runs_started') OR (type = 'table' AND name = 'bb_agents' AND sql LIKE '%extra_json%')")?
-    if !probe.rows.is_empty() && row_i64(probe.rows[0u64], 0u64) >= 13i64 {
-        return
-    }
+priv fn init_schema_tx(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
     let own_tx = !db.is_in_transaction() && (try { let _ = db.exec("BEGIN IMMEDIATE")?; true } catch { _ => false })
     let res = try init_schema_body(mut db)
+    if res.is_ok() {
+        let _v = try db.exec("PRAGMA user_version = 2")
+    }
     if own_tx {
         let _end = try db.exec(if res.is_ok() { "COMMIT" } else { "ROLLBACK" })
     }
     res?
+}
+
+pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    // Fast-path: PRAGMA user_version + 3-name guard skips the full 14-predicate LIKE probe.
+    if store_user_version(mut db)? >= STORE_SCHEMA_VERSION && store_has_fast_guard(mut db)? {
+        return
+    }
+    // Legacy DBs (user_version == 0) fall back to the full sqlite_master probe.
+    let probe = db.query("SELECT COUNT(*) FROM sqlite_master WHERE (type = 'table' AND name IN ('bb_reactions', 'bb_library', 'bb_library_folders', 'bb_sections', 'bb_settings', 'bb_waits', 'bb_dashboards', 'bb_sites', 'bb_agent_skills', 'bb_agent_tasks', 'bb_messages_fts')) OR (type = 'index' AND name IN ('idx_bb_active_runs_started', 'idx_bb_mailbox_status')) OR (type = 'table' AND name = 'bb_agents' AND sql LIKE '%extra_json%')")?
+    if !probe.rows.is_empty() && row_i64(probe.rows[0u64], 0u64) >= 14i64 {
+        let _v = try db.exec("PRAGMA user_version = 2")
+        return
+    }
+    init_schema_tx(mut db)?
 }
 
 priv fn init_schema_body(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -187,6 +227,7 @@ priv fn init_schema_body(mut db: bsqlite.Database) needs { std.sys.Fs } fails { 
             reply_to_id TEXT NOT NULL DEFAULT '', created_ms INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS idx_bb_mailbox_to ON bb_mailbox(to_agent, status, created_ms);
+        CREATE INDEX IF NOT EXISTS idx_bb_mailbox_status ON bb_mailbox(status, to_agent);
         CREATE TABLE IF NOT EXISTS bb_active_runs (
             id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, agent_id TEXT NOT NULL, parent_run_id TEXT NOT NULL DEFAULT '',
             trace_id TEXT NOT NULL DEFAULT '', role TEXT NOT NULL DEFAULT 'agent', prompt TEXT NOT NULL DEFAULT '',

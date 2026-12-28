@@ -154,7 +154,7 @@ pub fn lib_image_result(text: str) -> mcp.Tool.Result {
     mcp.Tool.Result { content: [mcp.Content.Image { data_base64: data, mime_type: parts[0u64].clone() }, mcp.Content.Text { text: caption }] }
 }
 
-pub fn lib_push_tools(mut w: std.json.Writer) {
+pub fn lib_push_tools(mut w: Vec<ToolSpec>) {
     push_tool_spec(mut w, "list_library", "List files in the shared file library (uploads and agent files from every chat), newest first, with folders and counts", r#"{"type":"object","properties":{"folder":{"type":"string","description":"Folder name, empty for Unsorted, * for all (default)"},"q":{"type":"string","description":"Match file name, chat title or folder"},"limit":{"type":"integer"}}}"#)
     push_tool_spec(mut w, "list_library_folders", "List file library folders with their file counts", r#"{"type":"object","properties":{}}"#)
     push_tool_spec(mut w, "organize_library", "Sort library files: move ids into a folder (made if missing, empty folder = Unsorted), or create, rename or delete a folder (its files go to Unsorted)", r#"{"type":"object","properties":{"action":{"type":"string","enum":["move","create","rename","delete"]},"ids":{"type":"array","items":{"type":"string"}},"folder":{"type":"string"},"name":{"type":"string"},"to":{"type":"string"}},"required":["action"]}"#)

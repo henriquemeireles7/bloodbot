@@ -91,10 +91,7 @@ priv fn wrk_ensure_dir(path: str) needs { std.sys.Fs } {
 }
 
 priv fn wrk_last_stream_seq(stream_path: str) -> i64 needs { std.sys.Fs } {
-    if stream_path.is_empty() { return 0 }
-    let evs = read_stream_events(stream_path, 0)
-    if evs.is_empty() { return 0 }
-    evs[evs.len() - 1u64].seq
+    runs_last_seq_fast(stream_path)
 }
 
 priv fn wrk_redact(s: str) -> str {
@@ -286,21 +283,13 @@ pub fn start_async_run(
     }
 }
 
-// Start the worker through a short-lived sh (a double fork). The worker is
-// adopted by init, so a long-running server never collects zombie workers, and
-// inherits sh's own process group (`own_group: true`) without invoking `set -m`
-// (which triggers SIGTTOU and deadlocks when the server runs attached to a PTY).
-// Arguments are passed as positional parameters, never spliced into the script.
-const WRK_LAUNCH_SH: str = "log=\"$1\"; shift; \"$@\" </dev/null >/dev/null 2>>\"$$log\" & echo $!"
+// Spawn the worker directly as a detached process in its own process group
+// (zero /bin/sh double-fork, zero set -m PTY SIGTTOU deadlock). Stderr appends
+// straight to `log_path` via Stream.File and detach() returns the worker PID.
 const WRK_LAUNCH_TIMEOUT_NS: u64 = 5_000_000_000u64
 
 priv fn wrk_launch(bin: str, db_path: str, run_id: str, thread_id: str, log_path: str) -> Result<i64, str> needs { std.sys.Process } {
-    let cmd = std.sys.command("/bin/sh") // clot-ok: static WRK_LAUNCH_SH detaches worker with positional argv
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, WRK_LAUNCH_SH)
-    std.sys.arg(mut cmd, "bloodbot-launch")
-    std.sys.arg(mut cmd, log_path)
-    std.sys.arg(mut cmd, bin)
+    let cmd = std.sys.command(bin)
     std.sys.arg(mut cmd, "_exec-run")
     std.sys.arg(mut cmd, "--db")
     std.sys.arg(mut cmd, db_path)
@@ -312,37 +301,28 @@ priv fn wrk_launch(bin: str, db_path: str, run_id: str, thread_id: str, log_path
     }
     let opts = std.sys.SpawnOptions {
         stdin: std.sys.StdinMode.Null,
-        stdout: std.sys.Stream.Capture,
-        stderr: std.sys.Stream.Null,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.File { path: log_path.clone(), append: true },
         own_group: true,
         reset_sigpipe: true,
+        detached: true,
     }
     let spawned: Result<std.sys.IoChild, str> = try { .Ok(std.sys.spawn_io(cmd, opts)?) } catch {
         std.sys.IoError { kind, path } => .Err("failed to spawn worker (${bin}: ${kind} ${path})")
     }
     match move spawned {
         .Err(msg) => .Err(msg)
-        .Ok(child) => {
-            // Read until the pipe closes (sh exits right after printing the pid;
-            // the worker's stdout is /dev/null), then reap sh with a blocking
-            // wait. This avoids run_status's 10 ms exit polling on every spawn.
-            let pid_text = wrk_read_launch_pid(mut child)
-            let _ = try std.sys.IoChild.wait(move child)
-            let pid = parse_i64_or(pid_text.trim(), 0)
-            if pid <= 0 { .Err("failed to start worker (${bin})") } else { .Ok(pid) }
+        .Ok(child) => match move std.sys.IoChild.detach(move child) {
+            .Ok(pid_u32) => {
+                let pid = pid_u32.to_i64()
+                if pid <= 0 { .Err("failed to start worker (${bin})") } else { .Ok(pid) }
+            }
+            .Err(std.sys.IoDetachError { child: c, error: e }) => {
+                std.sys.IoChild.abort(move c)
+                .Err("failed to detach worker (${bin}: ${e.kind})")
+            }
         }
     }
-}
-
-priv fn wrk_read_launch_pid(mut child: std.sys.IoChild) -> str {
-    let buf = std.bytes.Bytes.with_capacity(32u64)
-    let reads: i64 = 0
-    while reads < 16 {
-        let n: u64 = try { child.read_stdout_within(mut buf, WRK_LAUNCH_TIMEOUT_NS)? } catch { std.sys.IoError { .. } => 0u64 }
-        if n == 0u64 { break }
-        reads = reads + 1
-    }
-    std.text.from_utf8_lossy(buf.view_of())
 }
 
 // The run's own bookkeeping retries a busy write lock (see store_busy_backoff).

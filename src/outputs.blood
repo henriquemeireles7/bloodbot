@@ -393,7 +393,7 @@ priv fn out_upsert_dash_cursor(mut db: bsqlite.Database, args: Option<std.json.C
 // MCP Tool Specs & Dispatch
 // ---------------------------------------------------------------------------
 
-pub fn out_specs(mut w: std.json.Writer) {
+pub fn out_specs(mut w: Vec<ToolSpec>) {
     push_tool_spec(mut w, "dashboard", "Create or update a persistent dashboard card by slug or id (kinds: metric, chart, table, markdown, status)", r#"{"type":"object","properties":{"id":{"type":"string"},"slug":{"type":"string"},"title":{"type":"string"},"subtitle":{"type":"string"},"kind":{"type":"string","enum":["metric","chart","table","markdown","status"]},"value_text":{"type":"string"},"delta_text":{"type":"string"},"body_md":{"type":"string"},"chart_json":{"description":"JSON string or object for chart data"},"agent_id":{"type":"string"},"pinned":{"type":"boolean"},"sort_order":{"type":"integer"}},"required":["title"]}"#)
     push_tool_spec(mut w, "list_dashboards", "List saved dashboard cards sorted by pinned, sort_order, and updated_ms", r#"{"type":"object","properties":{"agent_id":{"type":"string"},"kind":{"type":"string"}}}"#)
     push_tool_spec(mut w, "delete_dashboard", "Delete a dashboard card by id or slug", r#"{"type":"object","properties":{"id":{"type":"string"},"slug":{"type":"string"}}}"#)

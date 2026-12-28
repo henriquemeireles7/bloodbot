@@ -514,7 +514,7 @@ pub fn hub_health(
 // MCP Tools (`hub_list`, `hub_connect`, `hub_disconnect`, `hub_health`)
 // ---------------------------------------------------------------------------
 
-priv fn hub_push_tools(mut w: std.json.Writer) {
+priv fn hub_push_tools(mut w: Vec<ToolSpec>) {
     push_tool_spec(mut w, "hub_list", "List all 6 first-class Ecosystem MCP Hub apps (freewill, clot, eddy, stucky, yaptocash, scaly) with live binary discovery and connection status", r#"{"type":"object","properties":{}}"#)
     push_tool_spec(mut w, "hub_connect", "Connect one Ecosystem MCP Hub app (or 'all' ready apps) into bb_mcp_servers so every agent gets its tools on the next turn", r#"{"type":"object","properties":{"id":{"type":"string","description":"App id (freewill|clot|eddy|stucky|yaptocash|scaly) or 'all'"},"command":{"type":"string","description":"Optional custom binary path"},"args":{"type":"array","items":{"type":"string"}},"env_keys":{"type":"array","items":{"type":"string"}}},"required":["id"]}"#)
     push_tool_spec(mut w, "hub_disconnect", "Disconnect one Ecosystem MCP Hub app (or 'all') from bb_mcp_servers", r#"{"type":"object","properties":{"id":{"type":"string","description":"App id or 'all'"}},"required":["id"]}"#)

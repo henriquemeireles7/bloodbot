@@ -3,7 +3,7 @@ namespace bloodbot
 // MCP tools and HTTP routes over settings_tools.blood. No tool or route ever
 // returns a key value: save_api_key answers with the name and a masked hint.
 
-priv fn st_specs(mut w: std.json.Writer) {
+priv fn st_specs(mut w: Vec<ToolSpec>) {
     push_tool_spec(mut w, "read_settings", "Read the Settings page: commit co-author, external MCP servers, API key names with masked hints (never values) and paired companion nodes", r#"{"type":"object","properties":{}}"#)
     push_tool_spec(mut w, "list_mcp_servers", "List the external MCP servers agents get", r#"{"type":"object","properties":{}}"#)
     push_tool_spec(mut w, "save_mcp_server", "Add an external MCP server, or change one by name or id; only the fields you pass change. Agents get it from their next turn", r#"{"type":"object","properties":{"id":{"type":"string"},"name":{"type":"string"},"command":{"type":"string"},"args":{"type":"array","items":{"type":"string"}},"env_keys":{"type":"array","items":{"type":"string"},"description":"Names of environment variables passed to the server"},"enabled":{"type":"boolean"}},"required":["name"]}"#)

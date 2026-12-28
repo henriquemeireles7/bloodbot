@@ -19,7 +19,7 @@ pub struct LiveSink {
     // writer (a mid-run steer) appended, so seq must be re-read first.
     pub known_len: u64 = 0u64
     // Reply text read but not yet written; one read step's deltas become one event.
-    pub pending: str = ""
+    pub pending: std.bytes.Bytes = std.bytes.Bytes.new()
 }
 
 // The meta payload of a tool_start / tool_done event.
@@ -39,14 +39,14 @@ pub fn live_active(sink: LiveSink) -> bool { !sink.path.is_empty() }
 // Queues reply text; live_flush writes it as one delta event.
 pub fn live_delta(mut sink: LiveSink, text: str) {
     if sink.path.is_empty() || text.is_empty() { return }
-    sink.pending = "${sink.pending}${text}"
+    sink.pending.push_str(text)
     sink.deltas += 1
 }
 
 pub fn live_flush(mut sink: LiveSink) needs { std.sys.Fs, std.sys.Clock } {
     if sink.pending.is_empty() { return }
-    let txt = sink.pending.clone()
-    sink.pending = ""
+    let txt = std.text.from_utf8_lossy(sink.pending.view_of())
+    sink.pending.clear()
     live_write(mut sink, "delta", txt, "")
 }
 

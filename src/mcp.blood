@@ -89,33 +89,23 @@ pub fn mcp_structured_for(text: str) -> str {
     } catch { std.json.Bad { .. } => "" }
 }
 
+pub struct ToolSpec {
+    pub name: str
+    pub desc: str
+    pub schema: str
+}
+
 priv fn push_tool_spec(
-    mut w: std.json.Writer,
+    mut out: Vec<ToolSpec>,
     name: str,
     desc: str,
     schema_raw: str,
 ) {
-    w.begin_object()
-    w.field_str("name", name)
-    w.field_str("description", desc)
-    try {
-        w.field_raw("inputSchema", schema_raw)?
-    } catch {
-        std.json.Bad { .. } => {
-            w.key("inputSchema")
-            w.begin_object()
-            w.field_str("type", "object")
-            w.end_object()
-        }
-    }
-    w.end_object()
+    out.push(ToolSpec { name: name.clone(), desc: desc.clone(), schema: schema_raw.clone() })
 }
 
-priv fn mcp_tools_list_result() -> str {
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.key("tools")
-    w.begin_array()
+priv fn mcp_collect_tool_specs() -> Vec<ToolSpec> {
+    let w = Vec.with_capacity<ToolSpec>(112u64)
     push_tool_spec(mut w, "board_open", "Open a new task on the BloodBot work board", r#"{"type":"object","properties":{"title":{"type":"string"},"project":{"type":"string"},"owner":{"type":"string"},"kind":{"type":"string"},"tags":{"type":"string"},"priority":{"type":"integer"},"parent_id":{"type":"string"},"why":{"type":"string"},"proof_plan":{"type":"string"}},"required":["title"]}"#)
     push_tool_spec(mut w, "board_claim", "Claim an open board task for an agent", r#"{"type":"object","properties":{"task_id":{"type":"string"},"owner":{"type":"string"}},"required":["task_id","owner"]}"#)
     push_tool_spec(mut w, "board_done", "Close a board task with structured proof and lesson", r#"{"type":"object","properties":{"task_id":{"type":"string"},"result":{"type":"string"},"proof_ref":{"type":"string"},"what_changed":{"type":"string"},"unchecked":{"type":"string"},"lesson":{"type":"string"},"speed_note":{"type":"string"}},"required":["task_id","result"]}"#)
@@ -133,9 +123,7 @@ priv fn mcp_tools_list_result() -> str {
     push_tool_spec(mut w, "usage_summary", "Return aggregated token and turn usage across providers and agents", r#"{"type":"object","properties":{}}"#)
     push_tool_spec(mut w, "list_traces", "List recent execution trace spans", r#"{"type":"object","properties":{"trace_id":{"type":"string"},"agent_id":{"type":"string"},"limit":{"type":"integer"}}}"#)
     mcp04_push_tools(mut w)
-    w.end_array()
-    w.end_object()
-    w.finish()
+    w
 }
 
 priv fn arg_str(args: Option<std.json.Cursor>, key: str, fallback: str) -> str {
@@ -478,28 +466,22 @@ pub struct McpBridge {
     no_required: Set<str>
 }
 
-// Every tool in `mcp_tools_list_result`, as catalog entries + raw schema strings
-// (parsed lazily into std.json.Value on first call to each tool) + zero-arg fast-path set.
+// Build catalog entries directly from ToolSpec structs without serializing and
+// re-parsing the ~35 KB tools/list JSON payload on every mcp-bridge startup.
 priv fn mcp_catalog_tools(mut raw_schemas: std.Map<str, str>, mut no_required: Set<str>) -> Vec<mcp.Tool> fails { mcp.Error } {
-    let out: Vec<mcp.Tool> = []
-    let raw = mcp_tools_list_result()
-    let bytes: [u8] = raw
-    let parsed = try {
-        let tools = std.json.Cursor.new(bytes).field("tools")?
-        while tools.next_elem()? is .Some(t) {
-            let name = t.str_or("name", "")?
-            let desc = t.str_or("description", "")?
-            let schema = std.text.from_utf8_lossy(t.field("inputSchema")?.raw()?)
-            raw_schemas.insert(name.clone(), schema.clone())
-            if !schema.contains("\"required\"") { let _ = no_required.insert(name.clone()) }
-            out.push(mcp.Tool.new(name, desc, mcp.Schema.parse(schema)?))
+    let specs = mcp_collect_tool_specs()
+    let out = Vec.with_capacity<mcp.Tool>(specs.len())
+    let empty_schema = r#"{"type":"object","properties":{}}"#
+    for sp in move specs {
+        raw_schemas.insert(sp.name.clone(), sp.schema.clone())
+        if !sp.schema.contains("\"required\"") { let _ = no_required.insert(sp.name.clone()) }
+        let sch = if sp.schema == empty_schema {
+            mcp.Schema.empty_object()
+        } else {
+            mcp.Schema.parse(sp.schema)?
         }
-        true
-    } catch {
-        std.json.Bad { .. } => false
-        mcp.Error { kind, message } => fail mcp.Error { kind, message }
+        out.push(mcp.Tool.new(sp.name, sp.desc, move sch))
     }
-    if !parsed { fail mcp.Error { kind: .InvalidSchema, message: "tools list is not valid JSON" } }
     out
 }
 
