@@ -96,3 +96,16 @@ Rules for ticking an item:
 ## After parity: our own spin (do not start before the list above is done)
 - Deploy apps from bloodbot onto our own servers (`clot`: CI/CD and infra in Blood)
 - Native desktop shell with live streaming
+
+## Cutover Hardening & Production Readiness
+
+All 8 self-hosted cutover blockers are landed and verified ahead of the 48-hour shadow window (see [`docs/REMOTE-ACCESS.md`](REMOTE-ACCESS.md) and [`docs/CUTOVER-CHECKLIST.md`](CUTOVER-CHECKLIST.md)):
+
+1. **CRM & Channel Inbox wake bridge (`a173f8c`)** — `/api/crm/wake` webhook ingestion with HMAC verification and Four-Stops guard.
+2. **Live fleet status + ETag/SSE (`55c45af`)** — MCP `list_agents` parity, expired wait exclusion, `304 Not Modified` digests, and `/api/agents/status/stream`.
+3. **Reactive wakeup engine (`26df05d`)** — Idempotent `bb_reactive_wakes` dispatch for event waits and background tasks (`start_task`, `message_task`, `close_task`) with active-turn steering and load guard.
+4. **Signed remote auth & mobile PWA (`6dbd45e`)** — Salted password hash (`bloodbot auth-hash`), `HttpOnly`/`Secure` `bb_session` cookies, Tailscale/Caddy proxy & CSRF guards, and iPhone Safari PWA login gate.
+5. **Browser & TOTP 2FA parity (`4bf94e5`)** — RFC 6238 TOTP injection via saved logins without exposing secrets to agents, plus screenshot & browser MCP parity.
+6. **Mac Companion parity (`1aa1e99`)** — `user_computer` MCP (`health`, `list`, `read`/`write`, gated `screenshot`) and `bloodbot companion-plist` LaunchAgent installer.
+7. **Hardened agent controls & Wave 2 web UI (`78761a6`, `77e02d7`)** — Run-settings narrowing enforcement, per-agent skills lifecycle, `add_agent_folders` approval flow, and Mission Control history search reader (`Cmd+Shift+F`).
+8. **Routine lifecycle signals & runs history (`d08ce69`)** — `routine_no_update`, `routine_report_failure` (secret-redacted + trace spans), `complete_routine`, webhook parity, and `/api/routines/:id/runs`.

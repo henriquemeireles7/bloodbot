@@ -425,3 +425,151 @@ test "bench_speed_rounds: measure HTTP header parse, SQL readonly guard, and FTS
         std.sys.Stdio.eprintln("BENCH t1_http_hdr_5000_us=${t1_us} t2_sql_old_5000_us=${t2_old_us} t2_sql_new_5000_us=${t2_us} t3_msg_search_50_us=${t3_us} t3b_hist_recent_50_us=${t3b_us} rss_kb=${rss_kb}")
     }
 }
+
+test "speed round 2: history_search SQL GROUP BY, O(T) merge, substr preview, and covering task index" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        upsert_agent(mut db, perf_mock_agent("ag_sr2"))?
+
+        // Covering index idx_bb_agent_tasks_thread(thread_id, id) is installed
+        let idx_rs = db.query("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_bb_agent_tasks_thread'")?
+        assert !idx_rs.rows.is_empty() && row_str(idx_rs.rows[0u64], 0u64).contains("(thread_id, id)")
+
+        // Multi-match thread with out-of-order timestamps + title-only thread + dual match + multi-KB body
+        create_thread(mut db, Thread { id: "th_m", agent_id: "ag_sr2", title: "Ordinary", created_ms: 100, updated_ms: 350 })?
+        add_message(mut db, Message { id: "m_1", thread_id: "th_m", agent_id: "ag_sr2", role: "user", content: "cutover_token oldest hit", created_ms: 100 })?
+        add_message(mut db, Message { id: "m_2", thread_id: "th_m", agent_id: "ag_sr2", role: "assistant", content: "cutover_token newest hit wins", created_ms: 300 })?
+        add_message(mut db, Message { id: "m_3", thread_id: "th_m", agent_id: "ag_sr2", role: "user", content: "cutover_token middle hit", created_ms: 200 })?
+
+        create_thread(mut db, Thread { id: "th_title", agent_id: "ag_sr2", title: "cutover_token title only", created_ms: 50, updated_ms: 250 })?
+        create_thread(mut db, Thread { id: "th_both", agent_id: "ag_sr2", title: "cutover_token dual", created_ms: 50, updated_ms: 450 })?
+        add_message(mut db, Message { id: "m_both", thread_id: "th_both", agent_id: "ag_sr2", role: "user", content: "cutover_token dual body", created_ms: 400 })?
+
+        let big = std.text.Builder.new()
+        big.push_str("cutover_token prefix ")
+        for _k in 0i64..400i64 { big.push_str("0123456789") }
+        create_thread(mut db, Thread { id: "th_big", agent_id: "ag_sr2", title: "Big", created_ms: 10, updated_ms: 150 })?
+        add_message(mut db, Message { id: "m_big", thread_id: "th_big", agent_id: "ag_sr2", role: "assistant", content: big.finish(), created_ms: 150 })?
+
+        let res = history_search(mut db, "cutover_token", "ag_sr2", 20, 0)?
+        assert res.total == 4i64 && res.items.len() == 4u64
+        // Strictly descending by best_ms: th_both(400), th_m(300), th_title(250), th_big(150)
+        assert res.items[0u64].thread_id == "th_both" && res.items[0u64].match_count == 1i64
+        assert res.items[1u64].thread_id == "th_m" && res.items[1u64].match_count == 3i64 && res.items[1u64].snippet.contains("newest hit wins")
+        assert res.items[2u64].thread_id == "th_title" && res.items[2u64].match_count == 1i64 && res.items[2u64].snippet.contains("title only")
+        assert res.items[3u64].thread_id == "th_big" && res.items[3u64].snippet.len() <= 163u64 && res.items[3u64].snippet.ends_with("...") && res.items[3u64].last_message_preview.len() <= 163u64
+
+        // Benchmark: 50 keyword searches across 20 threads x 50 messages (1000 rows, multi-match + title merge)
+        let _ = db.exec("BEGIN IMMEDIATE")?
+        for t in 0i64..20i64 {
+            let tid = "th_sr2_${t}"
+            let ttl = if t % 4i64 == 0i64 { "sr2_merge_key title ${t}" } else { "Topic ${t}" }
+            let _ = db.exec_params("INSERT INTO bb_threads (id, agent_id, title, status, created_ms, updated_ms) VALUES (?, 'ag_sr2', ?, 'idle', ?, ?)", [sql_text(tid), sql_text(ttl), sql_int(1000 + t), sql_int(5000 + t * 10)])?
+            for m in 0i64..50i64 {
+                let txt = if t % 2i64 == 1i64 && m % 5i64 == 0i64 { "sr2_merge_key match ${t}-${m}" } else { "background filler ${t}-${m}" }
+                let _ = db.exec_params("INSERT INTO bb_messages (id, thread_id, agent_id, role, content, created_ms) VALUES (?, ?, 'ag_sr2', 'assistant', ?, ?)", [sql_text("msr2_${t}_${m}"), sql_text(tid), sql_text(txt), sql_int(5000 + t * 50 + m)])?
+            }
+        }
+        let _ = db.exec("COMMIT")?
+        let t0 = std.sys.Clock.wall().ns
+        let last_total = 0i64
+        for _i in 0i64..50i64 {
+            let hr = history_search(mut db, "sr2_merge_key", "ag_sr2", 20, 0)?
+            last_total = hr.total
+        }
+        let sr2_us = (std.sys.Clock.wall().ns - t0) / 1000i64
+        assert last_total == 15i64 && sr2_us < 2_000_000i64
+        std.sys.Stdio.eprintln("BENCH_SR2 hist_search_50_us=${sr2_us}")
+    }
+}
+
+test "speed round 3: lazy routine DDL, grouped routine views, zero-alloc ETag digest, and single-clock tick" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        upsert_agent(mut db, perf_mock_agent("ag_sr3"))?
+
+        // 1. Legacy v3 fallback: dropping bb_routine_runs recovers cleanly on read/write/delete
+        let r0 = Routine { id: "rtn_leg", agent_id: "ag_sr3", name: "Legacy", schedule: "@hourly", prompt: "Ping", enabled: true, created_ms: 100 }
+        upsert_routine(mut db, r0.clone())?
+        let _ = db.exec("DROP TABLE bb_routine_runs")?
+        let v_leg = rsig_routine_view(mut db, r0.clone())
+        assert v_leg.id == "rtn_leg" && v_leg.failure_count == 0i64
+        let _ = db.exec("DROP TABLE bb_routine_runs")?
+        let leg_rtns: Vec<Routine> = [r0.clone()]
+        let vs_leg = rsig_routine_views(mut db, leg_rtns.view_of())
+        assert vs_leg.len() == 1u64 && vs_leg[0u64].id == "rtn_leg"
+        let _ = db.exec("DROP TABLE bb_routine_runs")?
+        assert list_routine_runs(mut db, "rtn_leg", 10)?.is_empty()
+        let _ = db.exec("DROP TABLE bb_routine_runs")?
+        rsig_record_run_quiet(mut db, "rtn_leg", "run_l1", "ok", "recovered", 500)
+        assert list_routine_runs(mut db, "rtn_leg", 10)?.len() == 1u64
+        let _ = db.exec("DROP TABLE bb_routine_runs")?
+        rsig_delete_runs_for_routine(mut db, "rtn_leg")
+
+        // 2. Grouped rsig_routine_views picks newest outcome/note & accurate failure_count across 20 routines x 25 runs
+        let rtns: Vec<Routine> = []
+        let _ = db.exec("BEGIN IMMEDIATE")?
+        for i in 0i64..20i64 {
+            let rid = "rtn_sr3_${i}"
+            let r = Routine { id: rid.clone(), agent_id: "ag_sr3", name: "R${i}", schedule: "@hourly", prompt: "Go", enabled: true, created_ms: 100 + i }
+            upsert_routine(mut db, r.clone())?
+            rtns.push(r)
+            for k in 0i64..25i64 {
+                let out = if k % 5i64 == 0i64 { "failed" } else if k == 24i64 { "no_update" } else { "ok" }
+                let _ = db.exec_params("INSERT INTO bb_routine_runs (id, routine_id, run_id, outcome, note, created_ms) VALUES (?, ?, ?, ?, ?, ?)", [sql_text("rr_${i}_${k}"), sql_text(rid), sql_text("run_${k}"), sql_text(out), sql_text("note_${i}_${k}"), sql_int(1000 + k * 10)])?
+            }
+        }
+        let _ = db.exec("COMMIT")?
+        let t_rv0 = std.sys.Clock.wall().ns
+        let views: Vec<RoutineView> = []
+        for _iter in 0i64..50i64 {
+            views = rsig_routine_views(mut db, rtns.view_of())
+        }
+        let rv_us = (std.sys.Clock.wall().ns - t_rv0) / 1000i64
+        assert views.len() == 20u64 && rv_us < 2_000_000i64
+        assert views[0u64].last_outcome == "no_update" && views[0u64].last_note == "note_0_24" && views[0u64].failure_count == 5i64
+        assert views[19u64].last_outcome == "no_update" && views[19u64].last_note == "note_19_24" && views[19u64].failure_count == 5i64
+
+        // 3. Zero-alloc fleet_status_digest stability & sensitivity to all 4 integer fields
+        let base_row = AgentLiveStatus {
+            agent: perf_mock_agent("ag_sr3"), status: "working", active_run_id: "r1",
+            queued_messages: 2i64, queued_why: "2 unread", turn_started_at: 1000i64,
+            turn_elapsed_ms: 500i64, last_activity_at: 1500i64, open_waits: 1i64,
+        }
+        let d_base = perf_digest_one(base_row.clone())
+        assert d_base.starts_with("\"fs-") && d_base.ends_with("\"")
+        let r_el = base_row.clone(); r_el.turn_elapsed_ms = 99_999i64
+        assert perf_digest_one(r_el) == d_base
+        let r_q = base_row.clone(); r_q.queued_messages = 3i64
+        assert perf_digest_one(r_q) != d_base
+        let r_ts = base_row.clone(); r_ts.turn_started_at = 1001i64
+        assert perf_digest_one(r_ts) != d_base
+        let r_la = base_row.clone(); r_la.last_activity_at = 1501i64
+        assert perf_digest_one(r_la) != d_base
+        let r_ow = base_row.clone(); r_ow.open_waits = 2i64
+        assert perf_digest_one(r_ow) != d_base
+
+        let batch_rows: Vec<AgentLiveStatus> = []
+        for _j in 0i64..20i64 { batch_rows.push(base_row.clone()) }
+        let t_dg0 = std.sys.Clock.wall().ns
+        let last_tag = ""
+        for _j in 0i64..500i64 { last_tag = fleet_status_digest(batch_rows.view_of()) }
+        let dg_us = (std.sys.Clock.wall().ns - t_dg0) / 1000i64
+        assert last_tag.starts_with("\"fs-") && dg_us < 1_000_000i64
+        std.sys.Stdio.eprintln("BENCH_SR3 rtn_views_50_us=${rv_us} digest_500_us=${dg_us}")
+
+        // 4. Single-clock routine_tick_at honors ROUTINE_TICK_MS cleanly
+        let cache = ServerCache { last_routine_check_ms: 100_000i64 }
+        routine_tick_at(mut db, mut cache, ":memory:", 120_000i64)
+        assert cache.last_routine_check_ms == 100_000i64
+        routine_tick_at(mut db, mut cache, ":memory:", 160_000i64)
+        assert cache.last_routine_check_ms == 160_000i64
+    }
+}
+
+priv fn perf_digest_one(row: AgentLiveStatus) -> str {
+    let v: Vec<AgentLiveStatus> = [row.clone()]
+    fleet_status_digest(v.view_of())
+}

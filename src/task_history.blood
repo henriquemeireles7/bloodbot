@@ -106,7 +106,7 @@ pub fn ensure_agent_tasks_table(mut db: bsqlite.Database) needs { std.sys.Fs } f
             updated_ms INTEGER NOT NULL DEFAULT 0,
             closed_ms INTEGER NOT NULL DEFAULT 0
         );
-        CREATE INDEX IF NOT EXISTS idx_bb_agent_tasks_thread ON bb_agent_tasks(thread_id);
+        CREATE INDEX IF NOT EXISTS idx_bb_agent_tasks_thread ON bb_agent_tasks(thread_id, id);
         CREATE INDEX IF NOT EXISTS idx_bb_agent_tasks_target ON bb_agent_tasks(target_agent_id, status, updated_ms DESC);
     """)?
 }
@@ -371,7 +371,7 @@ priv fn th_thread_stats_map(mut db: bsqlite.Database, tids: [str]) -> std.Map<st
     // Single indexed query over idx_bb_messages_thread(thread_id, created_ms)
     // replaces 2N per-thread queries with 1 prepare + covering index GROUP BY + seek.
     let (in_ph, params) = th_in_clause(tids)
-    let sql = "SELECT m.thread_id, s.cnt, m.content, m.created_ms FROM (SELECT thread_id, COUNT(*) AS cnt, MAX(created_ms) AS max_ms FROM bb_messages WHERE thread_id IN (${in_ph}) GROUP BY thread_id) s JOIN bb_messages m ON m.thread_id = s.thread_id AND m.created_ms = s.max_ms ORDER BY m.rowid DESC"
+    let sql = "SELECT m.thread_id, s.cnt, substr(m.content, 1, 240), m.created_ms FROM (SELECT thread_id, COUNT(*) AS cnt, MAX(created_ms) AS max_ms FROM bb_messages WHERE thread_id IN (${in_ph}) GROUP BY thread_id) s JOIN bb_messages m ON m.thread_id = s.thread_id AND m.created_ms = s.max_ms ORDER BY m.rowid DESC"
     let rs = db.query_params(sql, params)?
     for row in rs.rows {
         let tid = row_str(row, 0u64)
@@ -481,22 +481,50 @@ priv fn th_query_msg_matches(
     if !fts_q.is_empty() {
         let fts_res = if agent_id.is_empty() {
             try db.query_params(
-                "SELECT m.thread_id, m.content, m.created_ms FROM bb_messages_fts f JOIN bb_messages m ON m.rowid = f.rowid WHERE bb_messages_fts MATCH ? AND m.content LIKE ? ESCAPE '\\' ORDER BY m.created_ms DESC, m.rowid DESC",
+                "SELECT m.thread_id, COUNT(*), MAX(m.created_ms), substr(m.content, 1, 240) FROM bb_messages_fts f JOIN bb_messages m ON m.rowid = f.rowid WHERE bb_messages_fts MATCH ? AND m.content LIKE ? ESCAPE '\\' GROUP BY m.thread_id ORDER BY MAX(m.created_ms) DESC",
                 [sql_text(fts_q), sql_text(pat)],
             )
         } else {
             try db.query_params(
-                "SELECT m.thread_id, m.content, m.created_ms FROM bb_messages_fts f JOIN bb_messages m ON m.rowid = f.rowid WHERE bb_messages_fts MATCH ? AND m.agent_id = ? AND m.content LIKE ? ESCAPE '\\' ORDER BY m.created_ms DESC, m.rowid DESC",
+                "SELECT m.thread_id, COUNT(*), MAX(m.created_ms), substr(m.content, 1, 240) FROM bb_messages_fts f JOIN bb_messages m ON m.rowid = f.rowid WHERE bb_messages_fts MATCH ? AND m.agent_id = ? AND m.content LIKE ? ESCAPE '\\' GROUP BY m.thread_id ORDER BY MAX(m.created_ms) DESC",
                 [sql_text(fts_q), sql_text(agent_id), sql_text(pat)],
             )
         }
         if fts_res is .Ok(rs) { return rs }
     }
     if agent_id.is_empty() {
-        db.query_params("SELECT thread_id, content, created_ms FROM bb_messages WHERE content LIKE ? ESCAPE '\\' ORDER BY created_ms DESC, rowid DESC", [sql_text(pat)])?
+        db.query_params("SELECT thread_id, COUNT(*), MAX(created_ms), substr(content, 1, 240) FROM bb_messages WHERE content LIKE ? ESCAPE '\\' GROUP BY thread_id ORDER BY MAX(created_ms) DESC", [sql_text(pat)])?
     } else {
-        db.query_params("SELECT thread_id, content, created_ms FROM bb_messages WHERE agent_id = ? AND content LIKE ? ESCAPE '\\' ORDER BY created_ms DESC, rowid DESC", [sql_text(agent_id), sql_text(pat)])?
+        db.query_params("SELECT thread_id, COUNT(*), MAX(created_ms), substr(content, 1, 240) FROM bb_messages WHERE agent_id = ? AND content LIKE ? ESCAPE '\\' GROUP BY thread_id ORDER BY MAX(created_ms) DESC", [sql_text(agent_id), sql_text(pat)])?
     }
+}
+
+priv fn th_merge_order(
+    m_rows: [bsqlite.OutRow],
+    t_rows: [bsqlite.OutRow],
+    mut acc: std.Map<str, MatchAcc>,
+) -> Vec<str> {
+    let order = Vec.with_capacity<str>(m_rows.len() + t_rows.len())
+    let mi = 0u64
+    let ti = 0u64
+    let m_len = m_rows.len()
+    let t_len = t_rows.len()
+    while mi < m_len || ti < t_len {
+        if ti < t_len {
+            let t_tid = row_str(t_rows[ti], 0u64)
+            if acc.contains_str(t_tid) { ti += 1u64; continue }
+            let t_ms = row_i64(t_rows[ti], 2u64)
+            if mi >= m_len || t_ms > row_i64(m_rows[mi], 2u64) {
+                order.push(t_tid.clone())
+                acc.insert(t_tid, MatchAcc { count: 1i64, best_ms: t_ms, snippet: truncate_preview(row_str(t_rows[ti], 1u64), 160u64) })
+                ti += 1u64
+                continue
+            }
+        }
+        order.push(row_str(m_rows[mi], 0u64))
+        mi += 1u64
+    }
+    order
 }
 
 priv fn th_collect_matches(
@@ -505,53 +533,21 @@ priv fn th_collect_matches(
     query: str,
     pat: str,
 ) -> (Vec<str>, std.Map<str, MatchAcc>) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let order: Vec<str> = []
     let acc: std.Map<str, MatchAcc> = std.Map.new()
     let m_rs = th_query_msg_matches(mut db, agent_id, query, pat)?
     for row in m_rs.rows {
-        let tid = row_str(row, 0u64)
-        match acc.get_cloned_str(tid) {
-            .Some(cur) => {
-                let upd = cur
-                upd.count += 1i64
-                acc.insert(tid, upd)
-            }
-            .None => {
-                order.push(tid.clone())
-                acc.insert(tid, MatchAcc { count: 1i64, best_ms: row_i64(row, 2u64), snippet: truncate_preview(row_str(row, 1u64), 160u64) })
-            }
-        }
+        acc.insert(row_str(row, 0u64), MatchAcc {
+            count: row_i64(row, 1u64),
+            best_ms: row_i64(row, 2u64),
+            snippet: truncate_preview(row_str(row, 3u64), 160u64),
+        })
     }
     let t_rs = if agent_id.is_empty() {
         db.query_params("SELECT id, title, updated_ms FROM bb_threads WHERE title LIKE ? ESCAPE '\\' ORDER BY updated_ms DESC", [sql_text(pat)])?
     } else {
         db.query_params("SELECT id, title, updated_ms FROM bb_threads WHERE agent_id = ? AND title LIKE ? ESCAPE '\\' ORDER BY updated_ms DESC", [sql_text(agent_id), sql_text(pat)])?
     }
-    let added_title = false
-    for row in t_rs.rows {
-        let tid = row_str(row, 0u64)
-        if !acc.contains_str(tid) {
-            order.push(tid.clone())
-            acc.insert(tid, MatchAcc { count: 1i64, best_ms: row_i64(row, 2u64), snippet: truncate_preview(row_str(row, 1u64), 160u64) })
-            added_title = true
-        }
-    }
-    if added_title && order.len() > 1u64 {
-        let i = 1u64
-        while i < order.len() {
-            let cur_id = order[i].clone()
-            let cur_ms = acc.get_cloned_str(cur_id).unwrap_or(MatchAcc {}).best_ms
-            let j = i
-            while j > 0u64 {
-                let prev_ms = acc.get_cloned_str(order[j - 1u64]).unwrap_or(MatchAcc {}).best_ms
-                if prev_ms >= cur_ms { break }
-                order[j] = order[j - 1u64].clone()
-                j -= 1u64
-            }
-            order[j] = cur_id
-            i += 1u64
-        }
-    }
+    let order = th_merge_order(m_rs.rows.view_of(), t_rs.rows.view_of(), mut acc)
     (order, acc)
 }
 

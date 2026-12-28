@@ -179,52 +179,51 @@ priv fn rsig_failure_count(mut db: bsqlite.Database, routine_id: str) -> i64 nee
 }
 
 pub fn rsig_routine_view(mut db: bsqlite.Database, r: Routine) -> RoutineView needs { std.sys.Fs } {
-    rsig_ensure_table_quiet(mut db)
     let p: Vec<bsqlite.OwnedVal> = [sql_text(r.id)]
-    let latest = try db.query_params(
+    match move try db.query_params(
         "SELECT outcome, note FROM bb_routine_runs WHERE routine_id = ? ORDER BY created_ms DESC, id DESC LIMIT 1",
         p,
-    )
-    let last_out = ""
-    let last_note = ""
-    if latest is .Ok(rs) && !rs.rows.is_empty() {
-        last_out = row_str(rs.rows[0u64], 0u64)
-        last_note = row_str(rs.rows[0u64], 1u64)
-    }
-    let fail_cnt = rsig_failure_count(mut db, r.id)
-    rsig_build_view(r, last_out, last_note, fail_cnt)
-}
-
-priv fn rsig_has_any_runs(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } {
-    match try db.query("SELECT 1 FROM bb_routine_runs LIMIT 1") {
-        .Ok(rs) => !rs.rows.is_empty()
-        .Err(_) => false
+    ) {
+        .Err(_) => {
+            rsig_ensure_table_quiet(mut db)
+            rsig_routine_view_fresh(r)
+        }
+        .Ok(rs) => {
+            if rs.rows.is_empty() { return rsig_routine_view_fresh(r) }
+            let last_out = row_str(rs.rows[0u64], 0u64)
+            let last_note = row_str(rs.rows[0u64], 1u64)
+            let fail_cnt = rsig_failure_count(mut db, r.id)
+            rsig_build_view(r, last_out, last_note, fail_cnt)
+        }
     }
 }
 
 pub fn rsig_routine_views(mut db: bsqlite.Database, rows: [Routine]) -> Vec<RoutineView> needs { std.sys.Fs } {
     let out: Vec<RoutineView> = []
     if rows.is_empty() { return out }
-    rsig_ensure_table_quiet(mut db)
-    if !rsig_has_any_runs(mut db) {
+    let lrs = match move try db.query("SELECT routine_id, outcome, note, MAX(created_ms) FROM bb_routine_runs GROUP BY routine_id") {
+        .Ok(rs) => rs
+        .Err(_) => {
+            rsig_ensure_table_quiet(mut db)
+            for r in rows { out.push(rsig_routine_view_fresh(r)) }
+            return out
+        }
+    }
+    if lrs.rows.is_empty() {
         for r in rows { out.push(rsig_routine_view_fresh(r)) }
         return out
+    }
+    let last_out_map: std.Map<str, str> = std.Map.new()
+    let last_note_map: std.Map<str, str> = std.Map.new()
+    for row in lrs.rows {
+        let rid = row_str(row, 0u64)
+        last_out_map.insert(rid.clone(), row_str(row, 1u64))
+        last_note_map.insert(rid, row_str(row, 2u64))
     }
     let fails_map: std.Map<str, i64> = std.Map.new()
     let frs_res = try db.query("SELECT routine_id, COUNT(*) FROM bb_routine_runs WHERE outcome = 'failed' GROUP BY routine_id")
     if frs_res is .Ok(frs) {
         for row in frs.rows { fails_map.insert(row_str(row, 0u64), row_i64(row, 1u64)) }
-    }
-    let last_out_map: std.Map<str, str> = std.Map.new()
-    let last_note_map: std.Map<str, str> = std.Map.new()
-    let lrs_res = try db.query("SELECT routine_id, outcome, note FROM bb_routine_runs ORDER BY created_ms DESC, id DESC LIMIT 2000")
-    if lrs_res is .Ok(lrs) {
-        for row in lrs.rows {
-            let rid = row_str(row, 0u64)
-            if last_out_map.contains_str(rid) { continue }
-            last_out_map.insert(rid.clone(), row_str(row, 1u64))
-            last_note_map.insert(rid, row_str(row, 2u64))
-        }
     }
     for r in rows {
         let lo = last_out_map.get_cloned_str(r.id).unwrap_or("")
@@ -250,41 +249,50 @@ priv fn rsig_decode_run(row: bsqlite.OutRow) -> RoutineRunRecord {
     }
 }
 
+priv fn rsig_insert_run(
+    mut db: bsqlite.Database, rec_id: str, routine_id: str, run_id: str, outcome: str, note: str, ts: i64,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sql = "INSERT INTO bb_routine_runs (id, routine_id, run_id, outcome, note, created_ms) VALUES (?, ?, ?, ?, ?, ?)"
+    let p: Vec<bsqlite.OwnedVal> = [
+        sql_text(rec_id), sql_text(routine_id), sql_text(run_id),
+        sql_text(outcome), sql_text(note), sql_int(ts),
+    ]
+    if (try db.exec_params(sql, p)).is_err() {
+        rsig_ensure_table_quiet(mut db)
+        let retry_p: Vec<bsqlite.OwnedVal> = [
+            sql_text(rec_id), sql_text(routine_id), sql_text(run_id),
+            sql_text(outcome), sql_text(note), sql_int(ts),
+        ]
+        let _ = db.exec_params(sql, retry_p)?
+    }
+}
+
 pub fn list_routine_runs(mut db: bsqlite.Database, routine_id: str, limit: i64) -> Vec<RoutineRunRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
-    rsig_ensure_table_quiet(mut db)
     let lim = if limit <= 0i64 { 50i64 } else if limit > 200i64 { 200i64 } else { limit }
-    let p: Vec<bsqlite.OwnedVal> = [sql_text(routine_id), sql_int(lim)]
-    let rs = db.query_params(
-        "SELECT id, routine_id, run_id, outcome, note, created_ms FROM bb_routine_runs WHERE routine_id = ? ORDER BY created_ms DESC, id DESC LIMIT ?",
-        p,
-    )?
+    let sql = "SELECT id, routine_id, run_id, outcome, note, created_ms FROM bb_routine_runs WHERE routine_id = ? ORDER BY created_ms DESC, id DESC LIMIT ?"
+    let rs = match move try db.query_params(sql, [sql_text(routine_id), sql_int(lim)]) {
+        .Ok(r) => r
+        .Err(_) => {
+            rsig_ensure_table_quiet(mut db)
+            db.query_params(sql, [sql_text(routine_id), sql_int(lim)])?
+        }
+    }
     let out: Vec<RoutineRunRecord> = []
     for row in rs.rows { out.push(rsig_decode_run(row)) }
     out
 }
 
 pub fn rsig_delete_runs_for_routine(mut db: bsqlite.Database, routine_id: str) needs { std.sys.Fs } {
-    rsig_ensure_table_quiet(mut db)
-    let _n = try db.exec_params("DELETE FROM bb_routine_runs WHERE routine_id = ?", [sql_text(routine_id)])
+    if (try db.exec_params("DELETE FROM bb_routine_runs WHERE routine_id = ?", [sql_text(routine_id)])).is_err() {
+        rsig_ensure_table_quiet(mut db)
+    }
 }
 
 pub fn rsig_record_run_quiet(
     mut db: bsqlite.Database, routine_id: str, run_id: str, outcome: str, note: str, ts: i64,
 ) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    rsig_ensure_table_quiet(mut db)
     let clean_note = truncate_preview(rsig_redact(note), RSIG_NOTE_MAX)
-    let p: Vec<bsqlite.OwnedVal> = [
-        sql_text(make_id("rrun")),
-        sql_text(routine_id),
-        sql_text(run_id),
-        sql_text(outcome),
-        sql_text(clean_note),
-        sql_int(ts),
-    ]
-    let _ins = try db.exec_params(
-        "INSERT INTO bb_routine_runs (id, routine_id, run_id, outcome, note, created_ms) VALUES (?, ?, ?, ?, ?, ?)",
-        p,
-    )
+    let _ins = try rsig_insert_run(mut db, make_id("rrun"), routine_id, run_id, outcome, clean_note, ts)
 }
 
 // ---------------------------------------------------------------------------
@@ -385,22 +393,10 @@ priv fn rsig_apply(
     err_only: str,
     ts: i64,
 ) -> RoutineSignalResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
-    rsig_ensure_table_quiet(mut db)
     let rid = if routine_opt is .Some(r) { r.id.clone() } else { "" }
     let agent_id = if routine_opt is .Some(r) { r.agent_id.clone() } else { "" }
     let rec_id = make_id("rrun")
-    let p: Vec<bsqlite.OwnedVal> = [
-        sql_text(rec_id),
-        sql_text(rid),
-        sql_text(run_id),
-        sql_text(outcome),
-        sql_text(note),
-        sql_int(ts),
-    ]
-    let _ = db.exec_params(
-        "INSERT INTO bb_routine_runs (id, routine_id, run_id, outcome, note, created_ms) VALUES (?, ?, ?, ?, ?, ?)",
-        p,
-    )?
+    rsig_insert_run(mut db, rec_id, rid, run_id, outcome, note, ts)?
     if routine_opt is .Some(r) {
         rsig_update_routine_status(mut db, r, outcome, ts)?
     }

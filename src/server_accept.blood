@@ -136,13 +136,16 @@ priv fn take_conn(
     park_conn(mut p, mut idle, move conn)
 }
 
-priv fn routine_tick(mut db: bsqlite.Database, mut cache: ServerCache, db_path: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random } {
-    let now = now_ms()
+priv fn routine_tick_at(mut db: bsqlite.Database, mut cache: ServerCache, db_path: str, now: i64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random } {
     if now - cache.last_routine_check_ms < ROUTINE_TICK_MS { return }
     cache.last_routine_check_ms = now
     let _ran = tick_due_routines_async(mut db, db_path)
     let _reaped = reap_dead_runs(mut db)
     let _woken = rw_tick_pending_wakes(mut db, db_path, now)
+}
+
+priv fn routine_tick(mut db: bsqlite.Database, mut cache: ServerCache, db_path: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    routine_tick_at(mut db, mut cache, db_path, now_ms())
 }
 
 /// Serves one poll event. Returns false when the listener is closed.
@@ -173,8 +176,9 @@ priv fn serve_poll_loop(
     if !armed { return false }
     let idle = Vec.new<IdleConn>()
     let evs = Vec.with_capacity<std.sys.PollEvent>(64u64)
+    let tick_now = now_ms()
     loop {
-        let budget = wait_budget_ns(idle.view_of(), now_ms(), cache.last_routine_check_ms)
+        let budget = wait_budget_ns(idle.view_of(), tick_now, cache.last_routine_check_ms)
         let _n = try { std.sys.Poll.wait(mut p, mut evs, .Some(budget))? } catch { std.sys.IoError { .. } => 0u64 }
         let i = 0u64
         while i < evs.len() {
@@ -182,11 +186,12 @@ priv fn serve_poll_loop(
             i = i + 1u64
             if !serve_event(mut db, mut cache, mut p, mut idle, ev, listener, db_path, repo_dir) { return true }
         }
-        for raw in idle_expired(idle.view_of(), now_ms()) {
+        tick_now = now_ms()
+        for raw in idle_expired(idle.view_of(), tick_now) {
             drop_idle(mut p, mut idle, raw)
             std.sys.Net.close_quiet(std.os.from_raw(raw))
         }
-        routine_tick(mut db, mut cache, db_path)
+        routine_tick_at(mut db, mut cache, db_path, tick_now)
     }
     true
 }

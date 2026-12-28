@@ -385,15 +385,15 @@ priv fn fs_digest_push_row(mut b: std.bytes.Bytes, r: AgentLiveStatus) {
     b.push_byte(31u8)
     b.push_str(r.active_run_id)
     b.push_byte(31u8)
-    b.push_str(std.text.show(r.queued_messages))
+    b.push_u64(r.queued_messages.to_u64())
     b.push_byte(31u8)
     b.push_str(r.queued_why)
     b.push_byte(31u8)
-    b.push_str(std.text.show(r.turn_started_at))
+    b.push_u64(r.turn_started_at.to_u64())
     b.push_byte(31u8)
-    b.push_str(std.text.show(r.last_activity_at))
+    b.push_u64(r.last_activity_at.to_u64())
     b.push_byte(31u8)
-    b.push_str(std.text.show(r.open_waits))
+    b.push_u64(r.open_waits.to_u64())
 }
 
 /// Stable strong ETag digest for live fleet status rows.
