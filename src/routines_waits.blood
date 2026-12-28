@@ -78,6 +78,8 @@ pub fn ensure_waits_table(mut db: bsqlite.Database) needs { std.sys.Fs } fails {
     let _ = db.exec(ddl)?
     ensure_reactive_wakes_table(mut db)?
     ensure_routine_runs_table(mut db)?
+    ensure_routine_filters_schema(mut db)?
+    ensure_memory_hygiene_schema(mut db)?
 }
 
 priv fn rw_decode_wait(row: bsqlite.OutRow) -> EventWait {
@@ -230,6 +232,7 @@ pub fn rw_create_routine(mut db: bsqlite.Database, args: Option<std.json.Cursor>
         prompt: prompt, gate_cmd: gate, enabled: arg_bool(args, "enabled", true), created_ms: ts,
     }
     upsert_routine(mut db, r)?
+    match rf_sync_meta_from_args(mut db, r.id, args, ts)? { .Err(m) => return .Err(m), .Ok(_) => {} }
     .Ok(r)
 }
 
@@ -243,7 +246,11 @@ pub fn rw_update_routine(mut db: bsqlite.Database, id: str, args: Option<std.jso
     } catch { std.json.Bad { .. } => .Err("arguments are not valid JSON"), e => fail e }
     match move patched {
         .Err(m) => .Err(m)
-        .Ok(r) => { upsert_routine(mut db, r)?; .Ok(r) }
+        .Ok(r) => {
+            upsert_routine(mut db, r)?
+            match rf_sync_meta_from_args(mut db, r.id, args, 0i64)? { .Err(m) => return .Err(m), .Ok(_) => {} }
+            .Ok(r)
+        }
     }
 }
 
@@ -300,6 +307,12 @@ pub fn run_test_routine_with_payload(
     let rid = routine_id.trim()
     if rid.is_empty() { return .Err("missing required argument: routine_id") }
     let .Some(r) = get_routine(mut db, rid)? else { return .Err("Routine not found: ${rid}") }
+    if !payload.trim().is_empty() {
+        let fdec = evaluate_routine_event_filters(get_routine_meta(mut db, r.id), payload)
+        if !fdec.matched {
+            return .Ok(rw_mk_report(r, true, false, true, false, dry_run, GateOutcome { passed: false, skip_status: "skipped:${fdec.reason}" }, "skipped:${fdec.reason}", "", fdec.reason, ""))
+        }
+    }
     let gate = rw_eval_gate(mut db, r.clone(), allow_shell)
     if !gate.passed { return .Ok(rw_mk_report(r, true, false, true, false, dry_run, gate, gate.skip_status.clone(), "", "", "")) }
     if dry_run { return .Ok(rw_mk_report(r.clone(), true, false, false, r.enabled, true, gate, "dry_run", "", "", "")) }
@@ -549,7 +562,7 @@ priv fn rw_t_list_routines(mut db: bsqlite.Database, args: Option<std.json.Curso
 
 priv fn rw_t_create_routine(mut db: bsqlite.Database, args: Option<std.json.Cursor>, by_http: bool, ts: i64) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
     let r = try { rw_create_routine(mut db, args, by_http, ts)? } catch { e => return mcp04_db_res(e) }
-    match move r { .Ok(rtn) => (true, std.json.encode(rsig_routine_view_fresh(rtn))), .Err(m) => (false, m) }
+    match move r { .Ok(rtn) => (true, std.json.encode(rsig_routine_view(mut db, rtn))), .Err(m) => (false, m) }
 }
 
 priv fn rw_t_update_routine(mut db: bsqlite.Database, id: str, args: Option<std.json.Cursor>, by_http: bool) -> (bool, str) needs { std.sys.Fs } {
@@ -563,6 +576,7 @@ priv fn rw_t_delete_routine(mut db: bsqlite.Database, id: str) -> (bool, str) ne
     let ok = try { delete_routine(mut db, rid)? } catch { e => return mcp04_db_res(e) }
     if !ok { return (false, "Routine not found: ${rid}") }
     rsig_delete_runs_for_routine(mut db, rid)
+    rf_delete_routine_extras(mut db, rid)
     let enc_id = std.json.encode(rid)
     (true, "{\"deleted\":true,\"id\":${enc_id},\"routine_id\":${enc_id}}")
 }

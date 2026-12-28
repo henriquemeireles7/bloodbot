@@ -1,0 +1,296 @@
+namespace bloodbot
+
+priv fn rft_mock_agent(id: str, name: str, instr: str, model: str, skills: str) -> Agent {
+    Agent {
+        id: id.clone(),
+        name: name.clone(),
+        provider: "mock",
+        model: model.clone(),
+        workspace: ".",
+        instructions: instr.clone(),
+        skills_csv: skills.clone(),
+        created_ms: 1000,
+        updated_ms: 1000,
+    }
+}
+
+test "routine $0 event filters enforce keyword, dotted-path exact identity, free-text substring, bool and number rules" {
+    let payload = r#"{"from":"bobby","channel":"alerts","repository":"acme/api","branch":"main","action":"completed","result":"failure","event":"workflow_run","pull_request":"42","subject":"Urgent Payment Past Due","data":{"object":{"status":"past_due","retries":3,"active":true}}}"#
+
+    // 1. Identity field exact whole-value match: bob != bobby on `from`
+    let m_bob = RoutineMeta { routine_id: "r1", field_filters_json: r#"{"from":"bob"}"# }
+    let d_bob = evaluate_routine_event_filters(m_bob, payload)
+    assert !d_bob.matched && d_bob.reason == "filtered:mismatch:from"
+
+    // Exact match (case-insensitive) on identity fields passes
+    let m_bobby = RoutineMeta {
+        routine_id: "r1",
+        field_filters_json: r#"{"from":"BOBBY","branch":"MAIN","result":"Failure","repository":"acme/api","channel":"alerts","action":"completed","event":"workflow_run","pull_request":"42"}"#,
+    }
+    assert evaluate_routine_event_filters(m_bobby, payload).matched
+
+    // Branch prefix mismatch is rejected (exact match for routing fields)
+    let m_br_bad = RoutineMeta { routine_id: "r1", field_filters_json: r#"{"branch":"mai"}"# }
+    assert !evaluate_routine_event_filters(m_br_bad, payload).matched
+
+    // 2. Dotted-path nested object + free-text substring + numbers + booleans
+    let m_nested = RoutineMeta {
+        routine_id: "r1",
+        only_contains: "outage, past due",
+        field_filters_json: r#"{"data.object.status":"past_due","subject":"payment","data.object.retries":3,"data.object.active":true}"#,
+    }
+    assert evaluate_routine_event_filters(m_nested, payload).matched
+
+    // Number mismatch (3 != 30) and bool mismatch (true != false)
+    let m_num_bad = RoutineMeta { routine_id: "r1", field_filters_json: r#"{"data.object.retries":30}"# }
+    assert !evaluate_routine_event_filters(m_num_bad, payload).matched
+    let m_bool_bad = RoutineMeta { routine_id: "r1", field_filters_json: r#"{"data.object.active":false}"# }
+    assert !evaluate_routine_event_filters(m_bool_bad, payload).matched
+
+    // Keyword filter mismatch fails at $0
+    let m_kw_bad = RoutineMeta { routine_id: "r1", only_contains: "outage,sev0" }
+    let d_kw = evaluate_routine_event_filters(m_kw_bad, payload)
+    assert !d_kw.matched && d_kw.reason == "filtered:only_contains"
+
+    // Missing dotted path fails closed
+    let m_miss = RoutineMeta { routine_id: "r1", field_filters_json: r#"{"data.object.nonexistent":"x"}"# }
+    let d_miss = evaluate_routine_event_filters(m_miss, payload)
+    assert !d_miss.matched && d_miss.reason == "filtered:missing:data.object.nonexistent"
+}
+
+test "in_chat routine waits under 5 minutes and hands off via steer after 5 minutes" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        upsert_agent(mut db, rft_mock_agent("ag_ic", "InChatBot", "Help", "mock-v1", ""))?
+        create_thread(mut db, Thread { id: "th_chat1", agent_id: "ag_ic", title: "Main", created_ms: 100, updated_ms: 100 })?
+
+        // Pure helper checks
+        assert decide_in_chat_handoff("alongside", true, "run_1", 1000, 999_000).action == "run_now"
+        assert decide_in_chat_handoff("in_chat", false, "", 1000, 999_000).action == "run_now"
+        let w_dec = decide_in_chat_handoff("in_chat", true, "run_1", 100_000, 399_999)
+        assert w_dec.action == "wait" && w_dec.waited_ms == 299_999i64
+        let h_dec = decide_in_chat_handoff("in_chat", true, "run_1", 100_000, 400_000)
+        assert h_dec.action == "handoff" && h_dec.waited_ms == 300_000i64
+
+        // DB-backed scheduler integration: active run on th_chat1
+        create_active_run(mut db, ActiveRun {
+            id: "run_long_1", thread_id: "th_chat1", agent_id: "ag_ic",
+            status: "running", started_ms: 60_000, updated_ms: 60_000,
+        })?
+        upsert_routine(mut db, Routine {
+            id: "rtn_ic1", agent_id: "ag_ic", name: "ChatCheck",
+            schedule: "* * * * *", prompt: "Check inbox", enabled: true, created_ms: 100,
+        })?
+        upsert_routine_meta(mut db, RoutineMeta {
+            routine_id: "rtn_ic1", exec_mode: "in_chat", thread_id: "th_chat1", updated_ms: 100,
+        })?
+
+        // Tick at t=120_000 -> starts waiting (records waiting_since_ms = 120_000)
+        let r_wait1 = run_due_routines_at(mut db, "", true, 120_000)
+        assert r_wait1.len() == 1u64 && r_wait1[0].starts_with("waiting:rtn_ic1:in_chat:run_long_1")
+        assert get_routine_meta(mut db, "rtn_ic1").waiting_since_ms == 120_000i64
+
+        // Tick at t=360_000 (4m elapsed < 5m) -> still waiting, zero turns executed
+        let r_wait2 = run_due_routines_at(mut db, "", true, 360_000)
+        assert r_wait2.len() == 1u64 && r_wait2[0].starts_with("waiting:rtn_ic1:in_chat:run_long_1")
+        assert list_usage(mut db, 10)?.len() == 0u64
+
+        // Tick at t=420_000 (5m elapsed >= 300_000ms) -> hands off via steer queue!
+        let r_hand = run_due_routines_at(mut db, "", true, 420_000)
+        assert r_hand.len() == 1u64 && r_hand[0] == "handoff:rtn_ic1:run_long_1"
+        assert get_routine_meta(mut db, "rtn_ic1").waiting_since_ms == 0i64
+        let steers = pop_pending_steers(mut db, "run_long_1", "th_chat1")?
+        assert steers.len() == 1u64 && steers[0].content.contains("Check inbox")
+        let runs = list_routine_runs(mut db, "rtn_ic1", 10)?
+        assert runs.len() == 1u64 && runs[0].outcome == "handoff"
+    }
+}
+
+test "end date detects final run, injects last-run notice, and auto-retires routine" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        upsert_agent(mut db, rft_mock_agent("ag_end", "EndBot", "Help", "mock-v1", ""))?
+
+        // Hourly routine at 2026-01-01T10:00:00Z = 1_767_261_600_000 ms
+        let t10 = 1_767_261_600_000i64
+        let t11 = t10 + 3_600_000i64
+        let ends = t11 + 1_800_000i64 // 11:30Z -> 10:00 is NOT final, 11:00 IS final
+
+        let d10 = evaluate_end_date("0 * * * *", t10, ends)
+        assert !d10.expired && !d10.is_final_run && d10.next_due_ms == t11
+
+        let d11 = evaluate_end_date("0 * * * *", t11, ends)
+        assert !d11.expired && d11.is_final_run && d11.retire_after_run && d11.notice.contains("[FINAL RUN]")
+
+        let d12 = evaluate_end_date("0 * * * *", ends + 1i64, ends)
+        assert d12.expired
+
+        // Run live via scheduler at 11:00Z -> executes turn with final notice and auto-disables routine!
+        upsert_routine(mut db, Routine {
+            id: "rtn_fin", agent_id: "ag_end", name: "SprintWatch",
+            schedule: "0 * * * *", prompt: "Send final digest", enabled: true, created_ms: t10,
+        })?
+        upsert_routine_meta(mut db, RoutineMeta {
+            routine_id: "rtn_fin", ends_at_ms: ends, updated_ms: t10,
+        })?
+
+        let rep = run_due_routines_at(mut db, "", true, t11)
+        assert rep.len() == 1u64 && rep[0].starts_with("ran:rtn_fin:ok:")
+        assert get_routine(mut db, "rtn_fin")? is .Some(after) && !after.enabled
+
+        // Verify the user message persisted to thread carried the [FINAL RUN] notice
+        let msgs = search_messages(mut db, "FINAL RUN", 10)?
+        assert !msgs.is_empty() && msgs[0].content.contains("[FINAL RUN]")
+
+        // Already-expired routine retires without waking model ($0)
+        upsert_routine(mut db, Routine {
+            id: "rtn_exp", agent_id: "ag_end", name: "OldWatch",
+            schedule: "* * * * *", prompt: "Should not run", enabled: true, created_ms: t10,
+        })?
+        upsert_routine_meta(mut db, RoutineMeta {
+            routine_id: "rtn_exp", ends_at_ms: t10, updated_ms: t10,
+        })?
+        let usage_before = list_usage(mut db, 20)?.len()
+        let exp_rep = run_due_routines_at(mut db, "", true, t11)
+        assert exp_rep.len() == 1u64 && exp_rep[0] == "retired:rtn_exp:end_date"
+        assert get_routine(mut db, "rtn_exp")? is .Some(rexp) && !rexp.enabled
+        assert list_usage(mut db, 20)?.len() == usage_before
+    }
+}
+
+test "timer coalescing keeps one pristine tick and annotates runs >= 15m late with scheduled and actual times" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        upsert_agent(mut db, rft_mock_agent("ag_late", "LateBot", "Help", "mock-v1", ""))?
+        upsert_routine(mut db, Routine {
+            id: "rtn_late", agent_id: "ag_late", name: "MorningBrief",
+            schedule: "0 9 * * *", prompt: "Morning brief", enabled: true, created_ms: 1000,
+        })?
+
+        // 1970-01-01T09:00:00Z = 32_400_000 ms
+        let t_due1 = 32_400_000i64
+        let t_due2 = 33_000_000i64 // 09:10:00Z
+        let t_start = t_due2 + 1_500_000i64 // 09:35:00Z (25m late!)
+
+        // Under 15m (14m59s) -> NOT late
+        let on_time = evaluate_late_run("rtn_late", t_due2, t_due2 + 899_000i64)
+        assert !on_time.is_late && on_time.late_annotation.is_empty()
+
+        // Coalesce two missed ticks into ONE pristine pending tick
+        let c1 = coalesce_routine_tick(mut db, "rtn_late", t_due1, t_due1 + 60_000i64)
+        assert !c1.coalesced && c1.due_at_ms == t_due1
+        let c2 = coalesce_routine_tick(mut db, "rtn_late", t_due2, t_start)
+        assert c2.coalesced && c2.due_at_ms == t_due2
+        assert c2.is_late && c2.late_minutes == 25i64
+        assert c2.late_annotation == "Started 25m late"
+        assert c2.time_context.contains("1970-01-01T09:10:00Z") && c2.time_context.contains("1970-01-01T09:35:00Z")
+
+        // Scheduler picks up the single coalesced tick even though 09:35 != 09:00 cron
+        let rep = run_due_routines_at(mut db, "", true, t_start)
+        assert rep.len() == 1u64 && rep[0].starts_with("ran:rtn_late:ok:")
+        assert get_routine_meta(mut db, "rtn_late").pending_due_ms == 0i64
+
+        // Prompt contains both scheduled and actual time; run record carries "Started 25m late"
+        let msgs = search_messages(mut db, "Started 25m late", 10)?
+        assert !msgs.is_empty() && msgs[0].content.contains("1970-01-01T09:10:00Z") && msgs[0].content.contains("1970-01-01T09:35:00Z")
+        let runs = list_routine_runs(mut db, "rtn_late", 10)?
+        assert runs.len() == 1u64 && runs[0].note.contains("Started 25m late")
+
+        // Second tick immediately after does NOT double-fire (single coalesced catch-up!)
+        let rep2 = run_due_routines_at(mut db, "", true, t_start + 60_000i64)
+        assert rep2.is_empty()
+    }
+}
+
+test "saved deterministic check script skips model at $0 on QUIET_SKIP and auto-invalidates on fingerprint change" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        upsert_agent(mut db, rft_mock_agent("ag_sc", "ScriptBot", "Watch alerts", "claude-4", "git,search"))?
+        upsert_routine(mut db, Routine {
+            id: "rtn_sc1", agent_id: "ag_sc", name: "AlertPoll",
+            schedule: "* * * * *", prompt: "Check prod alerts", enabled: true, created_ms: 1000,
+        })?
+
+        // Fingerprint determinism & sensitivity to every input
+        let fp1 = routine_script_fingerprint("Check prod alerts", "Watch alerts", "claude-4", "search, git")
+        let fp1_same = routine_script_fingerprint("Check prod alerts", "Watch alerts", "CLAUDE-4", "git,search")
+        assert fp1 == fp1_same && fp1.len() == 64u64
+        assert routine_script_fingerprint("Check prod alerts v2", "Watch alerts", "claude-4", "git,search") != fp1
+        assert routine_script_fingerprint("Check prod alerts", "Watch alerts v2", "claude-4", "git,search") != fp1
+        assert routine_script_fingerprint("Check prod alerts", "Watch alerts", "gpt-5", "git,search") != fp1
+        assert routine_script_fingerprint("Check prod alerts", "Watch alerts", "claude-4", "git,search,browser") != fp1
+
+        // High-risk command rejected
+        assert save_routine_script(mut db, "rtn_sc1", "rm -rf /", fp1, 1000)?.is_err()
+
+        // Save quiet check script outputting QUIET_SKIP
+        let saved = save_routine_script(mut db, "rtn_sc1", "echo QUIET_SKIP: no new alerts", fp1, 1000)?
+        assert saved is .Ok(sc) && sc.enabled
+
+        // 1. Matching fingerprint -> quiet skip at $0 (0 LLM usage events, audit entry recorded)
+        let t1 = 120_000i64
+        let rep1 = run_due_routines_at(mut db, "", true, t1)
+        assert rep1.len() == 1u64 && rep1[0] == "quiet_skip:rtn_sc1"
+        assert list_usage(mut db, 10)?.len() == 0u64
+        assert get_routine_script(mut db, "rtn_sc1") is .Some(sc1) && sc1.quiet_skips == 1i64 && sc1.last_status == "quiet_skip"
+        let runs1 = list_routine_runs(mut db, "rtn_sc1", 10)?
+        assert runs1.len() == 1u64 && runs1[0].outcome == "quiet_skip"
+
+        // 2. Also verify finish_quietly sentinel classification
+        assert is_quiet_skip_output(0i64, "checking...\nfinish_quietly\n")
+        assert !is_quiet_skip_output(1i64, "QUIET_SKIP")
+        assert !is_quiet_skip_output(0i64, "NEW_ALERT: disk 95%")
+
+        // 3. Change agent instructions -> fingerprint changes -> script auto-invalidates and model wakes!
+        upsert_agent(mut db, rft_mock_agent("ag_sc", "ScriptBot", "Watch alerts + billing", "claude-4", "git,search"))?
+        let t2 = 180_000i64
+        let rep2 = run_due_routines_at(mut db, "", true, t2)
+        assert rep2.len() == 1u64 && rep2[0].starts_with("ran:rtn_sc1:ok:")
+        assert list_usage(mut db, 10)?.len() == 1u64
+        assert get_routine_script(mut db, "rtn_sc1") is .Some(sc2) && !sc2.enabled && sc2.last_status == "invalidated"
+    }
+}
+
+test "routines MCP/HTTP integration supports metadata, event filter skip on test_routine, and finish_quietly" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        upsert_agent(mut db, rft_mock_agent("ag_mw", "MetaBot", "Help", "mock-v1", ""))?
+
+        let mk = rwtest_call(
+            mut db,
+            "create_routine",
+            r#"{"name":"StripePastDue","kind":"webhook","prompt":"Handle past due","agent_id":"ag_mw","exec_mode":"in_chat","only_contains":"past_due","field_filters_json":"{\"data.object.status\":\"past_due\",\"from\":\"stripe\"}"}"#,
+            1000,
+        )
+        assert mk.0 && mk.1.contains("\"exec_mode\":\"in_chat\"") && mk.1.contains("past_due")
+        let rid = rwtest_json_id(mk.1)
+
+        // test_routine with non-matching payload skips at $0 before waking model
+        let skip = run_test_routine_with_payload(mut db, "", rid, false, false, r#"{"from":"stripe_fake","data":{"object":{"status":"past_due"}}}"#)?
+        assert skip is .Ok(sr) && sr.skipped_by_gate && sr.status.contains("filtered:mismatch:from")
+        assert list_usage(mut db, 10)?.len() == 0u64
+
+        // Matching payload passes $0 filter and runs mock provider
+        let hit = run_test_routine_with_payload(mut db, "", rid, false, false, r#"{"from":"stripe","data":{"object":{"status":"past_due"}}}"#)?
+        assert hit is .Ok(hr) && !hr.skipped_by_gate && hr.ok && hr.status == "ok"
+
+        // finish_quietly MCP tool + HTTP route
+        let fq = rwtest_call(mut db, "finish_quietly", "{\"routine_id\":\"${rid}\",\"reason\":\"nothing actionable\"}", 2000)
+        assert fq.0 && fq.1.contains("\"status\":\"quiet_skip\"")
+        let meta_get = handle_v04_route(mut db, rwtest_req("GET", "/api/routines/${rid}/meta", "", ""), "", ".")?
+        assert meta_get is .Some(mg) && mg.status == 200u16 && mg.body.contains("\"exec_mode\":\"in_chat\"")
+        let fq_http = handle_v04_route(mut db, rwtest_req("POST", "/api/routines/${rid}/finish-quietly", "", r#"{"reason":"quiet via http"}"#), "", ".")?
+        assert fq_http is .Some(fh) && fh.status == 200u16 && fh.body.contains("\"status\":\"quiet_skip\"")
+
+        // POST /api/routines/:id/script is fail-closed (403) without opt-in env, and /coalesce works
+        let sc_blk = handle_v04_route(mut db, rwtest_req("POST", "/api/routines/${rid}/script", "", r#"{"script_cmd":"echo QUIET_SKIP"}"#), "", ".")?
+        assert sc_blk is .Some(sb) && sb.status == 403u16
+        let co_http = handle_v04_route(mut db, rwtest_req("POST", "/api/routines/${rid}/coalesce", "", r#"{"due_at_ms":1000}"#), "", ".")?
+        assert co_http is .Some(ch) && ch.status == 200u16 && ch.body.contains("\"due_at_ms\":1000")
+    }
+}

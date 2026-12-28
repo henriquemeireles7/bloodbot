@@ -1,0 +1,614 @@
+namespace bloodbot
+
+// ---------------------------------------------------------------------------
+// Routines Upgrade: Execution Modes (in_chat / alongside), $0 Event Filters,
+// End Dates (ends_at_ms), Timer Coalescing & 15-Minute Late-Run Honesty.
+// ---------------------------------------------------------------------------
+
+pub const ROUTINE_MODE_IN_CHAT: str = "in_chat"
+pub const ROUTINE_MODE_ALONGSIDE: str = "alongside"
+pub const ROUTINE_IN_CHAT_HANDOFF_MS: i64 = 300_000i64
+pub const ROUTINE_LATE_HONESTY_MS: i64 = 900_000i64
+
+priv const RF_META_COLS: str = "routine_id, exec_mode, thread_id, only_contains, field_filters_json, ends_at_ms, pending_due_ms, waiting_since_ms, updated_ms"
+priv const RF_FILTER_MAX: u64 = 8192u64
+
+@derive(std.Json, Eq, Show)
+pub struct RoutineMeta {
+    pub routine_id: str
+    pub exec_mode: str = "alongside"
+    pub thread_id: str = ""
+    pub only_contains: str = ""
+    pub field_filters_json: str = "{}"
+    pub ends_at_ms: i64 = 0
+    pub pending_due_ms: i64 = 0
+    pub waiting_since_ms: i64 = 0
+    pub updated_ms: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct RoutineFilterDecision {
+    pub matched: bool = true
+    pub reason: str = ""
+    pub matched_rule: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct InChatHandoffDecision {
+    pub action: str = "run_now"
+    pub waited_ms: i64 = 0
+    pub active_run_id: str = ""
+    pub note: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct EndDateDecision {
+    pub expired: bool = false
+    pub is_final_run: bool = false
+    pub retire_after_run: bool = false
+    pub next_due_ms: i64 = 0
+    pub notice: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CoalesceTickResult {
+    pub routine_id: str = ""
+    pub due_at_ms: i64 = 0
+    pub coalesced: bool = false
+    pub is_late: bool = false
+    pub late_minutes: i64 = 0
+    pub late_annotation: str = ""
+    pub time_context: str = ""
+}
+
+// ---------------------------------------------------------------------------
+// Idempotent Schema
+// ---------------------------------------------------------------------------
+
+pub fn ensure_routine_filters_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let ddl = """
+        CREATE TABLE IF NOT EXISTS bb_routine_meta (
+            routine_id TEXT PRIMARY KEY,
+            exec_mode TEXT NOT NULL DEFAULT 'alongside',
+            thread_id TEXT NOT NULL DEFAULT '',
+            only_contains TEXT NOT NULL DEFAULT '',
+            field_filters_json TEXT NOT NULL DEFAULT '{}',
+            ends_at_ms INTEGER NOT NULL DEFAULT 0,
+            pending_due_ms INTEGER NOT NULL DEFAULT 0,
+            waiting_since_ms INTEGER NOT NULL DEFAULT 0,
+            updated_ms INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_bb_routine_meta_pending
+            ON bb_routine_meta(pending_due_ms);
+        CREATE TABLE IF NOT EXISTS bb_routine_scripts (
+            routine_id TEXT PRIMARY KEY,
+            script_cmd TEXT NOT NULL DEFAULT '',
+            fingerprint TEXT NOT NULL DEFAULT '',
+            enabled INTEGER NOT NULL DEFAULT 1,
+            last_status TEXT NOT NULL DEFAULT '',
+            last_run_ms INTEGER NOT NULL DEFAULT 0,
+            quiet_skips INTEGER NOT NULL DEFAULT 0,
+            updated_ms INTEGER NOT NULL DEFAULT 0
+        );
+    """
+    let _ = db.exec(ddl)?
+}
+
+priv fn rf_ensure_schema_quiet(mut db: bsqlite.Database) needs { std.sys.Fs } {
+    let _ok = try ensure_routine_filters_schema(mut db)
+}
+
+// ---------------------------------------------------------------------------
+// Routine Meta Validation & Store
+// ---------------------------------------------------------------------------
+
+pub fn clean_routine_exec_mode(raw: str) -> Result<str, str> {
+    let m = ascii_lower_str(raw.trim())
+    if m.is_empty() || m == ROUTINE_MODE_ALONGSIDE { return .Ok(ROUTINE_MODE_ALONGSIDE) }
+    if m == ROUTINE_MODE_IN_CHAT { return .Ok(ROUTINE_MODE_IN_CHAT) }
+    .Err("invalid exec_mode '${raw}': expected 'in_chat' or 'alongside'")
+}
+
+pub fn clean_routine_only_contains(raw: str) -> Result<str, str> {
+    if rw_has_nul(raw) { return .Err("only_contains may not contain NUL bytes") }
+    let t = raw.trim()
+    if t.len() > RF_FILTER_MAX { return .Err("only_contains exceeds ${RF_FILTER_MAX} bytes") }
+    .Ok(t)
+}
+
+pub fn clean_routine_field_filters_json(raw: str) -> Result<str, str> {
+    if rw_has_nul(raw) { return .Err("field_filters_json may not contain NUL bytes") }
+    let t = raw.trim()
+    if t.is_empty() || t == "{}" { return .Ok("{}") }
+    if t.len() > RF_FILTER_MAX { return .Err("field_filters_json exceeds ${RF_FILTER_MAX} bytes") }
+    let bs = std.bytes.of_str(t)
+    let ok: bool = try {
+        let cur = std.json.Cursor.new(bs.view_of())
+        let k = cur.kind()?
+        if !(k is .Object) { return .Err("field_filters_json must be a JSON object") }
+        let it = cur
+        while it.next_field()? is .Some(f) {
+            let key = std.text.from_utf8_lossy(f.key_raw).trim()
+            if key.is_empty() { return .Err("field_filters_json contains empty key") }
+        }
+        true
+    } catch { std.json.Bad { .. } => false }
+    if !ok { return .Err("field_filters_json is not valid JSON") }
+    .Ok(t)
+}
+
+priv fn rf_decode_meta(row: bsqlite.OutRow) -> RoutineMeta {
+    RoutineMeta {
+        routine_id: row_str(row, 0u64),
+        exec_mode: row_str(row, 1u64),
+        thread_id: row_str(row, 2u64),
+        only_contains: row_str(row, 3u64),
+        field_filters_json: row_str(row, 4u64),
+        ends_at_ms: row_i64(row, 5u64),
+        pending_due_ms: row_i64(row, 6u64),
+        waiting_since_ms: row_i64(row, 7u64),
+        updated_ms: row_i64(row, 8u64),
+    }
+}
+
+pub fn default_routine_meta(routine_id: str) -> RoutineMeta {
+    RoutineMeta { routine_id: routine_id.clone() }
+}
+
+pub fn upsert_routine_meta(mut db: bsqlite.Database, meta: RoutineMeta) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sql = "INSERT OR REPLACE INTO bb_routine_meta (${RF_META_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    let p: Vec<bsqlite.OwnedVal> = [
+        sql_text(meta.routine_id), sql_text(meta.exec_mode), sql_text(meta.thread_id),
+        sql_text(meta.only_contains), sql_text(meta.field_filters_json),
+        sql_int(meta.ends_at_ms), sql_int(meta.pending_due_ms),
+        sql_int(meta.waiting_since_ms), sql_int(meta.updated_ms),
+    ]
+    if (try db.exec_params(sql, p)).is_err() {
+        rf_ensure_schema_quiet(mut db)
+        let retry_p: Vec<bsqlite.OwnedVal> = [
+            sql_text(meta.routine_id), sql_text(meta.exec_mode), sql_text(meta.thread_id),
+            sql_text(meta.only_contains), sql_text(meta.field_filters_json),
+            sql_int(meta.ends_at_ms), sql_int(meta.pending_due_ms),
+            sql_int(meta.waiting_since_ms), sql_int(meta.updated_ms),
+        ]
+        let _ = db.exec_params(sql, retry_p)?
+    }
+}
+
+pub fn get_routine_meta(mut db: bsqlite.Database, routine_id: str) -> RoutineMeta needs { std.sys.Fs } {
+    let rid = routine_id.trim()
+    if rid.is_empty() { return default_routine_meta("") }
+    let sql = "SELECT ${RF_META_COLS} FROM bb_routine_meta WHERE routine_id = ? LIMIT 1"
+    match try db.query_params(sql, [sql_text(rid)]) {
+        .Ok(rs) => if rs.rows.is_empty() { default_routine_meta(rid) } else { rf_decode_meta(rs.rows[0u64]) }
+        .Err(_) => {
+            rf_ensure_schema_quiet(mut db)
+            default_routine_meta(rid)
+        }
+    }
+}
+
+pub fn rf_meta_map(mut db: bsqlite.Database) -> std.Map<str, RoutineMeta> needs { std.sys.Fs } {
+    let out: std.Map<str, RoutineMeta> = std.Map.new()
+    let rs_res = try db.query("SELECT ${RF_META_COLS} FROM bb_routine_meta") // clot-ok: compile-time const column list (RF_META_COLS)
+    if rs_res is .Ok(rs) {
+        for row in rs.rows {
+            let m = rf_decode_meta(row)
+            out.insert(m.routine_id.clone(), m)
+        }
+    }
+    out
+}
+
+pub fn rf_delete_routine_extras(mut db: bsqlite.Database, routine_id: str) needs { std.sys.Fs } {
+    let rid = routine_id.trim()
+    if rid.is_empty() { return }
+    let _m = try db.exec_params("DELETE FROM bb_routine_meta WHERE routine_id = ?", [sql_text(rid)])
+    let _s = try db.exec_params("DELETE FROM bb_routine_scripts WHERE routine_id = ?", [sql_text(rid)])
+}
+
+priv fn rf_patch_meta_cursor(move cur_meta: RoutineMeta, c: std.json.Cursor, ts: i64) -> Result<(RoutineMeta, bool), str> fails { std.json.Bad } {
+    let m = cur_meta
+    let changed = false
+    if c.opt_str("exec_mode")? is .Some(v) {
+        match clean_routine_exec_mode(v) { .Err(e) => return .Err(e), .Ok(ok) => { m.exec_mode = ok; changed = true } }
+    }
+    if c.opt_str("thread_id")? is .Some(v) {
+        let tid = v.trim()
+        if tid.len() > 120u64 || rw_has_ctrl(tid) { return .Err("invalid thread_id") }
+        m.thread_id = tid
+        changed = true
+    }
+    if c.opt_str("only_contains")? is .Some(v) {
+        match clean_routine_only_contains(v) { .Err(e) => return .Err(e), .Ok(ok) => { m.only_contains = ok; changed = true } }
+    }
+    if c.opt_str("field_filters_json")? is .Some(v) {
+        match clean_routine_field_filters_json(v) { .Err(e) => return .Err(e), .Ok(ok) => { m.field_filters_json = ok; changed = true } }
+    }
+    if c.opt_i64("ends_at_ms")? is .Some(v) {
+        if v < 0i64 { return .Err("ends_at_ms must be >= 0") }
+        m.ends_at_ms = v
+        changed = true
+    }
+    if changed { m.updated_ms = ts }
+    .Ok((m, changed))
+}
+
+pub fn rf_sync_meta_from_args(
+    mut db: bsqlite.Database, routine_id: str, args: Option<std.json.Cursor>, ts: i64,
+) -> Result<RoutineMeta, str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let existing = get_routine_meta(mut db, routine_id)
+    let .Some(c) = args else { return .Ok(existing) }
+    let patched: Result<(RoutineMeta, bool), str> = try {
+        rf_patch_meta_cursor(move existing, c, ts)?
+    } catch { std.json.Bad { .. } => .Err("invalid routine metadata JSON") }
+    match move patched {
+        .Err(e) => .Err(e)
+        .Ok(pair) => {
+            if pair.1 { upsert_routine_meta(mut db, pair.0.clone())? }
+            .Ok(pair.0)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// $0 Pre-Wake Event Filters (Keyword + Dotted-Path JSON Field Filters)
+// ---------------------------------------------------------------------------
+
+priv fn rf_is_identity_field(leaf_lower: str) -> bool {
+    leaf_lower == "from" || leaf_lower == "channel" || leaf_lower == "repository"
+        || leaf_lower == "branch" || leaf_lower == "action" || leaf_lower == "result"
+        || leaf_lower == "event" || leaf_lower == "pull_request"
+}
+
+priv fn rf_leaf_name_lower(dotted_path: str) -> str {
+    let parts = dotted_path.split(".")
+    if parts.is_empty() { return "" }
+    ascii_lower_str(parts[parts.len() - 1u64].trim())
+}
+
+// Returns (found_field, value_matched) by walking dotted path segments recursively.
+priv fn rf_match_path_rec(
+    cur: std.json.Cursor,
+    parts: [str],
+    idx: u64,
+    leaf_lower: str,
+    exp: std.json.Cursor,
+) -> (bool, bool) {
+    if idx >= parts.len() || idx >= 32u64 { return (false, false) }
+    let seg = parts[idx].trim()
+    if seg.is_empty() { return (false, false) }
+    try {
+        if !(cur.kind()? is .Object) { return (false, false) }
+        let .Some(next) = cur.opt_field(seg)? else { return (false, false) }
+        if idx + 1u64 == parts.len() {
+            return (true, rf_match_cursor_value(leaf_lower, next, exp))
+        }
+        rf_match_path_rec(next, parts, idx + 1u64, leaf_lower, exp)
+    } catch { std.json.Bad { .. } => (false, false) }
+}
+
+priv fn rf_expected_text(exp: std.json.Cursor) -> Option<str> {
+    try {
+        if exp.kind()? is .Str { .Some(exp.as_str()?) }
+        else { .Some(std.text.from_utf8_lossy(exp.raw()?).trim()) }
+    } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn rf_match_bool(actual: bool, exp: std.json.Cursor) -> bool {
+    try {
+        if exp.kind()? is .Bool { return actual == exp.as_bool()? }
+        if exp.kind()? is .Str {
+            let s = ascii_lower_str(exp.as_str()?.trim())
+            return (actual && s == "true") || (!actual && s == "false")
+        }
+        false
+    } catch { std.json.Bad { .. } => false }
+}
+
+priv fn rf_parse_f64_opt(s: str) -> Option<f64> {
+    try { .Some(std.num.parse_f64(s.trim())?) } catch { _ => .None }
+}
+
+priv fn rf_match_number(actual_raw: str, exp: std.json.Cursor) -> bool {
+    let .Some(exp_s) = rf_expected_text(exp) else { return false }
+    let a = actual_raw.trim()
+    let e = exp_s.trim()
+    if a == e { return true }
+    if rf_parse_f64_opt(a) is .Some(af) && rf_parse_f64_opt(e) is .Some(ef) {
+        return af == ef
+    }
+    false
+}
+
+priv fn rf_match_string(leaf_lower: str, actual: str, exp: std.json.Cursor) -> bool {
+    let .Some(exp_s) = rf_expected_text(exp) else { return false }
+    let al = ascii_lower_str(actual.trim())
+    let el = ascii_lower_str(exp_s.trim())
+    if rf_is_identity_field(leaf_lower) {
+        return al == el
+    }
+    if el.is_empty() { return true }
+    al.contains(el)
+}
+
+priv fn rf_match_cursor_value(leaf_lower: str, actual: std.json.Cursor, exp: std.json.Cursor) -> bool {
+    try {
+        match actual.kind()? {
+            .Bool => rf_match_bool(actual.as_bool()?, exp)
+            .Number => rf_match_number(std.text.from_utf8_lossy(actual.raw()?), exp)
+            .Str => rf_match_string(leaf_lower, actual.as_str()?, exp)
+            .Null => {
+                if exp.kind()? is .Null { true }
+                else if exp.kind()? is .Str { ascii_lower_str(exp.as_str()?.trim()) == "null" }
+                else { false }
+            }
+            .Object | .Array => {
+                let ar = std.text.from_utf8_lossy(actual.raw()?).trim()
+                let er = std.text.from_utf8_lossy(exp.raw()?).trim()
+                ar == er
+            }
+        }
+    } catch { std.json.Bad { .. } => false }
+}
+
+pub fn evaluate_only_contains(only_contains: str, payload: str) -> RoutineFilterDecision {
+    let raw = only_contains.trim()
+    if raw.is_empty() { return RoutineFilterDecision { matched: true } }
+    let lower_pay = ascii_lower_str(payload)
+    let has_token = false
+    for part in raw.split(",") {
+        let tok = ascii_lower_str(part.trim())
+        if tok.is_empty() { continue }
+        has_token = true
+        if lower_pay.contains(tok) {
+            return RoutineFilterDecision { matched: true, matched_rule: "only_contains:${tok}" }
+        }
+    }
+    if !has_token { return RoutineFilterDecision { matched: true } }
+    RoutineFilterDecision { matched: false, reason: "filtered:only_contains" }
+}
+
+pub fn evaluate_field_filters(field_filters_json: str, payload: str) -> RoutineFilterDecision {
+    let fraw = field_filters_json.trim()
+    if fraw.is_empty() || fraw == "{}" { return RoutineFilterDecision { matched: true } }
+    let fbs = std.bytes.of_str(fraw)
+    let pbs = std.bytes.of_str(payload.trim())
+    if pbs.is_empty() {
+        return RoutineFilterDecision { matched: false, reason: "filtered:empty_payload" }
+    }
+    try {
+        let fcur = std.json.Cursor.new(fbs.view_of())
+        if !(fcur.kind()? is .Object) {
+            return RoutineFilterDecision { matched: false, reason: "filtered:invalid_filter_spec" }
+        }
+        let pcur = std.json.Cursor.new(pbs.view_of())
+        if !(pcur.kind()? is .Object) {
+            return RoutineFilterDecision { matched: false, reason: "filtered:non_object_payload" }
+        }
+        let it = fcur
+        let checked = 0u64
+        while it.next_field()? is .Some(field) {
+            let path = std.text.from_utf8_lossy(field.key_raw).trim()
+            if path.is_empty() { continue }
+            checked += 1u64
+            let parts = path.split(".")
+            let leaf = rf_leaf_name_lower(path)
+            let res = rf_match_path_rec(pcur, parts.view_of(), 0u64, leaf, field.value)
+            if !res.0 {
+                return RoutineFilterDecision { matched: false, reason: "filtered:missing:${path}", matched_rule: path }
+            }
+            if !res.1 {
+                return RoutineFilterDecision { matched: false, reason: "filtered:mismatch:${path}", matched_rule: path }
+            }
+        }
+        let rule = if checked > 0u64 { "field_filters" } else { "" }
+        RoutineFilterDecision { matched: true, matched_rule: rule }
+    } catch {
+        std.json.Bad { .. } => RoutineFilterDecision { matched: false, reason: "filtered:invalid_json" }
+    }
+}
+
+pub fn evaluate_routine_event_filters(meta: RoutineMeta, payload: str) -> RoutineFilterDecision {
+    let kw = evaluate_only_contains(meta.only_contains, payload)
+    if !kw.matched { return kw }
+    evaluate_field_filters(meta.field_filters_json, payload)
+}
+
+// ---------------------------------------------------------------------------
+// in_chat vs alongside Mode & 5-Minute Active-Run Handoff
+// ---------------------------------------------------------------------------
+
+pub fn decide_in_chat_handoff(
+    exec_mode: str,
+    has_active_run: bool,
+    active_run_id: str,
+    waiting_since_ms: i64,
+    now: i64,
+) -> InChatHandoffDecision {
+    if ascii_lower_str(exec_mode.trim()) != ROUTINE_MODE_IN_CHAT || !has_active_run {
+        return InChatHandoffDecision { action: "run_now" }
+    }
+    let waited = if waiting_since_ms > 0i64 && now >= waiting_since_ms { now - waiting_since_ms } else { 0i64 }
+    if waited >= ROUTINE_IN_CHAT_HANDOFF_MS {
+        return InChatHandoffDecision {
+            action: "handoff",
+            waited_ms: waited,
+            active_run_id: active_run_id.clone(),
+            note: "in_chat routine waited ${waited / 1000i64}s (>=300s) behind active run ${active_run_id}; handing off",
+        }
+    }
+    InChatHandoffDecision {
+        action: "wait",
+        waited_ms: waited,
+        active_run_id: active_run_id.clone(),
+        note: "in_chat routine waiting behind active run ${active_run_id}",
+    }
+}
+
+pub fn rf_find_active_run_for_routine(mut db: bsqlite.Database, agent_id: str, thread_id: str) -> Option<ActiveRun> needs { std.sys.Fs } {
+    let aid = agent_id.trim()
+    let tid = thread_id.trim()
+    let rs_res = if !tid.is_empty() {
+        try db.query_params(
+            "SELECT ${RUNS_ACTIVE_COLS} FROM bb_active_runs WHERE agent_id = ? AND thread_id = ? AND status IN ('running', 'queued') ORDER BY started_ms DESC LIMIT 1",
+            [sql_text(aid), sql_text(tid)],
+        )
+    } else {
+        try db.query_params(
+            "SELECT ${RUNS_ACTIVE_COLS} FROM bb_active_runs WHERE agent_id = ? AND status IN ('running', 'queued') ORDER BY started_ms DESC LIMIT 1",
+            [sql_text(aid)],
+        )
+    }
+    match rs_res {
+        .Ok(rs) => if rs.rows.is_empty() { .None } else { .Some(runs_decode_active(rs.rows[0u64])) }
+        .Err(_) => .None
+    }
+}
+
+priv fn rf_set_waiting_since(mut db: bsqlite.Database, meta: RoutineMeta, waiting_since: i64, now: i64) needs { std.sys.Fs } {
+    if meta.waiting_since_ms == waiting_since { return }
+    let next = meta.clone()
+    next.waiting_since_ms = waiting_since
+    next.updated_ms = now
+    let _u = try upsert_routine_meta(mut db, next)
+}
+
+pub fn rf_evaluate_in_chat_dispatch(
+    mut db: bsqlite.Database, r: Routine, meta: RoutineMeta, prompt_text: str, now: i64,
+) -> InChatHandoffDecision needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if meta.exec_mode != ROUTINE_MODE_IN_CHAT {
+        return InChatHandoffDecision { action: "run_now" }
+    }
+    let active_opt = rf_find_active_run_for_routine(mut db, r.agent_id, meta.thread_id)
+    let .Some(live) = active_opt else {
+        rf_set_waiting_since(mut db, meta, 0i64, now)
+        return InChatHandoffDecision { action: "run_now" }
+    }
+    let dec = decide_in_chat_handoff(meta.exec_mode, true, live.id, meta.waiting_since_ms, now)
+    if dec.action == "wait" {
+        if meta.waiting_since_ms == 0i64 {
+            rf_set_waiting_since(mut db, meta, now, now)
+        }
+        return dec
+    }
+    if dec.action == "handoff" {
+        let steer_body = "[routine_handoff routine=${r.id} name=${r.name}] ${prompt_text}"
+        let sm = SteerMessage {
+            id: make_id("str"),
+            run_id: live.id.clone(),
+            thread_id: if !meta.thread_id.is_empty() { meta.thread_id.clone() } else { live.thread_id.clone() },
+            content: steer_body,
+            delivered: false,
+            created_ms: now,
+        }
+        let _enq = try enqueue_steer(mut db, sm)
+        rf_set_waiting_since(mut db, meta, 0i64, now)
+        rsig_record_run_quiet(mut db, r.id, live.id, "handoff", dec.note, now)
+    }
+    dec
+}
+
+// ---------------------------------------------------------------------------
+// End Dates (ends_at_ms) & Auto-Retirement
+// ---------------------------------------------------------------------------
+
+pub fn evaluate_end_date(schedule: str, now: i64, ends_at_ms: i64) -> EndDateDecision {
+    if ends_at_ms <= 0i64 {
+        return EndDateDecision {}
+    }
+    if now > ends_at_ms {
+        return EndDateDecision { expired: true, retire_after_run: true }
+    }
+    if ascii_lower_str(schedule.trim()) == "webhook" {
+        if now == ends_at_ms {
+            let iso = format_utc_iso_ms(ends_at_ms)
+            return EndDateDecision {
+                is_final_run: true,
+                retire_after_run: true,
+                notice: "[FINAL RUN] This routine ends at ${iso} (${ends_at_ms}ms) and will be automatically disabled after this run.",
+            }
+        }
+        return EndDateDecision {}
+    }
+    let next_ms = cron_next_match_ms(schedule, now, ends_at_ms)
+    if next_ms == 0i64 {
+        let iso = format_utc_iso_ms(ends_at_ms)
+        return EndDateDecision {
+            is_final_run: true,
+            retire_after_run: true,
+            notice: "[FINAL RUN] This is the final scheduled run before the routine's end date (${iso}). Wrap up any ongoing tracking; the routine will be auto-disabled after this run.",
+        }
+    }
+    EndDateDecision { next_due_ms: next_ms }
+}
+
+pub fn retire_routine(mut db: bsqlite.Database, routine_id: str, reason: str, now: i64) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let rid = routine_id.trim()
+    if rid.is_empty() { return false }
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(rid)]
+    let ok = match try db.exec_params("UPDATE bb_routines SET enabled = 0 WHERE id = ?", p) {
+        .Ok(n) => n > 0i64
+        .Err(_) => false
+    }
+    if ok {
+        let note = if reason.trim().is_empty() { "routine retired at end date" } else { reason.clone() }
+        rsig_record_run_quiet(mut db, rid, "", "retired", note, now)
+    }
+    ok
+}
+
+// ---------------------------------------------------------------------------
+// Timer Coalescing & 15-Minute Late-Run Honesty
+// ---------------------------------------------------------------------------
+
+pub fn evaluate_late_run(routine_id: str, due_at_ms: i64, started_at_ms: i64) -> CoalesceTickResult {
+    let delay = if due_at_ms > 0i64 && started_at_ms > due_at_ms { started_at_ms - due_at_ms } else { 0i64 }
+    if delay >= ROUTINE_LATE_HONESTY_MS {
+        let mins = delay / 60_000i64
+        let ann = "Started ${mins}m late"
+        let sched_iso = format_utc_iso_ms(due_at_ms)
+        let actual_iso = format_utc_iso_ms(started_at_ms)
+        let ctx = "[LATE RUN: ${ann}] Scheduled time: ${sched_iso} (${due_at_ms}ms); Actual start time: ${actual_iso} (${started_at_ms}ms)."
+        return CoalesceTickResult {
+            routine_id: routine_id.clone(),
+            due_at_ms: due_at_ms,
+            is_late: true,
+            late_minutes: mins,
+            late_annotation: ann,
+            time_context: ctx,
+        }
+    }
+    CoalesceTickResult { routine_id: routine_id.clone(), due_at_ms: due_at_ms }
+}
+
+pub fn coalesce_routine_tick(
+    mut db: bsqlite.Database, routine_id: str, due_at_ms: i64, now: i64,
+) -> CoalesceTickResult needs { std.sys.Fs } {
+    let meta = get_routine_meta(mut db, routine_id)
+    let had_pending = meta.pending_due_ms > 0i64
+    let eff_due = if due_at_ms > meta.pending_due_ms { due_at_ms } else { meta.pending_due_ms }
+    let next = meta.clone()
+    next.pending_due_ms = eff_due
+    next.updated_ms = now
+    let _u = try upsert_routine_meta(mut db, next)
+    let res = evaluate_late_run(routine_id, eff_due, now)
+    CoalesceTickResult {
+        routine_id: res.routine_id,
+        due_at_ms: eff_due,
+        coalesced: had_pending,
+        is_late: res.is_late,
+        late_minutes: res.late_minutes,
+        late_annotation: res.late_annotation,
+        time_context: res.time_context,
+    }
+}
+
+pub fn clear_pending_routine_tick(mut db: bsqlite.Database, routine_id: str, now: i64) needs { std.sys.Fs } {
+    let meta = get_routine_meta(mut db, routine_id)
+    if meta.pending_due_ms == 0i64 { return }
+    let next = meta.clone()
+    next.pending_due_ms = 0i64
+    next.updated_ms = now
+    let _u = try upsert_routine_meta(mut db, next)
+}

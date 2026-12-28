@@ -1,0 +1,156 @@
+namespace bloodbot
+
+// ---------------------------------------------------------------------------
+// Memory Hygiene MCP Tools & HTTP Twins
+// Exposes scoped memory upsert/select/archive/delete and space-scoped bot
+// skill edit guard without touching mcp.blood or server.blood.
+// ---------------------------------------------------------------------------
+
+@derive(std.Json, Eq, Show)
+pub struct MemorySelectResponse {
+    pub selection: MemorySelection
+    pub context_block: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SkillGuardResponse {
+    pub allowed: bool = false
+    pub reason: str = ""
+    pub valid_create_space: bool = false
+    pub create_space_error: str = ""
+}
+
+pub fn mh_specs(mut w: Vec<ToolSpec>) {
+    push_tool_spec(mut w, "memory_note_upsert", "Upsert a single-line scoped memory note with rewrite-in-place archiving and 16KB per-bot cap", r#"{"type":"object","properties":{"agent_id":{"type":"string"},"space_id":{"type":"string"},"scope":{"type":"string","enum":["isolated","shared_space"]},"topic_key":{"type":"string"},"fact":{"type":"string"},"pinned":{"type":"boolean"},"source_kind":{"type":"string","enum":["user","agent","tool","imported"]},"source_actor":{"type":"string"}},"required":["topic_key","fact"]}"#)
+    push_tool_spec(mut w, "memory_note_select", "Select deterministic 4KB turn-budget memories and render untrusted memory_context block", r#"{"type":"object","properties":{"agent_id":{"type":"string"},"space_id":{"type":"string"},"query":{"type":"string"},"budget_bytes":{"type":"integer"}}}"#)
+    push_tool_spec(mut w, "memory_archive_search", "Search archived previous versions of rewritten or deleted memory notes", r#"{"type":"object","properties":{"agent_id":{"type":"string"},"space_id":{"type":"string"},"query":{"type":"string"},"limit":{"type":"integer"}}}"#)
+    push_tool_spec(mut w, "memory_note_delete", "Archive and delete an active memory note by memory_id", r#"{"type":"object","properties":{"memory_id":{"type":"string"},"reason":{"type":"string"}},"required":["memory_id"]}"#)
+    push_tool_spec(mut w, "check_skill_edit_guard", "Check whether a bot in bot_space_id may edit a skill in skill_space_id with skill_owner_kind", r#"{"type":"object","properties":{"bot_space_id":{"type":"string"},"skill_space_id":{"type":"string"},"skill_owner_kind":{"type":"string"}},"required":["bot_space_id","skill_space_id","skill_owner_kind"]}"#)
+}
+
+priv fn mh_t_upsert(mut db: bsqlite.Database, args: Option<std.json.Cursor>, ts: i64) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let caller = fleet_caller(mut db, .None).0
+    let aid = arg_str(args, "agent_id", caller)
+    let sid = arg_str(args, "space_id", "")
+    let scope = match parse_memory_scope(arg_str(args, "scope", "isolated")) {
+        .Err(m) => return (false, m)
+        .Ok(sc) => sc
+    }
+    let key = arg_str(args, "topic_key", "")
+    let fact = arg_str(args, "fact", "")
+    let pinned = arg_bool(args, "pinned", false)
+    let src_kind = arg_str(args, "source_kind", "user")
+    let src_actor = arg_str(args, "source_actor", "")
+    let res = try {
+        upsert_hygiene_memory(mut db, aid, sid, scope, key, fact, pinned, src_kind, src_actor, ts)?
+    } catch { e => return mcp04_db_res(e) }
+    rw_res(move res)
+}
+
+priv fn mh_t_select(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> (bool, str) needs { std.sys.Fs, std.sys.Env } {
+    let caller = fleet_caller(mut db, .None).0
+    let aid = arg_str(args, "agent_id", caller)
+    let sid = arg_str(args, "space_id", "")
+    let q = arg_str(args, "query", "")
+    let raw_b = arg_i64(args, "budget_bytes", MEMORY_TURN_INJECT_BYTES.to_i64())
+    let budget = if raw_b <= 0i64 { MEMORY_TURN_INJECT_BYTES } else { raw_b.to_u64() }
+    let sel = try { select_turn_memories(mut db, aid, sid, q, budget)? } catch { e => return mcp04_db_res(e) }
+    let block = render_memory_context_block(sel.clone())
+    (true, std.json.encode(MemorySelectResponse { selection: sel, context_block: block }))
+}
+
+priv fn mh_t_archive_search(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> (bool, str) needs { std.sys.Fs, std.sys.Env } {
+    let caller = fleet_caller(mut db, .None).0
+    let aid = arg_str(args, "agent_id", caller)
+    let sid = arg_str(args, "space_id", "")
+    let q = arg_str(args, "query", "")
+    let lim = arg_i64(args, "limit", 50i64)
+    let rows = try { search_memory_archive(mut db, aid, sid, q, lim)? } catch { e => return mcp04_db_res(e) }
+    (true, std.json.encode(rows))
+}
+
+priv fn mh_t_delete(mut db: bsqlite.Database, id: str, reason: str, ts: i64) -> (bool, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let mid = id.trim()
+    if mid.is_empty() { return (false, "missing required argument: memory_id") }
+    let res = try { archive_and_delete_memory(mut db, mid, reason, ts)? } catch { e => return mcp04_db_res(e) }
+    match move res {
+        .Some(arch) => (true, std.json.encode(arch))
+        .None => (false, "Memory note not found: ${mid}")
+    }
+}
+
+priv fn mh_t_skill_guard(args: Option<std.json.Cursor>) -> (bool, str) {
+    let bsp = arg_str(args, "bot_space_id", "")
+    let ssp = arg_str(args, "skill_space_id", "")
+    let owner = arg_str(args, "skill_owner_kind", "")
+    let allowed = can_bot_edit_skill(bsp, ssp, owner)
+    let dec = check_bot_skill_edit(bsp, ssp, owner)
+    let create_chk = new_bot_skill_space(bsp)
+    let (create_ok, create_err) = match move create_chk {
+        .Ok(_) => (true, "")
+        .Err(m) => (false, m)
+    }
+    (true, std.json.encode(SkillGuardResponse {
+        allowed: allowed,
+        reason: dec.reason,
+        valid_create_space: create_ok,
+        create_space_error: create_err,
+    }))
+}
+
+pub fn mh_call_tool(
+    mut db: bsqlite.Database, tool_name: str, args: Option<std.json.Cursor>, ts: i64,
+) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    if tool_name == "memory_note_upsert" { return .Some(mh_t_upsert(mut db, args, ts)) }
+    if tool_name == "memory_note_select" { return .Some(mh_t_select(mut db, args)) }
+    if tool_name == "memory_archive_search" { return .Some(mh_t_archive_search(mut db, args)) }
+    if tool_name == "memory_note_delete" {
+        return .Some(mh_t_delete(mut db, arg_str(args, "memory_id", arg_str(args, "id", "")), arg_str(args, "reason", "deleted"), ts))
+    }
+    if tool_name == "check_skill_edit_guard" { return .Some(mh_t_skill_guard(args)) }
+    .None
+}
+
+priv fn mh_http_res(r: (bool, str)) -> HttpResponse {
+    if r.0 { return http_json(200u16, "OK", r.1) }
+    if r.1.starts_with("Memory note not found:") { return http_error(404u16, r.1) }
+    http_error(400u16, r.1)
+}
+
+pub fn mh_http_route(
+    mut db: bsqlite.Database, req: HttpRequest,
+) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    if req.method == "GET" && req.path == "/api/memory-notes" {
+        let aid = query_param(req.query, "agent_id")
+        let sid = query_param(req.query, "space_id")
+        let q = query_param(req.query, "q")
+        let b_i64 = s04_parse_i64_or(query_param(req.query, "budget"), MEMORY_TURN_INJECT_BYTES.to_i64())
+        let budget = if b_i64 <= 0i64 { MEMORY_TURN_INJECT_BYTES } else { b_i64.to_u64() }
+        let sel = try { select_turn_memories(mut db, aid, sid, q, budget)? } catch { e => return .Some(http_error(500u16, "db error: ${e}")) }
+        let block = render_memory_context_block(sel.clone())
+        return .Some(http_json(200u16, "OK", std.json.encode(MemorySelectResponse { selection: sel, context_block: block })))
+    }
+    if req.method == "GET" && req.path == "/api/memory-archive" {
+        let aid = query_param(req.query, "agent_id")
+        let sid = query_param(req.query, "space_id")
+        let q = query_param(req.query, "q")
+        let lim = s04_parse_i64_or(query_param(req.query, "limit"), 50i64)
+        let rows = try { search_memory_archive(mut db, aid, sid, q, lim)? } catch { e => return .Some(http_error(500u16, "db error: ${e}")) }
+        return .Some(http_json(200u16, "OK", std.json.encode(rows)))
+    }
+    if req.method == "DELETE" {
+        let .Some(id) = s04_seg_after(req.path, "/api/memory-notes/") else { return .None }
+        return .Some(mh_http_res(mh_t_delete(mut db, id, "deleted", now_ms())))
+    }
+    if req.method != "POST" { return .None }
+    let body = if req.body.trim().is_empty() { "{}" } else { req.body }
+    let raw = std.bytes.of_str(body)
+    let args: Option<std.json.Cursor> = .Some(std.json.Cursor.new(raw.view_of()))
+    if req.path == "/api/memory-notes" {
+        return .Some(mh_http_res(mh_t_upsert(mut db, args, now_ms())))
+    }
+    if req.path == "/api/skills/guard-check" {
+        return .Some(mh_http_res(mh_t_skill_guard(args)))
+    }
+    .None
+}

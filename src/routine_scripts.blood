@@ -1,0 +1,288 @@
+namespace bloodbot
+
+// ---------------------------------------------------------------------------
+// Saved Deterministic Routine Check Scripts & $0 QUIET_SKIP / finish_quietly
+// Persists per-routine check scripts keyed by a SHA-256 fingerprint of
+// (prompt, instructions, model, tool list); auto-invalidates on drift.
+// ---------------------------------------------------------------------------
+
+priv const RS_SCRIPT_COLS: str = "routine_id, script_cmd, fingerprint, enabled, last_status, last_run_ms, quiet_skips, updated_ms"
+priv const RS_SCRIPT_CMD_MAX: u64 = 4096u64
+
+@derive(std.Json, Eq, Show)
+pub struct RoutineScript {
+    pub routine_id: str
+    pub script_cmd: str = ""
+    pub fingerprint: str = ""
+    pub enabled: bool = true
+    pub last_status: str = ""
+    pub last_run_ms: i64 = 0
+    pub quiet_skips: i64 = 0
+    pub updated_ms: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct RoutineScriptOutcome {
+    pub used_script: bool = false
+    pub invalidated: bool = false
+    pub quiet_skip: bool = false
+    pub wake_model: bool = true
+    pub exit_code: i64 = 0
+    pub output: str = ""
+    pub status: str = ""
+}
+
+// ---------------------------------------------------------------------------
+// Fingerprinting (SHA-256 of prompt + instructions + model + sorted tools)
+// ---------------------------------------------------------------------------
+
+priv fn rs_canonical_tools(tools_csv: str) -> str {
+    let items: Vec<str> = []
+    for raw in tools_csv.split(",") {
+        let t = ascii_lower_str(raw.trim())
+        if !t.is_empty() { items.push(t) }
+    }
+    items.sort()
+    let b = std.text.Builder.new()
+    let prev = ""
+    for item in items {
+        if item == prev { continue }
+        if !prev.is_empty() { b.push_str(",") }
+        b.push_str(item)
+        prev = item.clone()
+    }
+    b.finish()
+}
+
+pub fn routine_script_fingerprint(
+    prompt: str,
+    instructions: str,
+    model: str,
+    tools_csv: str,
+) -> str {
+    let canon_tools = rs_canonical_tools(tools_csv)
+    let payload = "v1\u{001f}${prompt.trim()}\u{001f}${instructions.trim()}\u{001f}${ascii_lower_str(model.trim())}\u{001f}${canon_tools}"
+    remote_sha256_hex(payload)
+}
+
+// ---------------------------------------------------------------------------
+// Store Operations (bb_routine_scripts)
+// ---------------------------------------------------------------------------
+
+priv fn rs_decode_script(row: bsqlite.OutRow) -> RoutineScript {
+    RoutineScript {
+        routine_id: row_str(row, 0u64),
+        script_cmd: row_str(row, 1u64),
+        fingerprint: row_str(row, 2u64),
+        enabled: row_bool(row, 3u64),
+        last_status: row_str(row, 4u64),
+        last_run_ms: row_i64(row, 5u64),
+        quiet_skips: row_i64(row, 6u64),
+        updated_ms: row_i64(row, 7u64),
+    }
+}
+
+pub fn save_routine_script(
+    mut db: bsqlite.Database,
+    routine_id: str,
+    script_cmd: str,
+    fingerprint: str,
+    now: i64,
+) -> Result<RoutineScript, str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rid = routine_id.trim()
+    if rid.is_empty() { return .Err("routine_id is required") }
+    if rw_has_nul(script_cmd) { return .Err("script_cmd may not contain NUL bytes") }
+    let cmd = script_cmd.trim()
+    if cmd.is_empty() { return .Err("script_cmd is required") }
+    if cmd.len() > RS_SCRIPT_CMD_MAX { return .Err("script_cmd exceeds ${RS_SCRIPT_CMD_MAX} bytes") }
+    if classify_command_risk(cmd) == "high" {
+        return .Err("script_cmd rejected: high-risk command")
+    }
+    let fp = fingerprint.trim()
+    if fp.is_empty() { return .Err("fingerprint is required") }
+    let rec = RoutineScript {
+        routine_id: rid.clone(),
+        script_cmd: cmd.clone(),
+        fingerprint: fp.clone(),
+        enabled: true,
+        last_status: "saved",
+        last_run_ms: 0i64,
+        quiet_skips: 0i64,
+        updated_ms: now,
+    }
+    let sql = "INSERT OR REPLACE INTO bb_routine_scripts (${RS_SCRIPT_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+    let p: Vec<bsqlite.OwnedVal> = [
+        sql_text(rec.routine_id), sql_text(rec.script_cmd), sql_text(rec.fingerprint),
+        sql_bool(rec.enabled), sql_text(rec.last_status), sql_int(rec.last_run_ms),
+        sql_int(rec.quiet_skips), sql_int(rec.updated_ms),
+    ]
+    if (try db.exec_params(sql, p)).is_err() {
+        rf_ensure_schema_quiet(mut db)
+        let retry_p: Vec<bsqlite.OwnedVal> = [
+            sql_text(rec.routine_id), sql_text(rec.script_cmd), sql_text(rec.fingerprint),
+            sql_bool(rec.enabled), sql_text(rec.last_status), sql_int(rec.last_run_ms),
+            sql_int(rec.quiet_skips), sql_int(rec.updated_ms),
+        ]
+        let _ = db.exec_params(sql, retry_p)?
+    }
+    .Ok(rec)
+}
+
+pub fn get_routine_script(mut db: bsqlite.Database, routine_id: str) -> Option<RoutineScript> needs { std.sys.Fs } {
+    let rid = routine_id.trim()
+    if rid.is_empty() { return .None }
+    let sql = "SELECT ${RS_SCRIPT_COLS} FROM bb_routine_scripts WHERE routine_id = ? LIMIT 1"
+    match try db.query_params(sql, [sql_text(rid)]) {
+        .Ok(rs) => if rs.rows.is_empty() { .None } else { .Some(rs_decode_script(rs.rows[0u64])) }
+        .Err(_) => {
+            rf_ensure_schema_quiet(mut db)
+            .None
+        }
+    }
+}
+
+pub fn rf_active_script_map(mut db: bsqlite.Database) -> std.Map<str, bool> needs { std.sys.Fs } {
+    let out: std.Map<str, bool> = std.Map.new()
+    let rs_res = try db.query("SELECT routine_id FROM bb_routine_scripts WHERE enabled = 1 AND script_cmd != ''")
+    if rs_res is .Ok(rs) {
+        for row in rs.rows { out.insert(row_str(row, 0u64), true) }
+    }
+    out
+}
+
+pub fn invalidate_routine_script(mut db: bsqlite.Database, routine_id: str, now: i64) -> bool needs { std.sys.Fs } {
+    let rid = routine_id.trim()
+    if rid.is_empty() { return false }
+    let p: Vec<bsqlite.OwnedVal> = [sql_int(now), sql_text(rid)]
+    match try db.exec_params("UPDATE bb_routine_scripts SET enabled = 0, last_status = 'invalidated', updated_ms = ? WHERE routine_id = ?", p) {
+        .Ok(n) => n > 0i64
+        .Err(_) => false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Quiet-Skip Sentinel Classification & Execution
+// ---------------------------------------------------------------------------
+
+pub fn is_quiet_skip_output(exit_code: i64, output: str) -> bool {
+    if exit_code != 0i64 { return false }
+    for line in output.lines() {
+        let t = line.trim()
+        if t == "QUIET_SKIP" || t == "finish_quietly" || ascii_lower_str(t) == "quiet_skip" || ascii_lower_str(t) == "finish_quietly" {
+            return true
+        }
+        if t.starts_with("QUIET_SKIP:") || t.starts_with("finish_quietly:") {
+            return true
+        }
+    }
+    false
+}
+
+pub fn classify_script_check_result(exit_code: i64, output: str) -> RoutineScriptOutcome {
+    if is_quiet_skip_output(exit_code, output) {
+        return RoutineScriptOutcome {
+            used_script: true,
+            quiet_skip: true,
+            wake_model: false,
+            exit_code: exit_code,
+            output: output.clone(),
+            status: "quiet_skip",
+        }
+    }
+    let st = if exit_code == 0i64 { "wake" } else { "script_error" }
+    RoutineScriptOutcome {
+        used_script: true,
+        quiet_skip: false,
+        wake_model: true,
+        exit_code: exit_code,
+        output: output.clone(),
+        status: st,
+    }
+}
+
+priv fn rs_record_script_stats(
+    mut db: bsqlite.Database, routine_id: str, status: str, is_quiet: bool, now: i64,
+) needs { std.sys.Fs } {
+    let sql = if is_quiet {
+        "UPDATE bb_routine_scripts SET last_status = ?, last_run_ms = ?, quiet_skips = quiet_skips + 1, updated_ms = ? WHERE routine_id = ?"
+    } else {
+        "UPDATE bb_routine_scripts SET last_status = ?, last_run_ms = ?, updated_ms = ? WHERE routine_id = ?"
+    }
+    let _u = try db.exec_params(sql, [sql_text(status), sql_int(now), sql_int(now), sql_text(routine_id)])
+}
+
+pub fn run_saved_routine_script(
+    mut db: bsqlite.Database,
+    r: Routine,
+    current_fingerprint: str,
+    allow_shell: bool,
+    now: i64,
+) -> RoutineScriptOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let .Some(sc) = get_routine_script(mut db, r.id) else {
+        return RoutineScriptOutcome { used_script: false, wake_model: true }
+    }
+    if !sc.enabled || sc.script_cmd.trim().is_empty() {
+        return RoutineScriptOutcome { used_script: false, wake_model: true }
+    }
+    if sc.fingerprint != current_fingerprint.trim() {
+        let _inv = invalidate_routine_script(mut db, r.id, now)
+        return RoutineScriptOutcome {
+            used_script: false,
+            invalidated: true,
+            wake_model: true,
+            status: "invalidated",
+        }
+    }
+    if !allow_shell {
+        return RoutineScriptOutcome { used_script: false, wake_model: true, status: "shell_blocked" }
+    }
+    let sh = run_shell_gate_capture(sc.script_cmd)
+    let out = classify_script_check_result(sh.1, sh.2)
+    rs_record_script_stats(mut db, r.id, out.status, out.quiet_skip, now)
+    if out.quiet_skip {
+        let _m = try update_routine_run(mut db, r.id, "quiet_skip", now)
+        let note = if out.output.trim().is_empty() { "quiet check script skipped model wake" } else { out.output.clone() }
+        rsig_record_run_quiet(mut db, r.id, "", "quiet_skip", note, now)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// HTTP Routes for Saved Check Scripts & Coalesced Catch-Up Ticks
+// Script registration over HTTP is fail-closed unless explicitly opted in
+// via BLOODBOT_ALLOW_ROUTINE_SCRIPTS=1.
+// ---------------------------------------------------------------------------
+
+pub fn rs_http_route(
+    mut db: bsqlite.Database, req: HttpRequest,
+) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
+    if req.method == "GET" {
+        let .Some(id) = s04_seg_between(req.path, "/api/routines/", "/script") else { return .None }
+        if get_routine(mut db, id)?.is_none() { return .Some(http_error(404u16, "Routine not found: ${id}")) }
+        return .Some(match get_routine_script(mut db, id) {
+            .Some(sc) => http_json(200u16, "OK", std.json.encode(sc))
+            .None => http_error(404u16, "Routine script not found: ${id}")
+        })
+    }
+    if req.method != "POST" { return .None }
+    let body = if req.body.trim().is_empty() { "{}" } else { req.body }
+    let raw = std.bytes.of_str(body)
+    let args: Option<std.json.Cursor> = .Some(std.json.Cursor.new(raw.view_of()))
+    if s04_seg_between(req.path, "/api/routines/", "/script") is .Some(id) {
+        let .Some(r) = get_routine(mut db, id)? else { return .Some(http_error(404u16, "Routine not found: ${id}")) }
+        if (std.sys.Env.var("BLOODBOT_ALLOW_ROUTINE_SCRIPTS") ?? "").trim() != "1" {
+            return .Some(http_error(403u16, "routine check scripts require local CLI or BLOODBOT_ALLOW_ROUTINE_SCRIPTS=1"))
+        }
+        let cmd = arg_str(args, "script_cmd", "")
+        let fp = arg_str(args, "fingerprint", sched_routine_fingerprint(mut db, r))
+        return .Some(rw_http_res(rw_res(save_routine_script(mut db, id, cmd, fp, now_ms())?)))
+    }
+    if s04_seg_between(req.path, "/api/routines/", "/coalesce") is .Some(id) {
+        if get_routine(mut db, id)?.is_none() { return .Some(http_error(404u16, "Routine not found: ${id}")) }
+        let now = now_ms()
+        let due_at = arg_i64(args, "due_at_ms", now)
+        let res = coalesce_routine_tick(mut db, id, due_at, now)
+        return .Some(http_json(200u16, "OK", std.json.encode(res)))
+    }
+    .None
+}
