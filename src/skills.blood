@@ -397,6 +397,59 @@ pub fn parse_skills_filter(enabled_csv: str) -> (bool, Set<str>, Set<str>) {
     (allow_all, filter, excluded)
 }
 
+priv fn sk_is_pos_tok(tok: str) -> bool {
+    !tok.is_empty() && tok != "none" && tok != "*" && tok != "all" && !tok.starts_with("-")
+}
+
+/// Returns true when `new_csv` grants any skill that `old_csv` did not allow.
+/// Used to enforce narrowing-only skill changes when `by_agent == true`.
+pub fn skills_csv_widens(old_csv: str, new_csv: str) -> bool {
+    let (old_all, old_in, old_ex) = parse_skills_filter(old_csv)
+    let (new_all, _new_in, new_ex) = parse_skills_filter(new_csv)
+    if !old_all {
+        if new_all { return true }
+        for part in new_csv.split(",") {
+            let tok = std.text.ascii_lower_str(part.trim())
+            if sk_is_pos_tok(tok) && (!old_in.contains(tok) || old_ex.contains(tok)) { return true }
+        }
+        return false
+    }
+    if new_all {
+        for part in old_csv.split(",") {
+            let tok = std.text.ascii_lower_str(part.trim())
+            if tok.starts_with("-") && tok.len() > 1u64 && !new_ex.contains(tok[1u64..tok.len()].clone()) {
+                return true
+            }
+        }
+        return false
+    }
+    for part in new_csv.split(",") {
+        let tok = std.text.ascii_lower_str(part.trim())
+        if sk_is_pos_tok(tok) && old_ex.contains(tok) { return true }
+    }
+    false
+}
+
+/// Splits a legacy `skills_csv` into deduplicated `(included, excluded)` skill ids
+/// so `bb_agent_skills` can be seeded before per-skill toggles/uninstalls.
+pub fn skills_csv_seed_lists(csv: str) -> (Vec<str>, Vec<str>) {
+    let inc: Vec<str> = []
+    let exc: Vec<str> = []
+    let seen_in: Set<str> = Set.new()
+    let seen_ex: Set<str> = Set.new()
+    for part in csv.trim().split(",") {
+        let tok = std.text.ascii_lower_str(part.trim())
+        if tok.starts_with("-") && tok.len() > 1u64 {
+            let id = tok[1u64..tok.len()].clone()
+            if !seen_ex.contains(id) { let _ = seen_ex.insert(id.clone()); exc.push(id) }
+        } else if sk_is_pos_tok(tok) && !seen_in.contains(tok) {
+            let _ = seen_in.insert(tok.clone())
+            inc.push(tok)
+        }
+    }
+    (inc, exc)
+}
+
 pub fn render_skills_prompt(skills: [SkillInfo], enabled_csv: str) -> str {
     let (allow_all, filter, excluded) = parse_skills_filter(enabled_csv)
     let b = std.text.Builder.new()

@@ -10,6 +10,8 @@ namespace bloodbot
 priv const RW_WAKE_COLS: str = "wait_id, agent_id, thread_id, event_kind, match_key, prompt, status, wake_run_id, created_ms, dispatched_ms"
 priv const RW_LOAD_GUARD_LIMIT: f64 = 12.0
 priv const RW_TICK_BATCH_LIMIT: i64 = 32i64
+priv const RW_EMIT_DISPATCH_CAP: u64 = 16u64
+priv const RW_STALE_DISPATCH_MS: i64 = 60_000i64
 
 @derive(std.Json, Eq, Show)
 pub struct ReactiveWake {
@@ -82,10 +84,27 @@ pub fn rw_default_task_run(db_path: str) -> bool needs { std.sys.Env } {
     rw_is_live_db(db_path) && !rw_skip_spawn_env()
 }
 
-priv fn rw_build_wake_prompt(w: EventWait, payload: str) -> str {
+pub fn rw_strip_crlf(raw: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        let ch = raw.byte(i)
+        if ch == 10u8 || ch == 13u8 { b.push_byte(32u8) } else { b.push_byte(ch) }
+    }
+    std.text.from_utf8_lossy(b.view_of()).trim()
+}
+
+pub fn rw_wake_body_safe(w: EventWait, payload: str) -> str {
+    let safe_key = rw_strip_crlf(w.match_key)
+    let safe_reason = rw_strip_crlf(w.reason)
+    let key_part = if safe_key.is_empty() { "" } else { " match=${safe_key}" }
+    let reason_part = if safe_reason.is_empty() { "" } else { " reason=${safe_reason}" }
     let safe_payload = sanitize_webhook_payload(rw_bound_payload(payload))
-    let header = rw_wake_body(w, safe_payload)
-    "${header}\n\nYour awaited event has arrived. Review the event payload above and continue your work."
+    "[event_wake] wait=${w.id} kind=${w.event_kind}${key_part}${reason_part}\n<untrusted_webhook_payload>\n${safe_payload}\n</untrusted_webhook_payload>"
+}
+
+priv fn rw_build_wake_prompt(w: EventWait, payload: str) -> str {
+    let header = rw_wake_body_safe(w, payload)
+    "${header}\n\nYour awaited event has arrived. Review the untrusted event payload above and continue your work."
 }
 
 priv fn rw_ensure_table_quiet(mut db: bsqlite.Database) needs { std.sys.Fs } {
@@ -181,17 +200,44 @@ priv fn rw_dedup_by_id(mut db: bsqlite.Database, wait_id: str) -> WakeDispatchOu
 // Reactive Dispatch (Steer Active Turn OR Spawn Guarded Async Run)
 // ---------------------------------------------------------------------------
 
-priv fn rw_try_steer_wake(mut db: bsqlite.Database, rec: ReactiveWake, live: ActiveRun, ts: i64) -> WakeDispatchOutcome needs { std.sys.Fs } {
-    let tag = "steered:${live.id}"
-    if !rw_mark_terminal(mut db, rec.wait_id, "steered", tag, ts) {
+priv fn rw_run_is_live(mut db: bsqlite.Database, run_id: str) -> bool needs { std.sys.Fs } {
+    match try get_active_run(mut db, run_id) {
+        .Ok(.Some(r)) => r.status == "running" || r.status == "queued"
+        _ => false
+    }
+}
+
+priv fn rw_try_steer_wake(
+    mut db: bsqlite.Database, self_bin: str, db_path: str, rec: ReactiveWake, ag: Agent,
+    live: ActiveRun, ts: i64, dispatch_run: bool, load_1m: f64,
+) -> WakeDispatchOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if !rw_run_is_live(mut db, live.id) {
+        return rw_try_spawn_wake(mut db, self_bin, db_path, rec, ag, ts, dispatch_run, load_1m)
+    }
+    if !rw_mark_terminal(mut db, rec.wait_id, "dispatching", "", ts) {
         return rw_dedup_by_id(mut db, rec.wait_id)
     }
+    let tag = "steered:${live.id}"
+    let sid = "str_wk_${rec.wait_id}"
     let sm = SteerMessage {
-        id: "str_wk_${rec.wait_id}", run_id: live.id.clone(), thread_id: rec.thread_id.clone(),
+        id: sid.clone(), run_id: live.id.clone(), thread_id: rec.thread_id.clone(),
         content: rec.prompt.clone(), delivered: false, created_ms: ts,
     }
-    let _enq = try enqueue_steer(mut db, sm)
-    WakeDispatchOutcome { wait_id: rec.wait_id.clone(), status: "steered", wake_run_id: tag, steered: true }
+    let enq = try enqueue_steer(mut db, sm)
+    if enq.is_ok() {
+        if rw_run_is_live(mut db, live.id) {
+            rw_finish_dispatching(mut db, rec.wait_id, "steered", tag, ts)
+            return WakeDispatchOutcome { wait_id: rec.wait_id.clone(), status: "steered", wake_run_id: tag, steered: true }
+        }
+        // Run ended right as steer landed: if already consumed (0 undelivered deleted), keep steered; else clean up and spawn.
+        let del = try db.exec_params("DELETE FROM bb_steer_queue WHERE id = ? AND delivered = 0", [sql_text(sid)])
+        if del is .Ok(0i64) {
+            rw_finish_dispatching(mut db, rec.wait_id, "steered", tag, ts)
+            return WakeDispatchOutcome { wait_id: rec.wait_id.clone(), status: "steered", wake_run_id: tag, steered: true }
+        }
+    }
+    rw_finish_dispatching(mut db, rec.wait_id, "pending", "", 0i64)
+    rw_try_spawn_wake(mut db, self_bin, db_path, rec, ag, ts, dispatch_run, load_1m)
 }
 
 priv fn rw_spawn_guard(mut db: bsqlite.Database, db_path: str, dispatch_run: bool, load_1m: f64) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
@@ -249,7 +295,7 @@ priv fn rw_dispatch_record(
         return WakeDispatchOutcome { wait_id: rec.wait_id.clone(), status: "queued_paused", wake_run_id: "queued_paused" }
     }
     if rw_live_run_for_wait(mut db, rec.thread_id, ag.id) is .Some(live) {
-        return rw_try_steer_wake(mut db, rec, live, ts)
+        return rw_try_steer_wake(mut db, self_bin, db_path, rec, ag, live, ts, dispatch_run, load_1m)
     }
     rw_try_spawn_wake(mut db, self_bin, db_path, rec, ag, ts, dispatch_run, load_1m)
 }
@@ -276,19 +322,53 @@ priv fn rw_dispatch_woken_waits(
     mut db: bsqlite.Database, db_path: str, woken: [EventWait], ts: i64,
 ) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let out: Vec<str> = []
-    for w in woken {
-        let res = rw_dispatch_wait_wake(mut db, db_path, w.clone(), w.payload_json, ts)
+    if woken.is_empty() { return out }
+    if woken.len() == 1u64 {
+        let res = rw_dispatch_wait_wake(mut db, db_path, woken[0u64].clone(), woken[0u64].payload_json, ts)
+        if (res.spawned || res.steered) && !res.wake_run_id.is_empty() { out.push(res.wake_run_id) }
+        return out
+    }
+    let self_bin = resolve_self_bin()
+    let load_1m = host_load_1m()
+    let cap = if woken.len() > RW_EMIT_DISPATCH_CAP { RW_EMIT_DISPATCH_CAP } else { woken.len() }
+    for i in 0u64..cap {
+        let w = woken[i]
+        let res = rw_dispatch_wait_wake_opts(mut db, self_bin, db_path, w.clone(), w.payload_json, ts, true, load_1m)
         if (res.spawned || res.steered) && !res.wake_run_id.is_empty() {
             out.push(res.wake_run_id)
         }
+        if res.deferred_reason == "high_load" || res.deferred_reason.contains("concurrency cap") {
+            break
+        }
     }
     out
+}
+
+priv fn rw_reclaim_stale_dispatching(mut db: bsqlite.Database, ts: i64) needs { std.sys.Fs } {
+    if ts <= RW_STALE_DISPATCH_MS { return }
+    let cutoff = ts - RW_STALE_DISPATCH_MS
+    let p: Vec<bsqlite.OwnedVal> = [sql_int(cutoff), sql_int(cutoff)]
+    let _r = try db.exec_params(
+        "UPDATE bb_reactive_wakes SET status = 'pending', wake_run_id = '', dispatched_ms = 0 WHERE status = 'dispatching' AND ((dispatched_ms > 0 AND dispatched_ms < ?) OR (dispatched_ms = 0 AND created_ms < ?))",
+        p,
+    )
+}
+
+priv fn rw_has_pending_wake(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } {
+    match try db.query("SELECT 1 FROM bb_reactive_wakes WHERE status = 'pending' LIMIT 1") {
+        .Ok(rs) => !rs.rows.is_empty()
+        .Err(_) => {
+            rw_ensure_table_quiet(mut db)
+            false
+        }
+    }
 }
 
 pub fn rw_tick_pending_wakes_opts(
     mut db: bsqlite.Database, self_bin: str, db_path: str, ts: i64, dispatch_run: bool, load_1m: f64,
 ) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let _exp = try expire_overdue_waits(mut db, ts)
+    rw_reclaim_stale_dispatching(mut db, ts)
     let pending: Vec<ReactiveWake> = match move try list_reactive_wakes(mut db, "pending", RW_TICK_BATCH_LIMIT) {
         .Ok(rows) => rows
         .Err(_) => {
@@ -312,6 +392,9 @@ pub fn rw_tick_pending_wakes_opts(
 pub fn rw_tick_pending_wakes(
     mut db: bsqlite.Database, db_path: str, ts: i64,
 ) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let _exp = try expire_overdue_waits(mut db, ts)
+    rw_reclaim_stale_dispatching(mut db, ts)
+    if !rw_has_pending_wake(mut db) { return [] }
     rw_tick_pending_wakes_opts(mut db, resolve_self_bin(), db_path, ts, true, host_load_1m())
 }
 

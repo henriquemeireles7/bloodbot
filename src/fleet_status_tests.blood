@@ -263,13 +263,19 @@ test "per-agent skills install, toggle, uninstall, parse version, and enrich rea
         let list_r = route_api(mut db, fstest_req("GET", "/api/agents/ag_sk/skills", "", ""), ":memory:", root)
         assert list_r.status == 200u16 && list_r.body.contains("alpha-ops") && list_r.body.contains("beta-ops")
 
-        // MCP read_agent includes skills array, and MCP install/set/uninstall work against repo skills
+        // MCP read_agent includes skills array; MCP enforces narrowing-only while HTTP retains full control
         let rd = fstest_call(mut db, "read_agent", r#"{"agent_id":"ag_sk"}"#)
         assert rd.0 && rd.1.contains("\"skills\":[")
-        let inst_repo = fstest_call(mut db, "install_agent_skill", r#"{"agent_id":"ag_sk","skill_id":"ship"}"#)
-        assert inst_repo.0 && inst_repo.1.contains("ship")
-        assert fstest_call(mut db, "set_agent_skill", r#"{"agent_id":"ag_sk","skill_id":"ship","enabled":false}"#).0
-        assert fstest_call(mut db, "uninstall_agent_skill", r#"{"agent_id":"ag_sk","skill_id":"ship"}"#).0
+        // ag_sk is restricted to "beta-ops" -> MCP cannot install a blocked skill ("ship") or re-enable a disabled one
+        assert !fstest_call(mut db, "install_agent_skill", r#"{"agent_id":"ag_sk","skill_id":"ship"}"#).0
+        assert !fstest_call(mut db, "set_agent_skill", r#"{"agent_id":"ag_sk","skill_id":"alpha-ops","enabled":true}"#).0
+        // MCP CAN narrow by disabling an already-enabled skill ("beta-ops"), and HTTP user can install/uninstall freely
+        assert fstest_call(mut db, "set_agent_skill", r#"{"agent_id":"ag_sk","skill_id":"beta-ops","enabled":false}"#).0
+        assert !fstest_call(mut db, "set_agent_skill", r#"{"agent_id":"ag_sk","skill_id":"beta-ops","enabled":true}"#).0
+        let i_ship = route_api(mut db, fstest_req("POST", "/api/agents/ag_sk/skills/install", "", r#"{"skill_id":"ship"}"#), ":memory:", ".")
+        assert i_ship.status == 200u16 && i_ship.body.contains("ship")
+        let d_ship = route_api(mut db, fstest_req("DELETE", "/api/agents/ag_sk/skills/ship", "", ""), ":memory:", ".")
+        assert d_ship.status == 200u16 && d_ship.body.contains("\"deleted\":true")
 
         // HTTP DELETE /api/agents/:id/skills/:skill_id
         let del = route_api(mut db, fstest_req("DELETE", "/api/agents/ag_sk/skills/beta-ops", "", ""), ":memory:", root)

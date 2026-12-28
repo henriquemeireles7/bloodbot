@@ -4,7 +4,7 @@ namespace bloodbot
 // Store Opening & Schema Initialization (all system tables prefixed bb_)
 // ---------------------------------------------------------------------------
 
-priv const STORE_SCHEMA_VERSION: i64 = 3i64
+priv const STORE_SCHEMA_VERSION: i64 = 4i64
 
 priv fn store_user_version(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
     let rs = db.query("PRAGMA user_version")?
@@ -12,8 +12,8 @@ priv fn store_user_version(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs }
 }
 
 priv fn store_has_fast_guard(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rs = db.query("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('bb_reactions', 'bb_crm_wake_events', 'idx_bb_active_runs_started', 'idx_bb_mailbox_status')")?
-    !rs.rows.is_empty() && row_i64(rs.rows[0u64], 0u64) >= 4i64
+    let rs = db.query("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('bb_reactions', 'bb_crm_wake_events', 'bb_reactive_wakes', 'bb_routine_runs', 'idx_bb_active_runs_started', 'idx_bb_mailbox_status')")?
+    !rs.rows.is_empty() && row_i64(rs.rows[0u64], 0u64) >= 6i64
 }
 
 priv fn open_store_migrate(db_path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error } {
@@ -52,8 +52,8 @@ pub fn open_store_ro(db_path: str) -> bsqlite.Database needs { std.sys.Fs, std.s
                     return db
                 }
                 if ver == 0i64 {
-                    let probe = try db.query("SELECT COUNT(*) FROM sqlite_master WHERE (type = 'table' AND name IN ('bb_reactions', 'bb_waits', 'bb_dashboards', 'bb_sites', 'bb_agent_skills', 'bb_agent_tasks', 'bb_crm_wake_events', 'bb_messages_fts')) OR (type = 'index' AND name IN ('idx_bb_active_runs_started', 'idx_bb_mailbox_status')) OR (type = 'table' AND name = 'bb_agents' AND sql LIKE '%extra_json%')")
-                    if probe is .Ok(rs) && !rs.rows.is_empty() && row_i64(rs.rows[0u64], 0u64) >= 11i64 {
+                    let probe = try db.query("SELECT COUNT(*) FROM sqlite_master WHERE (type = 'table' AND name IN ('bb_reactions', 'bb_waits', 'bb_reactive_wakes', 'bb_routine_runs', 'bb_dashboards', 'bb_sites', 'bb_agent_skills', 'bb_agent_tasks', 'bb_crm_wake_events', 'bb_messages_fts')) OR (type = 'index' AND name IN ('idx_bb_active_runs_started', 'idx_bb_mailbox_status')) OR (type = 'table' AND name = 'bb_agents' AND sql LIKE '%extra_json%')")
+                    if probe is .Ok(rs) && !rs.rows.is_empty() && row_i64(rs.rows[0u64], 0u64) >= 13i64 {
                         return db
                     }
                 }
@@ -95,24 +95,16 @@ priv fn init_messages_fts(mut db: bsqlite.Database) needs { std.sys.Fs } fails {
 priv fn init_schema_tx(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
     let own_tx = !db.is_in_transaction() && (try { let _ = db.exec("BEGIN IMMEDIATE")?; true } catch { _ => false })
     let res = try init_schema_body(mut db)
-    if res.is_ok() {
-        let _v = try db.exec("PRAGMA user_version = 3")
-    }
-    if own_tx {
-        let _end = try db.exec(if res.is_ok() { "COMMIT" } else { "ROLLBACK" })
-    }
+    if res.is_ok() { let _v = try db.exec("PRAGMA user_version = 4") }
+    if own_tx { let _end = try db.exec(if res.is_ok() { "COMMIT" } else { "ROLLBACK" }) }
     res?
 }
 
 pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
-    // Fast-path: PRAGMA user_version + 3-name guard skips the full 14-predicate LIKE probe.
-    if store_user_version(mut db)? >= STORE_SCHEMA_VERSION && store_has_fast_guard(mut db)? {
-        return
-    }
-    // Legacy DBs (user_version == 0) fall back to the full sqlite_master probe.
-    let probe = db.query("SELECT COUNT(*) FROM sqlite_master WHERE (type = 'table' AND name IN ('bb_reactions', 'bb_library', 'bb_library_folders', 'bb_sections', 'bb_settings', 'bb_waits', 'bb_dashboards', 'bb_sites', 'bb_agent_skills', 'bb_agent_tasks', 'bb_crm_wake_events', 'bb_messages_fts')) OR (type = 'index' AND name IN ('idx_bb_active_runs_started', 'idx_bb_mailbox_status')) OR (type = 'table' AND name = 'bb_agents' AND sql LIKE '%extra_json%')")?
-    if !probe.rows.is_empty() && row_i64(probe.rows[0u64], 0u64) >= 15i64 {
-        let _v = try db.exec("PRAGMA user_version = 3")
+    if store_user_version(mut db)? >= STORE_SCHEMA_VERSION && store_has_fast_guard(mut db)? { return }
+    let probe = db.query("SELECT COUNT(*) FROM sqlite_master WHERE (type = 'table' AND name IN ('bb_reactions', 'bb_library', 'bb_library_folders', 'bb_sections', 'bb_settings', 'bb_waits', 'bb_reactive_wakes', 'bb_routine_runs', 'bb_dashboards', 'bb_sites', 'bb_agent_skills', 'bb_agent_tasks', 'bb_crm_wake_events', 'bb_messages_fts')) OR (type = 'index' AND name IN ('idx_bb_active_runs_started', 'idx_bb_mailbox_status')) OR (type = 'table' AND name = 'bb_agents' AND sql LIKE '%extra_json%')")?
+    if !probe.rows.is_empty() && row_i64(probe.rows[0u64], 0u64) >= 17i64 {
+        let _v = try db.exec("PRAGMA user_version = 4")
         return
     }
     init_schema_tx(mut db)?
@@ -708,23 +700,24 @@ pub fn list_approvals(mut db: bsqlite.Database, status: str) -> Vec<ApprovalItem
     out
 }
 
-pub fn decide_approval(mut db: bsqlite.Database, id: str, status: str, note: str, decided_ms: i64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+pub fn decide_approval_in(mut db: bsqlite.Database, id: str, status: str, note: str, decided_ms: i64, data_dir: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if status != "approved" && status != "denied" && status != "rejected" { return false }
     let prev = get_approval(mut db, id)?
-    let params: Vec<bsqlite.OwnedVal> = [
-        sql_text(status), sql_text(note), sql_int(decided_ms), sql_text(id),
-    ]
-    let n = db_exec_params_retry(mut db, "UPDATE bb_approvals SET status = ?, decision_note = ?, decided_ms = ? WHERE id = ?", params.view_of())?
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(status), sql_text(note), sql_int(decided_ms), sql_text(id)]
+    let n = db_exec_params_retry(mut db, "UPDATE bb_approvals SET status = ?, decision_note = ?, decided_ms = ? WHERE id = ? AND status = 'pending'", params.view_of())?
     if n > 0i64 {
         rw_on_approval_decided(mut db, id, status, note, decided_ms)
         if status == "approved" {
-            if prev is .Some(item) {
-                if item.status == "pending" && item.kind == "add_folders" {
-                    fs_apply_approved_folders(mut db, item, decided_ms)?
-                }
+            if prev is .Some(item) && item.status == "pending" && item.kind == "add_folders" {
+                fs_apply_approved_folders_in(mut db, item, decided_ms, data_dir)?
             }
         }
     }
     n > 0i64
+}
+
+pub fn decide_approval(mut db: bsqlite.Database, id: str, status: str, note: str, decided_ms: i64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    decide_approval_in(mut db, id, status, note, decided_ms, "")?
 }
 
 pub fn upsert_routine(mut db: bsqlite.Database, r: Routine) needs { std.sys.Fs } fails { bsqlite.Error } {

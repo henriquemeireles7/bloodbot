@@ -1,6 +1,6 @@
 namespace bloodbot
 
-priv fn agstest_patch(mut a: Agent, json: str, by_agent: bool) -> Result<bool, str> needs { std.sys.Fs } {
+priv fn agstest_patch(mut a: Agent, json: str, by_agent: bool) -> Result<bool, str> needs { std.sys.Fs, std.sys.Env } {
     let raw = std.bytes.of_str(json)
     try { agt_patch_extra(mut a, std.json.Cursor.new(raw.view_of()), by_agent)? } catch { std.json.Bad { .. } => .Err("bad json") }
 }
@@ -19,8 +19,11 @@ test "reasoning effort, hue and browser profile are validated" {
         assert agstest_patch(mut a, r#"{"avatar_hue":360}"#, false) is .Err(_)
         assert agstest_patch(mut a, r#"{"avatar_hue":210}"#, true) is .Ok(_) && a.avatar_hue == 210i64
         assert agstest_patch(mut a, r#"{"browser_profile":"work 1"}"#, false) is .Err(_)
-        assert agstest_patch(mut a, r#"{"browser_profile":"work-1"}"#, true) is .Ok(_) && a.browser_profile == "work-1"
-        assert agstest_patch(mut a, r#"{"browser_profile":""}"#, true) is .Ok(_) && a.browser_profile == "shared"
+        assert agstest_patch(mut a, r#"{"browser_profile":"work-1"}"#, false) is .Ok(_) && a.browser_profile == "work-1"
+        assert agstest_patch(mut a, r#"{"browser_profile":""}"#, false) is .Ok(_) && a.browser_profile == "shared"
+        assert agstest_patch(mut a, r#"{"browser_profile":"own"}"#, true) is .Ok(_) && a.browser_profile == "own"
+        assert agstest_patch(mut a, r#"{"browser_profile":"shared"}"#, true) is .Err(_) && a.browser_profile == "own"
+        assert agstest_patch(mut a, r#"{"browser_profile":"work-1"}"#, true) is .Err(_) && a.browser_profile == "own"
         assert agstest_patch(mut a, r#"{"backup_models":["a","b","a"," "]}"#, true) is .Ok(_) && a.backup_models.len() == 2u64
         assert agstest_patch(mut a, r#"{"backup_models":["1","2","3","4","5","6"]}"#, true) is .Err(_)
     }
@@ -70,7 +73,9 @@ test "run settings become claude, codex, gemini and opencode arguments" {
     let oc_full = opencode_opt_args(TurnOpts { access: "full", effort: "high" })
     assert oc_full.len() == 3u64 && oc_full[0u64] == "--variant" && oc_full[1u64] == "high" && oc_full[2u64] == "--auto"
     assert opencode_opt_args(TurnOpts { effort: "none" }).is_empty()
-    assert turn_opts_for(Agent { id: "ag_1", name: "Ops", reasoning_effort: "low", access: "full" }) == TurnOpts { effort: "low", access: "full" }
+    provide { std.sys.Host } {
+        assert turn_opts_for(Agent { id: "ag_1", name: "Ops", reasoning_effort: "low", access: "full" }) == TurnOpts { effort: "low", access: "full" }
+    }
 }
 
 test "run settings survive the store and old databases gain the column" {

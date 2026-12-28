@@ -110,7 +110,7 @@ pub fn agt_resolve(mut db: bsqlite.Database, key: str) -> Option<Agent> needs { 
     find_agent_by_name(mut db, key)?
 }
 
-priv fn agt_check_workspace(old_ws: str, new_ws: str, by_agent: bool) -> Result<str, str> needs { std.sys.Fs } {
+priv fn agt_check_workspace(old_ws: str, new_ws: str, by_agent: bool) -> Result<str, str> needs { std.sys.Fs, std.sys.Env } {
     let ws = if new_ws.trim().is_empty() { "." } else { new_ws.trim() }
     if ws.len() > AGS_TEXT_MAX { return .Err("workspace path is too long") }
     for i in 0u64..ws.len() {
@@ -134,7 +134,7 @@ priv fn agt_check_workspace(old_ws: str, new_ws: str, by_agent: bool) -> Result<
     .Ok(ws)
 }
 
-priv fn agt_patch_text(mut a: Agent, c: std.json.Cursor, by_agent: bool) -> Result<bool, str> needs { std.sys.Fs } fails { std.json.Bad } {
+priv fn agt_patch_text(mut a: Agent, c: std.json.Cursor, by_agent: bool) -> Result<bool, str> needs { std.sys.Fs, std.sys.Env } fails { std.json.Bad } {
     if c.opt_str("title")? is .Some(v) { a.title = v.trim() }
     if c.opt_str("description")? is .Some(v) { a.description = v.trim() }
     if c.opt_str("model")? is .Some(v) { a.model = v.trim() }
@@ -145,15 +145,26 @@ priv fn agt_patch_text(mut a: Agent, c: std.json.Cursor, by_agent: bool) -> Resu
         }
     }
     if c.opt_str("instructions")? is .Some(v) { a.instructions = v }
-    if c.opt_str("skills_csv")? is .Some(v) { a.skills_csv = v.trim() }
+    if c.opt_str("skills_csv")? is .Some(v) {
+        let next = v.trim()
+        if by_agent && skills_csv_widens(a.skills_csv, next) {
+            return .Err("Only the user can widen an agent's skills; ask them in the agent settings")
+        }
+        a.skills_csv = next
+    }
     if c.opt_bool("paused")? is .Some(b) { a.paused = b }
-    if c.opt_bool("browser_enabled")? is .Some(b) { a.browser_enabled = b }
+    if c.opt_bool("browser_enabled")? is .Some(b) {
+        if by_agent && b && !a.browser_enabled {
+            return .Err("Only the user can turn browser access on; ask them in the agent settings")
+        }
+        a.browser_enabled = b
+    }
     .Ok(true)
 }
 
 /// Apply only the fields present in `c` to `a`, checking name, provider and
 /// section.
-pub fn agt_patch(move a: Agent, c: std.json.Cursor, by_agent: bool) -> Result<Agent, str> needs { std.sys.Fs } fails { std.json.Bad } {
+pub fn agt_patch(move a: Agent, c: std.json.Cursor, by_agent: bool) -> Result<Agent, str> needs { std.sys.Fs, std.sys.Env } fails { std.json.Bad } {
     let out = a
     if c.opt_str("provider")? is .Some(v) {
         if !agt_provider_ok(v.trim()) { return .Err("Unknown provider ${v}; use claude, codex, gemini, opencode or mock") }
@@ -187,7 +198,7 @@ pub fn agt_save(mut db: bsqlite.Database, move a: Agent, old_name: str, old_sect
 }
 
 /// Create (when `existing` is .None) or patch an agent from JSON arguments.
-pub fn agt_apply(mut db: bsqlite.Database, move existing: Option<Agent>, args: Option<std.json.Cursor>, by_agent: bool) -> Result<Agent, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+pub fn agt_apply(mut db: bsqlite.Database, move existing: Option<Agent>, args: Option<std.json.Cursor>, by_agent: bool) -> Result<Agent, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
     let c = match args { .Some(c) => c, .None => return .Err("missing arguments") }
     let ts = now_ms()
     let base = match move existing {
@@ -246,38 +257,54 @@ priv fn agt_key(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> str 
     fleet_caller(mut db, args).0
 }
 
-priv fn agt_caller_workspace(mut db: bsqlite.Database) -> str needs { std.sys.Fs, std.sys.Env } {
+priv fn agt_caller_base(mut db: bsqlite.Database, ts: i64) -> Agent needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let base = Agent { id: make_id("ag"), name: "", workspace: ".", created_ms: ts }
     let caller_id = fleet_caller(mut db, .None).0
-    if caller_id.is_empty() { return "." }
+    if caller_id.is_empty() { return base }
     let ag = try { get_agent(mut db, caller_id)? } catch { _ => .None }
     match ag {
-        .Some(a) => if a.workspace.trim().is_empty() { "." } else { a.workspace.trim() }
-        .None => "."
+        .Some(c) => {
+            base.workspace = if c.workspace.trim().is_empty() { "." } else { c.workspace.trim() }
+            base.browser_enabled = c.browser_enabled
+            base.browser_profile = if c.browser_profile.trim().is_empty() { "shared" } else { c.browser_profile.trim() }
+            base.skills_csv = c.skills_csv.clone()
+            base
+        }
+        .None => base
     }
 }
 
 priv fn agt_t_create(mut db: bsqlite.Database, args: Option<std.json.Cursor>, by_agent: bool) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
-    let base: Option<Agent> = if by_agent {
-        .Some(Agent { id: make_id("ag"), name: "", workspace: agt_caller_workspace(mut db), created_ms: now_ms() })
-    } else {
-        .None
-    }
+    let base: Option<Agent> = if by_agent { .Some(agt_caller_base(mut db, now_ms())) } else { .None }
     let r = try { agt_apply(mut db, move base, args, by_agent)? } catch { e => return (false, "db error: ${e}") }
     agt_res(move r)
 }
 
-priv fn agt_update_key(mut db: bsqlite.Database, key: str, args: Option<std.json.Cursor>, by_agent: bool) -> (bool, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+priv fn agt_update_key_as(mut db: bsqlite.Database, key: str, args: Option<std.json.Cursor>, by_agent: bool, caller_id: str) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
     if key.is_empty() { return (false, "missing argument: agent_id (no current run to default to)") }
     let r: Result<Agent, str> = try {
         match move agt_resolve(mut db, key)? {
             .None => .Err("No agent ${key}")
-            .Some(a) => agt_apply(mut db, .Some(a), args, by_agent)?
+            .Some(a) => {
+                if by_agent {
+                    match ags_check_caller_target(mut db, caller_id, a.clone())? {
+                        .Err(m) => .Err(m)
+                        .Ok(_) => agt_apply(mut db, .Some(a), args, by_agent)?
+                    }
+                } else {
+                    agt_apply(mut db, .Some(a), args, by_agent)?
+                }
+            }
         }
     } catch { e => return (false, "db error: ${e}") }
     agt_res(move r)
 }
 
-priv fn agt_assign_key(mut db: bsqlite.Database, key: str, section: str) -> (bool, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+priv fn agt_update_key(mut db: bsqlite.Database, key: str, args: Option<std.json.Cursor>, by_agent: bool) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    agt_update_key_as(mut db, key, args, by_agent, "")
+}
+
+priv fn agt_assign_key(mut db: bsqlite.Database, key: str, section: str) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
     if section.trim().is_empty() { return (false, "missing required argument: section") }
     let raw = std.bytes.of_str("{\"section\":${std.json.encode(section.trim())}}")
     agt_update_key(mut db, key, .Some(std.json.Cursor.new(raw.view_of())), false)
@@ -286,7 +313,7 @@ priv fn agt_assign_key(mut db: bsqlite.Database, key: str, section: str) -> (boo
 // update_agents: the same settings on several agents, one after the other.
 // A refused agent does not stop the others or undo earlier changes. All
 // writes share one transaction: one disk flush instead of one per agent.
-priv fn agt_t_bulk(mut db: bsqlite.Database, args: Option<std.json.Cursor>, by_agent: bool) -> (bool, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+priv fn agt_t_bulk_as(mut db: bsqlite.Database, args: Option<std.json.Cursor>, by_agent: bool, caller_id: str) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
     let ids: Vec<str> = match args {
         .Some(c) => try { match c.opt_field("agent_ids")? { .Some(f) => f.decode<Vec<str>>()?, .None => [] } } catch { std.json.Bad { .. } => [] }
         .None => []
@@ -300,7 +327,7 @@ priv fn agt_t_bulk(mut db: bsqlite.Database, args: Option<std.json.Cursor>, by_a
     w.key("results")
     w.begin_object()
     for id in ids {
-        let r = agt_update_key(mut db, id, args, by_agent)
+        let r = agt_update_key_as(mut db, id, args, by_agent, caller_id)
         w.key(id)
         w.begin_object()
         w.key("ok")
@@ -387,9 +414,9 @@ priv fn agt_call_sections(mut db: bsqlite.Database, tool_name: str, args: Option
 
 priv fn agt_call_tool(mut db: bsqlite.Database, tool_name: str, args: Option<std.json.Cursor>) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
     if tool_name == "create_agent" { return .Some(agt_t_create(mut db, args, true)) }
-    if tool_name == "update_agents" { return .Some(agt_t_bulk(mut db, args, true)) }
+    if tool_name == "update_agents" { return .Some(agt_t_bulk_as(mut db, args, true, fleet_caller(mut db, .None).0)) }
     if tool_name == "read_agent" { return .Some(agt_t_read(mut db, args)) }
-    if tool_name == "update_profile" { return .Some(agt_update_key(mut db, agt_key(mut db, args), args, true)) }
+    if tool_name == "update_profile" { return .Some(agt_update_key_as(mut db, agt_key(mut db, args), args, true, fleet_caller(mut db, .None).0)) }
     if tool_name == "delete_agent" { return .Some(agt_t_delete(mut db, args)) }
     agt_call_sections(mut db, tool_name, args)
 }
@@ -419,12 +446,12 @@ priv fn agt_http_get(mut db: bsqlite.Database, req: HttpRequest) -> Option<HttpR
     .None
 }
 
-priv fn agt_t_create_user(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> (bool, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+priv fn agt_t_create_user(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
     let r = try { agt_apply(mut db, .None, args, false)? } catch { e => return (false, "db error: ${e}") }
     agt_res(move r)
 }
 
-pub fn handle_agent_tools_route(mut db: bsqlite.Database, req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+pub fn handle_agent_tools_route(mut db: bsqlite.Database, req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
     if req.method == "GET" { return agt_http_get(mut db, req)? }
     if req.method == "PATCH" {
         if seg_after(req.path, "/api/agents/") is .Some(id) {
@@ -438,7 +465,7 @@ pub fn handle_agent_tools_route(mut db: bsqlite.Database, req: HttpRequest) -> O
     let raw = std.bytes.of_str(req.body)
     let args: Option<std.json.Cursor> = .Some(std.json.Cursor.new(raw.view_of()))
     if req.path == "/api/agents/new" { return .Some(agt_http(agt_t_create_user(mut db, args))) }
-    if req.path == "/api/agents/bulk" { return .Some(agt_http(agt_t_bulk(mut db, args, false))) }
+    if req.path == "/api/agents/bulk" { return .Some(agt_http(agt_t_bulk_as(mut db, args, false, ""))) }
     if req.path == "/api/sections" { return .Some(agt_http(agt_t_create_section(mut db, args))) }
     if req.path == "/api/sections/delete" { return .Some(agt_http(agt_t_delete_section(mut db, args))) }
     if seg_between(req.path, "/api/agents/", "/patch") is .Some(id) { return .Some(agt_http(agt_update_key(mut db, id, args, false))) }

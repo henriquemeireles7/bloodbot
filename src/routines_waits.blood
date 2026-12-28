@@ -12,6 +12,7 @@ priv const RW_MATCH_MAX: u64 = 256u64
 priv const RW_REASON_MAX: u64 = 512u64
 priv const RW_PAYLOAD_MAX: u64 = 16_384u64
 priv const RW_TIMEOUT_MAX_S: i64 = 2_592_000i64
+priv const RW_MAX_OPEN_WAITS_PER_AGENT: i64 = 64i64
 
 priv const RW_WAIT_COLS: str = "id, agent_id, thread_id, event_kind, match_key, reason, status, payload_json, expires_ms, created_ms, woken_ms, closed_ms"
 
@@ -403,17 +404,12 @@ pub fn count_open_waits_by_agent(mut db: bsqlite.Database) -> std.Map<str, i64> 
     out
 }
 
-priv fn rw_wake_body(w: EventWait, payload: str) -> str {
-    let key_part = if w.match_key.is_empty() { "" } else { " match=${w.match_key}" }
-    let reason_part = if w.reason.is_empty() { "" } else { " reason=${w.reason}" }
-    "[event_wake] wait=${w.id} kind=${w.event_kind}${key_part}${reason_part}\npayload: ${payload}"
-}
-
 // Writes directly to bb_mailbox (never calls send_mailbox) so waking on a
 // mailbox event can never recurse.
 priv fn rw_deliver_wake(mut db: bsqlite.Database, w: EventWait, payload: str, ts: i64) needs { std.sys.Fs } {
-    let body = rw_wake_body(w, payload)
-    let subj = if w.match_key.is_empty() { "Event wake: ${w.event_kind}" } else { "Event wake: ${w.event_kind}:${w.match_key}" }
+    let body = rw_wake_body_safe(w, payload)
+    let safe_key = rw_strip_crlf(w.match_key)
+    let subj = if safe_key.is_empty() { "Event wake: ${w.event_kind}" } else { "Event wake: ${w.event_kind}:${safe_key}" }
     let mbx_p: Vec<bsqlite.OwnedVal> = [
         sql_text("mbx_wk_${w.id}"), sql_text("system:wait"), sql_text(w.agent_id), sql_text(subj),
         sql_text(body), sql_bool(false), sql_text("unread"), sql_text(w.id), sql_int(ts),
@@ -421,7 +417,7 @@ priv fn rw_deliver_wake(mut db: bsqlite.Database, w: EventWait, payload: str, ts
     let _m = try db.exec_params("INSERT OR REPLACE INTO bb_mailbox (${STORE_MAILBOX_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", mbx_p)
     if w.thread_id.is_empty() { return }
     let msg_p: Vec<bsqlite.OwnedVal> = [
-        sql_text("msg_wk_${w.id}"), sql_text(w.thread_id), sql_text(w.agent_id), sql_text("system"),
+        sql_text("msg_wk_${w.id}"), sql_text(w.thread_id), sql_text(w.agent_id), sql_text("user"),
         sql_text(body), sql_text("[]"), sql_text(w.id), sql_int(ts),
     ]
     let _t = try db.exec_params("INSERT OR REPLACE INTO bb_messages (${STORE_MESSAGE_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", msg_p)
@@ -487,7 +483,6 @@ priv fn rw_has_open_kind(mut db: bsqlite.Database, kind: str) -> bool needs { st
 priv fn rw_on_mailbox_sent(mut db: bsqlite.Database, m: MailboxMessage) needs { std.sys.Fs, std.sys.Clock } {
     if !rw_has_open_kind(mut db, "mailbox") { return }
     let to_a = m.to_agent.trim()
-    let from_a = m.from_agent.trim()
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_str("message_id", m.id)
@@ -496,10 +491,7 @@ priv fn rw_on_mailbox_sent(mut db: bsqlite.Database, m: MailboxMessage) needs { 
     w.field_str("subject", m.subject)
     w.field_str("body", truncate_preview(m.body, 4096u64))
     w.end_object()
-    let payload = w.finish()
-    if !to_a.is_empty() { let _w1 = trigger_matching_waits(mut db, "mailbox", to_a, payload, m.created_ms) }
-    if !from_a.is_empty() && from_a != to_a { let _w2 = trigger_matching_waits(mut db, "mailbox", from_a, payload, m.created_ms) }
-    if to_a.is_empty() && from_a.is_empty() { let _w0 = trigger_matching_waits(mut db, "mailbox", "", payload, m.created_ms) }
+    let _w1 = trigger_matching_waits(mut db, "mailbox", to_a, w.finish(), m.created_ms)
 }
 
 priv fn rw_on_approval_decided(mut db: bsqlite.Database, id: str, status: str, note: str, decided_ms: i64) needs { std.sys.Fs, std.sys.Clock } {
@@ -593,6 +585,12 @@ pub fn rw_create_wait(mut db: bsqlite.Database, args: Option<std.json.Cursor>, t
     }
     let caller = fleet_caller(mut db, .None).0
     let agent_id = match rw_resolve_agent(mut db, arg_str(args, "agent_id", ""), caller)? { .Err(m) => return .Err(m), .Ok(a) => a }
+    let _exp = expire_overdue_waits(mut db, ts)?
+    let cnt_rs = db.query_params("SELECT COUNT(*) FROM bb_waits WHERE status = 'open' AND agent_id = ?", [sql_text(agent_id)])?
+    let open_n = if cnt_rs.rows.is_empty() { 0i64 } else { row_i64(cnt_rs.rows[0u64], 0u64) }
+    if open_n >= RW_MAX_OPEN_WAITS_PER_AGENT {
+        return .Err("agent ${agent_id} already has ${open_n} open waits (max ${RW_MAX_OPEN_WAITS_PER_AGENT})")
+    }
     let tid = att_tool_thread(args).trim()
     if !tid.is_empty() {
         if tid.len() > RW_NAME_MAX || rw_has_ctrl(tid) { return .Err("invalid thread_id") }

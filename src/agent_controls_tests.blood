@@ -92,7 +92,10 @@ test "cl-0b32: all run settings persist across PATCH, /profile, /bulk, MCP updat
         assert mcp_esc.0 && mcp_esc.1.contains("\"updated\":0") && mcp_esc.1.contains("\"failed\":1") && mcp_esc.1.contains("Only the user")
         assert get_agent(mut db, "ag_one")? is .Some(a1k) && a1k.access == "workspace" && !a1k.computer_use
 
-        let mcp_ok = actest_call(mut db, "update_agents", r#"{"agent_ids":["ag_one","ag_two"],"reasoning_effort":"low","notifications":false,"browser_profile":"shared"}"#)
+        // Widening browser_profile from "own" -> "shared" via MCP MUST be refused; narrowing to "own" is allowed
+        let mcp_prof_esc = actest_call(mut db, "update_agents", r#"{"agent_ids":["ag_one"],"browser_profile":"shared"}"#)
+        assert mcp_prof_esc.0 && mcp_prof_esc.1.contains("\"updated\":0") && mcp_prof_esc.1.contains("\"failed\":1")
+        let mcp_ok = actest_call(mut db, "update_agents", r#"{"agent_ids":["ag_one","ag_two"],"reasoning_effort":"low","notifications":false,"browser_profile":"own"}"#)
         assert mcp_ok.0 && mcp_ok.1.contains("\"updated\":2") && mcp_ok.1.contains("\"failed\":0")
         let bulk_http = route_api(mut db, actest_req("POST", "/api/agents/bulk", "", r#"{"agent_ids":["ag_one","ag_two"],"access":"full","computer_use":true,"avatar_hue":300,"backup_models":["opus"]}"#), ":memory:", ".")
         assert bulk_http.status == 200u16 && bulk_http.body.contains("\"updated\":2")
@@ -152,11 +155,16 @@ test "cl-0b32: per-agent skills isolate Agent A from Agent B in prompt injection
         let empty_prompt = render_skills_prompt(hdrs.view_of(), ag_b2.skills_csv)
         assert empty_prompt.is_empty()
 
-        // Uninstall restores default-all when no per-agent overrides remain
+        // Uninstall on a restricted allowlist agent preserves "none" (NEVER escalates back to allow-all!)
         let del_b = route_api(mut db, actest_req("DELETE", "/api/agents/ag_b/skills/alpha-ops", "", ""), ":memory:", root)
-        assert del_b.status == 200u16 && del_b.body.contains("\"deleted\":true") && del_b.body.contains("\"skills_csv\":\"\"")
+        assert del_b.status == 200u16 && del_b.body.contains("\"deleted\":true") && del_b.body.contains("\"skills_csv\":\"none\"")
         let .Some(ag_b3) = get_agent(mut db, "ag_b")? else { assert false; return }
-        assert render_skills_prompt(hdrs.view_of(), ag_b3.skills_csv).contains("alpha-ops")
+        assert render_skills_prompt(hdrs.view_of(), ag_b3.skills_csv).is_empty()
+        // Uninstall of an exclusion on a default-all agent (ag_a with "-alpha-ops") restores allow-all ("")
+        let del_a = route_api(mut db, actest_req("DELETE", "/api/agents/ag_a/skills/alpha-ops", "", ""), ":memory:", root)
+        assert del_a.status == 200u16 && del_a.body.contains("\"deleted\":true") && del_a.body.contains("\"skills_csv\":\"\"")
+        let .Some(ag_a2) = get_agent(mut db, "ag_a")? else { assert false; return }
+        assert render_skills_prompt(hdrs.view_of(), ag_a2.skills_csv).contains("alpha-ops")
     }
 }
 

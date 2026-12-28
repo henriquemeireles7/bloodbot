@@ -94,10 +94,28 @@ priv fn ags_clean_list(xs: [str], max: u64, what: str) -> Result<Vec<str>, str> 
 }
 
 pub fn ags_resolve_path(p: str) -> str needs { std.sys.Fs } {
-    if (try std.sys.Fs.resolve(p)) is .Ok(r) { return r }
-    let par = try { std.path.parent(p)? } catch { _ => return p.clone() }
-    let base = try { std.path.file_name(p)? } catch { _ => return p.clone() }
-    if (try std.sys.Fs.resolve(par)) is .Ok(rp) { return std.path.join(rp, base) }
+    let cur = p.trim()
+    while cur.len() > 1u64 && cur.ends_with("/") {
+        cur = cur[0u64..(cur.len() - 1u64)].clone()
+    }
+    if cur.is_empty() { return p.clone() }
+    let tail: Vec<str> = []
+    for _step in 0u64..64u64 {
+        if (try std.sys.Fs.resolve(cur)) is .Ok(resolved) {
+            let out = resolved
+            let i = tail.len()
+            while i > 0u64 {
+                i -= 1u64
+                out = std.path.join(out, tail[i])
+            }
+            return out
+        }
+        let base = try { std.path.file_name(cur)? } catch { _ => return p.clone() }
+        let par = try { std.path.parent(cur)? } catch { _ => return p.clone() }
+        if par.is_empty() || par == cur { return p.clone() }
+        tail.push(base)
+        cur = par
+    }
     p.clone()
 }
 
@@ -109,7 +127,7 @@ priv fn ags_has_resolved(xs: [str], target: str) -> bool needs { std.sys.Fs } {
 }
 
 // Folders are absolute paths. An agent may drop folders, never add one.
-priv fn ags_folders(mut a: Agent, raw: [str], by_agent: bool) -> Result<bool, str> needs { std.sys.Fs } {
+priv fn ags_folders(mut a: Agent, raw: [str], by_agent: bool) -> Result<bool, str> needs { std.sys.Fs, std.sys.Env } {
     let clean = match ags_clean_list(raw, AGS_MAX_FOLDERS, "folders") { .Err(m) => return .Err(m), .Ok(v) => v }
     for f in clean {
         if !f.starts_with("/") { return .Err("Folder ${f} is not an absolute path") }
@@ -172,8 +190,17 @@ priv fn ags_switches(mut a: Agent, c: std.json.Cursor, by_agent: bool) -> Result
     .Ok(true)
 }
 
+priv fn ags_profile_patch(cur_raw: str, next_raw: str, by_agent: bool) -> Result<str, str> {
+    let p = match ags_profile(next_raw) { .Err(m) => return .Err(m), .Ok(v) => v }
+    let cur = if cur_raw.trim().is_empty() { "shared" } else { cur_raw.trim() }
+    if by_agent && p != cur && p != "own" {
+        return .Err("Only the user can widen or switch browser_profile from '${cur}' to '${p}'; agents may only narrow to 'own'")
+    }
+    .Ok(p)
+}
+
 /// Apply the run settings present in `c` to `a`.
-pub fn agt_patch_extra(mut a: Agent, c: std.json.Cursor, by_agent: bool) -> Result<bool, str> needs { std.sys.Fs } fails { std.json.Bad } {
+pub fn agt_patch_extra(mut a: Agent, c: std.json.Cursor, by_agent: bool) -> Result<bool, str> needs { std.sys.Fs, std.sys.Env } fails { std.json.Bad } {
     if c.opt_str("reasoning_effort")? is .Some(v) {
         if !ags_effort_ok(v.trim()) { return .Err("reasoning_effort is none, minimal, low, medium, high, xhigh or max") }
         a.reasoning_effort = v.trim()
@@ -189,14 +216,141 @@ pub fn agt_patch_extra(mut a: Agent, c: std.json.Cursor, by_agent: bool) -> Resu
         match ags_validate_backups(ms.view_of(), a.provider) { .Err(m) => return .Err(m), .Ok(v) => a.backup_models = v }
     }
     if c.opt_str("browser_profile")? is .Some(v) {
-        match ags_profile(v) { .Err(m) => return .Err(m), .Ok(p) => a.browser_profile = p }
+        match ags_profile_patch(a.browser_profile, v, by_agent) { .Err(m) => return .Err(m), .Ok(p) => a.browser_profile = p }
     }
     .Ok(true)
 }
 
+/// Checks whether a caller agent is allowed to modify `target` over MCP.
+/// Prevents horizontal-to-vertical escalation: a caller may only modify another
+/// agent whose privileges are equal to or narrower than the caller's own.
+pub fn ags_caller_may_edit(caller: Agent, target: Agent) -> Result<bool, str> needs { std.sys.Fs } {
+    if caller.id == target.id { return .Ok(true) }
+    if target.access == "full" && caller.access != "full" {
+        return .Err("Cannot modify agent ${target.id}: target has broader access (full)")
+    }
+    if target.computer_use && !caller.computer_use {
+        return .Err("Cannot modify agent ${target.id}: target has Computer Use enabled")
+    }
+    if target.browser_enabled && !caller.browser_enabled {
+        return .Err("Cannot modify agent ${target.id}: target has browser access enabled")
+    }
+    let c_prof = if caller.browser_profile.trim().is_empty() { "shared" } else { caller.browser_profile.trim() }
+    let t_prof = if target.browser_profile.trim().is_empty() { "shared" } else { target.browser_profile.trim() }
+    if t_prof != c_prof && t_prof != "own" {
+        return .Err("Cannot modify agent ${target.id}: target has a different or broader browser_profile")
+    }
+    if skills_csv_widens(caller.skills_csv, target.skills_csv) {
+        return .Err("Cannot modify agent ${target.id}: target has broader skills")
+    }
+    let c_ws = ags_resolve_path(if caller.workspace.trim().is_empty() { "." } else { caller.workspace.trim() })
+    let t_ws = ags_resolve_path(if target.workspace.trim().is_empty() { "." } else { target.workspace.trim() })
+    if t_ws != c_ws && !is_path_within_workspace(c_ws, t_ws) {
+        return .Err("Cannot modify agent ${target.id}: target workspace is outside caller workspace")
+    }
+    for tf in target.folders {
+        let real_tf = ags_resolve_path(tf)
+        if !is_path_within_workspace(c_ws, real_tf) && !ags_has_resolved(caller.folders.view_of(), real_tf) {
+            return .Err("Cannot modify agent ${target.id}: target has extra folder access")
+        }
+    }
+    .Ok(true)
+}
+
+/// Resolves `caller_id` and enforces equal-or-narrower privilege target checks.
+/// Empty `caller_id` (bare bridge without run/thread env) is permitted.
+pub fn ags_check_caller_target(mut db: bsqlite.Database, caller_id: str, target: Agent) -> Result<bool, str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if caller_id.is_empty() || caller_id == target.id { return .Ok(true) }
+    match agt_resolve(mut db, caller_id)? {
+        .Some(caller) => ags_caller_may_edit(caller, target)
+        .None => .Err("Caller agent ${caller_id} not found; cannot modify ${target.id}")
+    }
+}
+
+/// Re-verifies configured folders right before launching a provider turn,
+/// resolving symlinks and dropping any path that now points to a blocked
+/// system, secret, or BloodBot data directory (blocks post-approval symlink swaps).
+pub fn ags_validate_folders(folders: [str]) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<str> = []
+    for f in folders {
+        let v = f.trim()
+        if v.is_empty() || !v.starts_with("/") || v.contains(",") || bloodkit.proc.has_path_traversal(v) { continue }
+        if fs_is_blocked_folder(v) { continue }
+        let real_f = ags_resolve_path(v)
+        if !real_f.starts_with("/") || real_f.contains(",") || bloodkit.proc.has_path_traversal(real_f) { continue }
+        if fs_is_blocked_folder(real_f) { continue }
+        if !ags_has(out.view_of(), real_f) && out.len() < AGS_MAX_FOLDERS {
+            out.push(real_f)
+        }
+    }
+    out
+}
+
+/// Checks whether `path` is a blocked system, secret, or BloodBot data directory.
+pub fn fs_is_blocked_folder_in(path: str, data_dir: str) -> bool {
+    let norm = std.path.normalize(path.trim())
+    if norm.is_empty() || norm == "/" { return true }
+    let low = std.text.ascii_lower_str(norm)
+    if low == "/etc" || low.starts_with("/etc/")
+        || low == "/private/etc" || low.starts_with("/private/etc/")
+        || low == "/proc" || low.starts_with("/proc/")
+        || low == "/sys" || low.starts_with("/sys/") { return true }
+    let with_slash = if low.ends_with("/") { low.clone() } else { "${low}/" }
+    if att_secret_dir(with_slash) { return true }
+    let dd = std.path.normalize(data_dir.trim())
+    if dd.starts_with("/") && dd != "/" {
+        let low_dd = std.text.ascii_lower_str(dd)
+        if low == low_dd || low.starts_with("${low_dd}/") { return true }
+    }
+    false
+}
+
+/// Derives the parent directory of the open SQLite database file (empty for `:memory:`).
+pub fn fs_db_dir(mut db: bsqlite.Database) -> str needs { std.sys.Fs } {
+    let rs = match try db.query("PRAGMA database_list") { .Ok(r) => r, .Err(_) => return "" }
+    for row in rs.rows {
+        if row_str(row, 1u64) == "main" {
+            let f = row_str(row, 2u64).trim()
+            if f.starts_with("/") {
+                return try { std.path.parent(f)? } catch { _ => "" }
+            }
+        }
+    }
+    ""
+}
+
+/// Seeds `bb_agent_skills` from a legacy `skills_csv` when the agent has no
+/// per-skill override rows yet, so toggling or uninstalling one skill keeps the rest.
+pub fn fs_seed_legacy_skills(mut db: bsqlite.Database, agent: Agent, ts: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let has = db.query_params("SELECT 1 FROM bb_agent_skills WHERE agent_id = ? LIMIT 1", [sql_text(agent.id)])?
+    if !has.rows.is_empty() { return }
+    let (inc, exc) = skills_csv_seed_lists(agent.skills_csv)
+    for sid in inc {
+        let p: Vec<bsqlite.OwnedVal> = [sql_text(agent.id), sql_text(sid), sql_bool(true), sql_text("1.0.0"), sql_int(ts)]
+        let _ = db.exec_params("INSERT OR IGNORE INTO bb_agent_skills (agent_id, skill_id, enabled, version, installed_ms) VALUES (?, ?, ?, ?, ?)", p)?
+    }
+    for sid in exc {
+        let p: Vec<bsqlite.OwnedVal> = [sql_text(agent.id), sql_text(sid), sql_bool(false), sql_text("1.0.0"), sql_int(ts)]
+        let _ = db.exec_params("INSERT OR IGNORE INTO bb_agent_skills (agent_id, skill_id, enabled, version, installed_ms) VALUES (?, ?, ?, ?, ?)", p)?
+    }
+}
+
+/// True when `sid` is currently enabled/allowed for `agent`.
+pub fn fs_skill_is_allowed(mut db: bsqlite.Database, agent: Agent, sid: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query_params("SELECT enabled FROM bb_agent_skills WHERE agent_id = ? AND skill_id = ? LIMIT 1", [sql_text(agent.id), sql_text(sid)])?
+    if !rs.rows.is_empty() { return row_bool(rs.rows[0u64], 0u64) }
+    let (allow_all, inc, exc) = parse_skills_filter(agent.skills_csv)
+    !exc.contains(sid) && (allow_all || inc.contains(sid))
+}
+
 /// How a provider CLI runs for this agent.
-pub fn turn_opts_for(a: Agent) -> TurnOpts {
-    TurnOpts { effort: a.reasoning_effort.clone(), access: a.access.clone(), folders: a.folders.clone(), fallback: a.backup_models.clone() }
+pub fn turn_opts_for(a: Agent) -> TurnOpts needs { std.sys.Fs, std.sys.Env } {
+    TurnOpts {
+        effort: a.reasoning_effort.clone(),
+        access: a.access.clone(),
+        folders: ags_validate_folders(a.folders.view_of()),
+        fallback: a.backup_models.clone(),
+    }
 }
 
 /// Extra `claude` arguments: folders, effort, permission mode, fallbacks.

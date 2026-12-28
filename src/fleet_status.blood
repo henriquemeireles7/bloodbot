@@ -214,9 +214,12 @@ priv fn fs_load_waits_agg(mut db: bsqlite.Database, mut agg: FleetAgg, now: i64)
     if w_res is .Ok(rs) {
         for row in rs.rows { fs_bump_map(mut agg.open_waits, row_str(row, 0u64), row_i64(row, 1u64)) }
     }
-    let ew_res = try db.query_params("SELECT agent_id, COUNT(*) FROM bb_event_waits WHERE status IN ('open', 'waiting', 'pending') AND (COALESCE(expires_ms, 0) = 0 OR expires_ms > ?) GROUP BY agent_id", [sql_int(now)])
-    if ew_res is .Ok(rs) {
-        for row in rs.rows { fs_bump_map(mut agg.open_waits, row_str(row, 0u64), row_i64(row, 1u64)) }
+    let has_ew = db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bb_event_waits' LIMIT 1")?
+    if !has_ew.rows.is_empty() {
+        let ew_res = try db.query_params("SELECT agent_id, COUNT(*) FROM bb_event_waits WHERE status IN ('open', 'waiting', 'pending') AND (COALESCE(expires_ms, 0) = 0 OR expires_ms > ?) GROUP BY agent_id", [sql_int(now)])
+        if ew_res is .Ok(rs) {
+            for row in rs.rows { fs_bump_map(mut agg.open_waits, row_str(row, 0u64), row_i64(row, 1u64)) }
+        }
     }
 }
 
@@ -340,32 +343,28 @@ pub fn start_new_chat(
 // 3. Approval-Gated add_agent_folders + Approval Decision Hook
 // ---------------------------------------------------------------------------
 
-pub fn fs_is_blocked_folder(path: str) -> bool {
-    let norm = std.path.normalize(path.trim())
-    if norm == "/" { return true }
-    let low = std.text.ascii_lower_str(norm)
-    if low == "/etc" || low.starts_with("/etc/") || low == "/proc" || low == "/sys" { return true }
-    let with_slash = if low.ends_with("/") { low.clone() } else { "${low}/" }
-    att_secret_dir(with_slash)
+pub fn fs_is_blocked_folder(path: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let dd = default_data_dir()
+    fs_is_blocked_folder_in(path, dd) || fs_is_blocked_folder_in(path, ags_resolve_path(dd))
 }
 
-pub fn fs_validate_folders(raw: [str]) -> Result<Vec<str>, str> {
-    let clean = match ags_clean_list(raw, AGS_MAX_FOLDERS, "folders") {
-        .Err(m) => return .Err(m)
-        .Ok(v) => v
-    }
+priv fn fs_validate_folders_in(raw: [str], data_dir: str, real_dd: str) -> Result<Vec<str>, str> {
+    let clean = match ags_clean_list(raw, AGS_MAX_FOLDERS, "folders") { .Err(m) => return .Err(m), .Ok(v) => v }
     if clean.is_empty() { return .Err("folders must contain at least one absolute path") }
     for f in clean {
         if !f.starts_with("/") { return .Err("Folder ${f} is not an absolute path") }
         if f.contains(",") { return .Err("Folder ${f} may not contain ','") }
-        if f == "/.." || f.contains("/../") || f.ends_with("/..") {
-            return .Err("Folder ${f} may not contain '..' path traversal")
-        }
-        if fs_is_blocked_folder(f) {
+        if f == "/.." || f.contains("/../") || f.ends_with("/..") { return .Err("Folder ${f} may not contain '..' path traversal") }
+        if fs_is_blocked_folder_in(f, data_dir) || fs_is_blocked_folder_in(f, real_dd) {
             return .Err("Folder ${f} is a restricted system or secret directory")
         }
     }
     .Ok(clean)
+}
+
+pub fn fs_validate_folders(raw: [str]) -> Result<Vec<str>, str> needs { std.sys.Fs, std.sys.Env } {
+    let dd = default_data_dir()
+    fs_validate_folders_in(raw, dd, ags_resolve_path(dd))
 }
 
 pub fn fs_request_add_folders(
@@ -375,7 +374,7 @@ pub fn fs_request_add_folders(
     reason: str,
     thread_id: str,
     ts: i64,
-) -> Result<AddFoldersRequestResult, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+) -> Result<AddFoldersRequestResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
     if agent_key.trim().is_empty() { return .Err("missing argument: agent_id") }
     let .Some(agent) = agt_resolve(mut db, agent_key.trim())? else {
         return .Err("No agent ${agent_key}")
@@ -429,20 +428,23 @@ priv fn fs_merge_folders(existing: [str], additions: [str]) -> Vec<str> {
     out
 }
 
-/// Called by `decide_approval` when an `add_folders` approval transitions to `"approved"`.
-pub fn fs_apply_approved_folders(mut db: bsqlite.Database, item: ApprovalItem, decided_ms: i64) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+/// Called by `decide_approval_in` when an `add_folders` approval transitions to `"approved"`.
+pub fn fs_apply_approved_folders_in(mut db: bsqlite.Database, item: ApprovalItem, decided_ms: i64, data_dir: str) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     if item.kind != "add_folders" { return }
     let dec = try std.json.decode<AddFoldersPayload>(item.options_json)
     let .Ok(payload) = dec else { return }
     let target_id = if payload.agent_id.trim().is_empty() { item.agent_id.clone() } else { payload.agent_id.trim() }
     let .Some(agent) = agt_resolve(mut db, target_id)? else { return }
-    let valid = match fs_validate_folders(payload.folders.view_of()) {
-        .Ok(v) => v
-        .Err(_) => return
-    }
+    let eff_dd = if data_dir.trim().is_empty() { fs_db_dir(mut db) } else { data_dir.trim() }
+    let real_dd = if eff_dd.is_empty() { "" } else { ags_resolve_path(eff_dd) }
+    let .Ok(valid) = fs_validate_folders_in(payload.folders.view_of(), eff_dd, real_dd) else { return }
     let safe_resolved: Vec<str> = []
     for f in valid {
-        if !fs_is_blocked_folder(ags_resolve_path(f)) { safe_resolved.push(f.clone()) }
+        let real_f = ags_resolve_path(f)
+        if !real_f.starts_with("/") || real_f.contains(",") || bloodkit.proc.has_path_traversal(real_f) { continue }
+        if !fs_is_blocked_folder_in(real_f, eff_dd) && !fs_is_blocked_folder_in(real_f, real_dd) {
+            safe_resolved.push(real_f)
+        }
     }
     if safe_resolved.is_empty() { return }
     let updated = agent
@@ -502,9 +504,8 @@ priv fn fs_sync_agent_skills_csv(mut db: bsqlite.Database, agent_id: str, old_cs
         let sid = row_str(row, 0u64)
         if row_bool(row, 1u64) { on.push(sid) } else { off.push("-${sid}") }
     }
-    let oc = std.text.ascii_lower_str(old_csv.trim())
-    let was_all = oc.is_empty() || oc == "*" || oc == "all" || oc.starts_with("-")
-    let csv = if !on.is_empty() { std.text.join(on, ",") } else if !off.is_empty() { if was_all { std.text.join(off, ",") } else { "none" } } else { "" }
+    let (was_all, _old_in, _old_ex) = parse_skills_filter(old_csv)
+    let csv = if !on.is_empty() { std.text.join(on, ",") } else if was_all { if !off.is_empty() { std.text.join(off, ",") } else { "" } } else { "none" }
     let _ = db.exec_params("UPDATE bb_agents SET skills_csv = ?, updated_ms = ? WHERE id = ?", [sql_text(csv), sql_int(ts), sql_text(agent_id)])?
     csv
 }
@@ -557,11 +558,16 @@ priv fn fs_upsert_agent_skill_row(mut db: bsqlite.Database, agent_id: str, skill
     let _ = db.exec_params("INSERT OR REPLACE INTO bb_agent_skills (agent_id, skill_id, enabled, version, installed_ms) VALUES (?, ?, ?, ?, ?)", params)?
 }
 
-pub fn install_agent_skill(mut db: bsqlite.Database, agent_key: str, raw_skill_id: str, enabled: bool, repo_dir: str, ts: i64) -> Result<AgentSkillOpResult, str> needs { std.sys.Fs, std.sys.Env } fails { bsqlite.Error } {
+priv fn fs_install_skill_as(mut db: bsqlite.Database, agent_key: str, raw_skill_id: str, enabled: bool, repo_dir: str, ts: i64, by_agent: bool, caller_id: str) -> Result<AgentSkillOpResult, str> needs { std.sys.Fs, std.sys.Env } fails { bsqlite.Error } {
     if agent_key.trim().is_empty() { return .Err("missing argument: agent_id") }
     let .Some(agent) = agt_resolve(mut db, agent_key.trim())? else { return .Err("No agent ${agent_key}") }
     let sid = match clean_skill_name(raw_skill_id) { .Err(m) => return .Err(m), .Ok(n) => n }
+    if by_agent {
+        if ags_check_caller_target(mut db, caller_id, agent.clone())? is .Err(m) { return .Err(m) }
+        if enabled && !fs_skill_is_allowed(mut db, agent.clone(), sid)? { return .Err("Only the user can enable or install a blocked skill") }
+    }
     let .Some(sk) = find_skill(repo_dir, sid) else { return .Err("No skill ${sid}") }
+    fs_seed_legacy_skills(mut db, agent.clone(), ts)?
     let ver = skill_version_of(sk.source_path)
     fs_upsert_agent_skill_row(mut db, agent.id, sk.id, enabled, ver, ts)?
     let csv = fs_sync_agent_skills_csv(mut db, agent.id, agent.skills_csv, ts)?
@@ -573,39 +579,39 @@ pub fn install_agent_skill(mut db: bsqlite.Database, agent_key: str, raw_skill_i
     .Ok(AgentSkillOpResult { ok: true, agent_id: agent.id, skill: entry, skills_csv: csv })
 }
 
-pub fn set_agent_skill(mut db: bsqlite.Database, agent_key: str, raw_skill_id: str, enabled: bool, repo_dir: str, ts: i64) -> Result<AgentSkillOpResult, str> needs { std.sys.Fs, std.sys.Env } fails { bsqlite.Error } {
+priv fn fs_set_skill_as(mut db: bsqlite.Database, agent_key: str, raw_skill_id: str, enabled: bool, repo_dir: str, ts: i64, by_agent: bool, caller_id: str) -> Result<AgentSkillOpResult, str> needs { std.sys.Fs, std.sys.Env } fails { bsqlite.Error } {
     if agent_key.trim().is_empty() { return .Err("missing argument: agent_id") }
     let .Some(agent) = agt_resolve(mut db, agent_key.trim())? else { return .Err("No agent ${agent_key}") }
     let sid = match clean_skill_name(raw_skill_id) { .Err(m) => return .Err(m), .Ok(n) => n }
-    let ex = db.query_params("SELECT version FROM bb_agent_skills WHERE agent_id = ? AND skill_id = ? LIMIT 1", [sql_text(agent.id), sql_text(sid)])?
-    if ex.rows.is_empty() {
-        return install_agent_skill(mut db, agent.id, sid, enabled, repo_dir, ts)?
+    if by_agent {
+        if ags_check_caller_target(mut db, caller_id, agent.clone())? is .Err(m) { return .Err(m) }
+        if enabled && !fs_skill_is_allowed(mut db, agent.clone(), sid)? { return .Err("Only the user can enable a disabled or blocked skill") }
     }
+    fs_seed_legacy_skills(mut db, agent.clone(), ts)?
+    let ex = db.query_params("SELECT version FROM bb_agent_skills WHERE agent_id = ? AND skill_id = ? LIMIT 1", [sql_text(agent.id), sql_text(sid)])?
+    if ex.rows.is_empty() { return fs_install_skill_as(mut db, agent.id, sid, enabled, repo_dir, ts, by_agent, caller_id)? }
     let ver = row_str(ex.rows[0u64], 0u64)
     let _ = db.exec_params("UPDATE bb_agent_skills SET enabled = ? WHERE agent_id = ? AND skill_id = ?", [sql_bool(enabled), sql_text(agent.id), sql_text(sid)])?
     let csv = fs_sync_agent_skills_csv(mut db, agent.id, agent.skills_csv, ts)?
     let entry = match find_skill(repo_dir, sid) {
         .Some(sk) => {
             let en = enabled && sk.enabled
-            AgentSkillEntry {
-                id: sk.id, name: sk.name, description: sk.description, scope: sk.scope,
-                state: fs_sk_state(en), enabled: en,
-                version: if ver.is_empty() { skill_version_of(sk.source_path) } else { ver },
-                installed: true,
-            }
+            AgentSkillEntry { id: sk.id, name: sk.name, description: sk.description, scope: sk.scope, state: fs_sk_state(en), enabled: en, version: if ver.is_empty() { skill_version_of(sk.source_path) } else { ver }, installed: true }
         }
-        .None => AgentSkillEntry {
-            id: sid.clone(), name: sid, description: "", scope: "agent",
-            state: fs_sk_state(enabled), enabled: enabled, version: if ver.is_empty() { "1.0.0" } else { ver }, installed: true,
-        }
+        .None => AgentSkillEntry { id: sid.clone(), name: sid, description: "", scope: "agent", state: fs_sk_state(enabled), enabled: enabled, version: if ver.is_empty() { "1.0.0" } else { ver }, installed: true }
     }
     .Ok(AgentSkillOpResult { ok: true, agent_id: agent.id, skill: entry, skills_csv: csv })
 }
 
-pub fn uninstall_agent_skill(mut db: bsqlite.Database, agent_key: str, raw_skill_id: str, ts: i64) -> Result<AgentSkillDeleteResult, str> needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn fs_uninstall_skill_as(mut db: bsqlite.Database, agent_key: str, raw_skill_id: str, ts: i64, by_agent: bool, caller_id: str) -> Result<AgentSkillDeleteResult, str> needs { std.sys.Fs } fails { bsqlite.Error } {
     if agent_key.trim().is_empty() { return .Err("missing argument: agent_id") }
     let .Some(agent) = agt_resolve(mut db, agent_key.trim())? else { return .Err("No agent ${agent_key}") }
     let sid = match clean_skill_name(raw_skill_id) { .Err(m) => return .Err(m), .Ok(n) => n }
+    if by_agent {
+        if ags_check_caller_target(mut db, caller_id, agent.clone())? is .Err(m) { return .Err(m) }
+        if !fs_skill_is_allowed(mut db, agent.clone(), sid)? { return .Err("Only the user can remove a disabled skill restriction") }
+    }
+    fs_seed_legacy_skills(mut db, agent.clone(), ts)?
     let n = db.exec_params("DELETE FROM bb_agent_skills WHERE agent_id = ? AND skill_id = ?", [sql_text(agent.id), sql_text(sid)])?
     let csv = fs_sync_agent_skills_csv(mut db, agent.id, agent.skills_csv, ts)?
     .Ok(AgentSkillDeleteResult { ok: true, deleted: n > 0i64, agent_id: agent.id, skill_id: sid, skills_csv: csv })
@@ -657,16 +663,17 @@ priv fn fs_t_add_folders(mut db: bsqlite.Database, args: Option<std.json.Cursor>
 
 priv fn fs_t_skill(mut db: bsqlite.Database, tool: str, args: Option<std.json.Cursor>, ts: i64) -> (bool, str) needs { std.sys.Fs, std.sys.Env } {
     let key = agt_key(mut db, args)
+    let caller_id = fleet_caller(mut db, .None).0
     let sid = arg_str(args, "skill_id", arg_str(args, "name", ""))
     if tool == "install_agent_skill" {
-        let r = try { install_agent_skill(mut db, key, sid, arg_bool(args, "enabled", true), ".", ts)? } catch { e => return mcp04_db_res(e) }
+        let r = try { fs_install_skill_as(mut db, key, sid, arg_bool(args, "enabled", true), ".", ts, true, caller_id)? } catch { e => return mcp04_db_res(e) }
         return st_res(move r)
     }
     if tool == "set_agent_skill" {
-        let r = try { set_agent_skill(mut db, key, sid, arg_bool(args, "enabled", true), ".", ts)? } catch { e => return mcp04_db_res(e) }
+        let r = try { fs_set_skill_as(mut db, key, sid, arg_bool(args, "enabled", true), ".", ts, true, caller_id)? } catch { e => return mcp04_db_res(e) }
         return st_res(move r)
     }
-    let r = try { uninstall_agent_skill(mut db, key, sid, ts)? } catch { e => return mcp04_db_res(e) }
+    let r = try { fs_uninstall_skill_as(mut db, key, sid, ts, true, caller_id)? } catch { e => return mcp04_db_res(e) }
     st_res(move r)
 }
 
@@ -750,12 +757,12 @@ priv fn fs_http_post(mut db: bsqlite.Database, req: HttpRequest, repo_dir: str) 
     }
     if seg_between(req.path, "/api/agents/", "/skills/install") is .Some(id) {
         let sid = json_str(req.body, "skill_id", json_str(req.body, "name", ""))
-        let r = install_agent_skill(mut db, id, sid, json_bool(req.body, "enabled", true), repo_dir, ts)?
+        let r = fs_install_skill_as(mut db, id, sid, json_bool(req.body, "enabled", true), repo_dir, ts, false, "")?
         return .Some(st_http(st_res(move r)))
     }
     if seg_between(req.path, "/api/agents/", "/skills/toggle") is .Some(id) {
         let sid = json_str(req.body, "skill_id", json_str(req.body, "name", ""))
-        let r = set_agent_skill(mut db, id, sid, json_bool(req.body, "enabled", true), repo_dir, ts)?
+        let r = fs_set_skill_as(mut db, id, sid, json_bool(req.body, "enabled", true), repo_dir, ts, false, "")?
         return .Some(st_http(st_res(move r)))
     }
     .None
@@ -766,7 +773,7 @@ pub fn handle_fleet_status_route(mut db: bsqlite.Database, req: HttpRequest, rep
     if req.method == "POST" { return fs_http_post(mut db, req, repo_dir)? }
     if req.method == "DELETE" {
         if fs_split_agent_skill_del(req.path) is .Some(pair) {
-            let r = uninstall_agent_skill(mut db, pair.0, pair.1, now_ms())?
+            let r = fs_uninstall_skill_as(mut db, pair.0, pair.1, now_ms(), false, "")?
             return .Some(st_http(st_res(move r)))
         }
     }

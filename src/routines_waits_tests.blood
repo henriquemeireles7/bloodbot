@@ -193,12 +193,12 @@ test "event waits wake on mailbox, approval, channel, and HTTP emit with wake de
         assert counts_pre.get_cloned_str("ag_a").unwrap_or(0) == 1i64
         assert counts_pre.get_cloned_str("ag_b").unwrap_or(0) == 1i64
 
-        // send_mailbox fires both to_agent and from_agent without recursion
+        // send_mailbox fires ONLY to_agent (NOT from_agent, preventing ping-pong self-wake loops)
         send_mailbox(mut db, MailboxMessage { id: "mbx_1", from_agent: "ag_b", to_agent: "ag_a", subject: "Done", body: "PR green", created_ms: 2000 })?
         assert get_wait(mut db, wid1)? is .Some(w1) && w1.status == "woken" && w1.woken_ms == 2000 && w1.payload_json.contains("PR green")
-        assert get_wait(mut db, wid2)? is .Some(w2) && w2.status == "woken" && w2.woken_ms == 2000
+        assert get_wait(mut db, wid2)? is .Some(w2) && w2.status == "open" && w2.woken_ms == 0i64
 
-        // Wake notification delivered to bb_mailbox and system message to thread_id
+        // Wake notification delivered to bb_mailbox and user message (wrapped untrusted payload) to thread_id
         let inbox = list_mailbox(mut db, "ag_a", true)?
         let found_wake = false
         for msg in inbox {
@@ -208,7 +208,7 @@ test "event waits wake on mailbox, approval, channel, and HTTP emit with wake de
         }
         assert found_wake
         let th_msgs = list_messages(mut db, "th_w1")?
-        assert th_msgs.len() == 1u64 && th_msgs[0].role == "system" && th_msgs[0].content.contains(wid1)
+        assert th_msgs.len() == 1u64 && th_msgs[0].role == "user" && th_msgs[0].content.contains(wid1) && th_msgs[0].content.contains("<untrusted_webhook_payload>")
 
         // 2. Approval wait wakes on decide_approval
         create_approval(mut db, ApprovalItem { id: "apr_42", agent_id: "ag_a", title: "Deploy?", status: "pending", created_ms: 100 })?

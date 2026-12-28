@@ -184,12 +184,15 @@ pub struct DecidePayload {
 }
 
 /// `POST /api/approvals/<id>/decide` {status|decision, note}.
-pub fn ask_decide(mut db: bsqlite.Database, id: str, req: HttpRequest) -> HttpResponse needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+pub fn ask_decide(mut db: bsqlite.Database, id: str, req: HttpRequest) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
     let before = get_approval(mut db, id)?
     let raw_st = json_str(req.body, "status", "").trim()
     let raw_dec = if raw_st.is_empty() { json_str(req.body, "decision", "").trim() } else { raw_st }
     let eff_status = if raw_dec.is_empty() { "approved" } else { raw_dec }
-    let ok = decide_approval(mut db, id, eff_status, json_str(req.body, "note", ""), now_ms())?
+    if eff_status != "approved" && eff_status != "denied" && eff_status != "rejected" {
+        return http_error(400u16, "status must be approved, denied, or rejected")
+    }
+    let ok = decide_approval_in(mut db, id, eff_status, json_str(req.body, "note", ""), now_ms(), default_data_dir())?
     let deliver = match before {
         .Some(a) => ok && a.status == "pending" && (a.kind == "question" || a.kind == "confirm") && !thread_has_live_run(mut db, a.thread_id)?
         .None => false
