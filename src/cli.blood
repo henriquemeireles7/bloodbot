@@ -201,6 +201,7 @@ COMMANDS:
   init [--template <name>]              Initialize DB, optional team template, and mcp-config.json
   doctor                                Inspect Claude/Codex/Gemini, blood-browser, clot, skills, DB
   serve [--host H] [--port P]           Start Mission Control HTTP/SSE server
+  auth-hash [password] [--salt HEX]     Generate BLOODBOT_PASSWORD_HASH (sha256$$<salt>$$<hash>)
   open [--window]                       Start BloodBot if needed and open Mission Control
   service install|uninstall|status|restart  Keep the server running in the background (launchd/systemd)
   app install|uninstall|status [--dock|--menubar] [--native]
@@ -230,6 +231,14 @@ COMMANDS:
   mcp-bridge                            Run stdio JSON-RPC 2.0 MCP server
   migrate-openbot [--openbot-dir D] [--openbot-config C] [--apply]
   hooks install                         Install opt-in git commit-msg Task trailer hook
+
+REMOTE ACCESS ENV (Tailscale Serve / Caddy / Self-Hosted VPS):
+  BLOODBOT_PASSWORD_HASH    Salted SHA-256 hash from `bloodbot auth-hash` (recommended)
+  BLOODBOT_PASSWORD         Plaintext login password (enables signed bb_session cookies)
+  BLOODBOT_API_TOKEN        Bearer token for API/CLI & UI sign-in
+  BLOODBOT_SESSION_SECRET   Optional HMAC signing secret for bb_session cookies
+  BLOODBOT_TRUST_PROXY=1    Trust X-Forwarded-Proto/For behind HTTPS reverse proxy
+  BLOODBOT_ALLOWED_HOSTS    Comma-separated extra Host/Origin allowlist (e.g. bot.example.com)
 """
     write_stdout(msg)
 }
@@ -649,6 +658,7 @@ priv fn run_cli_command(cmd: str, opts: CliOpts) -> Option<u8> needs { std.sys.F
         "init" => .Some(cmd_init(opts))
         "doctor" => .Some(cmd_doctor(opts))
         "serve" => .Some(start_http_server(opts.host, opts.port, opts.db_path, opts.repo_dir))
+        "auth-hash" => .Some(cmd_auth_hash(opts))
         "service" => .Some(cmd_service(opts))
         "open" => .Some(cmd_open(opts))
         "app" => .Some(cmd_app(opts))

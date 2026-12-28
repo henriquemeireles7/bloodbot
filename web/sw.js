@@ -1,5 +1,5 @@
-const CACHE_NAME = 'bloodbot-shell-v085';
-const SHELL_ASSETS = ['/', '/tokens.css', '/layout.css', '/views.css', '/chrome.js', '/inspector.js', '/ux.js', '/app.js', '/blocks.js', '/library.js', '/agents.js', '/settings.js', '/skills.js', '/outputs.js', '/onboard.js', '/notify.js', '/manifest.webmanifest'];
+const CACHE_NAME = 'bloodbot-shell-v086';
+const SHELL_ASSETS = ['/', '/tokens.css', '/layout.css', '/views.css', '/chrome.js', '/inspector.js', '/ux.js', '/auth.js', '/app.js', '/blocks.js', '/library.js', '/agents.js', '/settings.js', '/skills.js', '/outputs.js', '/onboard.js', '/notify.js', '/manifest.webmanifest'];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
@@ -25,7 +25,7 @@ self.addEventListener('fetch', (event) => {
 
   if (url.pathname.startsWith('/api/')) {
     event.respondWith(
-      fetch(req).catch(() =>
+      fetch(req, { cache: 'no-store' }).catch(() =>
         new Response(JSON.stringify({ ok: false, error: 'offline' }), {
           status: 503,
           headers: { 'Content-Type': 'application/json' },

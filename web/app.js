@@ -17,7 +17,9 @@ const fmtN = (n) => Number(n || 0).toLocaleString();
 function toast(m) { const t = el('toast'); t.textContent = m; t.classList.add('on'); clearTimeout(t._t); t._t = setTimeout(() => t.classList.remove('on'), 3200); }
 let bootVersion = '', bootUi = ''; // server version this page loaded with (see checkVersion)
 async function api(p, opt) {
-  const r = await fetch(p, opt ? { headers: { 'Content-Type': 'application/json' }, ...opt } : undefined);
+  const init = opt ? { credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, ...opt } : { credentials: 'same-origin' };
+  const r = await fetch(p, init);
+  if (r.status === 401 && !p.startsWith('/api/auth/') && typeof bbAuthHandle401 === 'function') bbAuthHandle401();
   const txt = await r.text();
   try { return JSON.parse(txt); } catch { return { ok: false, error: txt }; }
 }
@@ -750,23 +752,26 @@ async function sendMail() { await api('/api/mailbox', { method: 'POST', body: JS
 // 11. SETTINGS: keys, MCP servers, co-author and companions live in settings.js
 
 // SSE Live Pulse & Boot
+let _sse = null, _booted = false;
 function refreshAll() { go(S.tab); }
+function stopSSE() { if (_sse) { _sse.close(); _sse = null; } }
 function startSSE() {
+  stopSSE();
   let lastPulse = 0;
-  const es = new EventSource('/api/events');
-  window.addEventListener('pagehide', () => es.close());
+  const es = _sse = new EventSource('/api/events');
+  window.addEventListener('pagehide', stopSSE, { once: true });
   es.onopen = () => { el('sse-dot').classList.add('live'); el('sse-txt').textContent = 'Live pulse active'; };
   es.addEventListener('pulse', (e) => { lastPulse = Date.now(); el('sse-dot').classList.add('live'); el('sse-txt').textContent = 'Live pulse active'; try { renderPulse(JSON.parse(e.data)); } catch {} if (typeof uiRefreshFleetStatus === 'function') uiRefreshFleetStatus(false); });
   es.onerror = () => { if (Date.now() - lastPulse > 10000) { el('sse-dot').classList.remove('live'); el('sse-txt').textContent = 'Reconnecting…'; } };
 }
-loadChatTab();
-wireComposerFiles();
-startSSE();
+function bbBootApp() { if (!_booted) { _booted = true; wireComposerFiles(); } loadChatTab(); startSSE(); }
+if (typeof bbAuthBoot === 'function') bbAuthBoot(bbBootApp); else bbBootApp();
 // After `bloodbot update` or a rebuild, an open window would keep showing
 // the old UI. Watch the server version and reload when it changes; if the
 // user has a draft typed, ask with the version label instead of reloading.
 function hasDraft() { return [...document.querySelectorAll('textarea,input:not([type]),input[type=text],input[type=search]')].some((t) => t.value.trim() && t.value !== t.defaultValue); }
 function checkVersion() {
+  if (typeof bbAuthLocked === 'function' && bbAuthLocked()) return;
   Promise.all([api('/api/health'), api('/api/ui-tag').catch(() => null)]).then(([h, u]) => {
     if (!h || !h.version) { if (!bootVersion) setTimeout(checkVersion, 3000); return; }
     const ui = (u && u.ui) || '';

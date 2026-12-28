@@ -3,7 +3,7 @@ namespace bloodbot
 // Fails when web/ changed but `bun tools/gen-web-assets.ts` was not re-run.
 test "baked web assets match web/ on disk" {
     provide { std.sys.Host } {
-        let names: Vec<str> = ["index.html", "tokens.css", "layout.css", "views.css", "chrome.js", "inspector.js", "ux.js", "app.js", "blocks.js", "library.js", "agents.js", "settings.js", "skills.js", "outputs.js", "onboard.js", "notify.js", "sw.js", "manifest.webmanifest"]
+        let names: Vec<str> = ["index.html", "tokens.css", "layout.css", "views.css", "chrome.js", "inspector.js", "ux.js", "auth.js", "app.js", "blocks.js", "library.js", "agents.js", "settings.js", "skills.js", "outputs.js", "onboard.js", "notify.js", "sw.js", "manifest.webmanifest"]
         for n in names {
             let rel = "web/${n}"
             let disk = try { std.sys.Fs.read_text(rel)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }

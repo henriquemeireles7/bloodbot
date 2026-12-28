@@ -14,6 +14,9 @@ pub struct HttpRequest {
     pub fetch_site: str = ""
     pub if_none_match: str = ""
     pub freewill_sig: str = ""
+    pub cookie_header: str = ""
+    pub forwarded_proto: str = ""
+    pub forwarded_for: str = ""
     pub accept_gzip: bool = false
     pub keep_alive: bool = false
     pub content_length: u64 = 0
@@ -161,12 +164,17 @@ pub fn parse_http_request(raw: str) -> Option<HttpRequest> {
         .Ok(r) => {
             let inm = bloodkit.http.get_header(r, "if-none-match")
             let fw_sig = bloodkit.http.get_header(r, "x-freewill-signature")
+            let cookie = bloodkit.http.get_header(r, "cookie")
+            let fproto = bloodkit.http.ascii_lower_str(bloodkit.http.get_header(r, "x-forwarded-proto"))
+            let ffor = bloodkit.http.get_header(r, "x-forwarded-for")
             let ae = bloodkit.http.ascii_lower_str(bloodkit.http.get_header(r, "accept-encoding"))
             .Some(HttpRequest {
                 method: r.method, path: r.path, query: r.query,
                 auth_header: r.auth_header, host_header: r.host,
                 origin_header: r.origin, referer_header: r.referer, fetch_site: r.fetch_site,
-                if_none_match: inm, freewill_sig: fw_sig, accept_gzip: !ae.is_empty() && accepts_gzip(ae),
+                if_none_match: inm, freewill_sig: fw_sig,
+                cookie_header: cookie, forwarded_proto: fproto, forwarded_for: ffor,
+                accept_gzip: !ae.is_empty() && accepts_gzip(ae),
                 keep_alive: r.keep_alive, content_length: r.content_length, body: r.body,
             })
         }
@@ -175,7 +183,7 @@ pub fn parse_http_request(raw: str) -> Option<HttpRequest> {
 
 const HTTP_READ_TIMEOUT_MS: i64 = 5_000
 
-priv fn validate_http_head(fd: std.os.Fd, hdr_block: str, buf_len: u64, hdr_end: u64, cache: ServerCache) -> Result<HeaderMeta, HttpResponse> needs { std.sys.Net } {
+priv fn validate_http_head(fd: std.os.Fd, hdr_block: str, buf_len: u64, hdr_end: u64, cache: ServerCache) -> Result<HeaderMeta, HttpResponse> needs { std.sys.Net, std.sys.Clock } {
     let meta = parse_headers_meta(hdr_block)
     if meta.too_large { return .Err(http_error(413u16, "Request body exceeds 8 MB limit")) }
     if meta.bad { return .Err(http_error(400u16, "Malformed or unsupported HTTP headers")) }
@@ -184,7 +192,8 @@ priv fn validate_http_head(fd: std.os.Fd, hdr_block: str, buf_len: u64, hdr_end:
             method: meta.method.clone(), path: meta.path.clone(), query: meta.query.clone(),
             auth_header: meta.auth.clone(), host_header: meta.host.clone(),
             origin_header: meta.origin.clone(), referer_header: meta.referer.clone(),
-            fetch_site: meta.fetch_site.clone(),
+            fetch_site: meta.fetch_site.clone(), cookie_header: meta.cookie.clone(),
+            forwarded_proto: meta.forwarded_proto.clone(), forwarded_for: meta.forwarded_for.clone(),
         }
         if srv_guard(pre, cache) is .Some(denied) { return .Err(denied) }
         meta.guarded = true
@@ -208,7 +217,9 @@ priv fn finish_http_request(buf: std.bytes.Bytes, have_headers: bool, hdr_end: u
         method: meta.method, path: meta.path, query: meta.query,
         auth_header: meta.auth, host_header: meta.host,
         origin_header: meta.origin, referer_header: meta.referer, fetch_site: meta.fetch_site,
-        if_none_match: meta.if_none_match, freewill_sig: meta.freewill_sig, accept_gzip: meta.accept_gzip,
+        if_none_match: meta.if_none_match, freewill_sig: meta.freewill_sig,
+        cookie_header: meta.cookie, forwarded_proto: meta.forwarded_proto, forwarded_for: meta.forwarded_for,
+        accept_gzip: meta.accept_gzip,
         keep_alive: meta.keep_alive, content_length: meta.clen, body: move body,
     }, guarded)
 }
@@ -613,6 +624,7 @@ priv fn srv_respond(mut db: bsqlite.Database, mut cache: ServerCache, req: HttpR
     if !guarded {
         match move srv_guard(req, cache) { .Some(r) => return r, .None => {} }
     }
+    match move handle_remote_auth_route(mut cache, req) { .Some(r) => return r, .None => {} }
     match move srv_static(mut cache, req) { .Some(r) => return r, .None => {} }
     match move srv_cached_get(mut db, mut cache, req, db_path, repo_dir) { .Some(r) => return r, .None => {} }
     srv_invalidate_caches(mut cache, req)
@@ -655,10 +667,10 @@ pub fn start_http_server(
     host: str, port: u16, db_path: str, repo_dir: str,
 ) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
     let h_trim = host.trim()
-    let is_loopback = h_trim.is_empty() || h_trim == "127.0.0.1" || h_trim == "localhost"
-    let api_tok = (std.sys.Env.var("BLOODBOT_API_TOKEN") ?? "").trim()
-    if !is_loopback && api_tok.is_empty() {
-        write_stderr("bloodbot: refusing to bind non-loopback host '${h_trim}' without BLOODBOT_API_TOKEN set")
+    let is_loopback = remote_is_loopback_bind(h_trim)
+    let auth_cfg = remote_auth_from_env()
+    if !is_loopback && !remote_auth_enabled(auth_cfg) {
+        write_stderr("bloodbot: refusing to bind non-loopback host '${h_trim}' without BLOODBOT_PASSWORD, BLOODBOT_PASSWORD_HASH, or BLOODBOT_API_TOKEN set")
         return 2u8
     }
     let db = try { open_store_retry(db_path)? } catch { e => { write_stderr("bloodbot: failed to open database ${db_path}: ${e}"); return 1u8 } }
@@ -671,12 +683,10 @@ pub fn start_http_server(
     let extra_hosts = std.sys.Env.var("BLOODBOT_ALLOWED_HOSTS") ?? ""
     let assets = load_static_assets(repo_dir)
     let ui_tag_json = "{\"ui\":${std.json.encode(ui_tag(assets.view_of()))}}"
-    let sec_cfg = bloodkit.http.ServerConfig {
-        bind_host: h_trim.clone(), port: port, api_token: api_tok.clone(), extra_hosts: extra_hosts.clone(),
-    }
+    let api_tok = auth_cfg.api_token.clone()
     let cache = ServerCache {
         port: port, bind_host: h_trim, self_bin: resolve_self_bin(),
-        api_tok: api_tok, extra_hosts: extra_hosts, sec_cfg: sec_cfg,
+        api_tok: api_tok, extra_hosts: extra_hosts, auth_cfg: auth_cfg,
         assets: move assets, ui_tag_json: ui_tag_json, last_routine_check_ms: now_ms(),
     }
 

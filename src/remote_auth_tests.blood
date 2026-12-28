@@ -1,0 +1,339 @@
+namespace bloodbot
+
+// Unit & adversarial security tests for Cutover Blocker #1: Remote Access & Auth.
+// Note: test secrets are short synthetic fixtures to keep entropy scanners clean.
+
+priv fn ra_test_cache(cfg: RemoteAuthConfig, extra_hosts: str) -> ServerCache {
+    ServerCache {
+        port: 7777u16,
+        bind_host: "127.0.0.1",
+        api_tok: cfg.api_token.clone(),
+        extra_hosts: extra_hosts.clone(),
+        auth_cfg: RemoteAuthConfig {
+            api_token: cfg.api_token.clone(),
+            password: cfg.password.clone(),
+            password_hash: cfg.password_hash.clone(),
+            session_secret: cfg.session_secret.clone(),
+            trust_proxy: cfg.trust_proxy,
+            session_ttl_ms: cfg.session_ttl_ms,
+        },
+    }
+}
+
+priv fn ra_extract_set_cookie_token(extra_headers: str) -> str {
+    for line in extra_headers.split("\r\n") {
+        if line.starts_with("Set-Cookie:") {
+            let rest = line[11u64..line.len()].trim()
+            let first = rest.split(";")[0u64].trim()
+            if first.starts_with("bb_session=") {
+                return first[11u64..first.len()].clone()
+            }
+        }
+    }
+    ""
+}
+
+test "remote auth: salted sha256 password hash verifies constant-time and rejects tampering" {
+    provide { std.sys.Host } {
+        let salt = "0102030405060708090a0b0c0d0e0f10"
+        let h = remote_hash_password_with_salt("test-pass-1", salt)
+        assert h.starts_with("sha256$$${salt}$$")
+        assert remote_verify_password_hash("test-pass-1", h)
+        assert !remote_verify_password_hash("wrong-pass", h)
+        assert !remote_verify_password_hash("", h)
+        assert !remote_verify_password_hash("test-pass-1", "md5$$${salt}$$0000")
+        assert !remote_verify_password_hash("test-pass-1", "sha256$$bad-salt$$0000")
+
+        let rnd_h = remote_hash_password("pass-two")
+        assert rnd_h is .Ok(hv) && remote_verify_password_hash("pass-two", hv) && !remote_verify_password_hash("pass-one", hv)
+    }
+}
+
+test "remote auth: signed bb_session cookie rejects tampered sig, wrong secret, and expiry" {
+    let cfg = RemoteAuthConfig { password: "test-pass-1", session_secret: "sess-key-1" }
+    let exp = 2_000_000i64
+    let tok = remote_mint_session_with_nonce(cfg, exp, "aabbccdd11223344")
+    assert tok.starts_with("v1.2000000.aabbccdd11223344.")
+    assert remote_verify_session_token(tok, cfg, 1_000_000i64)
+
+    // Expired cookie rejected
+    assert !remote_verify_session_token(tok, cfg, 2_000_000i64)
+    assert !remote_verify_session_token(tok, cfg, 2_500_000i64)
+
+    // Tampered signature rejected
+    let last_ch = if tok.ends_with("0") { "1" } else { "0" }
+    let tampered = "${tok[0u64..(tok.len() - 1u64)]}${last_ch}"
+    assert !remote_verify_session_token(tampered, cfg, 1_000_000i64)
+
+    // Tampered expiry rejected
+    let parts = tok.split(".")
+    let forged_exp = "v1.9999999.${parts[2u64]}.${parts[3u64]}"
+    assert !remote_verify_session_token(forged_exp, cfg, 1_000_000i64)
+
+    // Wrong signing secret rejected
+    let other_cfg = RemoteAuthConfig { password: "test-pass-1", session_secret: "sess-key-2" }
+    assert !remote_verify_session_token(tok, other_cfg, 1_000_000i64)
+
+    // Cookie extraction from multi-cookie header
+    assert remote_extract_cookie("theme=dark; bb_session=${tok}; x=1", "bb_session") == tok
+    assert remote_extract_cookie("theme=dark", "bb_session").is_empty()
+}
+
+test "remote auth: login issues HttpOnly SameSite=Lax cookie, Secure only over HTTPS, logout clears, status leaks zero secrets" {
+    provide { std.sys.Host } {
+        let salt = "1122334455667788"
+        let pw_hash = remote_hash_password_with_salt("test-pass-1", salt)
+        let cfg = RemoteAuthConfig {
+            password_hash: pw_hash.clone(),
+            api_token: "tok-demo-1",
+            session_secret: "sess-key-1",
+            trust_proxy: true,
+        }
+        let cache = ra_test_cache(cfg, "bot.example.com")
+
+        // 1. GET /api/auth/status unauthenticated leaks zero secrets
+        let st0 = handle_remote_auth_route(mut cache, HttpRequest {
+            method: "GET", path: "/api/auth/status", query: "", host_header: "bot.example.com",
+        }) ?? HttpResponse {}
+        assert st0.status == 200u16
+        assert st0.body.contains("\"auth_required\":true")
+        assert st0.body.contains("\"authenticated\":false")
+        assert st0.body.contains("\"mode\":\"password+token\"")
+        assert st0.body.contains("\"remote_host_hint\":\"bot.example.com\"")
+        assert !st0.body.contains("test-pass-1") && !st0.body.contains(pw_hash) && !st0.body.contains("tok-demo-1") && !st0.body.contains("sess-key-1")
+
+        // 2. Wrong password returns 401 and sets no cookie
+        let bad = handle_remote_auth_route(mut cache, HttpRequest {
+            method: "POST", path: "/api/auth/login", query: "",
+            host_header: "bot.example.com", body: "{\"password\":\"nope\"}",
+        }) ?? HttpResponse {}
+        assert bad.status == 401u16 && !bad.extra_headers.contains("Set-Cookie:")
+
+        // 3. Valid login over plain HTTP omits Secure
+        let plain_ok = handle_remote_auth_route(mut cache, HttpRequest {
+            method: "POST", path: "/api/auth/login", query: "",
+            host_header: "127.0.0.1:7777", body: "{\"password\":\"test-pass-1\"}",
+        }) ?? HttpResponse {}
+        assert plain_ok.status == 200u16 && plain_ok.body.contains("\"ok\":true")
+        assert plain_ok.extra_headers.contains("HttpOnly; SameSite=Lax; Path=/;")
+        assert !plain_ok.extra_headers.contains("; Secure")
+
+        // 4. Valid login behind HTTPS reverse proxy (X-Forwarded-Proto: https + trust_proxy) includes Secure
+        let tls_ok = handle_remote_auth_route(mut cache, HttpRequest {
+            method: "POST", path: "/api/auth/login", query: "",
+            host_header: "bot.example.com", forwarded_proto: "https",
+            body: "{\"password\":\"test-pass-1\"}",
+        }) ?? HttpResponse {}
+        assert tls_ok.status == 200u16
+        assert tls_ok.extra_headers.contains("HttpOnly; SameSite=Lax; Path=/;")
+        assert tls_ok.extra_headers.contains("; Secure")
+        let cookie_tok = ra_extract_set_cookie_token(tls_ok.extra_headers)
+        assert !cookie_tok.is_empty()
+
+        // 5. Spoofed X-Forwarded-Proto: https WITHOUT trust_proxy must NOT set Secure
+        let untrusted_cfg = RemoteAuthConfig { password: "test-pass-1", trust_proxy: false }
+        let ucache = ra_test_cache(untrusted_cfg, "")
+        let spoof = handle_remote_auth_route(mut ucache, HttpRequest {
+            method: "POST", path: "/api/auth/login", query: "",
+            host_header: "127.0.0.1:7777", forwarded_proto: "https",
+            body: "{\"password\":\"test-pass-1\"}",
+        }) ?? HttpResponse {}
+        assert spoof.status == 200u16 && !spoof.extra_headers.contains("; Secure")
+
+        // 6. GET /api/auth/status WITH valid cookie reports authenticated:true
+        let st1 = handle_remote_auth_route(mut cache, HttpRequest {
+            method: "GET", path: "/api/auth/status", query: "",
+            host_header: "bot.example.com", cookie_header: "bb_session=${cookie_tok}",
+        }) ?? HttpResponse {}
+        assert st1.status == 200u16 && st1.body.contains("\"authenticated\":true")
+
+        // 7. POST /api/auth/logout clears cookie with Max-Age=0
+        let lo = handle_remote_auth_route(mut cache, HttpRequest {
+            method: "POST", path: "/api/auth/logout", query: "",
+            host_header: "bot.example.com", forwarded_proto: "https",
+        }) ?? HttpResponse {}
+        assert lo.status == 200u16
+        assert lo.extra_headers.contains("bb_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0; Secure")
+    }
+}
+
+test "remote auth: brute-force lockout returns 429 with Retry-After after 10 failures and clears on success" {
+    provide { std.sys.Host } {
+        let cfg = RemoteAuthConfig { password: "test-pass-1", trust_proxy: true }
+        let cache = ra_test_cache(cfg, "bot.example.com")
+        for _ in 0u64..10u64 {
+            let r = handle_remote_auth_route(mut cache, HttpRequest {
+                method: "POST", path: "/api/auth/login", query: "",
+                host_header: "bot.example.com", forwarded_for: "203.0.113.7",
+                body: "{\"password\":\"wrong\"}",
+            }) ?? HttpResponse {}
+            assert r.status == 401u16
+        }
+        // 11th attempt (even with right password) is locked out with 429 + Retry-After
+        let locked = handle_remote_auth_route(mut cache, HttpRequest {
+            method: "POST", path: "/api/auth/login", query: "",
+            host_header: "bot.example.com", forwarded_for: "203.0.113.7",
+            body: "{\"password\":\"test-pass-1\"}",
+        }) ?? HttpResponse {}
+        assert locked.status == 429u16
+        assert locked.extra_headers.contains("Retry-After:")
+
+        // Distinct client IP is unaffected and clears its own fail count on valid login
+        let fail_other = handle_remote_auth_route(mut cache, HttpRequest {
+            method: "POST", path: "/api/auth/login", query: "",
+            host_header: "bot.example.com", forwarded_for: "203.0.113.8",
+            body: "{\"password\":\"wrong\"}",
+        }) ?? HttpResponse {}
+        assert fail_other.status == 401u16
+        let ok_other = handle_remote_auth_route(mut cache, HttpRequest {
+            method: "POST", path: "/api/auth/login", query: "",
+            host_header: "bot.example.com", forwarded_for: "203.0.113.8",
+            body: "{\"password\":\"test-pass-1\"}",
+        }) ?? HttpResponse {}
+        assert ok_other.status == 200u16
+        assert remote_rate_retry_after(mut cache.auth_limiter, "203.0.113.8", now_ms()) == 0i64
+    }
+}
+
+test "remote auth: api guard enforces 401 without session, allows valid cookie/bearer, preserves exemptions and CSRF blocks" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        let cfg = RemoteAuthConfig { password: "test-pass-1", api_token: "tok-demo-1", trust_proxy: true }
+        let cache = ra_test_cache(cfg, "bot.example.com")
+
+        // Unauthenticated GET /api/agents -> 401
+        let unauth = srv_respond(mut db, mut cache, HttpRequest {
+            method: "GET", path: "/api/agents", query: "", host_header: "127.0.0.1:7777",
+        }, ":memory:", ".", false)
+        assert unauth.status == 401u16
+
+        // Unauthenticated SSE GET /api/events -> 401
+        let sse_no = srv_respond(mut db, mut cache, HttpRequest {
+            method: "GET", path: "/api/events", query: "", host_header: "127.0.0.1:7777",
+        }, ":memory:", ".", false)
+        assert sse_no.status == 401u16
+
+        // Sign in -> get bb_session cookie
+        let login = srv_respond(mut db, mut cache, HttpRequest {
+            method: "POST", path: "/api/auth/login", query: "",
+            host_header: "127.0.0.1:7777", origin_header: "http://127.0.0.1:7777", fetch_site: "same-origin",
+            body: "{\"password\":\"test-pass-1\"}",
+        }, ":memory:", ".", false)
+        assert login.status == 200u16
+        let cookie_tok = ra_extract_set_cookie_token(login.extra_headers)
+
+        // GET /api/agents with valid bb_session cookie -> 200
+        let auth_ok = srv_respond(mut db, mut cache, HttpRequest {
+            method: "GET", path: "/api/agents", query: "",
+            host_header: "127.0.0.1:7777", cookie_header: "bb_session=${cookie_tok}",
+        }, ":memory:", ".", false)
+        assert auth_ok.status == 200u16
+
+        // GET /api/events (SSE) with valid bb_session cookie -> 200 text/event-stream
+        let sse_ok = srv_respond(mut db, mut cache, HttpRequest {
+            method: "GET", path: "/api/events", query: "",
+            host_header: "127.0.0.1:7777", cookie_header: "bb_session=${cookie_tok}",
+        }, ":memory:", ".", false)
+        assert sse_ok.status == 200u16 && sse_ok.is_sse
+
+        // GET /api/agents with Bearer token -> 200
+        let bearer_ok = srv_respond(mut db, mut cache, HttpRequest {
+            method: "GET", path: "/api/agents", query: "",
+            host_header: "127.0.0.1:7777", auth_header: "Bearer tok-demo-1",
+        }, ":memory:", ".", false)
+        assert bearer_ok.status == 200u16
+
+        // Exempt routes stay reachable without session cookie
+        let health = srv_respond(mut db, mut cache, HttpRequest {
+            method: "GET", path: "/api/health", query: "", host_header: "127.0.0.1:7777",
+        }, ":memory:", ".", false)
+        assert health.status == 200u16
+        assert remote_is_auth_exempt_api("POST", "/api/webhooks/freewill-crm")
+        assert remote_is_auth_exempt_api("POST", "/api/crm/wake")
+        assert !remote_is_auth_exempt_api("GET", "/api/agents")
+
+        // Cross-origin CSRF MUST still be blocked with 403 even with a valid bb_session cookie!
+        let csrf = srv_respond(mut db, mut cache, HttpRequest {
+            method: "POST", path: "/api/agents", query: "",
+            host_header: "127.0.0.1:7777", origin_header: "https://evil.example", fetch_site: "cross-site",
+            cookie_header: "bb_session=${cookie_tok}", body: "{\"name\":\"pwn\"}",
+        }, ":memory:", ".", false)
+        assert csrf.status == 403u16
+    }
+}
+
+test "remote auth: Tailscale *.ts.net and 100.64.0.0/10 hosts allowed when configured, CSRF still blocked" {
+    assert remote_is_tailscale_host("vps.tail1234.ts.net")
+    assert remote_is_tailscale_host("100.64.0.1")
+    assert remote_is_tailscale_host("100.127.255.254")
+    assert !remote_is_tailscale_host("100.63.255.255")
+    assert !remote_is_tailscale_host("100.128.0.1")
+    assert !remote_is_tailscale_host("ts.net")
+    assert !remote_is_tailscale_host("evil.example")
+
+    let cfg = RemoteAuthConfig { password: "test-pass-1", trust_proxy: true }
+    // Tailscale Serve HTTPS (no :7777 port in Host/Origin)
+    let ts_req = HttpRequest {
+        method: "POST", path: "/api/auth/login", query: "",
+        host_header: "vps.tail1234.ts.net", origin_header: "https://vps.tail1234.ts.net",
+        fetch_site: "same-origin", forwarded_proto: "https",
+    }
+    assert remote_request_trusted(ts_req, 7777u16, "127.0.0.1", cfg, "")
+
+    // Cross-host Tailscale CSRF blocked (evil.ts.net -> vps.tail1234.ts.net)
+    let ts_csrf = HttpRequest {
+        method: "POST", path: "/api/agents", query: "",
+        host_header: "vps.tail1234.ts.net", origin_header: "https://evil.ts.net",
+        fetch_site: "same-origin",
+    }
+    assert !remote_request_trusted(ts_csrf, 7777u16, "127.0.0.1", cfg, "")
+
+    // Tailscale CGNAT IP 100.64.0.0/10 allowed with same-origin
+    let ip_req = HttpRequest {
+        method: "POST", path: "/api/agents", query: "",
+        host_header: "100.88.1.42:7777", origin_header: "http://100.88.1.42:7777",
+        fetch_site: "same-origin",
+    }
+    assert remote_request_trusted(ip_req, 7777u16, "0.0.0.0", cfg, "")
+
+    // Caddy reverse proxy with BLOODBOT_ALLOWED_HOSTS
+    let caddy_req = HttpRequest {
+        method: "POST", path: "/api/agents", query: "",
+        host_header: "bot.example.com", origin_header: "https://bot.example.com",
+        fetch_site: "same-origin", forwarded_proto: "https",
+    }
+    assert remote_request_trusted(caddy_req, 7777u16, "127.0.0.1", cfg, "bot.example.com")
+    let caddy_bad = HttpRequest {
+        method: "POST", path: "/api/agents", query: "",
+        host_header: "bot.example.com", origin_header: "https://evil.example",
+        fetch_site: "cross-site",
+    }
+    assert !remote_request_trusted(caddy_bad, 7777u16, "127.0.0.1", cfg, "bot.example.com")
+}
+
+test "remote auth: HTTP parser extracts Cookie, X-Forwarded-Proto, X-Forwarded-For and PWA auth assets are wired" {
+    let raw = "GET /api/agents HTTP/1.1\r\nHost: bot.example.com\r\nCookie: a=1; bb_session=v1.99.aa.bb\r\nX-Forwarded-Proto: HTTPS\r\nX-Forwarded-For: 198.51.100.2, 10.0.0.1\r\n\r\n"
+    let r = parse_http_request(raw) ?? HttpRequest { method: "", path: "", query: "" }
+    assert r.cookie_header.contains("bb_session=v1.99.aa.bb")
+    assert r.forwarded_proto == "https"
+    assert r.forwarded_for.starts_with("198.51.100.2")
+
+    let meta = parse_headers_meta("GET /api/agents HTTP/1.1\r\nHost: bot.example.com\r\nCookie: a=1\r\nCookie: bb_session=v1.2.3.4\r\nX-Forwarded-Proto: HTTPS\r\nX-Forwarded-For: 198.51.100.9")
+    assert !meta.bad
+    assert remote_extract_cookie(meta.cookie, "bb_session") == "v1.2.3.4"
+    assert meta.forwarded_proto == "https"
+    assert meta.forwarded_for == "198.51.100.9"
+
+    // Verify baked web auth gate, credentials: same-origin, logout, and SW no-cache on /api/*
+    let auth_js = embedded_web_asset("web/auth.js")
+    let app_js = embedded_web_asset("web/app.js")
+    let index = embedded_web_asset("web/index.html")
+    let sw = embedded_web_asset("web/sw.js")
+    let views = embedded_web_asset("web/views.css")
+    assert auth_js.contains("/api/auth/status") && auth_js.contains("/api/auth/login") && auth_js.contains("/api/auth/logout")
+    assert app_js.contains("credentials: 'same-origin'") && app_js.contains("bbAuthHandle401")
+    assert index.contains("id=\"bb-auth-gate\"") && index.contains("<script src=\"/auth.js\"></script>") && index.contains("id=\"tb-logout-btn\"")
+    assert sw.contains("'/auth.js'") && sw.contains("cache: 'no-store'")
+    assert views.contains(".auth-gate") && views.contains("min-height: 44px")
+}

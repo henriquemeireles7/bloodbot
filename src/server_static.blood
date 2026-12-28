@@ -108,6 +108,7 @@ priv fn load_static_assets(repo_dir: str) -> Vec<StaticAsset> needs { std.sys.Fs
     out.push(static_asset_raw("/chrome.js", js, load_asset_body(repo_dir, has_web, "web/chrome.js", "")))
     out.push(static_asset_raw("/inspector.js", js, load_asset_body(repo_dir, has_web, "web/inspector.js", "")))
     out.push(static_asset_raw("/ux.js", js, load_asset_body(repo_dir, has_web, "web/ux.js", "")))
+    out.push(static_asset_raw("/auth.js", js, load_asset_body(repo_dir, has_web, "web/auth.js", "")))
     out.push(static_asset_raw("/app.js", js, load_asset_body(repo_dir, has_web, "web/app.js", "")))
     out.push(static_asset_raw("/blocks.js", js, load_asset_body(repo_dir, has_web, "web/blocks.js", "")))
     out.push(static_asset_raw("/library.js", js, load_asset_body(repo_dir, has_web, "web/library.js", "")))
@@ -189,6 +190,9 @@ priv struct HeaderMeta {
     fetch_site: str = ""
     if_none_match: str = ""
     freewill_sig: str = ""
+    cookie: str = ""
+    forwarded_proto: str = ""
+    forwarded_for: str = ""
     accept_gzip: bool = false
     expect_100: bool = false
     guarded: bool = false
@@ -286,17 +290,24 @@ priv fn hdr_intern_method(raw: str, bs: [u8], s: u64, e: u64) -> str {
     raw[s..e].clone()
 }
 
-priv fn parse_hdr_c_or_a(mut m: HeaderMeta, mut seen: HeaderSeen, raw: str, bs: [u8], ns: u64, ne: u64, vs: u64, ve: u64) {
+priv fn parse_hdr_c(mut m: HeaderMeta, mut seen: HeaderSeen, raw: str, bs: [u8], ns: u64, ne: u64, vs: u64, ve: u64) {
     let nlen = ne - ns
-    if hdr_lower_b(bs[ns]) == 'c' {
-        if nlen == 14u64 && hdr_eq_ci(bs, ns, ne, "content-length") { parse_cl_bytes(mut m, mut seen, bs, vs, ve); return }
-        if nlen == 10u64 && hdr_eq_ci(bs, ns, ne, "connection") {
-            let v = hdr_lower_str(bs, vs, ve)
-            if v.contains("close") { seen.conn_close = true }
-            if v.contains("keep-alive") { seen.conn_ka = true }
-        }
+    if nlen == 14u64 && hdr_eq_ci(bs, ns, ne, "content-length") { parse_cl_bytes(mut m, mut seen, bs, vs, ve); return }
+    if nlen == 6u64 && hdr_eq_ci(bs, ns, ne, "cookie") {
+        let v = raw[vs..ve].clone()
+        m.cookie = if m.cookie.is_empty() { v } else { "${m.cookie}; ${v}" }
         return
     }
+    if nlen == 10u64 && hdr_eq_ci(bs, ns, ne, "connection") {
+        let v = hdr_lower_str(bs, vs, ve)
+        if v.contains("close") { seen.conn_close = true }
+        if v.contains("keep-alive") { seen.conn_ka = true }
+    }
+}
+
+priv fn parse_hdr_c_or_a(mut m: HeaderMeta, mut seen: HeaderSeen, raw: str, bs: [u8], ns: u64, ne: u64, vs: u64, ve: u64) {
+    if hdr_lower_b(bs[ns]) == 'c' { parse_hdr_c(mut m, mut seen, raw, bs, ns, ne, vs, ve); return }
+    let nlen = ne - ns
     if nlen == 13u64 && hdr_eq_ci(bs, ns, ne, "authorization") {
         let v = raw[vs..ve].clone(); hdr_set_once(mut seen.auth, mut m.bad, mut m.auth, move v)
     } else if nlen == 15u64 && hdr_eq_ci(bs, ns, ne, "accept-encoding") {
@@ -310,7 +321,15 @@ priv fn parse_hdr_misc(mut m: HeaderMeta, mut seen: HeaderSeen, raw: str, bs: [u
     match hdr_lower_b(bs[ls]) {
         'i' => if nlen == 13u64 && hdr_eq_ci(bs, ls, colon, "if-none-match") { m.if_none_match = raw[vs..ve].clone() }
         'e' => if nlen == 6u64 && hdr_eq_ci(bs, ls, colon, "expect") && hdr_eq_ci(bs, vs, ve, "100-continue") { m.expect_100 = true }
-        'x' => if nlen == 20u64 && hdr_eq_ci(bs, ls, colon, "x-freewill-signature") { let v = raw[vs..ve].clone(); hdr_set_once(mut seen.fw_sig, mut m.bad, mut m.freewill_sig, move v) }
+        'x' => {
+            if nlen == 20u64 && hdr_eq_ci(bs, ls, colon, "x-freewill-signature") {
+                let v = raw[vs..ve].clone(); hdr_set_once(mut seen.fw_sig, mut m.bad, mut m.freewill_sig, move v)
+            } else if nlen == 17u64 && hdr_eq_ci(bs, ls, colon, "x-forwarded-proto") {
+                m.forwarded_proto = hdr_lower_str(bs, vs, ve)
+            } else if nlen == 15u64 && hdr_eq_ci(bs, ls, colon, "x-forwarded-for") {
+                if m.forwarded_for.is_empty() { m.forwarded_for = raw[vs..ve].clone() }
+            }
+        }
         _ => {}
     }
 }
@@ -465,7 +484,8 @@ priv struct ServerCache {
     self_bin: str = ""
     api_tok: str = ""
     extra_hosts: str = ""
-    sec_cfg: bloodkit.http.ServerConfig = bloodkit.http.ServerConfig {}
+    auth_cfg: RemoteAuthConfig = RemoteAuthConfig {}
+    auth_limiter: RemoteRateLimiter = RemoteRateLimiter {}
     assets: Vec<StaticAsset> = []
     ui_tag_json: str = ""
     doctor_json: str = ""
@@ -519,26 +539,29 @@ priv fn srv_invalidate_caches(mut cache: ServerCache, req: HttpRequest) {
     }
 }
 
-// Bearer-token and browser-origin guard for /api/* requests, plus Host
-// allowlist on non-API routes to stop DNS rebinding against `/` and `/sites/*`.
-priv fn srv_guard(req: HttpRequest, cache: ServerCache) -> Option<HttpResponse> {
+// Session-cookie, Bearer-token, and browser-origin guard for /api/* requests,
+// plus Host allowlist on non-API routes to stop DNS rebinding against `/` and `/sites/*`.
+priv fn srv_guard_at(req: HttpRequest, cache: ServerCache, now: i64) -> Option<HttpResponse> {
+    let cfg = remote_effective_auth(cache)
+    let auth_on = remote_auth_enabled(cfg)
     if !req.path.starts_with("/api/") {
-        if !req.host_header.is_empty() && !api_host_allowed(req.host_header, cache.port, cache.bind_host, cache.extra_hosts) {
+        if !req.host_header.is_empty() && !remote_host_allowed(req.host_header, cache.port, cache.bind_host, cache.extra_hosts, cfg.trust_proxy, auth_on) {
             return .Some(http_error(403u16, "Forbidden: disallowed Host header"))
         }
         return .None
     }
-    let needs_auth = !cache.api_tok.is_empty() && !(req.method == "GET" && req.path == "/api/health")
-    if needs_auth && !comp_check_bearer(req.auth_header, cache.api_tok) { return .Some(http_error(401u16, "Unauthorized: valid Bearer token required")) }
-    let trusted = if cache.sec_cfg.port == cache.port && cache.port > 0u16 {
-        api_request_trusted_cfg(req, cache.sec_cfg)
-    } else {
-        api_request_trusted(req, cache.port, cache.bind_host, cache.api_tok, cache.extra_hosts)
+    let needs_auth = auth_on && !remote_is_auth_exempt_api(req.method, req.path)
+    if needs_auth && !remote_request_authenticated(req, cfg, now) {
+        return .Some(http_error(401u16, "Unauthorized: sign in or provide a valid Bearer token"))
     }
-    if !trusted {
+    if !remote_request_trusted(req, cache.port, cache.bind_host, cfg, cache.extra_hosts) {
         return .Some(http_error(403u16, "Forbidden: cross-origin request to the bloodbot API"))
     }
     .None
+}
+
+priv fn srv_guard(req: HttpRequest, cache: ServerCache) -> Option<HttpResponse> needs { std.sys.Clock } {
+    srv_guard_at(req, cache, now_ms())
 }
 
 priv struct SrvCached {
