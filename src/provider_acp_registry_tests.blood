@@ -1,0 +1,239 @@
+namespace bloodbot
+
+priv fn acp_test_cfg(id: str, label: str, command: str) -> AcpProviderConfig {
+    AcpProviderConfig {
+        id: id.clone(),
+        label: label.clone(),
+        blurb: "Custom ACP agent",
+        command: command.clone(),
+        args: ["acp"],
+        docs_url: "https://example.com/acp",
+    }
+}
+
+test "validate_acp_config accepts valid configs and rejects unsafe fields" {
+    assert validate_acp_config(acp_test_cfg("goose", "Goose (ACP)", "goose")).is_ok()
+    assert validate_acp_config(acp_test_cfg("zed-claude_2", "Zed Claude", "/usr/local/bin/my-agent")).is_ok()
+
+    // Invalid IDs & built-in collisions
+    assert validate_acp_config(acp_test_cfg("", "Bad", "goose")).is_err()
+    assert validate_acp_config(acp_test_cfg("-leading", "Bad", "goose")).is_err()
+    assert validate_acp_config(acp_test_cfg("_leading", "Bad", "goose")).is_err()
+    assert validate_acp_config(acp_test_cfg("UpperCase", "Bad", "goose")).is_err()
+    assert validate_acp_config(acp_test_cfg("acp:goose", "Bad", "goose")).is_err()
+    assert validate_acp_config(acp_test_cfg("bad slug", "Bad", "goose")).is_err()
+    assert validate_acp_config(acp_test_cfg("abcdefghijklmnopqrstuvwxyz0123456", "Too long", "goose")).is_err()
+    assert validate_acp_config(acp_test_cfg("claude", "Built-in", "claude")).is_err()
+    assert validate_acp_config(acp_test_cfg("codex", "Built-in", "codex")).is_err()
+    assert validate_acp_config(acp_test_cfg("gemini", "Built-in", "gemini")).is_err()
+    assert validate_acp_config(acp_test_cfg("opencode", "Built-in", "opencode")).is_err()
+    assert validate_acp_config(acp_test_cfg("mock", "Built-in", "mock")).is_err()
+
+    // Invalid labels
+    assert validate_acp_config(acp_test_cfg("ok1", "   ", "goose")).is_err()
+    assert validate_acp_config(acp_test_cfg("ok1", "bad\nlabel", "goose")).is_err()
+
+    // Invalid commands (shell metacharacters, spaces, control chars)
+    assert validate_acp_config(acp_test_cfg("ok1", "Good", "")).is_err()
+    assert validate_acp_config(acp_test_cfg("ok1", "Good", "goose --acp")).is_err()
+    assert validate_acp_config(acp_test_cfg("ok1", "Good", "goose;rm")).is_err()
+    assert validate_acp_config(acp_test_cfg("ok1", "Good", "goose|cat")).is_err()
+    assert validate_acp_config(acp_test_cfg("ok1", "Good", "goose&")).is_err()
+    assert validate_acp_config(acp_test_cfg("ok1", "Good", "`id`")).is_err()
+    assert validate_acp_config(acp_test_cfg("ok1", "Good", "$(id)")).is_err()
+    assert validate_acp_config(acp_test_cfg("ok1", "Good", "goose>out")).is_err()
+    assert validate_acp_config(acp_test_cfg("ok1", "Good", "goose<in")).is_err()
+    assert validate_acp_config(acp_test_cfg("ok1", "Good", "goose\nbar")).is_err()
+
+    // Invalid args (control chars, >16 args, secret env assignment)
+    let bad_nl = acp_test_cfg("ok1", "Good", "goose")
+    bad_nl.args = ["acp", "bad\narg"]
+    assert validate_acp_config(bad_nl).is_err()
+
+    let bad_cr = acp_test_cfg("ok1", "Good", "goose")
+    bad_cr.args = ["acp\r"]
+    assert validate_acp_config(bad_cr).is_err()
+
+    let bad_secret = acp_test_cfg("ok1", "Good", "goose")
+    bad_secret.args = ["API_KEY=not-allowed"]
+    assert validate_acp_config(bad_secret).is_err()
+
+    let too_many = acp_test_cfg("ok1", "Good", "goose")
+    too_many.args = ["a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8", "a9", "a10", "a11", "a12", "a13", "a14", "a15", "a16", "a17"]
+    assert validate_acp_config(too_many).is_err()
+
+    // Invalid docs_url
+    let bad_url = acp_test_cfg("ok1", "Good", "goose")
+    bad_url.docs_url = "javascript:alert(1)"
+    assert validate_acp_config(bad_url).is_err()
+}
+
+test "acp_strip_prefix and resolve_acp_command handle prefixes and paths" {
+    provide { std.sys.Host } {
+        assert acp_strip_prefix("acp:goose") == .Some("goose")
+        assert acp_strip_prefix("acp:zed-claude") == .Some("zed-claude")
+        assert acp_strip_prefix("acp:") == .None
+        assert acp_strip_prefix("claude") == .None
+        assert acp_strip_prefix("") == .None
+
+        assert resolve_acp_command("/bin/sh") == "/bin/sh"
+        assert resolve_acp_command("/nonexistent/bloodbot-missing-acp-bin") == ""
+        assert !resolve_acp_command("sh").is_empty()
+        assert resolve_acp_command("").is_empty()
+    }
+}
+
+test "acp provider registry CRUD, 0600 permissions, and provider cards" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/bloodbot_acpreg_${make_id("dir")}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer wtest_cleanup_tree(dir)
+
+        assert list_acp_providers_in(dir).is_empty()
+        assert get_acp_provider_in(dir, "goose") == .None
+
+        let c1 = acp_test_cfg("goose", "Goose (ACP)", "/bin/sh")
+        c1.args = ["-c", "echo"]
+        assert upsert_acp_provider_in(dir, c1).is_ok()
+
+        let c2 = acp_test_cfg("missing_cli", "Missing Agent", "/nonexistent/acp-bin-xyz")
+        assert upsert_acp_provider_in(dir, c2).is_ok()
+
+        // Registry file exists and has 0600 mode
+        let st = std.sys.Fs.stat(acp_registry_path(dir))?
+        assert (st.mode & 0o777u16) == 0o600u16
+
+        let listed = list_acp_providers_in(dir)
+        assert listed.len() == 2u64
+
+        // Lookup accepts both slug and "acp:<slug>"
+        let g1 = get_acp_provider_in(dir, "goose")
+        let g2 = get_acp_provider_in(dir, "acp:goose")
+        assert g1 == g2
+        assert g1 is .Some(found) && found.label == "Goose (ACP)"
+
+        // Upsert updates existing entry in place
+        let c1_upd = acp_test_cfg("goose", "Goose Updated", "/bin/sh")
+        assert upsert_acp_provider_in(dir, c1_upd).is_ok()
+        assert list_acp_providers_in(dir).len() == 2u64
+        assert get_acp_provider_in(dir, "acp:goose") is .Some(u) && u.label == "Goose Updated"
+
+        // Provider cards reflect installed / ready state
+        let cards = acp_provider_cards_in(dir)
+        assert cards.len() == 2u64
+        assert cards[0u64].id == "acp:goose"
+        assert cards[0u64].installed && cards[0u64].signed_in && cards[0u64].ready && cards[0u64].login_optional
+        assert cards[0u64].binary_path == "/bin/sh"
+        assert cards[1u64].id == "acp:missing_cli"
+        assert !cards[1u64].installed && !cards[1u64].ready && cards[1u64].login_optional
+
+        // Delete accepts both prefixed and unprefixed IDs
+        assert delete_acp_provider_in(dir, "acp:goose") == .Ok(true)
+        assert delete_acp_provider_in(dir, "goose") == .Ok(false)
+        assert list_acp_providers_in(dir).len() == 1u64
+        assert delete_acp_provider_in(dir, "missing_cli") == .Ok(true)
+        assert list_acp_providers_in(dir).is_empty()
+    }
+}
+
+priv fn acp_mock_script_source() -> str {
+    "#!/usr/bin/env python3\nimport json, sys\ndef send(obj):\n    sys.stdout.write(json.dumps(obj) + '\\n')\n    sys.stdout.flush()\nperm_log = []\nfor raw in sys.stdin:\n    msg = json.loads(raw)\n    m = msg.get('method')\n    rid = msg.get('id')\n    if m == 'initialize':\n        send({'jsonrpc':'2.0','id':rid,'result':{'protocolVersion':1,'agentCapabilities':{'loadSession':True}}})\n    elif m == 'session/new':\n        send({'jsonrpc':'2.0','id':rid,'result':{'sessionId':'sess_acp_42'}})\n    elif m == 'session/load':\n        sid = msg['params']['sessionId']\n        send({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':sid,'update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'REPLAY_OLD_TURN'}}}})\n        send({'jsonrpc':'2.0','id':rid,'result':{'modes':{}}})\n    elif m == 'session/prompt':\n        sid = msg['params']['sessionId']\n        txt = msg['params']['prompt'][0]['text']\n        if 'RESUMED' in txt:\n            send({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':sid,'update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'NEW_TURN_LIVE'}}}})\n            send({'jsonrpc':'2.0','id':rid,'result':{'stopReason':'end_turn'}})\n            break\n        send({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':sid,'update':{'sessionUpdate':'tool_call','toolCallId':'mcp_bloodbot_ping_1','title':'bloodbot.ping','status':'pending','rawInput':{'x':1}}}})\n        send({'jsonrpc':'2.0','id':90,'method':'session/request_permission','params':{'sessionId':sid,'options':[{'optionId':'allow_1','kind':'allow_once'},{'optionId':'deny_1','kind':'reject_once'}],'toolCall':{'toolCallId':'mcp_bloodbot_ping_1','title':'ping'}}})\n        ans1 = json.loads(sys.stdin.readline())\n        opt1 = ans1['result']['outcome']['optionId']\n        send({'jsonrpc':'2.0','id':91,'method':'session/request_permission','params':{'sessionId':sid,'options':[{'optionId':'allow_2','kind':'allow_once'},{'optionId':'deny_2','kind':'reject_once'}],'toolCall':{'toolCallId':'run_shell_1','title':'shell'}}})\n        ans2 = json.loads(sys.stdin.readline())\n        opt2 = ans2['result']['outcome']['optionId']\n        send({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':sid,'update':{'sessionUpdate':'tool_call_update','toolCallId':'mcp_bloodbot_ping_1','title':'bloodbot.ping','status':'completed','rawOutput':'pong'}}})\n        send({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':sid,'update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'Hello '}}}})\n        send({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':sid,'update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':opt1 + ':' + opt2}}}})\n        send({'jsonrpc':'2.0','id':rid,'result':{'stopReason':'end_turn','usage':{'inputTokens':11,'outputTokens':7}}})\n        break\n"
+}
+
+test "run_registered_acp_turn_in executes mock ACP, streams live, and suppresses session/load replay" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/bloodbot_acpe2e_${make_id("dir")}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer wtest_cleanup_tree(dir)
+
+        let script = "${dir}/mock_acp.py"
+        std.sys.write_text(script, acp_mock_script_source())?
+        let ch = std.sys.command("chmod")
+        std.sys.arg(mut ch, "755")
+        std.sys.arg(mut ch, script)
+        let _ch = std.sys.Process.run_status(ch)?
+
+        let mcp_path = "${dir}/mcp.json"
+        std.sys.write_text(mcp_path, r#"{"mcpServers":{"bloodbot":{"command":"/bin/bb","args":["mcp-bridge"]}}}"#)?
+
+        let cfg = AcpProviderConfig {
+            id: "mockacp",
+            label: "Mock ACP",
+            command: script.clone(),
+            args: ["--acp-stdio"],
+        }
+        assert upsert_acp_provider_in(dir, cfg).is_ok()
+
+        // Turn 1: fresh session with tool_call + permissions + live deltas
+        let sink1 = LiveSink { path: "${dir}/turn1.jsonl", run_id: "r1", thread_id: "t1" }
+        let r1 = run_registered_acp_turn_in(dir, "acp:mockacp", "hi", "sys", dir, "m1", "", mcp_path, mut sink1)
+        assert r1.ok
+        assert r1.provider == "acp:mockacp"
+        assert r1.model == "m1"
+        assert r1.session_id == "sess_acp_42"
+        assert r1.reply == "Hello allow_1:deny_2"
+        assert r1.input_tokens == 11 && r1.output_tokens == 7
+        assert r1.tool_calls.len() == 1u64
+        assert r1.tool_calls[0u64].output_preview == "pong"
+
+        let evs1 = read_stream_events(sink1.path, 0)
+        assert evs1.len() == 4u64
+        assert evs1[0u64].kind == "tool_start" && evs1[0u64].text == "bloodbot.ping"
+        assert evs1[1u64].kind == "tool_done" && evs1[1u64].text == "ok"
+        assert evs1[2u64].kind == "delta" && evs1[2u64].text == "Hello "
+        assert evs1[3u64].kind == "delta" && evs1[3u64].text == "allow_1:deny_2"
+
+        // Turn 2: session/load replay must NOT leak into reply or LiveSink
+        let sink2 = LiveSink { path: "${dir}/turn2.jsonl", run_id: "r2", thread_id: "t1" }
+        let r2 = run_registered_acp_turn_in(dir, "mockacp", "RESUMED turn", "sys", dir, "", "sess_acp_42", mcp_path, mut sink2)
+        assert r2.ok
+        assert r2.provider == "acp:mockacp"
+        assert r2.session_id == "sess_acp_42"
+        assert r2.reply == "NEW_TURN_LIVE"
+
+        let evs2 = read_stream_events(sink2.path, 0)
+        assert evs2.len() == 1u64
+        assert evs2[0u64].kind == "delta" && evs2[0u64].text == "NEW_TURN_LIVE"
+
+        // Unknown provider returns clean error
+        let off = live_off()
+        let unk = run_registered_acp_turn_in(dir, "acp:nope", "hi", "", dir, "", "", "", mut off)
+        assert !unk.ok && unk.error.contains("unknown acp provider")
+    }
+}
+
+priv layer AcpTestHomeEnv(dir: str): std.sys.Env needs { std.sys.Env } {
+    fn var(name: str) -> Option<str> {
+        if name == "BLOODBOT_HOME" { .Some(dir.clone()) } else { std.sys.Env.var(name) }
+    }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> {
+        if name == "BLOODBOT_HOME" { .Some(std.bytes.Bytes.from_vec(std.bytes.of_str(dir))) } else { std.sys.Env.var_bytes(name) }
+    }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { std.sys.Env.vars_bytes() }
+    fn arg(i: u64) -> Option<str> { std.sys.Env.arg(i) }
+    fn arg0_bytes() -> Option<std.bytes.Bytes> { std.sys.Env.arg0_bytes() }
+    fn arg_bytes(i: u64) -> Option<std.bytes.Bytes> { std.sys.Env.arg_bytes(i) }
+    fn hostname() -> str fails { std.sys.IoError } { std.sys.Env.hostname()? }
+}
+
+test "default-data-dir acp registry wrappers isolate under BLOODBOT_HOME" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/bloodbot_acphome_${make_id("dir")}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer wtest_cleanup_tree(dir)
+        provide { AcpTestHomeEnv(dir) } {
+            assert list_acp_providers().is_empty()
+            let c = acp_test_cfg("homeacp", "Home ACP", "/nonexistent/homeacp")
+            assert upsert_acp_provider(c).is_ok()
+            assert list_acp_providers().len() == 1u64
+            assert get_acp_provider("acp:homeacp") is .Some(g) && g.id == "homeacp"
+            let cards = acp_provider_cards()
+            assert cards.len() == 1u64 && cards[0u64].id == "acp:homeacp" && !cards[0u64].ready
+            let off = live_off()
+            let r = run_registered_acp_turn("acp:homeacp", "hi", "", dir, "", "", "", mut off)
+            assert !r.ok && r.provider == "acp:homeacp" && r.error.contains("not found")
+            assert delete_acp_provider("acp:homeacp") == .Ok(true)
+            assert list_acp_providers().is_empty()
+        }
+    }
+}

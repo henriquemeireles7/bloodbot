@@ -1,0 +1,371 @@
+namespace bloodbot
+
+// Persistent custom ACP provider registry (${data_dir}/acp-providers.json).
+// Stores strictly command + args + display metadata (never secrets or env vars)
+// under owner-only 0600 permissions via atomic temp+rename writes.
+
+const ACP_REGISTRY_FILE: str = "acp-providers.json"
+const ACP_PREFIX: str = "acp:"
+const ACP_MAX_ID_LEN: u64 = 32u64
+const ACP_MAX_LABEL_LEN: u64 = 80u64
+const ACP_MAX_CMD_LEN: u64 = 256u64
+const ACP_MAX_ARGS: u64 = 16u64
+const ACP_MAX_ARG_LEN: u64 = 256u64
+const ACP_MAX_META_LEN: u64 = 256u64
+const ACP_SHELL_META: str = ";|&`$()<> "
+
+@derive(std.Json, Eq, Show)
+pub struct AcpProviderConfig {
+    pub id: str
+    pub label: str
+    pub blurb: str = ""
+    pub command: str
+    pub args: Vec<str> = []
+    pub install_cmd: str = ""
+    pub install_mac: str = ""
+    pub login_cmd: str = ""
+    pub docs_url: str = ""
+}
+
+// ---------------------------------------------------------------------------
+// Strict Input Validation
+// ---------------------------------------------------------------------------
+
+priv fn acp_is_alnum_lower(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+}
+
+priv fn acp_is_id_byte(b: u8) -> bool {
+    acp_is_alnum_lower(b) || b == '-' || b == '_'
+}
+
+priv fn acp_is_builtin_id(id: str) -> bool {
+    id == "claude" || id == "codex" || id == "gemini" || id == "opencode" || id == "mock"
+}
+
+priv fn acp_has_ctrl(s: str) -> bool {
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 32u8 || b == 127u8 { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn acp_is_shell_meta(b: u8) -> bool {
+    let i = 0u64
+    while i < ACP_SHELL_META.len() {
+        if ACP_SHELL_META.byte(i) == b { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn acp_has_shell_meta(s: str) -> bool {
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 32u8 || b == 127u8 || acp_is_shell_meta(b) { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn acp_looks_like_secret_env(arg: str) -> bool {
+    let eq = try { arg.find("=")? } catch { NotFound { .. } => return false }
+    if eq == 0u64 { return false }
+    let key = arg[0u64..eq]
+    if key.starts_with("-") { return false }
+    key.contains("KEY") || key.contains("TOKEN") || key.contains("SECRET") || key.contains("PASSWORD")
+}
+
+priv fn acp_validate_id(id: str) -> Result<bool, str> {
+    if id.is_empty() || id.len() > ACP_MAX_ID_LEN {
+        return .Err("acp provider id must be 1..32 characters")
+    }
+    if !acp_is_alnum_lower(id.byte(0u64)) {
+        return .Err("acp provider id must start with [a-z0-9]")
+    }
+    let i = 1u64
+    while i < id.len() {
+        if !acp_is_id_byte(id.byte(i)) {
+            return .Err("acp provider id may only contain [a-z0-9_-]")
+        }
+        i += 1u64
+    }
+    if acp_is_builtin_id(id) {
+        return .Err("acp provider id cannot collide with built-in provider: ${id}")
+    }
+    .Ok(true)
+}
+
+priv fn acp_validate_label(label: str) -> Result<bool, str> {
+    if label.trim().is_empty() || label.len() > ACP_MAX_LABEL_LEN {
+        return .Err("acp provider label must be 1..80 bytes")
+    }
+    if acp_has_ctrl(label) {
+        return .Err("acp provider label must not contain control characters")
+    }
+    .Ok(true)
+}
+
+priv fn acp_validate_command(command: str) -> Result<bool, str> {
+    if command.is_empty() || command.len() > ACP_MAX_CMD_LEN {
+        return .Err("acp provider command must be 1..256 bytes")
+    }
+    if acp_has_shell_meta(command) {
+        return .Err("acp provider command must not contain spaces, control chars, or shell metacharacters")
+    }
+    .Ok(true)
+}
+
+priv fn acp_validate_args(args: Vec<str>) -> Result<bool, str> {
+    if args.len() > ACP_MAX_ARGS {
+        return .Err("acp provider args may have at most 16 items")
+    }
+    for a in args {
+        if a.len() > ACP_MAX_ARG_LEN {
+            return .Err("acp provider arg exceeds 256 bytes")
+        }
+        if acp_has_ctrl(a) {
+            return .Err("acp provider arg must not contain control characters")
+        }
+        if acp_looks_like_secret_env(a) {
+            return .Err("acp provider args must not store secrets or env credentials")
+        }
+    }
+    .Ok(true)
+}
+
+priv fn acp_validate_meta_field(name: str, val: str) -> Result<bool, str> {
+    if val.len() > ACP_MAX_META_LEN {
+        return .Err("acp provider ${name} exceeds 256 bytes")
+    }
+    if acp_has_ctrl(val) {
+        return .Err("acp provider ${name} must not contain control characters")
+    }
+    .Ok(true)
+}
+
+priv fn acp_validate_docs_url(url: str) -> Result<bool, str> {
+    if acp_validate_meta_field("docs_url", url) is .Err(e) { return .Err(e) }
+    if url.is_empty() || url.starts_with("https://") || url.starts_with("http://") {
+        return .Ok(true)
+    }
+    .Err("acp provider docs_url must start with https:// or http://")
+}
+
+priv fn acp_validate_meta(cfg: AcpProviderConfig) -> Result<bool, str> {
+    if acp_validate_meta_field("blurb", cfg.blurb) is .Err(e) { return .Err(e) }
+    if acp_validate_meta_field("install_cmd", cfg.install_cmd) is .Err(e) { return .Err(e) }
+    if acp_validate_meta_field("install_mac", cfg.install_mac) is .Err(e) { return .Err(e) }
+    if acp_validate_meta_field("login_cmd", cfg.login_cmd) is .Err(e) { return .Err(e) }
+    acp_validate_docs_url(cfg.docs_url)
+}
+
+pub fn validate_acp_config(cfg: AcpProviderConfig) -> Result<AcpProviderConfig, str> {
+    if acp_validate_id(cfg.id) is .Err(e) { return .Err(e) }
+    if acp_validate_label(cfg.label) is .Err(e) { return .Err(e) }
+    if acp_validate_command(cfg.command) is .Err(e) { return .Err(e) }
+    if acp_validate_args(cfg.args.clone()) is .Err(e) { return .Err(e) }
+    if acp_validate_meta(cfg.clone()) is .Err(e) { return .Err(e) }
+    .Ok(cfg.clone())
+}
+
+// ---------------------------------------------------------------------------
+// Prefix, Path & Command Resolution
+// ---------------------------------------------------------------------------
+
+/// Strips the `"acp:"` prefix and returns the non-empty slug, or None.
+pub fn acp_strip_prefix(provider: str) -> Option<str> {
+    if !provider.starts_with(ACP_PREFIX) || provider.len() <= ACP_PREFIX.len() {
+        return .None
+    }
+    .Some(provider[ACP_PREFIX.len()..provider.len()].clone())
+}
+
+priv fn acp_normalize_slug(id_or_prefixed: str) -> str {
+    match acp_strip_prefix(id_or_prefixed) {
+        .Some(slug) => slug
+        .None => id_or_prefixed.clone()
+    }
+}
+
+pub fn acp_registry_path(data_dir: str) -> str {
+    if data_dir.is_empty() { ACP_REGISTRY_FILE } else { std.path.join(data_dir, ACP_REGISTRY_FILE) }
+}
+
+pub fn resolve_acp_command(command: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if command.is_empty() { return "" }
+    if command.contains("/") {
+        return if path_exists(command) { command.clone() } else { "" }
+    }
+    find_cli(command)
+}
+
+// ---------------------------------------------------------------------------
+// Persistent Registry CRUD (0600, atomic temp + rename)
+// ---------------------------------------------------------------------------
+
+priv fn acp_write_registry(data_dir: str, items: Vec<AcpProviderConfig>) -> Result<bool, str> needs { std.sys.Fs } {
+    if !data_dir.is_empty() {
+        try { std.sys.Fs.make_dir_all(data_dir)? }
+        catch { std.sys.IoError { .. } => return .Err("failed to create acp registry directory") }
+    }
+    let target = acp_registry_path(data_dir)
+    let tmp = "${target}.tmp"
+    if !br_write_private_file(tmp, std.json.encode(items)) {
+        return .Err("failed to write acp registry temp file")
+    }
+    try {
+        std.sys.Fs.rename(tmp, target)?
+        .Ok(true)
+    } catch {
+        std.sys.IoError { .. } => {
+            let _rm = try std.sys.Fs.remove(tmp)
+            .Err("failed to commit acp registry file")
+        }
+    }
+}
+
+pub fn list_acp_providers_in(data_dir: str) -> Vec<AcpProviderConfig> needs { std.sys.Fs } {
+    let path = acp_registry_path(data_dir)
+    let raw = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return [] }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return [] }
+    let decoded = try std.json.decode<Vec<AcpProviderConfig>>(trimmed)
+    let items: Vec<AcpProviderConfig> = match move decoded { .Ok(v) => v, .Err(_) => return [] }
+    let out: Vec<AcpProviderConfig> = []
+    for item in items {
+        if validate_acp_config(item.clone()) is .Ok(valid) { out.push(valid) }
+    }
+    out
+}
+
+pub fn list_acp_providers() -> Vec<AcpProviderConfig> needs { std.sys.Fs, std.sys.Env } {
+    list_acp_providers_in(default_data_dir())
+}
+
+pub fn get_acp_provider_in(data_dir: str, id_or_prefixed: str) -> Option<AcpProviderConfig> needs { std.sys.Fs } {
+    let slug = acp_normalize_slug(id_or_prefixed)
+    if slug.is_empty() { return .None }
+    for item in list_acp_providers_in(data_dir) {
+        if item.id == slug { return .Some(item.clone()) }
+    }
+    .None
+}
+
+pub fn get_acp_provider(id_or_prefixed: str) -> Option<AcpProviderConfig> needs { std.sys.Fs, std.sys.Env } {
+    get_acp_provider_in(default_data_dir(), id_or_prefixed)
+}
+
+pub fn upsert_acp_provider_in(data_dir: str, cfg: AcpProviderConfig) -> Result<AcpProviderConfig, str> needs { std.sys.Fs } {
+    let valid = match validate_acp_config(cfg) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let items = list_acp_providers_in(data_dir)
+    let updated: Vec<AcpProviderConfig> = []
+    let replaced = false
+    for item in items {
+        if item.id == valid.id {
+            updated.push(valid.clone())
+            replaced = true
+        } else {
+            updated.push(item.clone())
+        }
+    }
+    if !replaced { updated.push(valid.clone()) }
+    match acp_write_registry(data_dir, updated) {
+        .Ok(_) => .Ok(valid)
+        .Err(e) => .Err(e)
+    }
+}
+
+pub fn upsert_acp_provider(cfg: AcpProviderConfig) -> Result<AcpProviderConfig, str> needs { std.sys.Fs, std.sys.Env } {
+    upsert_acp_provider_in(default_data_dir(), cfg)
+}
+
+pub fn delete_acp_provider_in(data_dir: str, id_or_prefixed: str) -> Result<bool, str> needs { std.sys.Fs } {
+    let slug = acp_normalize_slug(id_or_prefixed)
+    if slug.is_empty() { return .Ok(false) }
+    let items = list_acp_providers_in(data_dir)
+    let kept: Vec<AcpProviderConfig> = []
+    let removed = false
+    for item in items {
+        if item.id == slug { removed = true } else { kept.push(item.clone()) }
+    }
+    if !removed { return .Ok(false) }
+    match acp_write_registry(data_dir, kept) {
+        .Ok(_) => .Ok(true)
+        .Err(e) => .Err(e)
+    }
+}
+
+pub fn delete_acp_provider(id_or_prefixed: str) -> Result<bool, str> needs { std.sys.Fs, std.sys.Env } {
+    delete_acp_provider_in(default_data_dir(), id_or_prefixed)
+}
+
+// ---------------------------------------------------------------------------
+// Dispatch & Provider Catalog Cards
+// ---------------------------------------------------------------------------
+
+pub fn run_registered_acp_turn_in(data_dir: str, provider_id: str, prompt: str, system_prompt: str, cwd: str, model: str, session_id: str, mcp_config_path: str, mut sink: LiveSink) -> ProviderTurnResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let start_ms = now_ms()
+    let .Some(cfg) = get_acp_provider_in(data_dir, provider_id) else {
+        return err_turn(provider_id, model, now_ms() - start_ms, "unknown acp provider: ${provider_id}")
+    }
+    let full_id = "${ACP_PREFIX}${cfg.id}"
+    let bin = resolve_acp_command(cfg.command)
+    if bin.is_empty() {
+        return err_turn(full_id, model, now_ms() - start_ms, "acp provider binary not found: ${cfg.command}")
+    }
+    let spec = AcpLaunchSpec {
+        provider_id: full_id,
+        bin: bin,
+        args: cfg.args.clone(),
+        model: model.clone(),
+    }
+    run_acp_turn(spec, prompt, system_prompt, cwd, session_id, mcp_config_path, mut sink, start_ms)
+}
+
+pub fn run_registered_acp_turn(provider_id: str, prompt: str, system_prompt: str, cwd: str, model: str, session_id: str, mcp_config_path: str, mut sink: LiveSink) -> ProviderTurnResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    run_registered_acp_turn_in(default_data_dir(), provider_id, prompt, system_prompt, cwd, model, session_id, mcp_config_path, mut sink)
+}
+
+priv fn acp_card_from(cfg: AcpProviderConfig) -> ProviderCard needs { std.sys.Fs, std.sys.Env } {
+    let bin = resolve_acp_command(cfg.command)
+    let ready = !bin.is_empty()
+    let blurb = if cfg.blurb.is_empty() { "Custom ACP provider (${cfg.command})" } else { cfg.blurb.clone() }
+    let note = if ready { "acp provider ready (${cfg.command})" } else { "acp command not found: ${cfg.command}" }
+    ProviderCard {
+        id: "${ACP_PREFIX}${cfg.id}",
+        label: cfg.label.clone(),
+        blurb: blurb,
+        installed: ready,
+        signed_in: ready,
+        ready: ready,
+        version: "",
+        binary_path: bin,
+        note: note,
+        install_cmd: cfg.install_cmd.clone(),
+        install_mac: cfg.install_mac.clone(),
+        login_cmd: cfg.login_cmd.clone(),
+        login_optional: true,
+        docs_url: cfg.docs_url.clone(),
+        custom_models: true,
+    }
+}
+
+pub fn acp_provider_cards_in(data_dir: str) -> Vec<ProviderCard> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<ProviderCard> = []
+    for cfg in list_acp_providers_in(data_dir) {
+        out.push(acp_card_from(cfg))
+    }
+    out
+}
+
+pub fn acp_provider_cards() -> Vec<ProviderCard> needs { std.sys.Fs, std.sys.Env } {
+    acp_provider_cards_in(default_data_dir())
+}
