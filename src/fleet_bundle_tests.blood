@@ -1,0 +1,398 @@
+namespace bloodbot
+
+// ---------------------------------------------------------------------------
+// Fleet Bundle Portability, Security, Checklist, Interval & HTTP Route Tests
+// ---------------------------------------------------------------------------
+
+priv fn fbtest_rm_tree(path: str) needs { std.sys.Fs } {
+    let _rm = try std.sys.Fs.remove_tree(path)
+}
+
+priv fn fbtest_mk_dir(prefix: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let seed = std.sys.Fs.temp_seed(prefix)
+    let dir = "/tmp/${prefix}_${seed.0}_${seed.1}"
+    std.sys.Fs.make_dir_all(dir)?
+    dir
+}
+
+priv fn fbtest_read_gz_json(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let gz = std.sys.Fs.read(path)?
+    match try std.compress.gzip.decompress(gz.view_of(), 8_388_608u64) {
+        .Ok(raw) => std.text.from_utf8_lossy(raw.view_of())
+        .Err(_) => ""
+    }
+}
+
+priv fn fbtest_write_crafted_bundle(path: str, payload: FleetBundlePayload, bad_checksum: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let pjson = std.json.encode(payload)
+    let sum = if bad_checksum.is_empty() { fb_sha256_hex(pjson) } else { bad_checksum.clone() }
+    let env = "{\"version\":1,\"exported_ms\":1000,\"checksum_sha256\":\"${sum}\",\"payload\":${pjson}}"
+    let eb: [u8] = env
+    let gz = std.compress.gzip.compress_level(eb, 6u8)
+    let _ = fb_write_bytes_0600(path, gz.view_of())
+}
+
+priv fn fbtest_seed_source(src_root: str, mut db: bsqlite.Database) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, bsqlite.Error } {
+    std.sys.Fs.make_dir_all("${src_root}/Shared/.agents/skills/shared-ops")?
+    std.sys.Fs.make_dir_all("${src_root}/Agents/agent-01-ceo/.agents/skills/deploy-check")?
+    std.sys.Fs.make_dir_all("${src_root}/Agents/agent-02-dev")?
+    std.sys.write_text("${src_root}/Shared/AGENTS.md", "# Global Fleet Rules\n\nShip clean native code.\n")?
+    std.sys.write_text("${src_root}/Shared/.agents/skills/shared-ops/SKILL.md", "---\nname: shared-ops\n---\n# Shared Ops\nKeep fleet green.\n")?
+    std.sys.write_text("${src_root}/Agents/agent-01-ceo/AGENTS.md", "# CEO Agent\n\nCoordinates priorities.\n")?
+    std.sys.write_text("${src_root}/Agents/agent-01-ceo/.agents/skills/deploy-check/SKILL.md", "---\nname: deploy-check\n---\n# Deploy Check\nVerify health.\n")?
+    std.sys.write_text("${src_root}/Agents/agent-02-dev/AGENTS.md", "# Dev Agent\n\nBuilds features.\n")?
+
+    let _ = create_section(mut db, "0 · Core", 1000i64)?
+    let _ = create_section(mut db, "1 · Infra", 1000i64)?
+    upsert_agent(mut db, Agent {
+        id: "agent-01-ceo", name: "CEO", title: "Fleet CEO", description: "Leads fleet",
+        provider: "gemini", model: "gemini-4-neon",
+        workspace: "${src_root}/Agents/agent-01-ceo",
+        instructions: "Coordinate board.", section: "0 · Core",
+        folders: ["${src_root}/Shared", "${src_root}/Shared/repos/bloodbot"],
+        created_ms: 1000i64, updated_ms: 1000i64,
+    })?
+    upsert_agent(mut db, Agent {
+        id: "agent-02-dev", name: "Dev", title: "Infra Dev", description: "Ships code",
+        provider: "claude", model: "opus",
+        workspace: "${src_root}/Agents/agent-02-dev",
+        instructions: "Write tests.", section: "1 · Infra",
+        folders: ["${src_root}/Shared"],
+        created_ms: 1000i64, updated_ms: 1000i64,
+    })?
+    upsert_channel(mut db, Channel {
+        id: "ch_hq", name: "#hq", description: "Fleet coordination",
+        members_csv: "CEO,Dev", section: "channels", created_ms: 1000i64,
+    })?
+    upsert_routine(mut db, Routine {
+        id: "rt_wake", agent_id: "agent-01-ceo", name: "Board Wake",
+        schedule: "every 5m", prompt: "Check open cards.", gate_cmd: "board",
+        enabled: true, last_run_ms: 9999i64, last_status: "ok", run_count: 12i64, created_ms: 1000i64,
+    })?
+    upsert_mcp_server(mut db, McpServerConfig {
+        id: "mcp_freewill", name: "freewill", command: "${src_root}/Shared/bin/freewill",
+        args_json: "[\"mcp\",\"--root\",\"${src_root}/Shared\"]", env_keys_json: "[\"FREEWILL_DB\"]",
+        enabled: true, scope: "global", created_ms: 1000i64,
+    })?
+    let bearer_hdr = "Authorization: ${"Bearer "}DECOY_HDR_999"
+    let remote_url = "https://${"alice"}:${"decoypw"}@mcp.example.com/sse?token=DECOY_URL_QUERY_999"
+    upsert_mcp_server(mut db, McpServerConfig {
+        id: "mcp_remote", name: "github-remote", command: remote_url,
+        args_json: "[\"--header\",\"${bearer_hdr}\",\"--mode\",\"read\"]",
+        env_keys_json: "[\"GITHUB_TOKEN\"]", enabled: true, scope: "global", created_ms: 1000i64,
+    })?
+    let _ = db.exec("""
+        CREATE TABLE fleet_projects (id INTEGER PRIMARY KEY, slug TEXT, status TEXT);
+        INSERT INTO fleet_projects VALUES (1, 'bloodbot', 'active');
+        INSERT INTO fleet_projects VALUES (2, 'clot', 'active');
+    """)?
+}
+
+test "fleet_bundle round-trip export -> dry-run -> apply rebases paths, files, DB and tables" {
+    provide { std.sys.Host } {
+        let base = fbtest_mk_dir("bb_fb_rt")?
+        defer fbtest_rm_tree(base)
+        let src_root = "${base}/src_openbot"
+        let dst_root = "${base}/dst_openbot"
+        let bundle_path = "${base}/fleet.bbundle.gz"
+
+        let src_db = open_store("${base}/src.db")?
+        defer bsqlite.Database.close(move src_db)
+        fbtest_seed_source(src_root, mut src_db)?
+
+        let exp = match export_fleet_bundle(mut src_db, src_root, bundle_path, 5000i64) {
+            .Ok(r) => r
+            .Err(e) => { write_stderr("export err: ${e}"); assert false; return }
+        }
+        assert exp.ok && exp.bytes > 0i64 && exp.sha256.len() == 64u64
+        assert exp.agents == 2i64 && exp.channels == 1i64 && exp.routines == 1i64
+        assert exp.mcp_servers == 2i64 && exp.tables == 1i64 && exp.files == 5i64
+        let raw_gz = std.sys.Fs.read(bundle_path)?
+        assert raw_gz.len() >= 2u64 && raw_gz[0u64] == 0x1Fu8 && raw_gz[1u64] == 0x8Bu8
+        let raw_json = fbtest_read_gz_json(bundle_path)?
+        assert raw_json.contains("<OPENBOT_ROOT>/Agents/agent-01-ceo")
+        assert !raw_json.contains("DECOY_URL_QUERY_999")
+        assert !raw_json.contains("DECOY_HDR_999")
+
+        // Dry-run into fresh target DB & root: must not mutate DB or disk.
+        let dst_db = open_store("${base}/dst.db")?
+        defer bsqlite.Database.close(move dst_db)
+        let dry = match import_fleet_bundle(mut dst_db, bundle_path, dst_root, true, 6000i64) {
+            .Ok(r) => r
+            .Err(e) => { write_stderr("dry err: ${e}"); assert false; return }
+        }
+        assert dry.ok && dry.dry_run && dry.sha256 == exp.sha256
+        assert dry.agents == 2i64 && dry.channels == 1i64 && dry.routines == 1i64 && dry.tables == 1i64 && dry.files == 5i64
+        assert list_agents(mut dst_db)?.is_empty()
+        assert !(try { std.sys.Fs.exists("${dst_root}/Shared/AGENTS.md")? } catch { _ => false })
+
+        // Apply mode into fresh target DB & root.
+        let imp = match import_fleet_bundle(mut dst_db, bundle_path, dst_root, false, 7000i64) {
+            .Ok(r) => r
+            .Err(e) => { write_stderr("imp err: ${e}"); assert false; return }
+        }
+        assert imp.ok && !imp.dry_run
+        assert imp.agents == 2i64 && imp.channels == 1i64 && imp.routines == 1i64 && imp.tables == 1i64 && imp.files == 5i64
+
+        // Verify rebased agent workspaces & folders.
+        let ceo = get_agent(mut dst_db, "agent-01-ceo")? ?? Agent { id: "", name: "" }
+        assert ceo.name == "CEO" && ceo.section == "0 · Core"
+        assert ceo.workspace == "${dst_root}/Agents/agent-01-ceo"
+        assert ceo.folders.len() == 2u64
+        assert ceo.folders[0u64] == "${dst_root}/Shared"
+        assert ceo.folders[1u64] == "${dst_root}/Shared/repos/bloodbot"
+
+        // Verify channels, routines (counters reset), and sanitized MCP servers.
+        let chans = list_channels(mut dst_db)?
+        assert chans.len() == 1u64 && chans[0u64].name == "#hq" && chans[0u64].members_csv == "CEO,Dev"
+        let rts = list_routines(mut dst_db)?
+        assert rts.len() == 1u64 && rts[0u64].schedule == "every 5m" && rts[0u64].run_count == 0i64
+        let mcps = list_mcp_servers(mut dst_db, false)?
+        assert mcps.len() == 2u64
+        let fw = find_mcp_server(mut dst_db, "freewill")? ?? McpServerConfig { id: "", name: "", command: "" }
+        assert fw.command == "${dst_root}/Shared/bin/freewill" && fw.env_keys_json == "[]"
+        let gh = find_mcp_server(mut dst_db, "github-remote")? ?? McpServerConfig { id: "", name: "", command: "" }
+        assert gh.command == "https://mcp.example.com/sse" && gh.env_keys_json == "[]"
+
+        // Verify recreated shared SQLite user table + rows.
+        let qr = query_table_sql(mut dst_db, "SELECT id, slug, status FROM fleet_projects ORDER BY id ASC")
+        assert qr.ok && qr.rows.len() == 2u64
+        assert qr.rows[0u64][0u64] == "1" && qr.rows[0u64][1u64] == "bloodbot"
+        assert qr.rows[1u64][0u64] == "2" && qr.rows[1u64][1u64] == "clot"
+
+        // Verify recreated Shared/AGENTS.md, agent AGENTS.md, and SKILL.md files.
+        assert std.sys.Fs.read_text("${dst_root}/Shared/AGENTS.md")? == "# Global Fleet Rules\n\nShip clean native code.\n"
+        assert std.sys.Fs.read_text("${dst_root}/Agents/agent-01-ceo/AGENTS.md")? == "# CEO Agent\n\nCoordinates priorities.\n"
+        assert std.sys.Fs.read_text("${dst_root}/Agents/agent-01-ceo/.agents/skills/deploy-check/SKILL.md")?.contains("Verify health.")
+        assert std.sys.Fs.read_text("${dst_root}/Shared/.agents/skills/shared-ops/SKILL.md")?.contains("Keep fleet green.")
+    }
+}
+
+test "fleet_bundle zero-secret guarantee blocks vault, secret tables, headers, .env and redacts tokens" {
+    provide { std.sys.Host } {
+        let base = fbtest_mk_dir("bb_fb_sec")?
+        defer fbtest_rm_tree(base)
+        let src_root = "${base}/ob"
+        let bundle_path = "${base}/sec.bbundle.gz"
+
+        let gh_tok = "${"ghp_"}1234567890abcdef1234567890abcdef1234"
+        let ant_tok = "${"sk-"}ant-api03-DECOY_ROW_SECRET_888"
+        let vlt_tok = "${"sk-"}live-DECOY_VAULT_SECRET_555"
+
+        std.sys.Fs.make_dir_all("${src_root}/Shared")?
+        std.sys.Fs.make_dir_all("${src_root}/Agents/agent-01/.agents/skills/bad-skill")?
+        std.sys.write_text("${src_root}/Shared/.env", "API_KEY=DECOY_DOTENV_SECRET_111\n")?
+        std.sys.write_text("${src_root}/Shared/vault.db", "DECOY_VAULT_FILE_222")?
+        std.sys.write_text("${src_root}/Shared/cookies.sqlite", "DECOY_COOKIE_FILE_333")?
+        std.sys.write_text("${src_root}/Shared/AGENTS.md", "# Rules\nToken sample: ${gh_tok}\n")?
+        std.sys.write_text("${src_root}/Agents/agent-01/.agents/skills/bad-skill/SKILL.md", "# Bad\n{\"refresh_token\":\"DECOY_REFRESH_444\"}\n")?
+
+        let db = open_store("${base}/src.db")?
+        defer bsqlite.Database.close(move db)
+        let _ = save_vault_secret(mut db, "v1", "OPENAI_KEY", "api_key", "global", vlt_tok, 1000i64)?
+        let _ = db.exec("""
+            CREATE TABLE user_secrets (id INTEGER PRIMARY KEY, val TEXT);
+            INSERT INTO user_secrets VALUES (1, 'DECOY_SECRET_TABLE_666');
+            CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT, password TEXT);
+            INSERT INTO notes VALUES (1, 'safe note', 'DECOY_COL_PASS_777');
+        """)?
+        let _ = db.exec_params("INSERT INTO notes VALUES (2, ?, ?)", [sql_text(ant_tok), sql_text("DECOY_COL_PASS_999")])?
+        upsert_mcp_server(mut db, McpServerConfig {
+            id: "mcp_h", name: "paid-api", command: "https://api.example.com/mcp",
+            args_json: "[\"-H\",\"X-Api-Key: DECOY_HEADER_SECRET_000\",\"--safe\"]",
+            env_keys_json: "[\"SECRET_TOKEN\"]", enabled: true, scope: "global", created_ms: 1000i64,
+        })?
+
+        let exp = match export_fleet_bundle(mut db, src_root, bundle_path, 2000i64) {
+            .Ok(r) => r
+            .Err(_) => { assert false; return }
+        }
+        assert exp.ok && exp.skipped_sensitive >= 4i64
+        let raw = fbtest_read_gz_json(bundle_path)?
+        for decoy in [
+            "DECOY_DOTENV_SECRET_111", "DECOY_VAULT_FILE_222", "DECOY_COOKIE_FILE_333",
+            gh_tok, "DECOY_REFRESH_444", "DECOY_VAULT_SECRET_555", "DECOY_SECRET_TABLE_666",
+            "DECOY_COL_PASS_777", "DECOY_ROW_SECRET_888", "DECOY_HEADER_SECRET_000", "bb_vault_items",
+        ] {
+            assert !raw.contains(decoy)
+        }
+        assert raw.contains("safe note")
+    }
+}
+
+test "fleet_bundle rejects corrupted gzip, tampered checksum, and path traversal attacks" {
+    provide { std.sys.Host } {
+        let base = fbtest_mk_dir("bb_fb_neg")?
+        defer fbtest_rm_tree(base)
+        let dst_root = "${base}/target"
+
+        let db = open_store("${base}/neg.db")?
+        defer bsqlite.Database.close(move db)
+
+        // 1. Corrupted gzip
+        let bad_gz = "${base}/corrupt.gz"
+        std.sys.write_text(bad_gz, "not-a-valid-gzip-stream")?
+        assert import_fleet_bundle(mut db, bad_gz, dst_root, false, 1000i64) is .Err(_)
+
+        // 2. Corrupted checksum
+        let bad_sum = "${base}/badsum.gz"
+        fbtest_write_crafted_bundle(bad_sum, FleetBundlePayload {}, "0000000000000000000000000000000000000000000000000000000000000000")?
+        assert import_fleet_bundle(mut db, bad_sum, dst_root, false, 1000i64) is .Err(_)
+
+        // 3. Path traversal in files (../escape.md, /etc/passwd, Shared/.env)
+        for evil_path in ["../escape.md", "/etc/passwd", "Agents/../../escape.md", "Shared/.env"] {
+            let p_path = "${base}/trav.gz"
+            let payload = FleetBundlePayload {
+                files: [FleetBundleFile { rel_path: evil_path.clone(), content: "owned" }],
+            }
+            fbtest_write_crafted_bundle(p_path, payload, "")?
+            assert import_fleet_bundle(mut db, p_path, dst_root, false, 1000i64) is .Err(_)
+            assert import_fleet_bundle(mut db, p_path, dst_root, true, 1000i64) is .Err(_)
+        }
+        assert !(try { std.sys.Fs.exists("${base}/escape.md")? } catch { _ => false })
+
+        // 4. Path traversal in agent workspace
+        let ws_path = "${base}/wstrav.gz"
+        let ws_payload = FleetBundlePayload {
+            agents: [Agent { id: "a1", name: "Bad", workspace: "<OPENBOT_ROOT>/../../etc" }],
+        }
+        fbtest_write_crafted_bundle(ws_path, ws_payload, "")?
+        assert import_fleet_bundle(mut db, ws_path, dst_root, false, 1000i64) is .Err(_)
+    }
+}
+
+test "fleet_bundle interval routine schedule helper parses OpenBot intervals and falls through on cron" {
+    assert fb_parse_interval_ms("every 5m") == .Some(300_000i64)
+    assert fb_parse_interval_ms("EVERY 15m") == .Some(900_000i64)
+    assert fb_parse_interval_ms("every 1h") == .Some(3_600_000i64)
+    assert fb_parse_interval_ms("every 2h") == .Some(7_200_000i64)
+    assert fb_parse_interval_ms("every 6h") == .Some(21_600_000i64)
+    assert fb_parse_interval_ms("interval:5m") == .Some(300_000i64)
+    assert fb_parse_interval_ms("interval:10m") == .Some(600_000i64)
+    assert fb_parse_interval_ms("*/5 * * * *") == .Some(300_000i64)
+
+    // Never run yet -> due immediately
+    assert fb_interval_routine_due("every 5m", 0i64, 1_000i64) == .Some(true)
+    // Not enough time elapsed
+    assert fb_interval_routine_due("every 5m", 100_000i64, 399_999i64) == .Some(false)
+    // Exact boundary reached
+    assert fb_interval_routine_due("every 5m", 100_000i64, 400_000i64) == .Some(true)
+    assert fb_interval_routine_due("every 2h", 1_000i64, 7_201_000i64) == .Some(true)
+    assert fb_interval_routine_due("interval:10m", 1_000i64, 600_999i64) == .Some(false)
+    assert fb_interval_routine_due("interval:10m", 1_000i64, 601_000i64) == .Some(true)
+    assert fb_interval_routine_due("*/5 * * * *", 10_000i64, 310_000i64) == .Some(true)
+    // Clock skew protection
+    assert fb_interval_routine_due("every 5m", 500_000i64, 100_000i64) == .Some(false)
+
+    // Standard 5-field cron falls through cleanly (.None)
+    assert fb_interval_routine_due("0 9 * * *", 0i64, 1_000_000i64) == .None
+    assert fb_interval_routine_due("30 8 * * 1-5", 0i64, 1_000_000i64) == .None
+    assert fb_interval_routine_due("@daily", 0i64, 1_000_000i64) == .None
+    // Invalid interval expressions return .None
+    assert fb_interval_routine_due("every 0m", 0i64, 1_000_000i64) == .None
+    assert fb_interval_routine_due("every -5m", 0i64, 1_000_000i64) == .None
+    assert fb_interval_routine_due("*/0 * * * *", 0i64, 1_000_000i64) == .None
+    assert fb_interval_routine_due("*/60 * * * *", 0i64, 1_000_000i64) == .None
+}
+
+test "fleet_bundle signin checklist summarizes providers, HTTP MCPs and companions" {
+    provide { std.sys.Host } {
+        let base = fbtest_mk_dir("bb_fb_cl")?
+        defer fbtest_rm_tree(base)
+
+        let db = open_store("${base}/cl.db")?
+        defer bsqlite.Database.close(move db)
+        upsert_agent(mut db, Agent { id: "a1", name: "CEO", provider: "claude" })?
+        upsert_agent(mut db, Agent { id: "a2", name: "Dev", provider: "codex" })?
+        upsert_mcp_server(mut db, McpServerConfig {
+            id: "m1", name: "linear-mcp", command: "https://mcp.linear.app/sse",
+            args_json: "[]", env_keys_json: "[]", enabled: true, scope: "global", created_ms: 1000i64,
+        })?
+        upsert_mcp_server(mut db, McpServerConfig {
+            id: "m2", name: "local-mcp", command: "http://127.0.0.1:8888/mcp",
+            args_json: "[]", env_keys_json: "[]", enabled: true, scope: "global", created_ms: 1000i64,
+        })?
+        upsert_companion(mut db, CompanionNode {
+            id: "c1", name: "mac-henry", host: "192.168.1.10", port: 7778i64,
+            token_hint: "", os_name: "macos", status: "registered", created_ms: 1000i64,
+        }, "")?
+        upsert_companion(mut db, CompanionNode {
+            id: "c2", name: "mac-studio", host: "192.168.1.11", port: 7778i64,
+            token_hint: "****abcd", os_name: "macos", status: "online", created_ms: 1000i64,
+        }, "tok_paired_1234abcd")?
+
+        let provs: Vec<ProviderStatus> = [
+            ProviderStatus { name: "claude", available: true, auth_detected: true },
+            ProviderStatus { name: "codex", available: true, auth_detected: false, note: "Run codex login" },
+            ProviderStatus { name: "gemini", available: false, auth_detected: false },
+        ]
+        let cl = build_fleet_signin_checklist_with(mut db, provs.view_of())
+        assert cl.ok && cl.providers.len() == 3u64 && cl.mcp_servers.len() == 2u64 && cl.companions.len() == 2u64
+        assert cl.ready_count == 3i64
+        assert cl.action_needed_count == 3i64
+        assert cl.providers[0u64].status == "ready"
+        assert cl.providers[1u64].status == "signin_needed"
+        assert cl.providers[2u64].status == "not_installed"
+        assert cl.mcp_servers[0u64].status == "ready" || cl.mcp_servers[1u64].status == "ready"
+        assert cl.mcp_servers[0u64].status == "signin_needed" || cl.mcp_servers[1u64].status == "signin_needed"
+    }
+}
+
+test "fleet_bundle HTTP routes handle checklist, export, import and block unsafe paths" {
+    provide { std.sys.Host } {
+        let base = fbtest_mk_dir("bb_fb_http")?
+        defer fbtest_rm_tree(base)
+        let src_root = "${base}/src_ob"
+        let dst_root = "${base}/dst_ob"
+        let bundle_path = "${base}/http_bundle.gz"
+
+        let src_db = open_store("${base}/hsrc.db")?
+        defer bsqlite.Database.close(move src_db)
+        fbtest_seed_source(src_root, mut src_db)?
+
+        // GET /api/fleet/checklist
+        let cl_res = handle_fleet_bundle_route(mut src_db, HttpRequest { method: "GET", path: "/api/fleet/checklist", query: "" })
+        assert cl_res is .Some(r) && r.status == 200u16 && r.body.contains("\"providers\"")
+
+        // POST /api/fleet/export blocked outside data dir / /tmp
+        let bad_exp = handle_fleet_bundle_route(mut src_db, HttpRequest {
+            method: "POST", path: "/api/fleet/export", query: "",
+            body: "{\"openbot_root\":\"${src_root}\",\"out_path\":\"/etc/evil.gz\"}",
+        })
+        assert bad_exp is .Some(r) && r.status == 400u16
+
+        // POST /api/fleet/export valid under /tmp
+        let exp_res = handle_fleet_bundle_route(mut src_db, HttpRequest {
+            method: "POST", path: "/api/fleet/export", query: "",
+            body: "{\"openbot_root\":\"${src_root}\",\"out_path\":\"${bundle_path}\"}",
+        })
+        assert exp_res is .Some(r) && r.status == 200u16 && r.body.contains("\"sha256\"")
+
+        // POST /api/fleet/import blocked system target_root
+        let dst_db = open_store("${base}/hdst.db")?
+        defer bsqlite.Database.close(move dst_db)
+        let bad_imp = handle_fleet_bundle_route(mut dst_db, HttpRequest {
+            method: "POST", path: "/api/fleet/import", query: "",
+            body: "{\"bundle_path\":\"${bundle_path}\",\"target_root\":\"/etc\",\"dry_run\":false}",
+        })
+        assert bad_imp is .Some(r) && r.status == 400u16
+
+        // POST /api/fleet/import dry_run=true then dry_run=false
+        let dry_res = handle_fleet_bundle_route(mut dst_db, HttpRequest {
+            method: "POST", path: "/api/fleet/import", query: "",
+            body: "{\"bundle_path\":\"${bundle_path}\",\"target_root\":\"${dst_root}\",\"dry_run\":true}",
+        })
+        assert dry_res is .Some(r) && r.status == 200u16 && r.body.contains("\"dry_run\":true")
+        assert list_agents(mut dst_db)?.is_empty()
+
+        let apply_res = handle_fleet_bundle_route(mut dst_db, HttpRequest {
+            method: "POST", path: "/api/fleet/import", query: "",
+            body: "{\"bundle_path\":\"${bundle_path}\",\"target_root\":\"${dst_root}\",\"dry_run\":false}",
+        })
+        assert apply_res is .Some(r) && r.status == 200u16 && r.body.contains("\"dry_run\":false")
+        assert list_agents(mut dst_db)?.len() == 2u64
+
+        // Unmatched path returns .None
+        assert handle_fleet_bundle_route(mut dst_db, HttpRequest { method: "GET", path: "/api/other", query: "" }) is .None
+    }
+}

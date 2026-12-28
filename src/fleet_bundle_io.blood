@@ -1,0 +1,572 @@
+namespace bloodbot
+
+// ---------------------------------------------------------------------------
+// Portable Multi-Server Fleet Bundle: I/O, Integrity, Path Safety & Tables
+// Self-contained gzipped JSON with SHA-256 verification and strict zero-secret
+// filtering. NEVER reads or exports bb_vault_items, bb_saved_logins,
+// bb_sessions, OAuth tokens, cookies, API keys, headers, or env secrets.
+// ---------------------------------------------------------------------------
+
+pub const FLEET_BUNDLE_VERSION: i64 = 1i64
+pub const FLEET_ROOT_TOKEN: str = "<OPENBOT_ROOT>"
+
+priv const FB_MAX_BUNDLE_BYTES: u64 = 67_108_864u64
+priv const FB_MAX_FILE_BYTES: u64 = 524_288u64
+
+@derive(std.Json, Eq, Show)
+pub struct FleetBundleSection {
+    pub name: str
+    pub agents: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct FleetBundleMcp {
+    pub id: str
+    pub name: str
+    pub transport: str = "stdio"
+    pub command: str = ""
+    pub url: str = ""
+    pub args: Vec<str> = []
+    pub enabled: bool = true
+    pub scope: str = "global"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct FleetBundleCol {
+    pub name: str
+    pub col_type: str = "TEXT"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct FleetBundleTable {
+    pub name: str
+    pub columns: Vec<FleetBundleCol> = []
+    pub ddl: str = ""
+    pub rows: Vec<Vec<str>> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct FleetBundleFile {
+    pub rel_path: str
+    pub content: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct FleetBundlePayload {
+    pub agents: Vec<Agent> = []
+    pub sections: Vec<FleetBundleSection> = []
+    pub channels: Vec<Channel> = []
+    pub routines: Vec<Routine> = []
+    pub mcp_servers: Vec<FleetBundleMcp> = []
+    pub user_tables: Vec<FleetBundleTable> = []
+    pub files: Vec<FleetBundleFile> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct FleetBundleReport {
+    pub ok: bool = true
+    pub dry_run: bool = false
+    pub bundle_path: str = ""
+    pub bytes: i64 = 0
+    pub sha256: str = ""
+    pub agents: i64 = 0
+    pub sections: i64 = 0
+    pub channels: i64 = 0
+    pub routines: i64 = 0
+    pub mcp_servers: i64 = 0
+    pub tables: i64 = 0
+    pub files: i64 = 0
+    pub skipped_sensitive: i64 = 0
+    pub notes: Vec<str> = []
+}
+
+// ---------------------------------------------------------------------------
+// Crypto, Path Validation & Rebasing Helpers
+// ---------------------------------------------------------------------------
+
+priv fn fb_sha256_hex_bytes(bs: [u8]) -> str {
+    std.enc.hex_str(std.crypto.sha256(bs))
+}
+
+priv fn fb_sha256_hex(s: str) -> str {
+    let bs: [u8] = s
+    fb_sha256_hex_bytes(bs)
+}
+
+priv fn fb_is_hex64(s: str) -> bool {
+    if s.len() != 64u64 { return false }
+    for i in 0u64..64u64 {
+        let b = s.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn fb_strip_trailing_slash(p: str) -> str {
+    let cur = p.trim()
+    while cur.len() > 1u64 && cur.ends_with("/") {
+        cur = cur[0u64..(cur.len() - 1u64)].clone()
+    }
+    cur
+}
+
+priv fn fb_has_ctrl(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 0x20u8 || b == 0x7Fu8 { return true }
+    }
+    false
+}
+
+priv fn fb_has_traversal(p: str) -> bool {
+    if p.contains("\\") || fb_has_ctrl(p) { return true }
+    for seg in p.split("/") {
+        if seg == ".." { return true }
+    }
+    false
+}
+
+priv fn fb_validate_rel_path(rel_path: str) -> Result<str, str> {
+    let p = rel_path.trim()
+    if p.is_empty() || p.len() > 512u64 { return .Err("empty or oversized bundle file path") }
+    if p.starts_with("/") || p.contains("\\") || fb_has_ctrl(p) {
+        return .Err("unsafe bundle file path: ${p}")
+    }
+    if p.len() >= 2u64 && p.byte(1u64) == ':' {
+        return .Err("absolute drive path rejected: ${p}")
+    }
+    for seg in p.split("/") {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return .Err("path traversal segment rejected: ${p}")
+        }
+    }
+    if mig_is_forbidden_path(p) {
+        return .Err("forbidden sensitive path rejected: ${p}")
+    }
+    .Ok(p)
+}
+
+priv fn fb_replace_root_prefix(p: str, root: str) -> Option<str> {
+    if root.is_empty() || root == "/" { return .None }
+    if p == root { return .Some(FLEET_ROOT_TOKEN) }
+    let prefix = "${root}/"
+    if p.starts_with(prefix) {
+        let tail = p[root.len()..p.len()].clone()
+        return .Some("${FLEET_ROOT_TOKEN}${tail}")
+    }
+    .None
+}
+
+pub fn fb_rebase_to_token(path: str, raw_root: str, real_root: str) -> str {
+    let norm = fb_strip_trailing_slash(path)
+    if norm.is_empty() { return "." }
+    let r1 = fb_strip_trailing_slash(raw_root)
+    if fb_replace_root_prefix(norm, r1) is .Some(tok) { return tok }
+    let r2 = fb_strip_trailing_slash(real_root)
+    if !r2.is_empty() && r2 != r1 {
+        if fb_replace_root_prefix(norm, r2) is .Some(tok2) { return tok2 }
+    }
+    norm
+}
+
+pub fn fb_rebase_from_token(path: str, target_root: str) -> Result<str, str> {
+    let p = path.trim()
+    if p.is_empty() { return .Ok(".") }
+    if fb_has_traversal(p) { return .Err("path traversal rejected in agent path: ${p}") }
+    let troot = fb_strip_trailing_slash(target_root)
+    if p == FLEET_ROOT_TOKEN { return .Ok(troot) }
+    let tok_prefix = "${FLEET_ROOT_TOKEN}/"
+    if p.starts_with(tok_prefix) {
+        let rel = p[tok_prefix.len()..p.len()].clone()
+        let clean_rel = match fb_validate_rel_path(rel) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        return .Ok("${troot}/${clean_rel}")
+    }
+    if mig_is_forbidden_path(p) { return .Err("forbidden sensitive path rejected: ${p}") }
+    .Ok(p)
+}
+
+priv fn fb_is_http_url(s: str) -> bool {
+    let lo = std.text.ascii_lower_str(s.trim())
+    lo.starts_with("https://") || lo.starts_with("http://")
+}
+
+priv fn fb_strip_url_creds(raw: str) -> str {
+    let s = raw.trim()
+    let cut_q: u64 = try { s.find("?")? } catch { std.NotFound { .. } => s.len() }
+    let cut_h: u64 = try { s.find("#")? } catch { std.NotFound { .. } => s.len() }
+    let end = if cut_q < cut_h { cut_q } else { cut_h }
+    let base = s[0u64..end].clone()
+    let scheme_end: u64 = try { base.find("://")? + 3u64 } catch { std.NotFound { .. } => return base }
+    let rest = base[scheme_end..base.len()].clone()
+    let slash_pos: u64 = try { rest.find("/")? } catch { std.NotFound { .. } => rest.len() }
+    let auth = rest[0u64..slash_pos].clone()
+    let at_opt: Option<u64> = try { .Some(auth.find("@")?) } catch { std.NotFound { .. } => .None }
+    match at_opt {
+        .Some(at) => {
+            let host_part = auth[(at + 1u64)..auth.len()].clone()
+            let path_part = rest[slash_pos..rest.len()].clone()
+            "${base[0u64..scheme_end]}${host_part}${path_part}"
+        }
+        .None => base
+    }
+}
+
+priv fn fb_sanitize_text(s: str) -> (str, bool) {
+    if s.is_empty() { return ("", false) }
+    let clean = clot.lib.redact.redact(s)
+    (clean.clone(), clean != s)
+}
+
+priv fn fb_is_system_table(name: str) -> bool {
+    let lo = std.text.ascii_lower_str(name)
+    lo.starts_with("bb_") || lo.starts_with("sqlite_")
+}
+
+priv fn fb_quote_ident(name: str) -> str {
+    let escaped = name.replace("\"", "\"\"")
+    "\"${escaped}\""
+}
+
+// ---------------------------------------------------------------------------
+// Atomic 0600 Gzip Bundle Writer & Integrity-Verified Reader
+// ---------------------------------------------------------------------------
+
+priv fn fb_write_bytes_0600(path: str, data: [u8]) -> Result<bool, str> needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.ReadWriteCreateTrunc, 0o600u32)?
+        let _m = try std.sys.set_file_mode(fd, 0o600u32)
+        let w = try std.sys.Fs.write_all(fd, data)
+        std.sys.Fs.close_quiet(move fd)
+        match w {
+            .Ok(_) => .Ok(true)
+            .Err(e) => .Err("failed to write bundle file: ${e.kind}")
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => .Err("failed to open bundle temp file: ${kind}")
+    }
+}
+
+priv fn fb_write_bundle_atomic(out_path: str, payload_json: str, ts: i64) -> Result<(i64, str), str> needs { std.sys.Fs } {
+    let parent = try { std.path.parent(out_path)? } catch { std.NotFound { .. } => "" }
+    if !parent.is_empty() {
+        try { std.sys.Fs.make_dir_all(parent)? } catch {
+            std.sys.IoError { kind, .. } => return .Err("failed to create bundle dir: ${kind}")
+        }
+    }
+    let checksum = fb_sha256_hex(payload_json)
+    let env_json = "{\"version\":${FLEET_BUNDLE_VERSION},\"exported_ms\":${ts},\"checksum_sha256\":\"${checksum}\",\"payload\":${payload_json}}"
+    let env_bytes: [u8] = env_json
+    let gz = std.compress.gzip.compress_level(env_bytes, 6u8)
+    let seed = std.sys.Fs.temp_seed("fbb")
+    let tmp = "${out_path}.tmp.${seed.0}.${seed.1}"
+    if fb_write_bytes_0600(tmp, gz.view_of()) is .Err(e) {
+        let _rm = try std.sys.Fs.remove(tmp)
+        return .Err(e)
+    }
+    try {
+        std.sys.Fs.rename(tmp, out_path)?
+        .Ok((gz.len().to_i64(), checksum))
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let _rm = try std.sys.Fs.remove(tmp)
+            .Err("failed to commit bundle atomically: ${kind}")
+        }
+    }
+}
+
+priv fn fb_parse_verified_envelope(json_text: str) -> Result<(FleetBundlePayload, str), str> {
+    let raw = std.bytes.of_str(json_text)
+    let c = std.json.Cursor.new(raw.view_of())
+    let ver = try { c.i64_or("version", 0i64)? } catch { std.json.Bad { .. } => return .Err("invalid bundle JSON") }
+    if ver != FLEET_BUNDLE_VERSION {
+        return .Err("unsupported bundle version: ${ver}")
+    }
+    let want_sum = try { c.str_or("checksum_sha256", "")? } catch { std.json.Bad { .. } => "" }
+    if !fb_is_hex64(want_sum) {
+        return .Err("missing or malformed bundle checksum_sha256")
+    }
+    let payload_cur = match (try { c.opt_field("payload")? } catch { std.json.Bad { .. } => .None }) {
+        .Some(p) => p
+        .None => return .Err("missing bundle payload")
+    }
+    let payload_raw = try { payload_cur.raw()? } catch { std.json.Bad { .. } => return .Err("malformed bundle payload") }
+    let got_sum = fb_sha256_hex_bytes(payload_raw)
+    if got_sum != want_sum {
+        return .Err("bundle checksum mismatch: expected ${want_sum}, got ${got_sum}")
+    }
+    let payload_str = std.text.from_utf8_lossy(payload_raw)
+    let decoded = try std.json.decode<FleetBundlePayload>(payload_str)
+    match move decoded {
+        .Ok(p) => .Ok((p, want_sum))
+        .Err(_) => .Err("failed to decode bundle payload")
+    }
+}
+
+priv fn fb_read_verify_bundle(bundle_path: str) -> Result<(FleetBundlePayload, i64, str), str> needs { std.sys.Fs } {
+    let gz = try { std.sys.Fs.read(bundle_path)? } catch {
+        std.sys.IoError { kind, .. } => return .Err("failed to read bundle ${bundle_path}: ${kind}")
+    }
+    if gz.is_empty() { return .Err("bundle file is empty") }
+    let plain_bytes = match try std.compress.gzip.decompress(gz.view_of(), FB_MAX_BUNDLE_BYTES) {
+        .Ok(b) => b
+        .Err(_) => return .Err("corrupted gzip stream in bundle")
+    }
+    let text = std.text.from_utf8_lossy(plain_bytes.view_of())
+    match move fb_parse_verified_envelope(text) {
+        .Ok((payload, sum)) => .Ok((payload, gz.len().to_i64(), sum))
+        .Err(e) => .Err(e)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Safe File Collection (AGENTS.md + SKILL.md) & Restoration
+// ---------------------------------------------------------------------------
+
+priv fn fb_read_safe_md(real_root: str, full_path: str, rel_path: str, mut files: Vec<FleetBundleFile>, mut report: FleetBundleReport) needs { std.sys.Fs } {
+    if mig_is_forbidden_path(full_path) || mig_is_forbidden_path(rel_path) {
+        report.skipped_sensitive += 1i64
+        return
+    }
+    if !mig_path_within_resolved(real_root, full_path) { return }
+    let raw = try { std.sys.Fs.read_text(full_path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return }
+    if raw.len() > FB_MAX_FILE_BYTES {
+        report.notes.push("skipped oversized file: ${rel_path}")
+        return
+    }
+    let (clean, redacted) = fb_sanitize_text(raw)
+    if redacted {
+        report.skipped_sensitive += 1i64
+        report.notes.push("redacted secret pattern in ${rel_path}")
+    }
+    if mig_looks_secret_text("", clean) {
+        report.skipped_sensitive += 1i64
+        report.notes.push("skipped file containing unredactable secret: ${rel_path}")
+        return
+    }
+    files.push(FleetBundleFile { rel_path: rel_path.clone(), content: clean })
+}
+
+priv fn fb_collect_skill_dir(real_root: str, skills_dir: str, rel_prefix: str, mut files: Vec<FleetBundleFile>, mut report: FleetBundleReport) needs { std.sys.Fs } {
+    if mig_is_forbidden_path(skills_dir) { return }
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(skills_dir)? } catch { std.sys.IoError { .. } => return }
+    for entry in entries {
+        if !(entry.kind is .Dir) || mig_is_forbidden_path(entry.name) { continue }
+        let skill_md = std.path.join(std.path.join(skills_dir, entry.name), "SKILL.md")
+        let rel = "${rel_prefix}/${entry.name}/SKILL.md"
+        fb_read_safe_md(real_root, skill_md, rel, mut files, mut report)
+    }
+}
+
+priv fn fb_collect_files(openbot_root: str, mut report: FleetBundleReport) -> Vec<FleetBundleFile> needs { std.sys.Fs } {
+    let files: Vec<FleetBundleFile> = []
+    let real_root = mig_resolve_root(openbot_root)
+    if real_root.is_empty() { return files }
+
+    fb_read_safe_md(real_root, std.path.join(openbot_root, "Shared/AGENTS.md"), "Shared/AGENTS.md", mut files, mut report)
+    fb_collect_skill_dir(real_root, std.path.join(openbot_root, "Shared/.agents/skills"), "Shared/.agents/skills", mut files, mut report)
+    fb_collect_skill_dir(real_root, std.path.join(openbot_root, ".agents/skills"), ".agents/skills", mut files, mut report)
+
+    let agents_dir = std.path.join(openbot_root, "Agents")
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(agents_dir)? } catch { std.sys.IoError { .. } => return files }
+    for entry in entries {
+        if !(entry.kind is .Dir) || !entry.name.starts_with("agent-") || mig_is_forbidden_path(entry.name) { continue }
+        let ag_dir = std.path.join(agents_dir, entry.name)
+        fb_read_safe_md(real_root, std.path.join(ag_dir, "AGENTS.md"), "Agents/${entry.name}/AGENTS.md", mut files, mut report)
+        fb_collect_skill_dir(real_root, std.path.join(ag_dir, ".agents/skills"), "Agents/${entry.name}/.agents/skills", mut files, mut report)
+    }
+    files
+}
+
+priv fn fb_validate_all_files(files: [FleetBundleFile]) -> Result<bool, str> {
+    for f in files {
+        if fb_validate_rel_path(f.rel_path) is .Err(e) { return .Err(e) }
+    }
+    .Ok(true)
+}
+
+priv fn fb_is_symlink(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.lstat(path)?.kind is std.sys.FileKind.Symlink } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn fb_write_one_file(real_target: str, target_root: str, f: FleetBundleFile) -> Result<bool, str> needs { std.sys.Fs } {
+    let rel = match fb_validate_rel_path(f.rel_path) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let dst = std.path.join(target_root, rel)
+    if fb_is_symlink(dst) { return .Err("refusing to write symlink target: ${rel}") }
+    let parent = try { std.path.parent(dst)? } catch { std.NotFound { .. } => "" }
+    if !parent.is_empty() {
+        try { std.sys.Fs.make_dir_all(parent)? } catch {
+            std.sys.IoError { kind, .. } => return .Err("failed to create dir for ${rel}: ${kind}")
+        }
+        let real_parent = ags_resolve_path(parent)
+        if !is_path_within_workspace(real_target, real_parent) {
+            return .Err("resolved path escapes target root: ${rel}")
+        }
+    }
+    let (clean, _) = fb_sanitize_text(f.content)
+    try {
+        std.sys.write_text(dst, clean)?
+        .Ok(true)
+    } catch {
+        std.sys.IoError { kind, .. } => .Err("failed to write ${rel}: ${kind}")
+    }
+}
+
+priv fn fb_write_bundle_files(target_root: str, files: [FleetBundleFile], agents: [Agent]) -> Result<i64, str> needs { std.sys.Fs } {
+    let troot = fb_strip_trailing_slash(target_root)
+    try {
+        std.sys.Fs.make_dir_all(std.path.join(troot, "Shared"))?
+        std.sys.Fs.make_dir_all(std.path.join(troot, "Agents"))?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("failed to initialize target root: ${kind}")
+    }
+    let real_target = ags_resolve_path(troot)
+    for a in agents {
+        if a.id.starts_with("agent-") && !fb_has_traversal(a.id) && !mig_is_forbidden_path(a.id) {
+            let ag_dir = std.path.join(std.path.join(troot, "Agents"), a.id)
+            let _mk = try std.sys.Fs.make_dir_all(ag_dir)
+        }
+    }
+    let written: i64 = 0i64
+    for f in files {
+        if fb_write_one_file(real_target, troot, f) is .Err(e) { return .Err(e) }
+        written += 1i64
+    }
+    .Ok(written)
+}
+
+// ---------------------------------------------------------------------------
+// Shared SQLite User Tables Export & Import (Zero bb_* / Sensitive Leakage)
+// ---------------------------------------------------------------------------
+
+priv fn fb_dump_one_table(mut db: bsqlite.Database, tname: str, mut report: FleetBundleReport) -> Option<FleetBundleTable> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let qname = fb_quote_ident(tname)
+    let info = db.query("PRAGMA table_info(${qname})")?
+    if info.rows.is_empty() { return .None }
+    let cols: Vec<FleetBundleCol> = []
+    let defs: Vec<str> = []
+    let sel_cols: Vec<str> = []
+    for row in info.rows {
+        let cname = row_str(row, 1u64)
+        if cname.is_empty() || !bloodkit.sqlite.is_safe_ident(cname) { continue }
+        if mig_is_sensitive_table(cname) {
+            report.skipped_sensitive += 1i64
+            continue
+        }
+        let ctype = mig_safe_col_type(row_str(row, 2u64))
+        let qc = fb_quote_ident(cname)
+        cols.push(FleetBundleCol { name: cname, col_type: ctype.clone() })
+        defs.push("${qc} ${ctype}")
+        sel_cols.push(qc)
+    }
+    if cols.is_empty() { return .None }
+    let ddl = "CREATE TABLE IF NOT EXISTS ${qname} (${std.text.join(defs, ", ")})"
+    let cols_sql = std.text.join(sel_cols, ", ")
+    let rs = db.query("SELECT ${cols_sql} FROM ${qname}")? // clot-ok: quoted SQLite identifiers via fb_quote_ident
+    let rows_out: Vec<Vec<str>> = []
+    for r in rs.rows {
+        let cells: Vec<str> = []
+        let has_sec = false
+        for v in r.vals {
+            let txt = val_to_str(v)
+            if !txt.is_empty() && mig_looks_secret_text("", txt) { has_sec = true; break }
+            cells.push(txt)
+        }
+        if has_sec {
+            report.skipped_sensitive += 1i64
+            continue
+        }
+        rows_out.push(cells)
+    }
+    .Some(FleetBundleTable { name: tname.clone(), columns: cols, ddl: ddl, rows: rows_out })
+}
+
+priv fn fb_export_user_tables(mut db: bsqlite.Database, mut report: FleetBundleReport) -> Vec<FleetBundleTable> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name ASC")?
+    let out: Vec<FleetBundleTable> = []
+    for row in rs.rows {
+        let tname = row_str(row, 0u64)
+        if !bloodkit.sqlite.is_safe_ident(tname) || fb_is_system_table(tname) { continue }
+        if mig_is_sensitive_table(tname) {
+            report.skipped_sensitive += 1i64
+            report.notes.push("skipped sensitive table: ${tname}")
+            continue
+        }
+        if fb_dump_one_table(mut db, tname, mut report)? is .Some(tbl) {
+            out.push(tbl)
+        }
+    }
+    out
+}
+
+priv fn fb_bind_cell(col_type: str, cell: str) -> bsqlite.OwnedVal {
+    if col_type == "INTEGER" {
+        let parsed: Option<i64> = try { .Some(std.num.parse_i64(cell.trim())?) } catch { _ => .None }
+        if parsed is .Some(n) { return sql_int(n) }
+    }
+    sql_text(cell)
+}
+
+priv fn fb_row_clean_params(cols: [FleetBundleCol], row: [str]) -> Option<Vec<bsqlite.OwnedVal>> {
+    if row.len() != cols.len() { return .None }
+    let params: Vec<bsqlite.OwnedVal> = []
+    for i in 0u64..cols.len() {
+        let cell = row[i].clone()
+        if !cell.is_empty() && mig_looks_secret_text("", cell) { return .None }
+        params.push(fb_bind_cell(cols[i].col_type, cell))
+    }
+    .Some(params)
+}
+
+priv fn fb_import_one_table(mut db: bsqlite.Database, tbl: FleetBundleTable, dry_run: bool, mut report: FleetBundleReport) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if !bloodkit.sqlite.is_safe_ident(tbl.name) || fb_is_system_table(tbl.name) || mig_is_sensitive_table(tbl.name) {
+        report.skipped_sensitive += 1i64
+        return false
+    }
+    let safe_cols: Vec<FleetBundleCol> = []
+    let defs: Vec<str> = []
+    let names: Vec<str> = []
+    let phs: Vec<str> = []
+    for col in tbl.columns {
+        if !bloodkit.sqlite.is_safe_ident(col.name) || mig_is_sensitive_table(col.name) {
+            report.skipped_sensitive += 1i64
+            continue
+        }
+        let ctype = mig_safe_col_type(col.col_type)
+        let qc = fb_quote_ident(col.name)
+        safe_cols.push(FleetBundleCol { name: col.name.clone(), col_type: ctype.clone() })
+        defs.push("${qc} ${ctype}")
+        names.push(qc)
+        phs.push("?")
+    }
+    if safe_cols.is_empty() { return false }
+    if dry_run { return true }
+    let qname = fb_quote_ident(tbl.name)
+    let ddl = "CREATE TABLE IF NOT EXISTS ${qname} (${std.text.join(defs, ", ")})"
+    let _ = db_exec_retry(mut db, ddl)?
+    let ins_sql = "INSERT OR IGNORE INTO ${qname} (${std.text.join(names, ", ")}) VALUES (${std.text.join(phs, ", ")})"
+    for row in tbl.rows {
+        let .Some(params) = fb_row_clean_params(safe_cols.view_of(), row.view_of()) else {
+            report.skipped_sensitive += 1i64
+            continue
+        }
+        let _ = db_exec_params_retry(mut db, ins_sql, params.view_of())?
+    }
+    true
+}
+
+priv fn fb_import_user_tables(mut db: bsqlite.Database, tables: [FleetBundleTable], dry_run: bool, mut report: FleetBundleReport) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let count: i64 = 0i64
+    for tbl in tables {
+        if fb_import_one_table(mut db, tbl, dry_run, mut report)? {
+            count += 1i64
+        }
+    }
+    count
+}

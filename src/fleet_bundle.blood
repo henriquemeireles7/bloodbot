@@ -1,0 +1,639 @@
+namespace bloodbot
+
+// ---------------------------------------------------------------------------
+// Portable Multi-Server Fleet Bundle, Sign-In Checklist, $0 Interval Helper
+// & HTTP Routes (`/api/fleet/checklist`, `/api/fleet/export`, `/api/fleet/import`).
+// Low-level bundle I/O, integrity checks, and table helpers live in
+// `src/fleet_bundle_io.blood`.
+// ---------------------------------------------------------------------------
+
+@derive(std.Json, Eq, Show)
+pub struct FleetChecklistItem {
+    pub kind: str
+    pub id: str
+    pub name: str
+    pub status: str
+    pub action: str = ""
+    pub detail: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct FleetChecklist {
+    pub ok: bool = true
+    pub total_items: i64 = 0
+    pub ready_count: i64 = 0
+    pub action_needed_count: i64 = 0
+    pub providers: Vec<FleetChecklistItem> = []
+    pub mcp_servers: Vec<FleetChecklistItem> = []
+    pub companions: Vec<FleetChecklistItem> = []
+}
+
+// ---------------------------------------------------------------------------
+// Export Helpers (Zero-Secret Agents, Channels, Routines, Non-Secret MCP)
+// ---------------------------------------------------------------------------
+
+priv fn fb_export_agent(a: Agent, raw_root: str, real_root: str, mut report: FleetBundleReport) -> Agent {
+    let out = a.clone()
+    out.workspace = fb_rebase_to_token(a.workspace, raw_root, real_root)
+    let folders: Vec<str> = []
+    for f in a.folders {
+        if mig_is_forbidden_path(f) {
+            report.skipped_sensitive += 1i64
+            continue
+        }
+        folders.push(fb_rebase_to_token(f, raw_root, real_root))
+    }
+    out.folders = folders
+    let (instr, r1) = fb_sanitize_text(a.instructions)
+    let (desc, r2) = fb_sanitize_text(a.description)
+    if r1 || r2 { report.skipped_sensitive += 1i64 }
+    out.instructions = if mig_looks_secret_text("", instr) { "" } else { instr }
+    out.description = if mig_looks_secret_text("", desc) { "" } else { desc }
+    out
+}
+
+priv fn fb_is_header_flag(arg: str) -> bool {
+    let lo = std.text.ascii_lower_str(arg.trim())
+    lo == "-h" || lo == "--header" || lo == "--headers" || lo == "--auth" || lo == "--token" || lo == "--api-key" || lo == "--env" || lo == "-e"
+}
+
+priv fn fb_is_secret_arg(arg: str, prev_flag: bool) -> bool {
+    if prev_flag { return true }
+    let lo = std.text.ascii_lower_str(arg.trim())
+    if lo.starts_with("--header=") || lo.starts_with("--auth=") || lo.starts_with("--token=") || lo.starts_with("--api-key=") || lo.starts_with("--env=") {
+        return true
+    }
+    if lo.contains("authorization:") || lo.contains("bearer ") || lo.contains("x-api-key") {
+        return true
+    }
+    mig_looks_secret_text("", arg)
+}
+
+priv fn fb_export_mcp_one(s: McpServerConfig, raw_root: str, real_root: str, mut report: FleetBundleReport) -> FleetBundleMcp {
+    let is_http = fb_is_http_url(s.command)
+    let raw_args = mcp04_parse_str_array(s.args_json)
+    let clean_args: Vec<str> = []
+    let prev_hdr = false
+    for arg in raw_args {
+        if fb_is_header_flag(arg) {
+            prev_hdr = true
+            report.skipped_sensitive += 1i64
+            continue
+        }
+        if fb_is_secret_arg(arg, prev_hdr) {
+            prev_hdr = false
+            report.skipped_sensitive += 1i64
+            continue
+        }
+        prev_hdr = false
+        clean_args.push(fb_rebase_to_token(arg, raw_root, real_root))
+    }
+    let env_keys = mcp04_parse_str_array(s.env_keys_json)
+    if !env_keys.is_empty() {
+        report.notes.push("omitted env key bindings for MCP server ${s.name} (re-bind on target)")
+    }
+    FleetBundleMcp {
+        id: s.id.clone(),
+        name: s.name.clone(),
+        transport: if is_http { "http" } else { "stdio" },
+        command: if is_http { "" } else { fb_rebase_to_token(s.command, raw_root, real_root) },
+        url: if is_http { fb_strip_url_creds(s.command) } else { "" },
+        args: clean_args,
+        enabled: s.enabled,
+        scope: s.scope.clone(),
+    }
+}
+
+priv fn fb_export_routines(routines: [Routine], mut report: FleetBundleReport) -> Vec<Routine> {
+    let out: Vec<Routine> = []
+    for r in routines {
+        let copy = r.clone()
+        let (prompt_clean, r1) = fb_sanitize_text(r.prompt)
+        if r1 { report.skipped_sensitive += 1i64 }
+        copy.prompt = if mig_looks_secret_text("", prompt_clean) { "" } else { prompt_clean }
+        if !r.gate_cmd.is_empty() && mig_looks_secret_text("gate_cmd", r.gate_cmd) {
+            copy.gate_cmd = ""
+            report.skipped_sensitive += 1i64
+            report.notes.push("stripped secret-like gate_cmd on routine ${r.name}")
+        }
+        copy.last_run_ms = 0i64
+        copy.last_status = "never"
+        copy.run_count = 0i64
+        out.push(copy)
+    }
+    out
+}
+
+priv fn fb_export_channels(channels: [Channel], mut report: FleetBundleReport) -> Vec<Channel> {
+    let out: Vec<Channel> = []
+    for ch in channels {
+        let copy = ch.clone()
+        let (desc_clean, red) = fb_sanitize_text(ch.description)
+        if red { report.skipped_sensitive += 1i64 }
+        copy.description = if mig_looks_secret_text("", desc_clean) { "" } else { desc_clean }
+        out.push(copy)
+    }
+    out
+}
+
+priv fn fb_export_sections(secs: [SectionInfo]) -> Vec<FleetBundleSection> {
+    let out: Vec<FleetBundleSection> = []
+    for s in secs {
+        if mig_looks_secret_text("section", s.name) { continue }
+        out.push(FleetBundleSection { name: s.name.clone(), agents: s.agents.clone() })
+    }
+    out
+}
+
+/// Export the active fleet, channels, routines, non-secret MCP definitions,
+/// non-sensitive shared SQLite user tables, and AGENTS.md/SKILL.md files into
+/// an atomic 0600 gzipped JSON bundle with SHA-256 verification.
+pub fn export_fleet_bundle(
+    mut db: bsqlite.Database,
+    openbot_root: str,
+    out_path: str,
+    ts: i64,
+) -> Result<FleetBundleReport, str> needs { std.sys.Fs, std.sys.Clock } {
+    if out_path.trim().is_empty() || fb_has_traversal(out_path) || mig_is_forbidden_path(out_path) {
+        return .Err("invalid or forbidden export output path")
+    }
+    if !openbot_root.trim().is_empty() && (fb_has_traversal(openbot_root) || mig_is_forbidden_path(openbot_root)) {
+        return .Err("invalid or forbidden openbot_root path")
+    }
+    let report = FleetBundleReport { ok: true, dry_run: false, bundle_path: out_path.clone() }
+    let raw_root = fb_strip_trailing_slash(openbot_root)
+    let real_root = if raw_root.is_empty() { "" } else { mig_resolve_root(raw_root) }
+
+    let db_agents = try { list_agents(mut db)? } catch { e => return .Err("failed to list agents: ${bsqlite.error_text(e)}") }
+    let agents: Vec<Agent> = []
+    for a in db_agents {
+        if mig_is_retired_agent(a.name, a.title) { continue }
+        agents.push(fb_export_agent(a, raw_root, real_root, mut report))
+    }
+    let db_secs = try { list_sections(mut db)? } catch { e => return .Err("failed to list sections: ${bsqlite.error_text(e)}") }
+    let sections = fb_export_sections(db_secs.view_of())
+    let db_chans = try { list_channels(mut db)? } catch { e => return .Err("failed to list channels: ${bsqlite.error_text(e)}") }
+    let channels = fb_export_channels(db_chans.view_of(), mut report)
+    let db_rts = try { list_routines(mut db)? } catch { e => return .Err("failed to list routines: ${bsqlite.error_text(e)}") }
+    let routines = fb_export_routines(db_rts.view_of(), mut report)
+    let db_mcps = try { list_mcp_servers(mut db, false)? } catch { e => return .Err("failed to list mcp servers: ${bsqlite.error_text(e)}") }
+    let mcp_servers: Vec<FleetBundleMcp> = []
+    for m in db_mcps { mcp_servers.push(fb_export_mcp_one(m, raw_root, real_root, mut report)) }
+    let user_tables = try { fb_export_user_tables(mut db, mut report)? } catch { e => return .Err("failed to export user tables: ${bsqlite.error_text(e)}") }
+    let files = if raw_root.is_empty() { [] } else { fb_collect_files(raw_root, mut report) }
+
+    let payload = FleetBundlePayload {
+        agents: agents, sections: sections, channels: channels, routines: routines,
+        mcp_servers: mcp_servers, user_tables: user_tables, files: files,
+    }
+    report.agents = payload.agents.len().to_i64()
+    report.sections = payload.sections.len().to_i64()
+    report.channels = payload.channels.len().to_i64()
+    report.routines = payload.routines.len().to_i64()
+    report.mcp_servers = payload.mcp_servers.len().to_i64()
+    report.tables = payload.user_tables.len().to_i64()
+    report.files = payload.files.len().to_i64()
+
+    let payload_json = std.json.encode(payload)
+    let (nbytes, sum) = match fb_write_bundle_atomic(out_path, payload_json, ts) {
+        .Ok(pair) => pair
+        .Err(e) => return .Err(e)
+    }
+    report.bytes = nbytes
+    report.sha256 = sum
+    .Ok(report)
+}
+
+// ---------------------------------------------------------------------------
+// Import Helpers & Main Entry Point
+// ---------------------------------------------------------------------------
+
+priv fn fb_rebase_agent(a: Agent, target_root: str, ts: i64) -> Result<Agent, str> {
+    let out = a.clone()
+    out.workspace = match fb_rebase_from_token(a.workspace, target_root) {
+        .Ok(w) => w
+        .Err(e) => return .Err(e)
+    }
+    let folders: Vec<str> = []
+    for f in a.folders {
+        match fb_rebase_from_token(f, target_root) {
+            .Ok(rf) => folders.push(rf)
+            .Err(e) => return .Err(e)
+        }
+    }
+    out.folders = folders
+    let (instr, _) = fb_sanitize_text(a.instructions)
+    out.instructions = instr
+    if out.created_ms <= 0i64 { out.created_ms = ts }
+    out.updated_ms = ts
+    .Ok(out)
+}
+
+priv fn fb_import_mcp_one(mut db: bsqlite.Database, m: FleetBundleMcp, target_root: str, ts: i64, mut report: FleetBundleReport) -> bool needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if m.id.trim().is_empty() || m.name.trim().is_empty() || fb_has_ctrl(m.id) || fb_has_ctrl(m.name) {
+        report.skipped_sensitive += 1i64
+        return false
+    }
+    let cmd_str = if m.transport == "http" {
+        if !fb_is_http_url(m.url) { report.skipped_sensitive += 1i64; return false }
+        fb_strip_url_creds(m.url)
+    } else {
+        let rebased = match fb_rebase_from_token(m.command, target_root) {
+            .Ok(v) => v
+            .Err(_) => { report.skipped_sensitive += 1i64; return false }
+        }
+        match hub_validate_cmd(rebased) {
+            .Ok(v) => v
+            .Err(_) => { report.skipped_sensitive += 1i64; return false }
+        }
+    }
+    let clean_args: Vec<str> = []
+    for arg in m.args {
+        if fb_is_secret_arg(arg, false) { report.skipped_sensitive += 1i64; continue }
+        if fb_rebase_from_token(arg, target_root) is .Ok(ra) { clean_args.push(ra) }
+    }
+    let cfg = McpServerConfig {
+        id: m.id.clone(), name: m.name.clone(), command: cmd_str,
+        args_json: std.json.encode(clean_args), env_keys_json: "[]",
+        enabled: m.enabled, scope: m.scope.clone(), created_ms: ts,
+    }
+    upsert_mcp_server(mut db, cfg)?
+    true
+}
+
+priv fn fb_apply_db_payload(
+    mut db: bsqlite.Database,
+    payload: FleetBundlePayload,
+    rebased_agents: [Agent],
+    target_root: str,
+    ts: i64,
+    mut report: FleetBundleReport,
+) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    for sec in payload.sections {
+        if !sec.name.trim().is_empty() && !mig_looks_secret_text("section", sec.name) {
+            let _ = create_section(mut db, sec.name, ts)?
+            report.sections += 1i64
+        }
+    }
+    for a in rebased_agents {
+        upsert_agent(mut db, a)?
+        report.agents += 1i64
+    }
+    for ch in payload.channels {
+        upsert_channel(mut db, ch)?
+        report.channels += 1i64
+    }
+    for r in payload.routines {
+        let rt = r.clone()
+        if rt.created_ms <= 0i64 { rt.created_ms = ts }
+        upsert_routine(mut db, rt)?
+        report.routines += 1i64
+    }
+    for m in payload.mcp_servers {
+        if fb_import_mcp_one(mut db, m, target_root, ts, mut report)? {
+            report.mcp_servers += 1i64
+        }
+    }
+    report.tables = fb_import_user_tables(mut db, payload.user_tables.view_of(), false, mut report)?
+}
+
+/// Verify and import a portable fleet bundle into `db` and `target_root`.
+/// Validates gzip stream, SHA-256 checksum, and all relative file/agent paths
+/// before applying any changes. In `dry_run`, reports exact counts without
+/// modifying DB or disk.
+pub fn import_fleet_bundle(
+    mut db: bsqlite.Database,
+    bundle_path: str,
+    target_root: str,
+    dry_run: bool,
+    ts: i64,
+) -> Result<FleetBundleReport, str> needs { std.sys.Fs, std.sys.Clock } {
+    if bundle_path.trim().is_empty() || fb_has_traversal(bundle_path) || mig_is_forbidden_path(bundle_path) {
+        return .Err("invalid or forbidden bundle_path")
+    }
+    if target_root.trim().is_empty() || fb_has_traversal(target_root) || mig_is_forbidden_path(target_root) {
+        return .Err("invalid or forbidden target_root")
+    }
+    let (payload, nbytes, sum) = match fb_read_verify_bundle(bundle_path) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if fb_validate_all_files(payload.files.view_of()) is .Err(e) {
+        return .Err(e)
+    }
+    let rebased_agents: Vec<Agent> = []
+    for a in payload.agents {
+        match fb_rebase_agent(a, target_root, ts) {
+            .Ok(ra) => rebased_agents.push(ra)
+            .Err(e) => return .Err(e)
+        }
+    }
+    let report = FleetBundleReport {
+        ok: true, dry_run: dry_run, bundle_path: bundle_path.clone(),
+        bytes: nbytes, sha256: sum,
+    }
+    if dry_run {
+        report.agents = rebased_agents.len().to_i64()
+        report.sections = payload.sections.len().to_i64()
+        report.channels = payload.channels.len().to_i64()
+        report.routines = payload.routines.len().to_i64()
+        report.mcp_servers = payload.mcp_servers.len().to_i64()
+        report.tables = try { fb_import_user_tables(mut db, payload.user_tables.view_of(), true, mut report)? } catch { _ => 0i64 }
+        report.files = payload.files.len().to_i64()
+        report.notes.push("dry-run verified checksum and paths; no changes written")
+        return .Ok(report)
+    }
+    let written = match fb_write_bundle_files(target_root, payload.files.view_of(), rebased_agents.view_of()) {
+        .Ok(n) => n
+        .Err(e) => return .Err(e)
+    }
+    report.files = written
+    if (try fb_apply_db_payload(mut db, payload, rebased_agents.view_of(), target_root, ts, mut report)) is .Err(e) {
+        return .Err("failed to apply bundle to database: ${bsqlite.error_text(e)}")
+    }
+    .Ok(report)
+}
+
+// ---------------------------------------------------------------------------
+// Post-Migration / Post-Clone Sign-In Checklist
+// ---------------------------------------------------------------------------
+
+priv fn fb_count_agents_for_provider(agents: [Agent], prov: str) -> i64 {
+    let want = std.text.ascii_lower_str(prov)
+    let n: i64 = 0i64
+    for a in agents {
+        if !a.paused && std.text.ascii_lower_str(a.provider) == want { n += 1i64 }
+    }
+    n
+}
+
+priv fn fb_vault_has_key(vault: [VaultItemMeta], key: str) -> bool {
+    let want = std.text.ascii_lower_str(key.trim())
+    if want.is_empty() { return false }
+    for v in vault {
+        if std.text.ascii_lower_str(v.name) == want || std.text.ascii_lower_str(v.id) == want {
+            return true
+        }
+    }
+    false
+}
+
+priv fn fb_mcp_is_loopback_http(url: str) -> bool {
+    let lo = std.text.ascii_lower_str(url.trim())
+    lo.starts_with("http://127.0.0.1") || lo.starts_with("http://localhost") || lo.starts_with("http://[::1]")
+}
+
+priv fn fb_checklist_provider(st: ProviderStatus, used_by: i64, mut cl: FleetChecklist) {
+    let item = if st.available && st.auth_detected {
+        cl.ready_count += 1i64
+        FleetChecklistItem {
+            kind: "provider", id: st.name.clone(), name: st.name.clone(), status: "ready",
+            action: "", detail: "CLI installed and signed in (${used_by} agent(s))",
+        }
+    } else if st.available {
+        cl.action_needed_count += 1i64
+        FleetChecklistItem {
+            kind: "provider", id: st.name.clone(), name: st.name.clone(), status: "signin_needed",
+            action: "Sign in to ${st.name} CLI (or Settings -> Providers)",
+            detail: if !st.note.is_empty() { st.note.clone() } else { "Sign-in needed for ${used_by} agent(s)" },
+        }
+    } else if used_by > 0i64 {
+        cl.action_needed_count += 1i64
+        FleetChecklistItem {
+            kind: "provider", id: st.name.clone(), name: st.name.clone(), status: "signin_needed",
+            action: "Install and sign in to ${st.name} CLI",
+            detail: "CLI not found (required by ${used_by} agent(s))",
+        }
+    } else {
+        FleetChecklistItem {
+            kind: "provider", id: st.name.clone(), name: st.name.clone(), status: "not_installed",
+            action: "Install ${st.name} CLI if needed", detail: "Not installed (0 agents)",
+        }
+    }
+    cl.total_items += 1i64
+    cl.providers.push(item)
+}
+
+priv fn fb_checklist_http_mcp(s: McpServerConfig, vault: [VaultItemMeta], mut cl: FleetChecklist) {
+    let env_keys = mcp04_parse_str_array(s.env_keys_json)
+    let missing_keys: Vec<str> = []
+    for k in env_keys {
+        if !fb_vault_has_key(vault, k) { missing_keys.push(k.clone()) }
+    }
+    let has_named_cred = fb_vault_has_key(vault, s.name) || fb_vault_has_key(vault, s.id)
+    let ready = if !env_keys.is_empty() {
+        missing_keys.is_empty()
+    } else {
+        fb_mcp_is_loopback_http(s.command) || has_named_cred
+    }
+    let item = if ready {
+        cl.ready_count += 1i64
+        FleetChecklistItem {
+            kind: "mcp_http", id: s.id.clone(), name: s.name.clone(), status: "ready",
+            action: "", detail: "HTTP MCP ready (${fb_strip_url_creds(s.command)})",
+        }
+    } else {
+        cl.action_needed_count += 1i64
+        let det = if !missing_keys.is_empty() {
+            "Missing vault API key(s): ${std.text.join(missing_keys, ", ")}"
+        } else {
+            "Remote HTTP MCP needs OAuth sign-in or API key header"
+        }
+        FleetChecklistItem {
+            kind: "mcp_http", id: s.id.clone(), name: s.name.clone(), status: "signin_needed",
+            action: "Sign in or configure API key header for ${s.name}", detail: det,
+        }
+    }
+    cl.total_items += 1i64
+    cl.mcp_servers.push(item)
+}
+
+priv fn fb_checklist_companion(c: CompanionNode, mut cl: FleetChecklist) {
+    let is_online = c.status == "online" || c.status == "connected" || c.status == "paired"
+    let item = if !c.token_hint.is_empty() && is_online {
+        cl.ready_count += 1i64
+        FleetChecklistItem {
+            kind: "companion", id: c.id.clone(), name: c.name.clone(), status: "ready",
+            action: "", detail: "${c.host}:${c.port} (${c.os_name}) online",
+        }
+    } else if c.token_hint.is_empty() {
+        cl.action_needed_count += 1i64
+        FleetChecklistItem {
+            kind: "companion", id: c.id.clone(), name: c.name.clone(), status: "signin_needed",
+            action: "Pair companion ${c.name} (${c.host}:${c.port})",
+            detail: "Pairing token missing after clone/migration",
+        }
+    } else {
+        cl.action_needed_count += 1i64
+        FleetChecklistItem {
+            kind: "companion", id: c.id.clone(), name: c.name.clone(), status: "offline",
+            action: "Reconnect companion ${c.name} (${c.host}:${c.port})",
+            detail: "Status: ${c.status}",
+        }
+    }
+    cl.total_items += 1i64
+    cl.companions.push(item)
+}
+
+pub fn build_fleet_signin_checklist_with(
+    mut db: bsqlite.Database,
+    prov_statuses: [ProviderStatus],
+) -> FleetChecklist needs { std.sys.Fs } {
+    let cl = FleetChecklist { ok: true }
+    let agents: Vec<Agent> = try { list_agents(mut db)? } catch { _ => [] }
+    let mcps: Vec<McpServerConfig> = try { list_mcp_servers(mut db, true)? } catch { _ => [] }
+    let vault: Vec<VaultItemMeta> = try { list_vault_meta(mut db, "")? } catch { _ => [] }
+    let comps: Vec<CompanionNode> = try { list_companions(mut db)? } catch { _ => [] }
+
+    for st in prov_statuses {
+        let used = fb_count_agents_for_provider(agents.view_of(), st.name)
+        fb_checklist_provider(st, used, mut cl)
+    }
+    for m in mcps {
+        if fb_is_http_url(m.command) {
+            fb_checklist_http_mcp(m, vault.view_of(), mut cl)
+        }
+    }
+    for c in comps {
+        fb_checklist_companion(c, mut cl)
+    }
+    cl
+}
+
+pub fn build_fleet_signin_checklist(mut db: bsqlite.Database) -> FleetChecklist needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let provs = detect_providers()
+    build_fleet_signin_checklist_with(mut db, provs.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// $0 Interval Routine Schedule Helper
+// ---------------------------------------------------------------------------
+
+priv fn fb_unit_ms(unit: str) -> Option<i64> {
+    match std.text.ascii_lower_str(unit.trim()) {
+        "s" | "sec" | "secs" | "second" | "seconds" => .Some(1_000i64)
+        "m" | "min" | "mins" | "minute" | "minutes" => .Some(60_000i64)
+        "h" | "hr" | "hrs" | "hour" | "hours" => .Some(3_600_000i64)
+        "d" | "day" | "days" => .Some(86_400_000i64)
+        _ => .None
+    }
+}
+
+priv fn fb_parse_duration_token(raw: str) -> Option<i64> {
+    let s = raw.trim()
+    if s.is_empty() { return .None }
+    let i: u64 = 0u64
+    while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' { i += 1u64 }
+    if i == 0u64 || i == s.len() { return .None }
+    let num: i64 = try { std.num.parse_i64(s[0u64..i])? } catch { _ => return .None }
+    if num <= 0i64 || num > 31_536_000i64 { return .None }
+    let unit = s[i..s.len()].trim()
+    let .Some(mult) = fb_unit_ms(unit) else { return .None }
+    let max_n = 31_536_000_000i64 / mult
+    if num > max_n { return .None }
+    .Some(num * mult)
+}
+
+priv fn fb_parse_cron_step_minutes(s: str) -> Option<i64> {
+    let parts = split_cron_fields(s)
+    if parts.len() != 5u64 { return .None }
+    if parts[1u64] != "*" || parts[2u64] != "*" || parts[3u64] != "*" || parts[4u64] != "*" {
+        return .None
+    }
+    let first = parts[0u64]
+    if !first.starts_with("*/") { return .None }
+    let step_s = first[2u64..first.len()].trim()
+    let step: i64 = try { std.num.parse_i64(step_s)? } catch { _ => return .None }
+    if step < 1i64 || step > 59i64 { return .None }
+    .Some(step * 60_000i64)
+}
+
+/// Parses OpenBot-style interval expressions (`every 5m`, `every 2h`,
+/// `interval:10m`, `*/5 * * * *`) into milliseconds. Returns `.None` for
+/// standard 5-field cron expressions so they fall through to `cron_matches`.
+pub fn fb_parse_interval_ms(schedule: str) -> Option<i64> {
+    let lo = std.text.ascii_lower_str(schedule.trim())
+    if lo.is_empty() { return .None }
+    if lo.starts_with("every ") {
+        return fb_parse_duration_token(lo[6u64..lo.len()].trim())
+    }
+    if lo.starts_with("interval:") {
+        return fb_parse_duration_token(lo[9u64..lo.len()].trim())
+    }
+    fb_parse_cron_step_minutes(lo)
+}
+
+pub fn fb_interval_routine_due(schedule: str, last_run_ms: i64, now_ms: i64) -> Option<bool> {
+    let .Some(interval_ms) = fb_parse_interval_ms(schedule) else { return .None }
+    if last_run_ms <= 0i64 { return .Some(true) }
+    if now_ms < last_run_ms { return .Some(false) }
+    .Some((now_ms - last_run_ms) >= interval_ms)
+}
+
+// ---------------------------------------------------------------------------
+// HTTP Routes (`/api/fleet/checklist`, `/api/fleet/export`, `/api/fleet/import`)
+// ---------------------------------------------------------------------------
+
+priv fn fb_is_safe_bundle_io_path(path: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let p = path.trim()
+    if p.is_empty() || fb_has_traversal(p) || mig_is_forbidden_path(p) { return false }
+    let resolved = ags_resolve_path(p)
+    let data_dir = ags_resolve_path(default_data_dir())
+    if !data_dir.is_empty() && is_path_within_workspace(data_dir, resolved) { return true }
+    is_path_within_workspace("/tmp", resolved) || is_path_within_workspace("/private/tmp", resolved)
+}
+
+priv fn fb_is_blocked_target_root(path: str) -> bool needs { std.sys.Fs } {
+    let p = fb_strip_trailing_slash(path)
+    if p.is_empty() || p == "/" || fb_has_traversal(p) || mig_is_forbidden_path(p) { return true }
+    let res = ags_resolve_path(p)
+    if res == "/" { return true }
+    for bad in ["/etc", "/usr", "/bin", "/sbin", "/var", "/proc", "/sys", "/dev", "/root", "/System"] {
+        if res == bad || res.starts_with("${bad}/") { return true }
+    }
+    false
+}
+
+priv fn fb_handle_export_http(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let out_path = arg_str(args, "out_path", "").trim()
+    if !fb_is_safe_bundle_io_path(out_path) {
+        return http_error(400u16, "out_path must be under bloodbot data dir or /tmp with no traversal")
+    }
+    let ob_root = arg_str(args, "openbot_root", "${default_home_dir()}/OpenBot").trim()
+    match export_fleet_bundle(mut db, ob_root, out_path, now_ms()) {
+        .Ok(rep) => http_json(200u16, "OK", std.json.encode(rep))
+        .Err(e) => http_error(400u16, e)
+    }
+}
+
+priv fn fb_handle_import_http(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let bundle_path = arg_str(args, "bundle_path", "").trim()
+    if !fb_is_safe_bundle_io_path(bundle_path) {
+        return http_error(400u16, "bundle_path must be under bloodbot data dir or /tmp with no traversal")
+    }
+    let target_root = arg_str(args, "target_root", "").trim()
+    if fb_is_blocked_target_root(target_root) {
+        return http_error(400u16, "target_root is invalid or points to a protected system directory")
+    }
+    let dry_run = arg_bool(args, "dry_run", true)
+    match import_fleet_bundle(mut db, bundle_path, target_root, dry_run, now_ms()) {
+        .Ok(rep) => http_json(200u16, "OK", std.json.encode(rep))
+        .Err(e) => http_error(400u16, e)
+    }
+}
+
+pub fn handle_fleet_bundle_route(
+    mut db: bsqlite.Database,
+    req: HttpRequest,
+) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if req.method == "GET" && req.path == "/api/fleet/checklist" {
+        let cl = build_fleet_signin_checklist(mut db)
+        return .Some(http_json(200u16, "OK", std.json.encode(cl)))
+    }
+    if req.method != "POST" { return .None }
+    if req.path != "/api/fleet/export" && req.path != "/api/fleet/import" { return .None }
+    let raw = std.bytes.of_str(if req.body.trim().is_empty() { "{}" } else { req.body })
+    let args: Option<std.json.Cursor> = .Some(std.json.Cursor.new(raw.view_of()))
+    if req.path == "/api/fleet/export" { return .Some(fb_handle_export_http(mut db, args)) }
+    .Some(fb_handle_import_http(mut db, args))
+}
