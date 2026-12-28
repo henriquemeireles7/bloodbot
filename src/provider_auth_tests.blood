@@ -1,0 +1,284 @@
+namespace bloodbot
+
+// ---------------------------------------------------------------------------
+// Unit & Integration Tests for Trusted Provider Auth Check Engine
+// ---------------------------------------------------------------------------
+
+priv fn auth_test_cleanup(path: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove_tree(path)
+}
+
+priv fn make_exec_script(path: str, body: str) needs { std.sys.Fs, std.sys.Process } {
+    try { std.sys.write_text(path, body)? } catch { std.sys.IoError { .. } => return }
+    let cmd = std.sys.command("chmod")
+    std.sys.arg(mut cmd, "+x")
+    std.sys.arg(mut cmd, path)
+    let _ = try std.sys.Process.run_status(cmd)
+}
+
+test "claude auth status parses loggedIn true with planTier and strips PII" {
+    let raw = r#"{"loggedIn":true,"authMethod":"claude.ai","email":"alice@example.com","orgId":"org_private99","orgName":"Acme","subscriptionType":"max","planTier":"max_5x"}"#
+    let info = parse_claude_auth_status(raw, true)
+    assert info.provider == "claude"
+    assert info.state == "signed_in"
+    assert auth_is_signed_in(info)
+    assert info.plan == "max_5x"
+    assert !info.plan.contains("alice")
+    assert !info.plan.contains("@")
+    assert !info.note.contains("alice")
+    assert !info.note.contains("org_private99")
+    assert !info.note.contains("Acme")
+}
+
+test "claude auth status falls back to subscriptionType and authMethod cleanly" {
+    let s1 = parse_claude_auth_status(r#"{"loggedIn":true,"subscriptionType":"pro","authMethod":"claude.ai"}"#, true)
+    assert s1.state == "signed_in"
+    assert s1.plan == "pro"
+
+    let s2 = parse_claude_auth_status(r#"{"loggedIn":true,"authMethod":"claude.ai"}"#, true)
+    assert s2.state == "signed_in"
+    assert s2.plan == "claude.ai"
+
+    // Email in planTier is rejected by non-PII sanitizer; falls back to safe authMethod.
+    let s3 = parse_claude_auth_status(r#"{"loggedIn":true,"planTier":"bob@corp.io","authMethod":"claude.ai"}"#, true)
+    assert s3.state == "signed_in"
+    assert s3.plan == "claude.ai"
+    assert !s3.plan.contains("@")
+}
+
+test "claude auth status parses loggedIn false and handles non-JSON" {
+    let out1 = parse_claude_auth_status(r#"{"loggedIn":false}"#, true)
+    assert out1.state == "signed_out"
+    assert !auth_is_signed_in(out1)
+    assert out1.plan.is_empty()
+
+    let out2 = parse_claude_auth_status(r#"{"loggedIn":false}"#, false)
+    assert out2.state == "signed_out"
+
+    let bad = parse_claude_auth_status("not json output", false)
+    assert bad.state == "unknown"
+}
+
+test "codex auth status parses ChatGPT login, Not logged in, and unknown output" {
+    let ok = parse_codex_auth_status("Logged in using ChatGPT\n", "", true)
+    assert ok.provider == "codex"
+    assert ok.state == "signed_in"
+    assert ok.plan == "chatgpt"
+
+    let ok_err = parse_codex_auth_status("", "Logged in using ChatGPT", true)
+    assert ok_err.state == "signed_in"
+    assert ok_err.plan == "chatgpt"
+
+    let out = parse_codex_auth_status("Not logged in\n", "", false)
+    assert out.state == "signed_out"
+    assert out.plan.is_empty()
+
+    let out_zero = parse_codex_auth_status("Not logged in", "", true)
+    assert out_zero.state == "signed_out"
+
+    let unk = parse_codex_auth_status("unknown command", "", false)
+    assert unk.state == "unknown"
+}
+
+test "gemini creds require real tokens, active account, or api key without leaking email" {
+    let empty = parse_gemini_creds("", "", false)
+    assert empty.state == "signed_out"
+
+    let empty_objs = parse_gemini_creds("{}", "{}", false)
+    assert empty_objs.state == "signed_out"
+
+    let blank_active = parse_gemini_creds("{}", r#"{"active":""}"#, false)
+    assert blank_active.state == "signed_out"
+
+    let oauth = parse_gemini_creds(r#"{"access_token":"tok_demo"}"#, "", false)
+    assert oauth.state == "signed_in"
+    assert oauth.plan == "google"
+    assert !oauth.note.contains("tok_demo")
+
+    let ref_only = parse_gemini_creds(r#"{"refresh_token":"ref_demo"}"#, "", false)
+    assert ref_only.state == "signed_in"
+    assert !ref_only.note.contains("ref_demo")
+
+    let acct = parse_gemini_creds("", r#"{"active":"user@example.com"}"#, false)
+    assert acct.state == "signed_in"
+    assert acct.plan == "google"
+    assert !acct.note.contains("user@example.com")
+    assert !acct.plan.contains("@")
+
+    let api = parse_gemini_creds("", "", true)
+    assert api.state == "signed_in"
+    assert api.plan == "api"
+}
+
+test "opencode auth list distinguishes empty free mode from signed-in providers" {
+    let empty1 = parse_opencode_auth_list("No authenticated integrations\n", "", true)
+    assert empty1.provider == "opencode"
+    assert empty1.state == "signed_out"
+    assert empty1.note.contains("free models ready")
+
+    let empty2 = parse_opencode_auth_list("", "", true)
+    assert empty2.state == "signed_out"
+    assert empty2.note.contains("free models ready")
+
+    let empty3 = parse_opencode_auth_list("Credentials\n0 credentials\n", "", true)
+    assert empty3.state == "signed_out"
+
+    let signed = parse_opencode_auth_list("anthropic (oauth)\nopenai (api)\n", "", true)
+    assert signed.state == "signed_in"
+}
+
+test "claude mock CLI returns signed_out on loggedIn false even when ~/.claude dir exists" {
+    provide { std.sys.Host } {
+        let base = "/tmp/bloodbot_auth_claude_${make_id("c")}"
+        defer auth_test_cleanup(base)
+        let home = std.path.join(base, "home")
+        let cache = std.path.join(base, "data")
+        let bin = std.path.join(base, "mock-claude")
+        std.sys.Fs.make_dir_all(std.path.join(home, ".claude"))?
+
+        // Mock CLI reports loggedIn: false -> must be signed_out despite ~/.claude existing.
+        make_exec_script(bin, "#!/bin/sh\necho '{\"loggedIn\":false}'\nexit 0\n")
+        let info = check_provider_auth_at(cache, "claude", bin, home, true, 100_000)
+        assert info.state == "signed_out"
+        assert info.checked_ms == 100_000
+
+        // Mock CLI fails (non-JSON) and ~/.claude has no .credentials.json -> still signed_out.
+        make_exec_script(bin, "#!/bin/sh\necho 'cli error'\nexit 1\n")
+        let info2 = check_provider_auth_at(cache, "claude", bin, home, true, 101_000)
+        assert info2.state == "signed_out"
+
+        // Add .credentials.json with claudeAiOauth -> fallback succeeds when CLI fails.
+        std.sys.write_text(std.path.join(home, ".claude/.credentials.json"), r#"{"claudeAiOauth":{"accessToken":"demo"}}"#)?
+        let info3 = check_provider_auth_at(cache, "claude", bin, home, true, 102_000)
+        assert info3.state == "signed_in"
+    }
+}
+
+test "codex bare config.toml stays signed_out while mock CLI and auth.json work" {
+    provide { std.sys.Host } {
+        let base = "/tmp/bloodbot_auth_codex_${make_id("x")}"
+        defer auth_test_cleanup(base)
+        let home = std.path.join(base, "home")
+        let cache = std.path.join(base, "data")
+        let bin = std.path.join(base, "mock-codex")
+        std.sys.Fs.make_dir_all(std.path.join(home, ".codex"))?
+        std.sys.write_text(std.path.join(home, ".codex/config.toml"), "model = \"o3\"\n")?
+
+        // Failing CLI + bare config.toml must NOT report signed_in.
+        make_exec_script(bin, "#!/bin/sh\nexit 1\n")
+        let bare = check_provider_auth_at(cache, "codex", bin, home, true, 200_000)
+        assert bare.state == "signed_out"
+
+        // Null fields in auth.json after logout must stay signed_out.
+        std.sys.write_text(std.path.join(home, ".codex/auth.json"), r#"{"OPENAI_API_KEY":null,"tokens":null}"#)?
+        let nul = check_provider_auth_at(cache, "codex", bin, home, true, 200_500)
+        assert nul.state == "signed_out"
+
+        // Real tokens in auth.json trigger fallback when CLI fails.
+        std.sys.write_text(std.path.join(home, ".codex/auth.json"), r#"{"tokens":{"access_token":"demo"}}"#)?
+        let fb = check_provider_auth_at(cache, "codex", bin, home, true, 200_800)
+        assert fb.state == "signed_in"
+
+        // Mock CLI returning ChatGPT login -> signed_in with plan "chatgpt".
+        make_exec_script(bin, "#!/bin/sh\necho 'Logged in using ChatGPT'\nexit 0\n")
+        let ok = check_provider_auth_at(cache, "codex", bin, home, true, 201_000)
+        assert ok.state == "signed_in"
+        assert ok.plan == "chatgpt"
+    }
+}
+
+test "gemini bare ~/.gemini dir stays signed_out and opencode auth.json fast path works" {
+    provide { std.sys.Host } {
+        let base = "/tmp/bloodbot_auth_gem_${make_id("g")}"
+        defer auth_test_cleanup(base)
+        let home = std.path.join(base, "home")
+        let cache = std.path.join(base, "data")
+        let gbin = std.path.join(base, "mock-gemini")
+        let obin = std.path.join(base, "mock-opencode")
+        std.sys.Fs.make_dir_all(std.path.join(home, ".gemini"))?
+        std.sys.Fs.make_dir_all(std.path.join(home, ".local/share/opencode"))?
+        make_exec_script(gbin, "#!/bin/sh\nsleep 30\n")
+        make_exec_script(obin, "#!/bin/sh\necho 'No authenticated integrations'\nexit 0\n")
+
+        // Gemini never spawns binary (mock sleeps 30s!) and bare dir is signed_out.
+        let g1 = check_provider_auth_at(cache, "gemini", gbin, home, true, 300_000)
+        assert g1.state == "signed_out"
+
+        std.sys.write_text(std.path.join(home, ".gemini/google_accounts.json"), r#"{"active":"dev@example.com"}"#)?
+        let g2 = check_provider_auth_at(cache, "gemini", gbin, home, true, 301_000)
+        assert g2.state == "signed_in"
+        assert g2.plan == "google"
+        assert !g2.note.contains("dev@example.com")
+
+        // OpenCode CLI fallback when auth.json is absent -> parses mock CLI stdout.
+        let o0 = check_provider_auth_at(cache, "opencode", obin, home, true, 301_500)
+        assert o0.state == "signed_out"
+        assert o0.note.contains("free models ready")
+
+        // OpenCode empty auth.json -> signed_out with free note; populated -> signed_in.
+        std.sys.write_text(std.path.join(home, ".local/share/opencode/auth.json"), "{}")?
+        let o1 = check_provider_auth_at(cache, "opencode", obin, home, true, 302_000)
+        assert o1.state == "signed_out"
+        assert o1.note.contains("free models ready")
+
+        std.sys.write_text(std.path.join(home, ".local/share/opencode/auth.json"), r#"{"anthropic":{"type":"oauth"}}"#)?
+        let o2 = check_provider_auth_at(cache, "opencode", obin, home, true, 303_000)
+        assert o2.state == "signed_in"
+    }
+}
+
+test "auth cache hits within TTL, expires after TTL, and busts on invalidation or binary change" {
+    provide { std.sys.Host } {
+        let base = "/tmp/bloodbot_auth_cache_${make_id("k")}"
+        defer auth_test_cleanup(base)
+        let home = std.path.join(base, "home")
+        let cache = std.path.join(base, "data")
+        let bin = std.path.join(base, "mock-claude")
+        let flag = std.path.join(base, "state.txt")
+        std.sys.Fs.make_dir_all(home)?
+
+        // Script reads dynamic flag file so binary stays unchanged while output flips.
+        std.sys.write_text(flag, "in")?
+        make_exec_script(bin, "#!/bin/sh\nif [ \"$(cat \"${flag}\")\" = \"in\" ]; then echo '{\"loggedIn\":true,\"planTier\":\"max\"}'; else echo '{\"loggedIn\":false}'; fi\n")
+
+        // Missing binary returns missing_cli cleanly.
+        let miss = check_provider_auth_at(cache, "claude", "", home, false, 1_000_000)
+        assert miss.state == "missing_cli"
+
+        // Cold probe caches signed_in at t=1_000_000.
+        let r1 = check_provider_auth_at(cache, "claude", bin, home, false, 1_000_000)
+        assert r1.state == "signed_in"
+        assert r1.plan == "max"
+        assert r1.checked_ms == 1_000_000
+
+        // Flip script output to signed_out; within 60s TTL cache still serves signed_in!
+        std.sys.write_text(flag, "out")?
+        let r2 = check_provider_auth_at(cache, "claude", bin, home, false, 1_030_000)
+        assert r2.state == "signed_in"
+        assert r2.checked_ms == 1_000_000
+
+        // After TTL (> 60_000 ms), re-probes and sees signed_out.
+        let r3 = check_provider_auth_at(cache, "claude", bin, home, false, 1_061_000)
+        assert r3.state == "signed_out"
+        assert r3.checked_ms == 1_061_000
+
+        // Flip back to signed_in, then invalidate cache -> immediate fresh hit!
+        std.sys.write_text(flag, "in")?
+        invalidate_provider_auth_cache_in(cache, "claude")
+        let r4 = check_provider_auth_at(cache, "claude", bin, home, false, 1_062_000)
+        assert r4.state == "signed_in"
+        assert r4.checked_ms == 1_062_000
+
+        // Rewrite binary (size changes) -> bin_key mismatch busts cache immediately!
+        std.sys.write_text(flag, "out")?
+        make_exec_script(bin, "#!/bin/sh\n# upgraded binary\necho '{\"loggedIn\":false}'\n")
+        let r5 = check_provider_auth_at(cache, "claude", bin, home, false, 1_063_000)
+        assert r5.state == "signed_out"
+        assert r5.checked_ms == 1_063_000
+
+        // check_provider_auth_in uses real fs clock and caches cleanly on disk.
+        let r6 = check_provider_auth_in(cache, "claude", bin, home, true)
+        assert r6.state == "signed_out"
+        assert r6.checked_ms > 1_700_000_000_000
+    }
+}

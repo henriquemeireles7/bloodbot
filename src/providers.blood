@@ -100,7 +100,7 @@ priv fn extract_runtime_version(bin: str) -> str {
     ""
 }
 
-priv fn find_claude_bin() -> str needs { std.sys.Fs, std.sys.Env } {
+pub fn find_claude_bin() -> str needs { std.sys.Fs, std.sys.Env } {
     let ov = env_non_empty("BLOODBOT_CLAUDE_BIN")
     if !ov.is_empty() && path_exists(ov) { return ov }
     let p = find_cli("claude")
@@ -110,7 +110,7 @@ priv fn find_claude_bin() -> str needs { std.sys.Fs, std.sys.Env } {
     find_in_openbot_runtimes("claude", "claude")
 }
 
-priv fn find_codex_bin() -> str needs { std.sys.Fs, std.sys.Env } {
+pub fn find_codex_bin() -> str needs { std.sys.Fs, std.sys.Env } {
     let ov = env_non_empty("BLOODBOT_CODEX_BIN")
     if !ov.is_empty() && path_exists(ov) { return ov }
     let p = find_cli("codex")
@@ -120,7 +120,7 @@ priv fn find_codex_bin() -> str needs { std.sys.Fs, std.sys.Env } {
     codex_in_chatgpt_app(default_home_dir())
 }
 
-priv fn find_gemini_bin() -> str needs { std.sys.Fs, std.sys.Env } {
+pub fn find_gemini_bin() -> str needs { std.sys.Fs, std.sys.Env } {
     let ov = env_non_empty("BLOODBOT_GEMINI_BIN")
     if !ov.is_empty() && path_exists(ov) { return ov }
     let g = find_cli("gemini")
@@ -130,36 +130,45 @@ priv fn find_gemini_bin() -> str needs { std.sys.Fs, std.sys.Env } {
     find_in_openbot_runtimes("antigravity", "antigravity")
 }
 
-pub fn detect_providers() -> Vec<ProviderStatus> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+priv fn provider_status_from_auth(id: str, bin: str, info: ProviderAuthInfo) -> ProviderStatus {
+    let avail = !bin.is_empty()
+    ProviderStatus {
+        name: id.clone(),
+        available: avail,
+        binary_path: bin.clone(),
+        version: if avail { extract_runtime_version(bin) } else { "" },
+        auth_detected: avail && auth_is_signed_in(info),
+        note: info.note.clone(),
+    }
+}
+
+pub fn detect_providers_fresh(refresh: bool) -> Vec<ProviderStatus> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if refresh { invalidate_all_provider_auth_caches() }
     let home = default_home_dir()
     let out: Vec<ProviderStatus> = []
 
     let cb = find_claude_bin()
-    let ca = !cb.is_empty()
-    let cauth = path_exists("${home}/.claude/.credentials.json") || path_exists("${home}/.claude")
-    let cnote = if ca && cauth { "claude subscription cli ready" }
-        else if ca { "cli found; sign in via `claude login`" } else { "claude cli not found" }
-    out.push(ProviderStatus { name: "claude", available: ca, binary_path: cb.clone(), version: if ca { extract_runtime_version(cb) } else { "" }, auth_detected: ca && cauth, note: cnote })
+    out.push(provider_status_from_auth("claude", cb.clone(), check_provider_auth("claude", cb, home, refresh)))
 
     let xb = find_codex_bin()
-    let xa = !xb.is_empty()
-    let xauth = path_exists("${home}/.codex/auth.json")
-    let xnote = if xa && xauth { "codex subscription cli ready" }
-        else if xa { "cli found; sign in via `codex login`" } else { "codex cli not found" }
-    out.push(ProviderStatus { name: "codex", available: xa, binary_path: xb.clone(), version: if xa { extract_runtime_version(xb) } else { "" }, auth_detected: xa && xauth, note: xnote })
+    out.push(provider_status_from_auth("codex", xb.clone(), check_provider_auth("codex", xb, home, refresh)))
 
     let gb = find_gemini_bin()
-    let ga = !gb.is_empty()
-    let gauth = path_exists("${home}/.gemini")
-    let acp = gb.ends_with("antigravity") || gb.contains("antigravity")
-    let gnote = if ga && gauth { if acp { "antigravity acp subscription ready" } else { "gemini subscription cli ready" } }
-        else if ga { if acp { "antigravity found; sign in to populate ~/.gemini" } else { "gemini cli found; sign in to populate ~/.gemini" } }
-        else { "gemini/antigravity cli not found" }
-    out.push(ProviderStatus { name: "gemini", available: ga, binary_path: gb.clone(), version: if ga { extract_runtime_version(gb) } else { "" }, auth_detected: ga && gauth, note: gnote })
+    out.push(provider_status_from_auth("gemini", gb.clone(), check_provider_auth("gemini", gb, home, refresh)))
 
-    out.push(opencode_status_fast())
+    let oc = opencode_status_fast()
+    if oc.available {
+        let oinfo = check_provider_auth("opencode", oc.binary_path, home, refresh)
+        if !oinfo.note.is_empty() { oc.note = oinfo.note }
+    }
+    out.push(oc)
+
     probe_versions_parallel(mut out)
     out
+}
+
+pub fn detect_providers() -> Vec<ProviderStatus> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    detect_providers_fresh(false)
 }
 
 // ---------------------------------------------------------------------------

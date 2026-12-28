@@ -1,0 +1,414 @@
+namespace bloodbot
+
+// Trusted Provider Auth Check Engine.
+//
+// Replaces naive directory-existence heuristics (`~/.claude`, `~/.gemini`,
+// `~/.codex/config.toml`) with real CLI auth probes, strict credential JSON
+// verification, non-PII plan extraction, and a binary-keyed 60 s disk cache.
+// Never reads, caches, or emits emails, org IDs, OAuth tokens, API keys, or
+// cookies.
+
+pub const AUTH_CACHE_TTL_MS: i64 = 60_000
+const AUTH_PROBE_TIMEOUT_NS: u64 = 2_500_000_000u64
+
+@derive(std.Json, Eq, Show)
+pub struct ProviderAuthInfo {
+    pub provider: str = ""
+    pub state: str = "unknown"
+    pub plan: str = ""
+    pub note: str = ""
+    pub checked_ms: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+priv struct AuthCacheEntry {
+    pub bin_key: str = ""
+    pub info: ProviderAuthInfo = ProviderAuthInfo {}
+}
+
+pub fn auth_is_signed_in(info: ProviderAuthInfo) -> bool {
+    info.state == "signed_in"
+}
+
+// ---------------------------------------------------------------------------
+// Validation, Sanitization & Cache Helpers
+// ---------------------------------------------------------------------------
+
+priv fn is_known_auth_provider(id: str) -> bool {
+    id == "claude" || id == "codex" || id == "gemini" || id == "opencode"
+}
+
+priv fn is_valid_auth_state(st: str) -> bool {
+    st == "signed_in" || st == "signed_out" || st == "missing_cli" || st == "unknown"
+}
+
+priv fn is_plan_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-' || b == '.'
+}
+
+// Allow only short non-PII plan/tier identifiers (e.g. "max_5x", "pro",
+// "claude.ai", "chatgpt", "google", "free"). Reject emails, tokens, and IDs.
+priv fn sanitize_plan(raw: str) -> str {
+    let s = std.text.ascii_lower_str(raw.trim())
+    if s.is_empty() || s.len() > 32u64 { return "" }
+    if s.starts_with("sk-") || s.starts_with("eyj") || s.starts_with("org_") { return "" }
+    for i in 0u64..s.len() {
+        if !is_plan_byte(s.byte(i)) { return "" }
+    }
+    s
+}
+
+priv fn auth_bin_key(bin: str) -> str needs { std.sys.Fs } {
+    if bin.is_empty() { return "" }
+    let st = try { std.sys.Fs.lstat(bin)? } catch { std.sys.IoError { .. } => return "" }
+    "${bin}|${st.len}|${st.modified.ns}"
+}
+
+priv fn auth_cache_path(cache_dir: str, id: str) -> str {
+    std.path.join(cache_dir, "cache/auth-${id}.json")
+}
+
+priv fn read_file_quiet(path: str) -> str needs { std.sys.Fs } {
+    if path.is_empty() { return "" }
+    try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+}
+
+priv fn read_auth_cache(cache_dir: str, id: str, bin_key: str, now: i64) -> Option<ProviderAuthInfo> needs { std.sys.Fs } {
+    if bin_key.is_empty() || !is_known_auth_provider(id) { return .None }
+    let raw = read_file_quiet(auth_cache_path(cache_dir, id))
+    if raw.is_empty() { return .None }
+    let entry = match try std.json.decode<AuthCacheEntry>(raw) {
+        .Ok(e) => e
+        .Err(_) => return .None
+    }
+    let fresh = entry.info.checked_ms > 0 && now >= entry.info.checked_ms && now - entry.info.checked_ms <= AUTH_CACHE_TTL_MS
+    let valid = entry.bin_key == bin_key && entry.info.provider == id && is_valid_auth_state(entry.info.state)
+    if fresh && valid { .Some(entry.info) } else { .None }
+}
+
+priv fn write_auth_cache(cache_dir: str, id: str, bin_key: str, info: ProviderAuthInfo) needs { std.sys.Fs } {
+    if bin_key.is_empty() || !is_known_auth_provider(id) || info.checked_ms <= 0 { return }
+    let entry = AuthCacheEntry { bin_key: bin_key.clone(), info: info.clone() }
+    try {
+        std.sys.Fs.make_dir_all(std.path.join(cache_dir, "cache"))?
+        std.sys.write_text(auth_cache_path(cache_dir, id), std.json.encode(entry))?
+    } catch { std.sys.IoError { .. } => () }
+}
+
+pub fn invalidate_provider_auth_cache_in(cache_dir: str, id: str) needs { std.sys.Fs } {
+    if !is_known_auth_provider(id) { return }
+    try { std.sys.Fs.remove(auth_cache_path(cache_dir, id))? } catch { std.sys.IoError { .. } => () }
+}
+
+pub fn invalidate_provider_auth_cache(id: str) needs { std.sys.Fs, std.sys.Env } {
+    invalidate_provider_auth_cache_in(default_data_dir(), id)
+}
+
+pub fn invalidate_all_provider_auth_caches() needs { std.sys.Fs, std.sys.Env } {
+    for id in ["claude", "codex", "gemini", "opencode"] {
+        invalidate_provider_auth_cache(id)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Subprocess Probe Helper (Scrubbed Env + 2.5 s Timeout)
+// ---------------------------------------------------------------------------
+
+priv fn run_auth_cli(bin: str, a1: str, a2: str) -> Option<(str, str, bool)> needs { std.sys.Env, std.sys.Process } {
+    if bin.is_empty() { return .None }
+    let cmd = std.sys.command(bin)
+    scrub_child_env(mut cmd)
+    if !a1.is_empty() { std.sys.arg(mut cmd, a1) }
+    if !a2.is_empty() { std.sys.arg(mut cmd, a2) }
+    std.sys.timeout(mut cmd, AUTH_PROBE_TIMEOUT_NS)
+    try {
+        let out = std.sys.Process.run_status(cmd)?
+        if out.timed_out { return .None }
+        .Some((out.stdout, out.stderr, exit_ok(out.status)))
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+// ---------------------------------------------------------------------------
+// Pure Parser 1: Claude (`claude auth status`)
+// ---------------------------------------------------------------------------
+
+priv fn extract_json_slice(raw: str) -> str {
+    let t = raw.trim()
+    if t.starts_with("{") { return t }
+    let idx = try { t.find("{")? } catch { NotFound { .. } => return "" }
+    t[idx..t.len()].clone()
+}
+
+priv fn claude_plan_from_cursor(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    for key in ["planTier", "subscriptionType", "authMethod"] {
+        let p = sanitize_plan(c.str_or(key, "")?)
+        if !p.is_empty() { return p }
+    }
+    ""
+}
+
+priv fn parse_claude_json(json_s: str, ok: bool) -> ProviderAuthInfo fails { std.json.Bad } {
+    let c = std.json.Cursor.new(json_s)
+    let .Some(flag) = c.opt_field("loggedIn")? else {
+        return ProviderAuthInfo { provider: "claude", state: "unknown" }
+    }
+    let logged_in = flag.as_bool()?
+    if !logged_in {
+        return ProviderAuthInfo { provider: "claude", state: "signed_out", note: "cli found; sign in via `claude auth login`" }
+    }
+    if !ok {
+        return ProviderAuthInfo { provider: "claude", state: "unknown" }
+    }
+    let plan = claude_plan_from_cursor(c)?
+    let note = if plan.is_empty() { "claude subscription cli ready" } else { "claude subscription ready (${plan})" }
+    ProviderAuthInfo { provider: "claude", state: "signed_in", plan: plan, note: note }
+}
+
+pub fn parse_claude_auth_status(stdout: str, exit_ok: bool) -> ProviderAuthInfo {
+    let json_s = extract_json_slice(stdout)
+    if json_s.is_empty() {
+        return ProviderAuthInfo { provider: "claude", state: "unknown" }
+    }
+    try { parse_claude_json(json_s, exit_ok)? }
+    catch { std.json.Bad { .. } => ProviderAuthInfo { provider: "claude", state: "unknown" } }
+}
+
+priv fn claude_creds_valid(raw: str) -> bool {
+    let t = raw.trim()
+    if t.is_empty() { return false }
+    try {
+        let c = std.json.Cursor.new(t)
+        if !c.str_or("accessToken", "")?.trim().is_empty() { return true }
+        let .Some(oauth) = c.opt_field("claudeAiOauth")? else { return false }
+        if !(oauth.kind()? is .Object) { return false }
+        !oauth.str_or("accessToken", "")?.trim().is_empty() || !oauth.str_or("refreshToken", "")?.trim().is_empty()
+    } catch { std.json.Bad { .. } => false }
+}
+
+priv fn claude_fallback_creds(home: str) -> ProviderAuthInfo needs { std.sys.Fs } {
+    let body = read_file_quiet("${home}/.claude/.credentials.json")
+    if claude_creds_valid(body) {
+        return ProviderAuthInfo { provider: "claude", state: "signed_in", note: "claude credentials detected" }
+    }
+    ProviderAuthInfo { provider: "claude", state: "signed_out", note: "cli found; sign in via `claude auth login`" }
+}
+
+priv fn probe_claude_auth(bin: str, home: str) -> ProviderAuthInfo needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if run_auth_cli(bin, "auth", "status") is .Some((so, _, ok)) {
+        let parsed = parse_claude_auth_status(so, ok)
+        if parsed.state != "unknown" { return parsed }
+    }
+    claude_fallback_creds(home)
+}
+
+// ---------------------------------------------------------------------------
+// Pure Parser 2: Codex (`codex login status`)
+// ---------------------------------------------------------------------------
+
+priv fn codex_plan_from_text(low: str) -> str {
+    if low.contains("chatgpt") { return "chatgpt" }
+    if low.contains("api key") { return "api" }
+    ""
+}
+
+pub fn parse_codex_auth_status(stdout: str, stderr: str, exit_ok: bool) -> ProviderAuthInfo {
+    let low = std.text.ascii_lower_str("${stdout}\n${stderr}")
+    if low.contains("not logged in") {
+        return ProviderAuthInfo { provider: "codex", state: "signed_out", note: "cli found; sign in via `codex login`" }
+    }
+    if exit_ok && low.contains("logged in") {
+        let plan = codex_plan_from_text(low)
+        let note = if plan.is_empty() { "codex subscription cli ready" } else { "codex subscription ready (${plan})" }
+        return ProviderAuthInfo { provider: "codex", state: "signed_in", plan: plan, note: note }
+    }
+    ProviderAuthInfo { provider: "codex", state: "unknown" }
+}
+
+priv fn codex_nested_tokens_valid(c: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let .Some(toks) = c.opt_field("tokens")? else { return false }
+    if !(toks.kind()? is .Object) { return false }
+    !toks.str_or("access_token", "")?.trim().is_empty()
+        || !toks.str_or("refresh_token", "")?.trim().is_empty()
+        || !toks.str_or("id_token", "")?.trim().is_empty()
+}
+
+priv fn codex_creds_valid(raw: str) -> bool {
+    let t = raw.trim()
+    if t.is_empty() { return false }
+    try {
+        let c = std.json.Cursor.new(t)
+        let top = !c.str_or("token", "")?.trim().is_empty()
+            || !c.str_or("access_token", "")?.trim().is_empty()
+            || !c.str_or("OPENAI_API_KEY", "")?.trim().is_empty()
+        if top { return true }
+        codex_nested_tokens_valid(c)?
+    } catch { std.json.Bad { .. } => false }
+}
+
+priv fn codex_fallback_creds(home: str) -> ProviderAuthInfo needs { std.sys.Fs } {
+    let body = read_file_quiet("${home}/.codex/auth.json")
+    if codex_creds_valid(body) {
+        return ProviderAuthInfo { provider: "codex", state: "signed_in", note: "codex credentials detected" }
+    }
+    ProviderAuthInfo { provider: "codex", state: "signed_out", note: "cli found; sign in via `codex login`" }
+}
+
+priv fn probe_codex_auth(bin: str, home: str) -> ProviderAuthInfo needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if run_auth_cli(bin, "login", "status") is .Some((so, se, ok)) {
+        let parsed = parse_codex_auth_status(so, se, ok)
+        if parsed.state != "unknown" { return parsed }
+    }
+    codex_fallback_creds(home)
+}
+
+// ---------------------------------------------------------------------------
+// Pure Parser 3: Gemini / Antigravity (Credential Files Only, No Interactive TTY)
+// ---------------------------------------------------------------------------
+
+priv fn gemini_oauth_has_token(raw: str) -> bool {
+    let t = raw.trim()
+    if t.is_empty() { return false }
+    try {
+        let c = std.json.Cursor.new(t)
+        let acc = c.str_or("access_token", "")?.trim()
+        let ref_tok = c.str_or("refresh_token", "")?.trim()
+        !acc.is_empty() || !ref_tok.is_empty()
+    } catch { std.json.Bad { .. } => false }
+}
+
+priv fn gemini_accounts_has_active(raw: str) -> bool {
+    let t = raw.trim()
+    if t.is_empty() { return false }
+    try {
+        let c = std.json.Cursor.new(t)
+        !c.str_or("active", "")?.trim().is_empty()
+    } catch { std.json.Bad { .. } => false }
+}
+
+pub fn parse_gemini_creds(oauth_json: str, accounts_json: str, has_api_key: bool) -> ProviderAuthInfo {
+    if gemini_oauth_has_token(oauth_json) {
+        return ProviderAuthInfo { provider: "gemini", state: "signed_in", plan: "google", note: "gemini oauth credentials ready" }
+    }
+    if gemini_accounts_has_active(accounts_json) {
+        return ProviderAuthInfo { provider: "gemini", state: "signed_in", plan: "google", note: "google account active" }
+    }
+    if has_api_key {
+        return ProviderAuthInfo { provider: "gemini", state: "signed_in", plan: "api", note: "gemini api key configured" }
+    }
+    ProviderAuthInfo { provider: "gemini", state: "signed_out", note: "cli found; sign in via `gemini`" }
+}
+
+priv fn probe_gemini_auth(bin: str, home: str) -> ProviderAuthInfo needs { std.sys.Fs, std.sys.Env } {
+    let oauth = read_file_quiet("${home}/.gemini/oauth_creds.json")
+    let accounts = read_file_quiet("${home}/.gemini/google_accounts.json")
+    let has_key = !env_non_empty("GEMINI_API_KEY").is_empty()
+    let info = parse_gemini_creds(oauth, accounts, has_key)
+    let is_acp = bin.ends_with("antigravity") || bin.contains("antigravity")
+    if is_acp && info.state == "signed_in" {
+        info.note = "antigravity acp subscription ready"
+    }
+    info
+}
+
+// ---------------------------------------------------------------------------
+// Pure Parser 4: OpenCode (`opencode auth list` + auth.json fast path)
+// ---------------------------------------------------------------------------
+
+priv fn json_object_has_fields(raw: str) -> Option<bool> {
+    let t = raw.trim()
+    if t.is_empty() { return .None }
+    try {
+        let c = std.json.Cursor.new(t)
+        if !(c.kind()? is .Object) { return .None }
+        .Some(c.next_field()?.is_some())
+    } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn parse_opencode_auth_list(stdout: str, stderr: str, exit_ok: bool) -> ProviderAuthInfo {
+    let combined = "${stdout}\n${stderr}"
+    let low = std.text.ascii_lower_str(combined)
+    let empty_auth = low.contains("no authenticated") || low.contains("no credentials") || low.contains("0 credentials")
+    if empty_auth || combined.trim().is_empty() {
+        return ProviderAuthInfo { provider: "opencode", state: "signed_out", plan: "free", note: "free models ready (sign-in optional)" }
+    }
+    if exit_ok && !stdout.trim().is_empty() {
+        return ProviderAuthInfo { provider: "opencode", state: "signed_in", note: "opencode signed-in providers + free models" }
+    }
+    ProviderAuthInfo { provider: "opencode", state: "unknown" }
+}
+
+priv fn opencode_auth_json_path(home: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let primary = "${home}/.local/share/opencode/auth.json"
+    if path_exists(primary) { return primary }
+    let xdg = env_non_empty("XDG_DATA_HOME")
+    if !xdg.is_empty() && home == default_home_dir() {
+        return "${xdg}/opencode/auth.json"
+    }
+    primary
+}
+
+priv fn probe_opencode_auth(bin: str, home: str) -> ProviderAuthInfo needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let raw = read_file_quiet(opencode_auth_json_path(home))
+    match json_object_has_fields(raw) {
+        .Some(true) => return ProviderAuthInfo { provider: "opencode", state: "signed_in", note: "opencode signed-in providers + free models" }
+        .Some(false) => return ProviderAuthInfo { provider: "opencode", state: "signed_out", plan: "free", note: "free models ready (sign-in optional)" }
+        .None => ()
+    }
+    if run_auth_cli(bin, "auth", "list") is .Some((so, se, ok)) {
+        let parsed = parse_opencode_auth_list(so, se, ok)
+        if parsed.state != "unknown" { return parsed }
+    }
+    ProviderAuthInfo { provider: "opencode", state: "signed_out", plan: "free", note: "free models ready (sign-in optional)" }
+}
+
+// ---------------------------------------------------------------------------
+// Public Entry Points
+// ---------------------------------------------------------------------------
+
+priv fn probe_provider_auth_uncached(id: str, bin: str, home: str) -> ProviderAuthInfo needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    match id {
+        "claude" => probe_claude_auth(bin, home)
+        "codex" => probe_codex_auth(bin, home)
+        "gemini" => probe_gemini_auth(bin, home)
+        "opencode" => probe_opencode_auth(bin, home)
+        _ => ProviderAuthInfo { provider: id.clone(), state: "unknown", note: "unsupported provider" }
+    }
+}
+
+pub fn check_provider_auth_at(cache_dir: str, id: str, bin: str, home: str, refresh: bool, now: i64) -> ProviderAuthInfo needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if bin.is_empty() || !path_exists(bin) {
+        return ProviderAuthInfo { provider: id.clone(), state: "missing_cli", note: "${id} cli not found", checked_ms: now }
+    }
+    if !is_known_auth_provider(id) {
+        return ProviderAuthInfo { provider: id.clone(), state: "unknown", note: "unsupported provider", checked_ms: now }
+    }
+    let bin_key = auth_bin_key(bin)
+    if refresh {
+        invalidate_provider_auth_cache_in(cache_dir, id)
+    } else if read_auth_cache(cache_dir, id, bin_key, now) is .Some(cached) {
+        return cached
+    }
+    let info = probe_provider_auth_uncached(id, bin, home)
+    info.checked_ms = now
+    write_auth_cache(cache_dir, id, bin_key, info.clone())
+    info
+}
+
+priv fn fs_now_ms(cache_dir: str) -> i64 needs { std.sys.Fs } {
+    let dir = std.path.join(cache_dir, "cache")
+    let stamp = std.path.join(dir, ".auth-clock")
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text(stamp, "")?
+        let st = std.sys.Fs.lstat(stamp)?
+        st.modified.ns / 1_000_000
+    } catch { std.sys.IoError { .. } => 0 }
+}
+
+pub fn check_provider_auth_in(cache_dir: str, id: str, bin: str, home: str, refresh: bool) -> ProviderAuthInfo needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    check_provider_auth_at(cache_dir, id, bin, home, refresh, fs_now_ms(cache_dir))
+}
+
+pub fn check_provider_auth(id: str, bin: str, home: str, refresh: bool) -> ProviderAuthInfo needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    check_provider_auth_in(default_data_dir(), id, bin, home, refresh)
+}
