@@ -21,6 +21,7 @@ priv struct MigDbAgentMeta {
     section: str
     provider: str
     model: str
+    effort: str = ""
 }
 
 priv struct MigOpenbotMeta {
@@ -292,7 +293,9 @@ priv fn mig_parse_projection_agent(id: str, col_model: str, raw_json: str) -> Op
     let name = try { c.str_or("name", "")? } catch { std.json.Bad { .. } => "" }
     let title = try { c.str_or("title", "")? } catch { std.json.Bad { .. } => "" }
     let desc = try { c.str_or("description", "")? } catch { std.json.Bad { .. } => "" }
-    if mig_looks_secret_text(name, desc) || mig_looks_secret_text("title", title) { return .None }
+    if mig_looks_secret_text("name", name) { return .None }
+    if mig_looks_secret_text("title", title) { title = "" }
+    if mig_looks_secret_text("description", desc) { desc = "" }
     let sec = try { c.str_or("section", "")? } catch { std.json.Bad { .. } => "" }
     let prov = try { c.str_or("provider", "")? } catch { std.json.Bad { .. } => "" }
     let jmodel = try { c.str_or("model", "")? } catch { std.json.Bad { .. } => "" }
@@ -300,6 +303,7 @@ priv fn mig_parse_projection_agent(id: str, col_model: str, raw_json: str) -> Op
     .Some(MigDbAgentMeta {
         id: id.clone(), name: name.trim(), title: title.trim(), description: desc.trim(),
         section: sec.trim(), provider: prov.trim(), model: model,
+        effort: try { c.str_or("reasoningEffort", "")? } catch { std.json.Bad { .. } => "" },
     })
 }
 
@@ -332,7 +336,7 @@ priv fn mig_process_openbot_table(
         let _a = try mig_load_db_agents_table(mut src, tname, mut meta)
     } else if lo == "projection_agents" {
         let _p = try mig_load_db_projection_agents(mut src, tname, mut meta)
-    } else if lo == "memories" || lo == "agent_memories" {
+    } else if lo == "projection_agent_memories" || lo == "memories" || lo == "agent_memories" {
         mig_openbot_memories(mut dst, mut src, tname, dry_run, ts, mut report)?
     } else if lo == "routines" || lo == "cron_jobs" {
         mig_openbot_routines(mut dst, mut src, tname, dry_run, ts, mut report)?

@@ -186,6 +186,9 @@ pub fn export_fleet_bundle(
         agents: agents, sections: sections, channels: channels, routines: routines,
         mcp_servers: mcp_servers, user_tables: user_tables, files: files,
     }
+    if (try fb_collect_history(mut db, mut payload, mut report)) is .Err(e) {
+        return .Err("failed to export history: ${bsqlite.error_text(e)}")
+    }
     report.agents = payload.agents.len().to_i64()
     report.sections = payload.sections.len().to_i64()
     report.channels = payload.channels.len().to_i64()
@@ -285,6 +288,7 @@ priv fn fb_apply_db_payload(
     }
     for r in payload.routines {
         let rt = r.clone()
+        rt.enabled = false
         if rt.created_ms <= 0i64 { rt.created_ms = ts }
         upsert_routine(mut db, rt)?
         report.routines += 1i64
@@ -294,6 +298,7 @@ priv fn fb_apply_db_payload(
             report.mcp_servers += 1i64
         }
     }
+    fb_restore_history(mut db, payload)?
     report.tables = fb_import_user_tables(mut db, payload.user_tables.view_of(), false, mut report)?
 }
 
@@ -348,8 +353,14 @@ pub fn import_fleet_bundle(
         .Err(e) => return .Err(e)
     }
     report.files = written
+    if (try db.exec("BEGIN IMMEDIATE")).is_err() { return .Err("database busy during fleet import") }
     if (try fb_apply_db_payload(mut db, payload, rebased_agents.view_of(), target_root, ts, mut report)) is .Err(e) {
+        let _rollback = try db.exec("ROLLBACK")
         return .Err("failed to apply bundle to database: ${bsqlite.error_text(e)}")
+    }
+    if (try db.exec("COMMIT")).is_err() {
+        let _rollback = try db.exec("ROLLBACK")
+        return .Err("failed to commit fleet import")
     }
     .Ok(report)
 }
@@ -420,7 +431,7 @@ priv fn fb_checklist_http_mcp(s: McpServerConfig, vault: [VaultItemMeta], mut cl
     for k in env_keys {
         if !fb_vault_has_key(vault, k) { missing_keys.push(k.clone()) }
     }
-    let has_named_cred = fb_vault_has_key(vault, s.name) || fb_vault_has_key(vault, s.id)
+    let has_named_cred = fb_vault_has_key(vault, oauth_vault_key_name(s.name))
     let ready = if !env_keys.is_empty() {
         missing_keys.is_empty()
     } else {

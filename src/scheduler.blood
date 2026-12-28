@@ -2,7 +2,7 @@ namespace bloodbot
 
 // ---------------------------------------------------------------------------
 // Cron Routine Scheduler with $0 Pre-Wake Gates
-// Evaluates 5-field UTC cron expressions and gates AI wakes via board_gate
+// Evaluates 5-field UTC cron expressions (optional TZ=<zone> prefix, see cron_tz.blood) and gates AI wakes via board_gate
 // or shell commands before spending any turn.
 // ---------------------------------------------------------------------------
 
@@ -170,10 +170,11 @@ priv fn expand_cron_shorthand(expr: str) -> str {
 }
 
 pub fn cron_matches(expr: str, unix_secs: i64) -> bool {
-    let expanded = expand_cron_shorthand(expr)
+    let (tz, body) = cron_tz_split(expr)
+    let expanded = expand_cron_shorthand(body)
     let fields = split_cron_fields(expanded)
     if fields.len() != 5u64 { return false }
-    let utc = unix_secs_to_utc(unix_secs)
+    let utc = unix_secs_to_utc(cron_local_secs(tz, unix_secs))
     if !cron_field_matches(fields[0], utc.minute, 0, 59, false) { return false }
     if !cron_field_matches(fields[1], utc.hour, 0, 23, false) { return false }
     if !cron_field_matches(fields[2], utc.dom, 1, 31, false) { return false }
@@ -185,7 +186,8 @@ pub fn cron_matches(expr: str, unix_secs: i64) -> bool {
 // and <= `limit_ms` matching `expr`, or 0 when no match exists in the window.
 pub fn cron_next_match_ms(expr: str, after_ms: i64, limit_ms: i64) -> i64 {
     if !cron_is_valid(expr) || limit_ms <= after_ms { return 0i64 }
-    let fields = split_cron_fields(expand_cron_shorthand(expr))
+    let (tz, body) = cron_tz_split(expr)
+    let fields = split_cron_fields(expand_cron_shorthand(body))
     if fields.len() != 5u64 { return 0i64 }
     let cur_min = floor_div(after_ms, 60_000i64) + 1i64
     let max_min = floor_div(limit_ms, 60_000i64)
@@ -194,7 +196,7 @@ pub fn cron_next_match_ms(expr: str, after_ms: i64, limit_ms: i64) -> i64 {
     let steps = 0i64
     while cur_min <= stop_min && steps < 20_000i64 {
         steps += 1i64
-        let utc = unix_secs_to_utc(cur_min * 60i64)
+        let utc = unix_secs_to_utc(cron_local_secs(tz, cur_min * 60i64))
         let day_ok = cron_field_matches(fields[3], utc.month, 1, 12, false)
             && cron_field_matches(fields[2], utc.dom, 1, 31, false)
             && cron_field_matches(fields[4], utc.dow, 0, 6, true)
@@ -246,7 +248,10 @@ priv fn cron_field_valid(field: str, min_v: i64, max_v: i64, is_dow: bool) -> bo
 }
 
 pub fn cron_is_valid(expr: str) -> bool {
-    let t = expr.trim()
+    let (tz, t) = cron_tz_split(expr)
+    if expr.trim().starts_with("TZ=") || expr.trim().starts_with("CRON_TZ=") {
+        if !tz_is_supported(tz) { return false }
+    }
     if t.is_empty() { return false }
     let fields = split_cron_fields(expand_cron_shorthand(t))
     if fields.len() != 5u64 { return false }
@@ -284,13 +289,16 @@ priv fn run_shell_gate(gate_cmd: str) -> bool needs { std.sys.Process, std.sys.E
     let cmd = std.sys.command("sh") // clot-ok: routine gate command calls scrub_child_env with timeout
     std.sys.arg(mut cmd, "-c")
     std.sys.arg(mut cmd, gate_cmd)
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
     scrub_child_env(mut cmd)
     std.sys.timeout(mut cmd, GATE_CMD_TIMEOUT_NS)
     try {
         let out = std.sys.Process.run_status(cmd)?
         if out.timed_out { return false }
         match out.status {
-            .Code(c) => c == 0u8
+            // Exit 0 passes unless an OpenBot-style check answered {"wakeAgent": false}.
+            .Code(c) => c == 0u8 && !is_quiet_skip_output(0i64, out.stdout)
             .Signal(_) | .Unknown => false
         }
     } catch {

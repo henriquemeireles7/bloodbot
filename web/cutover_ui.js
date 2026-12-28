@@ -8,7 +8,7 @@ const _cuFail = (r, fallback) => { if (!r || r.ok === false || r.error) { toast(
 function _cuWrap(name, after) {
   const orig = window[name];
   if (typeof orig !== 'function' || orig._cu) return;
-  const wrapped = async function (...args) { const res = await orig.apply(this, args); try { await after(...args); } catch {} return res; };
+  const wrapped = async function (...args) { const res = await orig.apply(this, args); try { await after(...args); } catch (err) { toast('Could not update this view'); } return res; };
   wrapped._cu = true; window[name] = wrapped;
 }
 
@@ -39,7 +39,7 @@ function cuRenderTree() {
     return `<button type="button" class="cu-th${t.id === S.curThread ? ' on' : ''}" data-th="${esc(t.id)}" title="${esc(t.title)}"><span class="cu-th-t">${esc(t.title || 'New chat')}</span>${from ? `<span class="cu-from">↪ ${esc(from)}</span>` : ''}</button>`;
   }).join('');
   tree.addEventListener('click', (e) => { const b = e.target.closest('[data-th]'); if (!b) return; e.stopPropagation(); openThread(b.dataset.th); });
-  row.after(tree);
+  (row.closest('.pin-grid') || row).after(tree);
 }
 
 // 2. Bulk archive in the chats popover (POST /api/threads/archive).
@@ -53,24 +53,29 @@ function cuEnsureArchiveBar() {
 }
 function cuDecorateList() {
   const list = _cuEl('c-list'); if (!list) return;
+  if (CU.agent !== S.curAgent || !list.querySelector('[data-thread-id]')) {
+    CU.agent = S.curAgent; CU.picked.clear(); CU.select = false;
+  }
   _cuEl('cu-sel-btn').textContent = CU.select ? 'Cancel' : 'Select';
   _cuEl('cu-arch-go').style.display = CU.select && CU.picked.size ? '' : 'none';
   _cuEl('cu-arch-go').textContent = `Archive selected (${CU.picked.size})`;
   const items = [...list.querySelectorAll(':scope > .item')];
-  items.forEach((it, i) => {
+  const byId = new Map((S.threads || []).map(t => [t.id, t]));
+  items.forEach((it) => {
     it.querySelector('.cu-pick')?.remove();
-    const t = (S.threads || [])[i]; if (!CU.select || !t || t.archived) return;
+    const t = byId.get(it.dataset.threadId); if (!CU.select || !t || t.archived) return;
     const cb = document.createElement('input'); cb.type = 'checkbox'; cb.className = 'cu-pick'; cb.checked = CU.picked.has(t.id);
     cb.onclick = (e) => { e.stopPropagation(); cb.checked ? CU.picked.add(t.id) : CU.picked.delete(t.id); cuDecorateList(); };
     it.prepend(cb);
   });
 }
 async function cuArchivePicked() {
-  const threadIds = [...CU.picked]; if (!threadIds.length) return;
+  if (CU.agent !== S.curAgent) return;
+  const threadIds = [..._cuEl('c-list').querySelectorAll('[data-thread-id]')].map(it => it.dataset.threadId).filter(id => CU.picked.has(id)); if (!threadIds.length) return;
   const r = await api('/api/threads/archive', { method: 'POST', body: JSON.stringify({ threadIds }) });
   if (_cuFail(r, 'Could not archive chats')) return;
-  toast(`Archived ${threadIds.length} chat${threadIds.length === 1 ? '' : 's'}`);
-  CU.select = false; CU.picked.clear(); loadThreads(true);
+  toast(`Archived ${r.archived} chat${r.archived === 1 ? '' : 's'}`);
+  CU.select = false; CU.picked.clear(); loadThreads(false);
 }
 
 // 3. Channel lead agent: answers when nobody is @mentioned (Founder To-Do style).
@@ -99,6 +104,7 @@ async function cuDecorateMcpRows() {
   for (const row of rows) {
     const name = row.querySelector('strong')?.textContent || ''; if (!name) continue;
     row.querySelector('.cu-oauth')?.remove();
+    row.querySelector('[data-act="test"]')?.remove();
     const on = !!map[name]?.connected;
     const box = document.createElement('span'); box.className = 'row cu-oauth';
     box.innerHTML = `<span class="badge ${on ? 'ok' : 'wr'}">${on ? 'signed in' : 'sign-in needed'}</span><button class="xs${on ? '' : ' pri'}" type="button">${on ? 'Disconnect' : 'Sign in'}</button>`;
@@ -106,8 +112,13 @@ async function cuDecorateMcpRows() {
     row.querySelector('.row.sp .row')?.prepend(box);
   }
 }
-async function cuOauthStart(name) {
-  const r = await api(`/api/mcp/${encodeURIComponent(name)}/oauth/start`, { method: 'POST', body: '{}' });
+async function cuOauthStart(name, client_id = '') {
+  const r = await api(`/api/mcp/${encodeURIComponent(name)}/oauth/start`, { method: 'POST', body: JSON.stringify({ client_id }) });
+  if (!client_id && String(r?.error || '').includes('client_id required')) {
+    const id = prompt('Enter the public OAuth client ID for ' + name + '. Leave out the client secret.');
+    if (id?.trim()) return cuOauthStart(name, id.trim());
+    return;
+  }
   if (_cuFail(r, 'Could not start sign-in') || !r.authorize_url) return;
   window.open(r.authorize_url, '_blank', 'noopener');
   toast(`Finish signing in to ${name} in the new tab`);
@@ -127,22 +138,23 @@ function cuEnsureMoveCard() {
   const hub = _cuEl('hub-card'); if (!hub || _cuEl('cu-move-card')) return;
   const day = new Date().toISOString().slice(0, 10);
   const card = document.createElement('div'); card.className = 'card'; card.id = 'cu-move-card';
-  card.innerHTML = `<h3><span>Move to another server</span><span class="badge in">no secrets</span></h3>
-<div class="muted">Export agents, sections, channels, routines, MCP servers and tables into one checked bundle. Secrets, cookies and vaults are never included: sign in again on the new server.</div>
+  card.innerHTML = `<h3><span>Move to another server</span><span class="badge in">private bundle</span></h3>
+<div class="muted">This private file includes filtered chats, memories, tables, agents, channels, routines and integration settings. Restore into an empty folder and sign in again.</div>
 <div class="row nw"><input id="cu-exp-path" value="/tmp/bloodbot-fleet-${day}.json"><button class="sm pri" type="button" id="cu-exp-go">Export</button></div>
-<div class="row nw"><input id="cu-imp-path" placeholder="/tmp/bloodbot-fleet-….json"><input id="cu-imp-root" placeholder="OpenBot folder (optional)" style="max-width:220px"><button class="sm" type="button" id="cu-imp-dry">Preview</button><button class="sm bad" type="button" id="cu-imp-go">Import</button></div>
+<div class="row nw"><input id="cu-imp-path" placeholder="/tmp/bloodbot-fleet-….json"><input id="cu-imp-root" placeholder="New OpenBot folder" style="max-width:220px"><button class="sm" type="button" id="cu-imp-dry">Preview</button><button class="sm bad" type="button" id="cu-imp-go">Import</button></div>
 <div id="cu-move-out" class="col"></div>
 <h3 style="margin-top:10px"><span>Sign-in checklist</span><button class="xs" type="button" id="cu-cl-go">↻</button></h3><div id="cu-cl" class="col"></div>`;
   hub.after(card);
   _cuEl('cu-exp-go').onclick = () => cuFleet('/api/fleet/export', { out_path: _cuEl('cu-exp-path').value.trim() });
   _cuEl('cu-imp-dry').onclick = () => cuFleet('/api/fleet/import', cuImportBody(true));
-  _cuEl('cu-imp-go').onclick = () => { if (confirm('Import this bundle into this server? Existing agents with the same ids are kept.')) cuFleet('/api/fleet/import', cuImportBody(false)); };
+  _cuEl('cu-imp-go').onclick = () => { if (confirm('Import this bundle into this server? This can replace agents and settings with matching IDs. Routines will be paused.')) cuFleet('/api/fleet/import', cuImportBody(false)); };
   _cuEl('cu-cl-go').onclick = cuLoadChecklist;
 }
 function cuImportBody(dry) { return { bundle_path: _cuEl('cu-imp-path').value.trim(), target_root: _cuEl('cu-imp-root').value.trim(), dry_run: dry }; }
 async function cuFleet(path, body) {
   const out = _cuEl('cu-move-out'); out.innerHTML = '<div class="muted">Working…</div>';
-  const r = await api(path, { method: 'POST', body: JSON.stringify(body) });
+  if (path.endsWith('/import') && !body.target_root) { out.textContent = 'Enter a new OpenBot folder first.'; return; }
+  const r = await api(path, { method: 'POST', body: JSON.stringify(body) }).catch(() => null);
   if (!r || r.ok === false || r.error) { out.innerHTML = `<div class="badge bad">${esc(r?.error || 'Failed')}</div>`; return; }
   const mode = r.dry_run ? 'Preview only, nothing written' : 'Done';
   const counts = ['agents', 'sections', 'channels', 'routines', 'mcp_servers', 'tables', 'files'].map((k) => `${k.replace('_', ' ')}: <strong>${fmtN(r[k])}</strong>`).join(' · ');
@@ -162,6 +174,7 @@ function cuBoot() {
   cuEnsureArchiveBar();
   _cuWrap('renderAgentList', () => cuRenderTree());
   _cuWrap('loadThreads', async () => { cuEnsureArchiveBar(); cuDecorateList(); await cuLoadDeliveries(); cuRenderTree(); });
+  _cuWrap('searchMsgs', cuDecorateList);
   _cuWrap('openThread', () => cuRenderTree());
   _cuWrap('cxOpenChannelSettings', () => cuAddLeadPicker());
   _cuWrap('loadVaultTab', async () => { cuEnsureMoveCard(); await cuDecorateMcpRows(); cuLoadChecklist(); });

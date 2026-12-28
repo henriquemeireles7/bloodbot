@@ -368,6 +368,7 @@ pub fn oauth_refresh_token(mut db: bsqlite.Database, server_name: str, now: i64)
         return .Err(oauth_redact_err("OAuth token refresh failed (HTTP ${rep.status})", b.refresh_token, b.access_token))
     }
     let updated = oa_parse_token_bundle(rep.body, valid_ep, b.client_id, b.refresh_token, b.scope, now)?
+    updated.server_url = b.server_url.clone()
     let _ = oauth_save_token_bundle(mut db, server_name, updated.clone(), now)?
     .Ok(updated.access_token)
 }
@@ -396,6 +397,9 @@ pub fn oauth_extract_jsonrpc_body(content_type: str, body: str) -> Result<str, s
 /// Calls a remote HTTP MCP server with an auto-refreshed OAuth Bearer token,
 /// supporting both `application/json` and `text/event-stream` (SSE) responses.
 pub fn mcp_http_jsonrpc_call(mut db: bsqlite.Database, server_name: str, server_url: str, method: str, params_json: str, now: i64) -> Result<str, str> needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if oauth_load_token_bundle_internal(mut db, server_name) is .Some(b) && b.server_url != server_url {
+        return .Err("MCP address changed, sign in again")
+    }
     let token = oauth_refresh_token(mut db, server_name, now)?
     let res = mcp_http_session_call(server_url, token, "", method, params_json, false)?
     .Ok(res.0)
@@ -537,6 +541,7 @@ priv fn oa_handle_callback(mut db: bsqlite.Database, req: HttpRequest) -> HttpRe
         .Ok(b) => b
         .Err(e) => return oa_html_page(502u16, "MCP Sign-In Failed", e)
     }
+    bundle.server_url = p.server_url.clone()
     match oauth_save_token_bundle(mut db, p.server_name, bundle, now) {
         .Ok(_) => oa_html_page(200u16, "MCP Server Connected", "Connected ${p.server_name} securely to BloodBot Vault. You may close this tab.")
         .Err(e) => oa_html_page(500u16, "MCP Sign-In Failed", e)

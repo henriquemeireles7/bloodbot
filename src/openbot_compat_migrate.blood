@@ -95,6 +95,7 @@ pub fn ob_save_channel_meta_with_lead(mut dst: bsqlite.Database, channel_id: str
         sql_text(instructions), sql_int(ts), sql_text(lead_agent_id.trim()),
     ]
     let _ = db_exec_params_retry(mut dst, sql, params.view_of())?
+    let _lead = set_channel_lead(mut dst, channel_id, lead_agent_id, ts)?
 }
 
 pub fn ob_get_channel_lead(mut db: bsqlite.Database, channel_id: str) -> str needs { std.sys.Fs } {
@@ -374,7 +375,7 @@ pub fn ob_migrate_thread_messages(
 
 priv fn obm_is_safe_mcp_col(col_low: str) -> bool {
     match col_low {
-        "id" | "server_id" | "name" | "title" | "transport" | "type" | "kind"
+        "id" | "server_id" | "mcp_server_id" | "name" | "title" | "transport" | "type" | "kind"
         | "url" | "endpoint" | "command" | "cmd" | "binary" | "args" | "args_json"
         | "enabled" | "active" | "scope" | "created_ms" | "created_at" => true
         _ => false
@@ -463,7 +464,7 @@ priv fn obm_import_mcp_table(mut dst: bsqlite.Database, mut src: bsqlite.Databas
     let col_sql = std.text.join(quoted_cols, ", ")
     let .Ok(rs) = try src.query("SELECT ${col_sql} FROM ${qname}") else { return } // clot-ok: allowlisted non-secret columns quoted via tbl_quote_ident
 
-    let i_id = mig_col_idx(cols_low, ["id", "server_id"])
+    let i_id = mig_col_idx(cols_low, ["id", "server_id", "mcp_server_id"])
     let i_nm = mig_col_idx(cols_low, ["name", "title"])
     let i_tr = mig_col_idx(cols_low, ["transport", "type", "kind"])
     let i_ur = mig_col_idx(cols_low, ["url", "endpoint"])
@@ -506,7 +507,7 @@ pub fn ob_migrate_mcp_servers_safe(
 ) needs { std.sys.Fs, std.sys.Clock } {
     for tname in obm_list_safe_tables(mut src) {
         let lo = tbl_ascii_lower(tname)
-        if lo == "mcp_servers" || lo == "mcp_registry" || lo == "external_mcp_servers" {
+        if lo == "projection_mcp_servers" || lo == "mcp_servers" || lo == "mcp_registry" || lo == "external_mcp_servers" {
             obm_import_mcp_table(mut dst, mut src, tname, dry_run, ts, mut report)
         }
     }
@@ -577,7 +578,8 @@ priv fn obm_import_mcp_json_file(
     }
 }
 
-/// Single entry point for v2 migration extras (channels, thread messages, safe MCP servers).
+/// Single entry point for v2 migration extras (channels, thread messages, safe MCP servers)
+/// plus OpenBot's live projection_* channels, threads and routines.
 pub fn ob_migrate_v2_extras(
     mut dst: bsqlite.Database,
     openbot_dir: str,
@@ -598,6 +600,7 @@ pub fn ob_migrate_v2_extras(
                 ob_migrate_channels(mut dst, mut src, dry_run, ts, mut report)
                 ob_migrate_thread_messages(mut dst, mut src, dry_run, ts, mut report)
                 ob_migrate_mcp_servers_safe(mut dst, mut src, dry_run, ts, mut report)
+                ob_migrate_projection(mut dst, mut src, openbot_dir, dry_run, ts, mut report)
                 bsqlite.Database.close(move src)
             }
             .Err(e) => {

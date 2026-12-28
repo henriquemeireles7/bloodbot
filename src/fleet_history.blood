@@ -1,0 +1,100 @@
+namespace bloodbot
+
+// Only user-visible text is portable. Provider sessions, traces, tool calls
+// and executable check scripts stay on the original machine.
+@derive(std.Json, Eq, Show)
+pub struct FleetChannelSettings {
+    pub meta: ChannelMeta
+    pub lead: str
+}
+
+priv fn fb_collect_history(mut db: bsqlite.Database, mut p: FleetBundlePayload, mut report: FleetBundleReport) needs { std.sys.Fs } fails { bsqlite.Error } {
+    for ch in p.channels {
+        let meta = get_channel_meta(mut db, ch.id)?
+        meta.instructions = obp_safe_text("instructions", meta.instructions, OBM_MAX_INSTR_BYTES) ?? ""
+        p.channel_settings.push(FleetChannelSettings { meta: meta, lead: get_channel_lead(mut db, ch.id)? })
+        for msg in list_channel_messages(mut db, ch.id, 1000000i64)? {
+            if mig_looks_secret_text(msg.author, msg.body) { report.skipped_sensitive += 1i64; continue }
+            let copy = msg.clone()
+            copy.body = ob_redact_text(msg.body)
+            p.channel_posts.push(copy)
+        }
+    }
+    for r in p.routines {
+        let m = get_routine_meta(mut db, r.id)
+        p.routine_limits.push(RoutineMeta { routine_id: r.id.clone(), ends_at_ms: m.ends_at_ms })
+    }
+    for t in list_threads(mut db, "")? {
+        let copy = t.clone()
+        copy.provider_session_id = ""
+        copy.status = "idle"
+        copy.title = obp_safe_text("title", t.title, 1024u64) ?? "Imported thread"
+        p.threads.push(copy)
+    }
+    let rs = db.query("SELECT id, thread_id, agent_id, role, content, created_ms FROM bb_messages WHERE role IN ('user','assistant') ORDER BY created_ms, rowid")?
+    for row in rs.rows {
+        let body = row_str(row, 4u64)
+        if mig_looks_secret_text("", body) { report.skipped_sensitive += 1i64; continue }
+        p.messages.push(Message {
+            id: row_str(row, 0u64), thread_id: row_str(row, 1u64), agent_id: row_str(row, 2u64),
+            role: row_str(row, 3u64), content: ob_redact_text(body), created_ms: row_i64(row, 5u64),
+        })
+    }
+    for m in list_memories(mut db, "")? {
+        if mig_looks_secret_text(m.label, m.content) { report.skipped_sensitive += 1i64; continue }
+        let copy = m.clone()
+        copy.content = ob_redact_text(m.content)
+        p.memories.push(copy)
+    }
+}
+
+priv fn fb_restore_history(mut db: bsqlite.Database, p: FleetBundlePayload) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    for s in p.channel_settings {
+        ob_save_channel_meta_with_lead(mut db, s.meta.channel_id, s.meta.members.view_of(), s.meta.instructions, s.lead, s.meta.updated_ms)?
+    }
+    for m in p.channel_posts {
+        // Historical inserts must not wake a live channel wait.
+        let vals: Vec<bsqlite.OwnedVal> = [sql_text(m.id), sql_text(m.channel_id), sql_text(m.author), sql_text(m.body), sql_int(m.created_ms)]
+        let _ = db_exec_params_retry(mut db, "INSERT OR IGNORE INTO bb_channel_messages (id,channel_id,author,body,created_ms) VALUES (?,?,?,?,?)", vals.view_of())?
+    }
+    for meta in p.routine_limits { upsert_routine_meta(mut db, meta)? }
+    for t in p.threads {
+        let copy = t.clone()
+        copy.provider_session_id = ""
+        copy.status = "idle"
+        create_thread(mut db, copy)?
+    }
+    for m in p.messages {
+        if m.role == "user" || m.role == "assistant" { add_message(mut db, m)? }
+    }
+    for m in p.memories { add_memory(mut db, m)? }
+}
+
+priv fn fb_cell_wire(v: bsqlite.OwnedVal) -> str {
+    match v {
+        .Null => "n"
+        .Blob(bs) => "b${std.enc.hex_str(bs.view_of())}"
+        .Int(n) => "i${n}"
+        .Real(f) => "r${f}"
+        .Text(bs) => "t${std.text.from_utf8_lossy(bs.view_of())}"
+    }
+}
+
+priv fn fb_parse_cell(cell: str) -> Option<bsqlite.OwnedVal> {
+    if cell.is_empty() { return .None }
+    let body = cell[1u64..cell.len()].clone()
+    if cell == "n" { return .Some(bsqlite.OwnedVal.Null) }
+    if cell.starts_with("t") { return .Some(sql_text(body)) }
+    if cell.starts_with("i") || cell.starts_with("r") {
+        if obt_parse_num_param(body) is .Ok(v) { return .Some(v) }
+        return .None
+    }
+    if !cell.starts_with("b") || body.len() % 2u64 != 0u64 || !ra_is_valid_hex(body, 0u64, body.len()) { return .None }
+    let bytes: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < body.len() {
+        bytes.push(ra_hex_nibble(body.byte(i)) * 16u8 + ra_hex_nibble(body.byte(i + 1u64)))
+        i += 2u64
+    }
+    .Some(bsqlite.OwnedVal.Blob(bytes))
+}

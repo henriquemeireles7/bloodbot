@@ -37,8 +37,9 @@ priv fn mrp_find(mut db: bsqlite.Database, key: str) -> Option<McpServerConfig> 
 }
 
 // A server with no stored OAuth bundle is treated as public (no token).
-priv fn mrp_token(mut db: bsqlite.Database, name: str, now: i64) -> Result<str, str> needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
-    if oauth_load_token_bundle_internal(mut db, name) is .None { return .Ok("") }
+priv fn mrp_token(mut db: bsqlite.Database, name: str, url: str, now: i64) -> Result<str, str> needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let .Some(bundle) = oauth_load_token_bundle_internal(mut db, name) else { return .Ok("") }
+    if bundle.server_url != url { return .Err("MCP address changed, sign in again") }
     oauth_refresh_token(mut db, name, now)
 }
 
@@ -62,7 +63,7 @@ pub fn mrp_unwrap_rpc(body: str) -> (bool, str) {
 priv fn mrp_rpc(mut db: bsqlite.Database, key: str, method: str, params: str, now: i64) -> (bool, str) needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let .Some(srv) = mrp_find(mut db, key) else { return (false, "No HTTP MCP server named ${key}; see remote_mcp_servers") }
     let url = oauth_extract_mcp_http_url(srv)
-    let token = match mrp_token(mut db, srv.name, now) { .Ok(t) => t, .Err(e) => return (false, e) }
+    let token = match mrp_token(mut db, srv.name, url, now) { .Ok(t) => t, .Err(e) => return (false, e) }
     let init = "{\"protocolVersion\":\"${MRP_PROTOCOL_VERSION}\",\"capabilities\":{},\"clientInfo\":{\"name\":\"bloodbot\",\"version\":\"0.5\"}}"
     let sid = match mcp_http_session_call(url, token, "", "initialize", init, false) {
         .Ok(r) => r.1

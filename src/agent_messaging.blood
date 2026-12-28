@@ -569,6 +569,9 @@ pub fn am_send_message_opts(
     let clean_paths = match am_validate_paths(req.paths.view_of(), default_data_dir()) { .Ok(v) => v, .Err(e) => return .Err(e) }
     let (from_id, from_name) = am_sender_identity(mut db, req.from_agent)
     let origin_opt = am_lookup_origin(mut db, req.reply_to_id, from_id)
+    if origin_opt is .Some(origin) && origin.to_agent != from_id {
+        return .Err("only the recipient can reply to this message")
+    }
     let eff_depth = am_compute_depth(req.depth, origin_opt.clone())
     if eff_depth >= AM_MAX_DEPTH { return .Err("anti-loop depth limit (${AM_MAX_DEPTH}) reached") }
     let auto_reply = am_resolve_auto_reply(mut db, origin_opt, from_id)

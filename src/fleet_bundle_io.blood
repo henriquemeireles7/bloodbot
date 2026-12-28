@@ -33,12 +33,17 @@ pub struct FleetBundleMcp {
 
 @derive(std.Json, Eq, Show)
 pub struct FleetBundleCol {
+    pub required: bool = false
+    pub default_literal: str = ""
+    pub pk_rank: i64 = 0
     pub name: str
     pub col_type: str = "TEXT"
 }
 
 @derive(std.Json, Eq, Show)
 pub struct FleetBundleTable {
+    pub typed: bool = false
+    pub indexes: Vec<FleetIndex> = []
     pub name: str
     pub columns: Vec<FleetBundleCol> = []
     pub ddl: str = ""
@@ -53,6 +58,12 @@ pub struct FleetBundleFile {
 
 @derive(std.Json, Eq, Show)
 pub struct FleetBundlePayload {
+    pub threads: Vec<Thread> = []
+    pub messages: Vec<Message> = []
+    pub memories: Vec<Memory> = []
+    pub channel_settings: Vec<FleetChannelSettings> = []
+    pub channel_posts: Vec<ChannelMessage> = []
+    pub routine_limits: Vec<RoutineMeta> = []
     pub agents: Vec<Agent> = []
     pub sections: Vec<FleetBundleSection> = []
     pub channels: Vec<Channel> = []
@@ -381,9 +392,32 @@ priv fn fb_collect_files(openbot_root: str, mut report: FleetBundleReport) -> Ve
     files
 }
 
+priv fn fb_allowed_document(rel: str) -> bool {
+    let parts = rel.split("/")
+    let start = 0u64
+    if rel.starts_with("Shared/") { start = 1u64 }
+    if rel.starts_with("Agents/agent-") { start = 2u64 }
+    if start > 0u64 && parts.len() == start + 1u64 { return parts[start] == "AGENTS.md" }
+    if parts.len() != start + 4u64 { return false }
+    return parts[start] == ".agents" && parts[start + 1u64] == "skills" && parts[start + 3u64] == "SKILL.md"
+}
+
 priv fn fb_validate_all_files(files: [FleetBundleFile]) -> Result<bool, str> {
     for f in files {
         if fb_validate_rel_path(f.rel_path) is .Err(e) { return .Err(e) }
+        if !fb_allowed_document(f.rel_path) { return .Err("unexpected file in fleet bundle") }
+    }
+    .Ok(true)
+}
+
+priv fn fb_check_destination(root: str, rel: str) -> Result<bool, str> needs { std.sys.Fs } {
+    let dst = root.clone()
+    for part in rel.split("/") {
+        dst = std.path.join(dst, part)
+        if fb_is_symlink(dst) { return .Err("refusing symlink in target path: ${rel}") }
+    }
+    if (try { std.sys.Fs.exists(dst)? } catch { std.sys.IoError { .. } => true }) {
+        return .Err("refusing to overwrite an existing file: ${rel}")
     }
     .Ok(true)
 }
@@ -420,6 +454,12 @@ priv fn fb_write_one_file(real_target: str, target_root: str, f: FleetBundleFile
 
 priv fn fb_write_bundle_files(target_root: str, files: [FleetBundleFile], agents: [Agent]) -> Result<i64, str> needs { std.sys.Fs } {
     let troot = fb_strip_trailing_slash(target_root)
+    if fb_is_symlink(troot) || fb_is_symlink(std.path.join(troot, "Agents")) || fb_is_symlink(std.path.join(troot, "Shared")) {
+        return .Err("refusing a symlinked layout")
+    }
+    for f in files {
+        if fb_check_destination(troot, f.rel_path) is .Err(e) { return .Err(e) }
+    }
     try {
         std.sys.Fs.make_dir_all(std.path.join(troot, "Shared"))?
         std.sys.Fs.make_dir_all(std.path.join(troot, "Agents"))?
@@ -428,7 +468,7 @@ priv fn fb_write_bundle_files(target_root: str, files: [FleetBundleFile], agents
     }
     let real_target = ags_resolve_path(troot)
     for a in agents {
-        if a.id.starts_with("agent-") && !fb_has_traversal(a.id) && !mig_is_forbidden_path(a.id) {
+        if a.id.starts_with("agent-") && !a.id.contains("/") && !fb_has_traversal(a.id) && !mig_is_forbidden_path(a.id) {
             let ag_dir = std.path.join(std.path.join(troot, "Agents"), a.id)
             let _mk = try std.sys.Fs.make_dir_all(ag_dir)
         }
@@ -461,7 +501,7 @@ priv fn fb_dump_one_table(mut db: bsqlite.Database, tname: str, mut report: Flee
         }
         let ctype = mig_safe_col_type(row_str(row, 2u64))
         let qc = fb_quote_ident(cname)
-        cols.push(FleetBundleCol { name: cname, col_type: ctype.clone() })
+        cols.push(mig_schema_col(row))
         defs.push("${qc} ${ctype}")
         sel_cols.push(qc)
     }
@@ -476,7 +516,7 @@ priv fn fb_dump_one_table(mut db: bsqlite.Database, tname: str, mut report: Flee
         for v in r.vals {
             let txt = val_to_str(v)
             if !txt.is_empty() && mig_looks_secret_text("", txt) { has_sec = true; break }
-            cells.push(txt)
+            cells.push(fb_cell_wire(v))
         }
         if has_sec {
             report.skipped_sensitive += 1i64
@@ -484,7 +524,7 @@ priv fn fb_dump_one_table(mut db: bsqlite.Database, tname: str, mut report: Flee
         }
         rows_out.push(cells)
     }
-    .Some(FleetBundleTable { name: tname.clone(), columns: cols, ddl: ddl, rows: rows_out })
+    .Some(FleetBundleTable { typed: true, indexes: mig_read_indexes(mut db, tname)?, name: tname.clone(), columns: cols, ddl: ddl, rows: rows_out })
 }
 
 priv fn fb_export_user_tables(mut db: bsqlite.Database, mut report: FleetBundleReport) -> Vec<FleetBundleTable> needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -513,13 +553,17 @@ priv fn fb_bind_cell(col_type: str, cell: str) -> bsqlite.OwnedVal {
     sql_text(cell)
 }
 
-priv fn fb_row_clean_params(cols: [FleetBundleCol], row: [str]) -> Option<Vec<bsqlite.OwnedVal>> {
+priv fn fb_row_clean_params(cols: [FleetBundleCol], row: [str], typed: bool) -> Option<Vec<bsqlite.OwnedVal>> {
     if row.len() != cols.len() { return .None }
     let params: Vec<bsqlite.OwnedVal> = []
     for i in 0u64..cols.len() {
         let cell = row[i].clone()
-        if !cell.is_empty() && mig_looks_secret_text("", cell) { return .None }
-        params.push(fb_bind_cell(cols[i].col_type, cell))
+        let v = if typed {
+            let .Some(parsed) = fb_parse_cell(cell) else { return .None }
+            parsed
+        } else { fb_bind_cell(cols[i].col_type, cell) }
+        if mig_looks_secret_text("", val_to_str(v)) { return .None }
+        params.push(v)
     }
     .Some(params)
 }
@@ -530,7 +574,6 @@ priv fn fb_import_one_table(mut db: bsqlite.Database, tbl: FleetBundleTable, dry
         return false
     }
     let safe_cols: Vec<FleetBundleCol> = []
-    let defs: Vec<str> = []
     let names: Vec<str> = []
     let phs: Vec<str> = []
     for col in tbl.columns {
@@ -538,26 +581,30 @@ priv fn fb_import_one_table(mut db: bsqlite.Database, tbl: FleetBundleTable, dry
             report.skipped_sensitive += 1i64
             continue
         }
-        let ctype = mig_safe_col_type(col.col_type)
         let qc = fb_quote_ident(col.name)
-        safe_cols.push(FleetBundleCol { name: col.name.clone(), col_type: ctype.clone() })
-        defs.push("${qc} ${ctype}")
+        safe_cols.push(col.clone())
         names.push(qc)
         phs.push("?")
     }
     if safe_cols.is_empty() { return false }
+    if mig_table_exists(mut db, tbl.name)? {
+        report.notes.push("skipped existing table: ${tbl.name}")
+        return false
+    }
     if dry_run { return true }
+    let defs = mig_schema_defs(safe_cols.view_of())
     let qname = fb_quote_ident(tbl.name)
     let ddl = "CREATE TABLE IF NOT EXISTS ${qname} (${std.text.join(defs, ", ")})"
     let _ = db_exec_retry(mut db, ddl)?
     let ins_sql = "INSERT OR IGNORE INTO ${qname} (${std.text.join(names, ", ")}) VALUES (${std.text.join(phs, ", ")})"
     for row in tbl.rows {
-        let .Some(params) = fb_row_clean_params(safe_cols.view_of(), row.view_of()) else {
+        let .Some(params) = fb_row_clean_params(safe_cols.view_of(), row.view_of(), tbl.typed) else {
             report.skipped_sensitive += 1i64
             continue
         }
         let _ = db_exec_params_retry(mut db, ins_sql, params.view_of())?
     }
+    mig_apply_indexes(mut db, tbl.name, tbl.indexes.view_of())?
     true
 }
 

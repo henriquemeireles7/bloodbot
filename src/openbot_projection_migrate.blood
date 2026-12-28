@@ -1,0 +1,515 @@
+namespace bloodbot
+
+// ---------------------------------------------------------------------------
+// migrate-openbot v3: OpenBot's real event-sourced `projection_*` layout.
+// Live OpenBot keeps channels, threads and routines in projection tables
+// (JSON payload columns), not in plain `channels` / `messages` tables, so the
+// generic v2 importer saw none of them. This reads them read-only:
+//   projection_channels + projection_channel_messages -> bb_channels(+meta) / bb_channel_messages
+//   projection_threads (+ projection_agent_threads.archived_at) + projection_thread_messages
+//       -> bb_threads / bb_messages (people-facing turns only, never tool traces)
+//   projection_agent_routines + projection_routine_triggers -> bb_routines (+ meta)
+// Routines import PAUSED so OpenBot and bloodbot never double-wake an agent
+// during cutover. Secret-looking rows are skipped; kept text is redacted.
+// ---------------------------------------------------------------------------
+
+priv struct ObpCounts {
+    found: i64 = 0
+    imported: i64 = 0
+    skipped: i64 = 0
+}
+
+priv fn obp_note(mut report: MigrationReport, kind: str, dry_run: bool, c: ObpCounts) {
+    if dry_run {
+        report.notes.push("found openbot ${kind}: ${c.found} (${c.skipped} skipped)")
+    } else {
+        report.notes.push("imported openbot ${kind}: ${c.imported}/${c.found} (${c.skipped} skipped)")
+    }
+}
+
+priv fn obp_has_table(mut src: bsqlite.Database, name: str) -> bool needs { std.sys.Fs } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(name)]
+    match try src.query_params("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1", p) {
+        .Ok(rs) => !rs.rows.is_empty()
+        .Err(_) => false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ISO-8601 -> epoch ms (`2026-12-15T06:39:13.399Z`, `2026-12-28T11:26:00+01:00`)
+// ---------------------------------------------------------------------------
+
+priv fn obp_num(s: str, a: u64, b: u64) -> i64 {
+    if b > s.len() || a >= b { return -1i64 }
+    try { std.num.parse_i64(s[a..b])? } catch { _ => -1i64 }
+}
+
+priv fn obp_frac_ms(s: str, start: u64) -> (i64, u64) {
+    let i = start
+    let ms: i64 = 0i64
+    let digits: i64 = 0i64
+    while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' {
+        if digits < 3i64 {
+            ms = ms * 10i64 + (s.byte(i) - '0').to_i64()
+            digits += 1i64
+        }
+        i += 1u64
+    }
+    while digits < 3i64 && digits > 0i64 {
+        ms = ms * 10i64
+        digits += 1i64
+    }
+    (ms, i)
+}
+
+priv fn obp_zone_secs(s: str, i: u64) -> i64 {
+    if i >= s.len() || s.byte(i) == 'Z' || s.byte(i) == 'z' { return 0i64 }
+    let sign: i64 = if s.byte(i) == '-' { -1i64 } else if s.byte(i) == '+' { 1i64 } else { return 0i64 }
+    let oh = obp_num(s, i + 1u64, i + 3u64)
+    let mm_at = if i + 3u64 < s.len() && s.byte(i + 3u64) == ':' { i + 4u64 } else { i + 3u64 }
+    let om = obp_num(s, mm_at, mm_at + 2u64)
+    if oh < 0i64 { return 0i64 }
+    sign * (oh * 3_600i64 + (if om < 0i64 { 0i64 } else { om }) * 60i64)
+}
+
+priv fn obp_iso_ms(raw: str, fallback: i64) -> i64 {
+    let s = raw.trim()
+    if s.len() < 16u64 { return fallback }
+    let y = obp_num(s, 0u64, 4u64)
+    let mo = obp_num(s, 5u64, 7u64)
+    let d = obp_num(s, 8u64, 10u64)
+    let h = obp_num(s, 11u64, 13u64)
+    let mi = obp_num(s, 14u64, 16u64)
+    if y < 1970i64 || mo < 1i64 || mo > 12i64 || d < 1i64 || d > 31i64 || h < 0i64 || h > 23i64 || mi < 0i64 || mi > 59i64 {
+        return fallback
+    }
+    let i: u64 = 16u64
+    let sec: i64 = 0i64
+    if s.len() >= 19u64 && s.byte(16u64) == ':' {
+        sec = obp_num(s, 17u64, 19u64)
+        if sec < 0i64 { return fallback }
+        i = 19u64
+    }
+    let ms: i64 = 0i64
+    if i < s.len() && s.byte(i) == '.' {
+        let fr = obp_frac_ms(s, i + 1u64)
+        ms = fr.0
+        i = fr.1
+    }
+    let secs = tz_days_from_civil(y, mo, d) * 86_400i64 + h * 3_600i64 + mi * 60i64 + sec - obp_zone_secs(s, i)
+    secs * 1_000i64 + ms
+}
+
+// ---------------------------------------------------------------------------
+// JSON helpers (null-safe)
+// ---------------------------------------------------------------------------
+
+priv fn obp_str(c: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
+    let .Some(v) = c.opt_field(key)? else { return "" }
+    if v.kind()? is .Str { v.as_str()? } else { "" }
+}
+
+priv fn obp_safe_text(label: str, text: str, max_bytes: u64) -> Option<str> {
+    if text.trim().is_empty() || mig_looks_secret_text(label, text) { return .None }
+    .Some(truncate_preview(ob_redact_text(text), max_bytes))
+}
+
+priv fn obp_agent_exists(mut dst: bsqlite.Database, id: str) -> bool needs { std.sys.Fs } {
+    if id.trim().is_empty() { return false }
+    match try get_agent(mut dst, id.trim()) {
+        .Ok(.Some(_)) => true
+        _ => false
+    }
+}
+
+priv fn obp_begin(mut dst: bsqlite.Database, dry_run: bool) needs { std.sys.Fs } {
+    if !dry_run { let _b = try dst.exec("BEGIN") }
+}
+
+priv fn obp_commit(mut dst: bsqlite.Database, dry_run: bool) needs { std.sys.Fs } {
+    if !dry_run { let _c = try dst.exec("COMMIT") }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Channels + channel messages
+// ---------------------------------------------------------------------------
+
+priv struct ObpChannel {
+    ch: Channel
+    instructions: str
+    lead: str
+    members: Vec<str>
+}
+
+priv fn obp_members(c: std.json.Cursor, lead: str) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    if c.opt_field("members")? is .Some(arr) && (arr.kind()? is .Array) {
+        let it = arr
+        while it.next_elem()? is .Some(m) {
+            if m.kind()? is .Str { obm_push_unique(mut out, m.as_str()?) }
+            else if m.kind()? is .Object { obm_push_unique(mut out, obp_str(m, "agentId")?) }
+        }
+    }
+    if !lead.is_empty() { obm_push_unique(mut out, lead) }
+    out
+}
+
+priv fn obp_parse_channel(cid: str, raw_json: str, ts: i64) -> Option<ObpChannel> {
+    let raw = std.bytes.of_str(raw_json)
+    try {
+        let c = std.json.Cursor.new(raw.view_of())
+        let name = obp_str(c, "name")?.trim()
+        if name.is_empty() || cid.trim().is_empty() || mig_looks_secret_text("channel", name) { return .None }
+        let lead = obp_str(c, "leadAgentId")?.trim()
+        let members = obp_members(c, lead)?
+        let archived = c.bool_or("archived", false)?
+        let desc = obp_safe_text("title", obp_str(c, "title")?, 1024u64) ?? ""
+        let instr = obp_safe_text("instructions", obp_str(c, "instructions")?, OBM_MAX_INSTR_BYTES) ?? ""
+        .Some(ObpChannel {
+            ch: Channel {
+                id: cid.trim(), name: name, description: desc,
+                members_csv: std.text.join(members, ","),
+                section: if archived { "archived" } else { "channels" },
+                created_ms: obp_iso_ms(obp_str(c, "createdAt")?, ts),
+            },
+            instructions: instr, lead: lead, members: members,
+        })
+    } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn obp_migrate_channels(mut dst: bsqlite.Database, mut src: bsqlite.Database, dry_run: bool, ts: i64, mut report: MigrationReport) needs { std.sys.Fs, std.sys.Clock } {
+    if !obp_has_table(mut src, "projection_channels") { return }
+    let .Ok(rs) = try src.query("SELECT channel_id, channel_json FROM projection_channels") else { return }
+    let n = ObpCounts {}
+    for row in rs.rows {
+        let .Some(pc) = obp_parse_channel(row_str(row, 0u64), row_str(row, 1u64), ts) else {
+            n.skipped += 1i64
+            continue
+        }
+        n.found += 1i64
+        if dry_run { continue }
+        if (try upsert_channel(mut dst, pc.ch.clone())).is_ok() {
+            let _m = try ob_save_channel_meta_with_lead(mut dst, pc.ch.id, pc.members.view_of(), pc.instructions, pc.lead, pc.ch.created_ms)
+            n.imported += 1i64
+        }
+    }
+    obp_note(mut report, "channels (projection_channels)", dry_run, n)
+}
+
+priv fn obp_channel_msg(raw_json: str, ts: i64) -> Option<(str, str, i64)> {
+    let raw = std.bytes.of_str(raw_json)
+    try {
+        let c = std.json.Cursor.new(raw.view_of())
+        if c.bool_or("superseded", false)? { return .None }
+        let author = match c.opt_field("author")? {
+            .Some(a) => if a.kind()? is .Object { obp_str(a, "name")? } else { "" }
+            .None => ""
+        }
+        let .Some(m) = c.opt_field("message")? else { return .None }
+        if !(m.kind()? is .Object) { return .None }
+        let text = obp_str(m, "text")?
+        let created = obp_iso_ms(obp_str(m, "createdAt")?, ts)
+        let who = if author.trim().is_empty() { "founder" } else { author.trim() }
+        let .Some(body) = obp_safe_text(who, text, OBM_MAX_MSG_BYTES) else { return .None }
+        .Some((who, body, created))
+    } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn obp_migrate_channel_messages(mut dst: bsqlite.Database, mut src: bsqlite.Database, dry_run: bool, ts: i64, mut report: MigrationReport) needs { std.sys.Fs, std.sys.Clock } {
+    if !obp_has_table(mut src, "projection_channel_messages") { return }
+    let .Ok(rs) = try src.query("SELECT channel_id, message_id, message_json FROM projection_channel_messages ORDER BY channel_id, sequence") else { return }
+    let n = ObpCounts {}
+    obp_begin(mut dst, dry_run)
+    for row in rs.rows {
+        let .Some(m) = obp_channel_msg(row_str(row, 2u64), ts) else {
+            n.skipped += 1i64
+            continue
+        }
+        n.found += 1i64
+        if dry_run { continue }
+        let p: Vec<bsqlite.OwnedVal> = [
+            sql_text(row_str(row, 1u64)), sql_text(row_str(row, 0u64)), sql_text(m.0), sql_text(m.1), sql_int(m.2),
+        ]
+        let sql = "INSERT OR IGNORE INTO bb_channel_messages (id, channel_id, author, body, created_ms) VALUES (?, ?, ?, ?, ?)"
+        if (try db_exec_params_retry(mut dst, sql, p.view_of())) is .Ok(k) && k > 0i64 { n.imported += 1i64 }
+    }
+    obp_commit(mut dst, dry_run)
+    obp_note(mut report, "channel messages (projection_channel_messages)", dry_run, n)
+}
+
+// ---------------------------------------------------------------------------
+// 2. Threads + people-facing thread messages
+// ---------------------------------------------------------------------------
+
+priv fn obp_archived_threads(mut src: bsqlite.Database) -> std.Map<str, bool> needs { std.sys.Fs } {
+    let out: std.Map<str, bool> = std.Map.new()
+    if !obp_has_table(mut src, "projection_agent_threads") { return out }
+    if (try src.query("SELECT thread_id FROM projection_agent_threads WHERE archived_at IS NOT NULL AND archived_at != ''")) is .Ok(rs) {
+        for row in rs.rows { out.insert(row_str(row, 0u64), true) }
+    }
+    out
+}
+
+priv fn obp_migrate_threads(mut dst: bsqlite.Database, mut src: bsqlite.Database, dry_run: bool, ts: i64, mut report: MigrationReport) -> std.Map<str, str> needs { std.sys.Fs, std.sys.Clock } {
+    let kept: std.Map<str, str> = std.Map.new()
+    if !obp_has_table(mut src, "projection_threads") { return kept }
+    let .Ok(rs) = try src.query("SELECT thread_id, agent_id, title, created_at, updated_at FROM projection_threads") else { return kept }
+    let archived = obp_archived_threads(mut src)
+    let n = ObpCounts {}
+    for row in rs.rows {
+        let tid = row_str(row, 0u64).trim()
+        let aid = row_str(row, 1u64).trim()
+        if tid.is_empty() || (!dry_run && !obp_agent_exists(mut dst, aid)) {
+            n.skipped += 1i64
+            continue
+        }
+        let title = obp_safe_text("title", row_str(row, 2u64), 200u64) ?? "Imported thread"
+        n.found += 1i64
+        kept.insert(tid.clone(), aid.clone())
+        if dry_run { continue }
+        let created = obp_iso_ms(row_str(row, 3u64), ts)
+        let t = Thread {
+            id: tid.clone(), agent_id: aid, title: title,
+            archived: archived.contains_str(tid), created_ms: created,
+            updated_ms: obp_iso_ms(row_str(row, 4u64), created),
+        }
+        if (try create_thread(mut dst, t)).is_ok() { n.imported += 1i64 }
+    }
+    obp_note(mut report, "threads (projection_threads)", dry_run, n)
+    kept
+}
+
+/// Role for a thread item worth keeping, or "" to drop (tool traces, plans, system events).
+priv fn obp_thread_item_role(item_type: str, author: str) -> str {
+    match item_type.trim() {
+        "" => if author == "user" { "user" } else if author == "assistant" { "assistant" } else { "" }
+        "final_answer" | "agentMessage" | "question_prompt" | "routine_reported_answer" | "routine_quiet_answer" => "assistant"
+        "agent-exchange" => if author == "agent" { "user" } else { "" }
+        "routine" => if author == "user" { "user" } else { "" }
+        _ => ""
+    }
+}
+
+priv fn obp_thread_text(raw_json: str, item_type: str) -> str {
+    let raw = std.bytes.of_str(raw_json)
+    try {
+        let c = std.json.Cursor.new(raw.view_of())
+        let text = obp_str(c, "text")?
+        if item_type == "agent-exchange" {
+            let from = obp_str(c, "senderAgentId")?.trim()
+            return if from.is_empty() { text } else { "[Message from agent ${from}]\n${text}" }
+        }
+        text
+    } catch { std.json.Bad { .. } => "" }
+}
+
+priv fn obp_migrate_thread_messages(mut dst: bsqlite.Database, mut src: bsqlite.Database, threads: std.Map<str, str>, dry_run: bool, ts: i64, mut report: MigrationReport) needs { std.sys.Fs, std.sys.Clock } {
+    if !obp_has_table(mut src, "projection_thread_messages") { return }
+    let sql_src = "SELECT thread_id, message_id, COALESCE(item_type, ''), COALESCE(author, ''), created_at, message_json FROM projection_thread_messages WHERE item_type IS NULL OR item_type IN ('', 'final_answer', 'agentMessage', 'question_prompt', 'routine_reported_answer', 'routine_quiet_answer', 'agent-exchange', 'routine') ORDER BY thread_id, ordinal"
+    let .Ok(rs) = try src.query(sql_src) else { return }
+    let n = ObpCounts {}
+    obp_begin(mut dst, dry_run)
+    for row in rs.rows {
+        let role = obp_thread_item_role(row_str(row, 2u64), row_str(row, 3u64))
+        if role.is_empty() { continue }
+        let tid = row_str(row, 0u64)
+        let aid = try { threads.get(tid)?.clone() } catch { std.NotFound { .. } => "" }
+        let .Some(body) = obp_safe_text(role, obp_thread_text(row_str(row, 5u64), row_str(row, 2u64)), OBM_MAX_MSG_BYTES) else {
+            n.skipped += 1i64
+            continue
+        }
+        if aid.is_empty() {
+            n.skipped += 1i64
+            continue
+        }
+        n.found += 1i64
+        if dry_run { continue }
+        let p: Vec<bsqlite.OwnedVal> = [
+            sql_text(row_str(row, 1u64)), sql_text(tid), sql_text(aid), sql_text(role),
+            sql_text(body), sql_text("[]"), sql_text(""), sql_int(obp_iso_ms(row_str(row, 4u64), ts)),
+        ]
+        let sql = "INSERT OR IGNORE INTO bb_messages (id, thread_id, agent_id, role, content, tool_calls_json, trace_id, created_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+        if (try db_exec_params_retry(mut dst, sql, p.view_of())) is .Ok(k) && k > 0i64 { n.imported += 1i64 }
+    }
+    obp_commit(mut dst, dry_run)
+    obp_note(mut report, "thread messages (projection_thread_messages)", dry_run, n)
+}
+
+// ---------------------------------------------------------------------------
+// 3. Routines (schedule_json -> cron / interval, check_script -> $0 gate)
+// ---------------------------------------------------------------------------
+
+priv struct ObpSchedule {
+    schedule: str = ""
+    last_run_ms: i64 = 0
+    ends_at_ms: i64 = 0
+    expired: bool = false
+    note: str = ""
+}
+
+priv fn obp_hhmm(s: str) -> (i64, i64) {
+    let t = s.trim()
+    let h = obp_num(t, 0u64, 2u64)
+    let m = obp_num(t, 3u64, 5u64)
+    if h < 0i64 || h > 23i64 || m < 0i64 || m > 59i64 || t.len() < 5u64 { (-1i64, -1i64) } else { (h, m) }
+}
+
+priv fn obp_tz_prefix(tz: str) -> str {
+    if tz.trim().is_empty() || !tz_is_supported(tz) { "" } else { "TZ=${tz.trim()} " }
+}
+
+/// Interval routine: `every <n><unit>` with last_run aligned to the anchor so
+/// cutover does not fire every interval routine at once.
+priv fn obp_interval(c: std.json.Cursor, now: i64) -> ObpSchedule fails { std.json.Bad } {
+    let amount = c.i64_or("amount", 0)?
+    let unit = match obp_str(c, "unit")? {
+        "minutes" | "minute" => "m"
+        "hours" | "hour" => "h"
+        "days" | "day" => "d"
+        _ => ""
+    }
+    if amount <= 0i64 || unit.is_empty() { return ObpSchedule { note: "unsupported interval" } }
+    let sched = "every ${amount}${unit}"
+    let iv = fb_parse_interval_ms(sched) ?? 0i64
+    let anchor = obp_iso_ms(obp_str(c, "anchorAt")?, now)
+    let last = if iv <= 0i64 { 0i64 } else if anchor > now { anchor - iv } else { anchor + ((now - anchor) / iv) * iv }
+    ObpSchedule { schedule: sched, last_run_ms: last }
+}
+
+priv fn obp_once(c: std.json.Cursor, tz: str, now: i64) -> ObpSchedule fails { std.json.Bad } {
+    let date = obp_str(c, "date")?.trim()
+    let hm = obp_hhmm(obp_str(c, "time")?)
+    let mo = obp_num(date, 5u64, 7u64)
+    let d = obp_num(date, 8u64, 10u64)
+    let y = obp_num(date, 0u64, 4u64)
+    if hm.0 < 0i64 || mo < 1i64 || d < 1i64 || y < 1970i64 { return ObpSchedule { note: "unsupported once schedule" } }
+    let local = tz_days_from_civil(y, mo, d) * 86_400i64 + hm.0 * 3_600i64 + hm.1 * 60i64
+    let target_ms = (local - tz_offset_secs(tz, local - tz_offset_secs(tz, local))) * 1_000i64
+    ObpSchedule {
+        schedule: "${obp_tz_prefix(tz)}${hm.1} ${hm.0} ${d} ${mo} *",
+        ends_at_ms: target_ms + 120_000i64,
+        expired: target_ms + 120_000i64 <= now,
+    }
+}
+
+priv fn obp_schedule_from_json(raw_json: str, tz: str, now: i64) -> ObpSchedule {
+    let raw = std.bytes.of_str(raw_json)
+    try {
+        let c = std.json.Cursor.new(raw.view_of())
+        let kind = obp_str(c, "kind")?
+        if kind == "interval" { return obp_interval(c, now)? }
+        if kind == "once" { return obp_once(c, tz, now)? }
+        let hm = obp_hhmm(obp_str(c, "time")?)
+        if hm.0 < 0i64 { return ObpSchedule { note: "unsupported ${kind} schedule" } }
+        let pre = obp_tz_prefix(tz)
+        if kind == "daily" { return ObpSchedule { schedule: "${pre}${hm.1} ${hm.0} * * *" } }
+        if kind == "weekly" {
+            let wd = c.i64_or("weekday", -1)?
+            if wd < 0i64 || wd > 6i64 { return ObpSchedule { note: "unsupported weekday" } }
+            return ObpSchedule { schedule: "${pre}${hm.1} ${hm.0} * * ${wd}" }
+        }
+        ObpSchedule { note: "unsupported ${kind} schedule" }
+    } catch { std.json.Bad { .. } => ObpSchedule { note: "unreadable schedule" } }
+}
+
+priv fn obp_sh_quote(s: str) -> str { "'${s.replace("'", "'\\''")}'" }
+
+/// OpenBot check scripts live in the agent workspace `scripts/` folder and
+/// answer `{"wakeAgent": false}`; bloodbot gates honour that answer.
+priv fn obp_gate_cmd(openbot_dir: str, agent_id: str, script: str) -> Result<str, str> needs { std.sys.Fs } {
+    let name = script.trim()
+    if name.is_empty() { return .Ok("") }
+    if name.contains("/") || name.contains("..") || name.contains("'") || name.starts_with("-") {
+        return .Err("unsafe check script name")
+    }
+    let ws = std.path.join(std.path.join(openbot_dir, "Agents"), agent_id)
+    let scripts = std.path.join(ws, "scripts")
+    let file = std.path.join(scripts, name)
+    let regular = try { std.sys.Fs.lstat(file)?.kind is .File } catch { std.sys.IoError { .. } => false }
+    if !regular || !mig_path_within_resolved(mig_resolve_root(openbot_dir), scripts) || !mig_path_within_resolved(mig_resolve_root(scripts), file) { return .Err("check script not found") }
+    let runner = if name.ends_with(".py") { "python3 " } else if name.ends_with(".sh") { "sh " } else { "./" }
+    let target = obp_sh_quote("scripts/${name}")
+    .Ok("cd ${obp_sh_quote(ws)} && ${runner}${target}")
+}
+
+priv struct ObpRoutineRow {
+    id: str
+    agent_id: str
+    name: str
+    prompt: str
+    active: bool
+    tz: str
+    script: str
+    ends_at: str
+    schedule_json: str
+    created: str
+}
+
+priv fn obp_routine_row(row: bsqlite.OutRow) -> ObpRoutineRow {
+    ObpRoutineRow {
+        id: row_str(row, 0u64).trim(), agent_id: row_str(row, 1u64).trim(), name: row_str(row, 2u64).trim(),
+        prompt: row_str(row, 3u64), active: row_i64(row, 4u64) == 1i64, tz: row_str(row, 5u64).trim(),
+        script: row_str(row, 6u64), ends_at: row_str(row, 7u64), schedule_json: row_str(row, 8u64),
+        created: row_str(row, 9u64),
+    }
+}
+
+priv fn obp_save_routine(mut dst: bsqlite.Database, r: ObpRoutineRow, sc: ObpSchedule, gate: str, prompt: str, ts: i64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let rt = Routine {
+        id: r.id.clone(), agent_id: r.agent_id.clone(), name: r.name.clone(), schedule: sc.schedule.clone(),
+        prompt: prompt.clone(), gate_cmd: gate.clone(), enabled: false, last_run_ms: sc.last_run_ms,
+        last_status: if r.active && !sc.expired { "openbot:was_active" } else { "openbot:was_paused" },
+        created_ms: obp_iso_ms(r.created, ts),
+    }
+    if (try upsert_routine(mut dst, rt)).is_err() { return false }
+    let end_ms = if sc.ends_at_ms > 0i64 { sc.ends_at_ms } else { obp_iso_ms(r.ends_at, 0i64) }
+    let meta = RoutineMeta { routine_id: r.id.clone(), exec_mode: ROUTINE_MODE_ALONGSIDE, ends_at_ms: end_ms, updated_ms: ts }
+    let _m = try upsert_routine_meta(mut dst, meta)
+    true
+}
+
+priv fn obp_routine_skip_reason(mut dst: bsqlite.Database, sc: ObpSchedule, gate: Result<str, str>, prompt: Option<str>, agent_id: str, dry_run: bool) -> str needs { std.sys.Fs } {
+    if sc.schedule.is_empty() { return sc.note.clone() }
+    if gate is .Err(e) { return e.clone() }
+    if prompt is .None { return "instruction looks secret" }
+    if !dry_run && !obp_agent_exists(mut dst, agent_id) { return "agent not imported" }
+    ""
+}
+
+priv fn obp_migrate_routines(mut dst: bsqlite.Database, mut src: bsqlite.Database, openbot_dir: str, dry_run: bool, ts: i64, mut report: MigrationReport) needs { std.sys.Fs, std.sys.Clock } {
+    if !obp_has_table(mut src, "projection_agent_routines") || !obp_has_table(mut src, "projection_routine_triggers") { return }
+    let sql = "SELECT r.routine_id, r.agent_id, r.name, r.instruction, r.active, COALESCE(r.timezone, ''), COALESCE(r.check_script, ''), COALESCE(r.ends_at, ''), t.schedule_json, r.created_at FROM projection_agent_routines r JOIN projection_routine_triggers t ON t.routine_id = r.routine_id"
+    let .Ok(rs) = try src.query(sql) else { return }
+    let n = ObpCounts {}
+    for row in rs.rows {
+        let r = obp_routine_row(row)
+        let sc = obp_schedule_from_json(r.schedule_json, r.tz, ts)
+        let gate = obp_gate_cmd(openbot_dir, r.agent_id, r.script)
+        let redacted = ob_redact_text(r.prompt)
+        let prompt = obp_safe_text("instruction", redacted, OBM_MAX_INSTR_BYTES)
+        if redacted != r.prompt { report.notes.push("redacted routine instruction, review before enabling") }
+        let why = obp_routine_skip_reason(mut dst, sc, gate, prompt, r.agent_id, dry_run)
+        if !why.is_empty() {
+            n.skipped += 1i64
+            report.notes.push("skipped openbot routine ${r.name}: ${why}")
+            continue
+        }
+        if !r.tz.is_empty() && !tz_is_supported(r.tz) && !sc.schedule.starts_with("every ") {
+            report.notes.push("routine ${r.name}: time zone ${r.tz} not built in, schedule runs in UTC")
+        }
+        n.found += 1i64
+        if dry_run { continue }
+        let gate_cmd = match gate { .Ok(g) => g, .Err(_) => "" }
+        if obp_save_routine(mut dst, r, sc, gate_cmd, prompt ?? "", ts) { n.imported += 1i64 }
+    }
+    obp_note(mut report, "routines, imported paused (projection_agent_routines)", dry_run, n)
+}
+
+/// Entry point, called from ob_migrate_v2_extras with the read-only openbot.db.
+pub fn ob_migrate_projection(mut dst: bsqlite.Database, mut src: bsqlite.Database, openbot_dir: str, dry_run: bool, ts: i64, mut report: MigrationReport) needs { std.sys.Fs, std.sys.Clock } {
+    obp_migrate_channels(mut dst, mut src, dry_run, ts, mut report)
+    obp_migrate_channel_messages(mut dst, mut src, dry_run, ts, mut report)
+    let threads = obp_migrate_threads(mut dst, mut src, dry_run, ts, mut report)
+    obp_migrate_thread_messages(mut dst, mut src, threads, dry_run, ts, mut report)
+    obp_migrate_routines(mut dst, mut src, openbot_dir, dry_run, ts, mut report)
+}

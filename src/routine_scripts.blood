@@ -164,10 +164,21 @@ pub fn invalidate_routine_script(mut db: bsqlite.Database, routine_id: str, now:
 // Quiet-Skip Sentinel Classification & Execution
 // ---------------------------------------------------------------------------
 
+/// OpenBot check scripts answer on stdout with `{"wakeAgent": false}` to stay quiet.
+pub fn rs_openbot_declines_wake(line: str) -> bool {
+    let t = line.trim()
+    if !t.starts_with("{") || !t.contains("wakeAgent") { return false }
+    try {
+        let root = std.json.Cursor.new(t)
+        !(root.bool_or("wakeAgent", true)?)
+    } catch { std.json.Bad { .. } => false }
+}
+
 pub fn is_quiet_skip_output(exit_code: i64, output: str) -> bool {
     if exit_code != 0i64 { return false }
     for line in output.lines() {
         let t = line.trim()
+        if rs_openbot_declines_wake(t) { return true }
         if t == "QUIET_SKIP" || t == "finish_quietly" || ascii_lower_str(t) == "quiet_skip" || ascii_lower_str(t) == "finish_quietly" {
             return true
         }

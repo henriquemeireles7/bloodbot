@@ -141,9 +141,11 @@ priv fn mig_import_one_agent(
     } catch {
         std.sys.IoError { .. } | std.Malformed { .. } => return false
     }
-    if mig_looks_secret_text("agents_md", content) {
-        report.notes.push("skipped agent AGENTS.md containing secret material: ${entry_name}")
-        return false
+    let review = mig_looks_secret_text("agents_md", content)
+    if review {
+        if db_opt is .None { return false }
+        content = ""
+        report.notes.push("withheld sensitive AGENTS.md, review paused agent: ${entry_name}")
     }
     let hdr = mig_extract_header(content, entry_name)
     let db_desc = if db_opt is .Some(m) { m.description.clone() } else { "" }
@@ -170,7 +172,8 @@ priv fn mig_import_one_agent(
         return true
     }
     // Keep each agent's own model and effort (e.g. `gpt-5.5-high` -> model + high).
-    let (map_prov, map_model, map_effort) = ob_map_provider_model(db_prov, db_model, "", eff_provider)
+    let effort = if db_opt is .Some(m) { m.effort.clone() } else { "" }
+    let (map_prov, map_model, map_effort) = ob_map_provider_model(db_prov, db_model, effort, eff_provider)
     let keep_model = map_prov == eff_provider && !map_model.is_empty()
     let agent = Agent {
         id: entry_name.clone(),
@@ -184,7 +187,7 @@ priv fn mig_import_one_agent(
         workspace: ws_path.clone(),
         instructions: truncate_preview(content, 65536u64),
         section: section.clone(),
-        paused: false,
+        paused: review,
         skills_csv: "",
         browser_enabled: true,
         created_ms: ts,
@@ -302,7 +305,7 @@ priv fn mig_skills(real_ob_dir: str, openbot_config: str, real_ob_cfg: str, acti
 
 priv fn mig_table_exists(mut db: bsqlite.Database, name: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
     let params: Vec<bsqlite.OwnedVal> = [sql_text(name)]
-    let rs = db.query_params("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?", params)?
+    let rs = db.query_params("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND lower(name) = lower(?)", params)?
     if rs.rows.is_empty() { return false }
     row_i64(rs.rows[0u64], 0u64) > 0i64
 }
@@ -322,15 +325,15 @@ priv fn mig_safe_create_sql(mut src: bsqlite.Database, tname: str) -> Result<(st
     let qname = tbl_quote_ident(tname)
     let info = src.query("PRAGMA table_info(${qname})")?
     if info.rows.is_empty() { return .Err("table has no columns") }
-    let defs: Vec<str> = []
+    let schema: Vec<FleetBundleCol> = []
     let cols: Vec<str> = []
     for row in info.rows {
         let cname = row_str(row, 1u64)
         if cname.is_empty() || mig_is_sensitive_table(cname) { continue }
-        let ctype = mig_safe_col_type(row_str(row, 2u64))
-        defs.push("${tbl_quote_ident(cname)} ${ctype}")
+        schema.push(mig_schema_col(row))
         cols.push(cname)
     }
+    let defs = mig_schema_defs(schema.view_of())
     if defs.is_empty() { return .Err("all columns filtered as sensitive") }
     .Ok(("CREATE TABLE IF NOT EXISTS ${qname} (${std.text.join(defs, ", ")})", cols))
 }
@@ -361,7 +364,6 @@ priv fn mig_copy_single_table(mut dst: bsqlite.Database, mut src: bsqlite.Databa
     let cols_sql = std.text.join(col_parts, ", ")
     let ph_sql = std.text.join(ph_parts, ", ")
     let rs = src.query("SELECT ${cols_sql} FROM ${qname}")? // clot-ok: quoted SQLite identifiers via tbl_quote_ident
-    if rs.rows.is_empty() { return 0i64 }
     let insert_sql = "INSERT OR IGNORE INTO ${qname} (${cols_sql}) VALUES (${ph_sql})"
 
     let copied: i64 = 0i64
@@ -370,6 +372,8 @@ priv fn mig_copy_single_table(mut dst: bsqlite.Database, mut src: bsqlite.Databa
         let n = db_exec_params_retry(mut dst, insert_sql, row.vals.view_of())?
         if n > 0i64 { copied += n }
     }
+    let indexes = mig_read_indexes(mut src, tname)?
+    mig_apply_indexes(mut dst, tname, indexes.view_of())?
     copied
 }
 
@@ -395,17 +399,24 @@ priv fn mig_copy_legacy_tables(mut dst: bsqlite.Database, mut src: bsqlite.Datab
             report.notes.push("found table: ${tname}")
             continue
         }
+        if mig_table_exists(mut dst, tname)? {
+            report.notes.push("skipped existing table: ${tname}")
+            continue
+        }
         if create_sql.trim().is_empty() {
             report.notes.push("skipped table without DDL: ${tname}")
             continue
         }
+        let _begin = dst.exec("BEGIN")?
         let cp_res = try mig_copy_single_table(mut dst, mut src, tname, create_sql)
         match cp_res {
             .Ok(copied) => {
+                let _commit = dst.exec("COMMIT")?
                 report.tables_imported += 1i64
                 report.notes.push("imported table: ${tname} (${copied} rows)")
             }
             .Err(e) => {
+                let _rollback = dst.exec("ROLLBACK")?
                 let msg = bsqlite.error_text(e)
                 report.notes.push("failed table ${tname}: ${msg}")
             }
@@ -486,7 +497,11 @@ priv fn mig_row_opt_bool(row: bsqlite.OutRow, idx: Option<u64>, fallback: bool) 
 
 priv fn mig_openbot_memories(mut dst: bsqlite.Database, mut src: bsqlite.Database, tname: str, dry_run: bool, ts: i64, mut report: MigrationReport) needs { std.sys.Fs } fails { bsqlite.Error } {
     let qname = tbl_quote_ident(tname)
-    let rs = src.query("SELECT * FROM ${qname}")? // clot-ok: quoted SQLite table identifier via tbl_quote_ident
+    let rs = if tname == "projection_agent_memories" {
+        src.query("SELECT memory_id, agent_id, text, created_at, updated_at FROM projection_agent_memories WHERE archived_at IS NULL")?
+    } else {
+        src.query("SELECT * FROM ${qname}")? // clot-ok: quoted SQLite table identifier via tbl_quote_ident
+    }
     let cols: Vec<str> = []
     for c in rs.columns { cols.push(tbl_ascii_lower(c.name)) }
 

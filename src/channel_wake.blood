@@ -512,10 +512,12 @@ pub fn channel_wake_on_post_opts(
 pub fn channel_wake_on_post(
     mut db: bsqlite.Database, db_path: str, msg: ChannelMessage, note: bool, depth: i64, author_kind: str, allow_agent_wake: bool,
 ) -> ChannelWakeOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
-    channel_wake_on_post_opts(mut db, db_path, msg, ChannelWakeOpts {
+    let opts = ChannelWakeOpts {
         note: note, depth: depth, author_kind: author_kind.clone(), allow_agent_wake: allow_agent_wake,
         dispatch_run: true, stage_only: false, self_bin: resolve_self_bin(), load_1m: host_load_1m(),
-    })
+    }
+    let first = channel_wake_on_post_opts(mut db, db_path, msg.clone(), opts.clone())
+    obt_ch_maybe_wake_lead(mut db, db_path, msg, first, opts)
 }
 
 // ---------------------------------------------------------------------------

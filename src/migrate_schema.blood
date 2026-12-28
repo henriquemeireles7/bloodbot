@@ -1,0 +1,87 @@
+namespace bloodbot
+
+// Rebuild the safe subset of SQLite schema from structured metadata.
+// Never execute source SQL, default expressions or bundle-provided DDL.
+@derive(std.Json, Eq, Show)
+pub struct FleetIndex {
+    pub name: str
+    pub columns: Vec<str>
+    pub is_unique: bool = false
+}
+
+priv fn mig_default_literal(raw: str) -> str {
+    let v = raw.trim()
+    if v.is_empty() || v.len() > 1024u64 || mig_looks_secret_text("", v) { return "" }
+    if v == "CURRENT_TIMESTAMP" || v == "NULL" || v == "TRUE" || v == "FALSE" { return v.clone() }
+    if v.len() >= 2u64 && v.starts_with("'") && v.ends_with("'") {
+        let inner = v[1u64..v.len() - 1u64].clone()
+        if !inner.contains("'") && !inner.contains(";") { return v.clone() }
+    }
+    for i in 0u64..v.len() {
+        let b = v.byte(i)
+        if (b < '0' || b > '9') && b != '.' && !(i == 0u64 && b == '-') { return "" }
+    }
+    if obt_parse_num_param(v).is_ok() { v.clone() } else { "" }
+}
+
+priv fn mig_schema_col(row: bsqlite.OutRow) -> FleetBundleCol {
+    FleetBundleCol {
+        name: row_str(row, 1u64), col_type: mig_safe_col_type(row_str(row, 2u64)),
+        required: row_bool(row, 3u64), default_literal: mig_default_literal(row_str(row, 4u64)),
+        pk_rank: row_i64(row, 5u64),
+    }
+}
+
+priv fn mig_schema_defs(cols: [FleetBundleCol]) -> Vec<str> {
+    let defs: Vec<str> = []
+    let pk: Vec<str> = []
+    let pk_len: i64 = 0i64
+    for col in cols {
+        let nn = if col.required { " NOT NULL" } else { "" }
+        let lit = mig_default_literal(col.default_literal)
+        let default_sql = if lit.is_empty() { "" } else { " DEFAULT ${lit}" }
+        defs.push("${tbl_quote_ident(col.name)} ${mig_safe_col_type(col.col_type)}${nn}${default_sql}")
+        if col.pk_rank > pk_len { pk_len = col.pk_rank }
+    }
+    if pk_len > 0i64 && pk_len <= cols.len().to_i64() {
+        for rank in 1i64..pk_len + 1i64 {
+            for col in cols { if col.pk_rank == rank { pk.push(tbl_quote_ident(col.name)) } }
+        }
+        if pk.len().to_i64() == pk_len { defs.push("PRIMARY KEY (${std.text.join(pk, ", ")})") }
+    }
+    defs
+}
+
+priv fn mig_read_indexes(mut db: bsqlite.Database, name: str) -> Vec<FleetIndex> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Vec<FleetIndex> = []
+    let rs = db.query("PRAGMA index_list(${tbl_quote_ident(name)})")?
+    for row in rs.rows {
+        if row_str(row, 3u64) == "pk" || row_bool(row, 4u64) { continue }
+        let idx = row_str(row, 1u64)
+        if !tbl_is_safe_ident(idx) { continue }
+        let info = db.query("PRAGMA index_info(${tbl_quote_ident(idx)})")?
+        let cols: Vec<str> = []
+        for field in info.rows {
+            let col = row_str(field, 2u64)
+            if tbl_is_safe_ident(col) && !mig_is_sensitive_table(col) { cols.push(col) }
+        }
+        if cols.is_empty() || cols.len() != info.rows.len() { continue }
+        let safe_name = if idx.starts_with("sqlite_") { "ob_${idx}" } else { idx.clone() }
+        out.push(FleetIndex { name: safe_name, columns: cols, is_unique: row_bool(row, 2u64) })
+    }
+    out
+}
+
+priv fn mig_apply_indexes(mut db: bsqlite.Database, name: str, indexes: [FleetIndex]) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    for idx in indexes {
+        if !tbl_is_safe_ident(idx.name) || tbl_is_system_table(idx.name) || idx.columns.is_empty() { continue }
+        let cols: Vec<str> = []
+        for col in idx.columns {
+            if tbl_is_safe_ident(col) && !mig_is_sensitive_table(col) { cols.push(tbl_quote_ident(col)) }
+        }
+        if cols.len() != idx.columns.len() { continue }
+        let kind = if idx.is_unique { "UNIQUE " } else { "" }
+        let sql = "CREATE ${kind}INDEX ${tbl_quote_ident(idx.name)} ON ${tbl_quote_ident(name)} (${std.text.join(cols, ", ")})"
+        let _ = db_exec_retry(mut db, sql)?
+    }
+}

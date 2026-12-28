@@ -4,6 +4,31 @@ Operational checklist to migrate from OpenBot Cloud to self-hosted `bloodbot` wi
 
 ---
 
+## Rehearse on an isolated copy first
+
+Keep the source running. Use a new private data folder and an empty destination for each rehearsal. The following example reads the default OpenBot folders on Linux. Adjust the two source paths for other installations.
+
+```sh
+umask 077
+trial=$(mktemp -d)
+export BLOODBOT_HOME="$trial/primary"
+mkdir "$BLOODBOT_HOME"
+bloodbot --db "$trial/source.db" migrate-openbot --openbot-dir "$HOME/OpenBot" --openbot-config "$HOME/.config/OpenBot"
+# Review the dry run before applying to the private copy.
+bloodbot --db "$trial/source.db" migrate-openbot --openbot-dir "$HOME/OpenBot" --openbot-config "$HOME/.config/OpenBot" --apply
+bloodbot --db "$trial/source.db" fleet export --openbot-root "$HOME/OpenBot" --out "$trial/fleet.gz"
+export BLOODBOT_HOME="$trial/secondary"
+mkdir "$BLOODBOT_HOME"
+bloodbot --db "$trial/clone.db" fleet import --openbot-root "$trial/layout" --bundle "$trial/fleet.gz"
+# Apply only to an empty destination after checking the preview.
+bloodbot --db "$trial/clone.db" fleet import --openbot-root "$trial/layout" --bundle "$trial/fleet.gz" --apply
+bloodbot --db "$trial/clone.db" fleet checklist
+```
+
+The compressed bundle is private, unencrypted data. It includes filtered messages, memories, instructions and tables. Its checksum detects corruption. Only restore trusted bundles. Keep the originals until you have compared the table data and indexes, history, agent assignments and skipped records. The importer skips orphaned threads, traces and potentially sensitive material. It rebuilds supported schema metadata without executing source SQL. Review complex defaults, triggers, foreign keys, expression indexes and partial indexes separately.
+
+Imported routines are paused. Check each local time zone, instruction, workspace and script path before enabling one scheduler. Transfer reviewed scripts and repositories separately. Reconnect accounts on the new host. Provider sessions, cookies, OAuth grants and vault contents are excluded. Test a new thread, a reply to a teammate and a channel handoff before starting the shadow window.
+
 ## Pre-Flight Verified Evidence (`d08ce69`)
 
 Measured live against `/home/user/OpenBot` and the compiled `bloodbot` binary (`10.33 MB`) with remote password auth enabled:

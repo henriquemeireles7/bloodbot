@@ -1,0 +1,199 @@
+namespace bloodbot
+
+test "cron_tz: US and EU daylight-saving offsets switch at the legal instants" {
+    // Los Angeles: PST in December, PDT in June; switch 2027-03-14 10:00Z and 2027-11-07 09:00Z.
+    assert tz_offset_secs("America/Los_Angeles", 1798477200i64) == -28800i64
+    assert tz_offset_secs("America/Los_Angeles", 1812384000i64) == -25200i64
+    assert tz_offset_secs("America/Los_Angeles", 1805018340i64) == -28800i64
+    assert tz_offset_secs("America/Los_Angeles", 1805018400i64) == -25200i64
+    assert tz_offset_secs("America/Los_Angeles", 1825578000i64 - 1i64) == -25200i64
+    assert tz_offset_secs("America/Los_Angeles", 1825578000i64) == -28800i64
+    // Berlin: CET/CEST; switch 2027-03-28 01:00Z and 2027-10-31 01:00Z.
+    assert tz_offset_secs("Europe/Berlin", 1798453560i64) == 3600i64
+    assert tz_offset_secs("Europe/Berlin", 1806195600i64 - 1i64) == 3600i64
+    assert tz_offset_secs("Europe/Berlin", 1806195600i64) == 7200i64
+    assert tz_offset_secs("Europe/Berlin", 1824944400i64) == 3600i64
+    assert tz_offset_secs("Asia/Kolkata", 1798453560i64) == 19800i64
+    assert tz_offset_secs("Mars/Base", 1798453560i64) == 0i64
+    assert tz_days_from_civil(1970i64, 1i64, 1i64) == 0i64
+    assert tz_days_from_civil(2026i64, 12i64, 28i64) * 86400i64 + 17i64 * 3600i64 == 1798477200i64
+}
+
+test "cron_tz: TZ-prefixed cron keeps local wall-clock time across DST" {
+    let weekly = "TZ=America/Los_Angeles 0 9 * * 1"
+    assert cron_is_valid(weekly)
+    assert cron_is_valid("CRON_TZ=Europe/Berlin */5 * * * *")
+    assert !cron_is_valid("TZ=Mars/Base 0 9 * * 1")
+    assert !cron_is_valid("TZ=Europe/Berlin")
+    // Monday 2026-12-28 09:00 PST = 17:00Z; Monday 2027-06-07 09:00 PDT = 16:00Z.
+    assert cron_matches(weekly, 1798477200i64)
+    assert !cron_matches(weekly, 1798477200i64 - 3600i64)
+    assert cron_matches(weekly, 1812384000i64)
+    assert !cron_matches(weekly, 1812384000i64 + 3600i64)
+    // Plain cron stays UTC.
+    assert cron_matches("0 17 * * 1", 1798477200i64)
+    // Next match from just before Monday's run lands on 17:00Z.
+    assert cron_next_match_ms(weekly, 1798477200000i64 - 600000i64, 1798477200000i64 + 86400000i64) == 1798477200000i64
+    let split = cron_tz_split("TZ=Europe/Berlin 30 15 28 12 *")
+    assert split.0 == "Europe/Berlin" && split.1 == "30 15 28 12 *"
+    assert cron_tz_split("0 9 * * 1").0 == ""
+}
+
+test "openbot_projection: ISO timestamps, item roles and schedules map exactly" {
+    assert obp_iso_ms("2026-12-15T06:39:13.399Z", 0i64) == 1797316753399i64
+    assert obp_iso_ms("2026-12-28T11:26:00+01:00", 0i64) == 1798453560000i64
+    assert obp_iso_ms("2026-12-28T10:26:00Z", 0i64) == 1798453560000i64
+    assert obp_iso_ms("garbage", 7i64) == 7i64
+    assert obp_thread_item_role("", "user") == "user"
+    assert obp_thread_item_role("final_answer", "assistant") == "assistant"
+    assert obp_thread_item_role("agent-exchange", "agent") == "user"
+    assert obp_thread_item_role("commentary", "assistant") == ""
+    assert obp_thread_item_role("plan", "assistant") == ""
+    assert obp_thread_item_role("skill-event:installed:x:1", "system") == ""
+
+    let now = 1798463000000i64
+    let wk = obp_schedule_from_json("{\"kind\":\"weekly\",\"time\":\"09:00\",\"weekday\":1}", "America/Los_Angeles", now)
+    assert wk.schedule == "TZ=America/Los_Angeles 0 9 * * 1"
+    let iv = obp_schedule_from_json("{\"amount\":90,\"anchorAt\":\"2026-12-28T13:10:00+01:00\",\"kind\":\"interval\",\"unit\":\"minutes\"}", "Europe/Berlin", now)
+    assert iv.schedule == "every 90m"
+    assert iv.last_run_ms == 1798459800000i64
+    let once = obp_schedule_from_json("{\"kind\":\"once\",\"date\":\"2026-12-28\",\"time\":\"15:30\"}", "Europe/Berlin", now)
+    assert once.schedule == "TZ=Europe/Berlin 30 15 28 12 *"
+    assert once.ends_at_ms == 1798468200000i64 + 120000i64
+    assert !once.expired
+    assert obp_schedule_from_json("{\"kind\":\"once\",\"date\":\"2026-12-01\",\"time\":\"15:30\"}", "Europe/Berlin", now).expired
+    assert obp_schedule_from_json("{\"kind\":\"monthly\",\"time\":\"09:00\"}", "", now).schedule.is_empty()
+    assert obp_schedule_from_json("{\"kind\":\"weekly\",\"time\":\"09:00\",\"weekday\":3}", "Mars/Base", now).schedule == "0 9 * * 3"
+}
+
+test "openbot_projection: routine gates honour OpenBot check scripts answering wakeAgent false" {
+    provide { std.sys.Host } {
+        assert rs_openbot_declines_wake("{\"wakeAgent\": false}")
+        assert !rs_openbot_declines_wake("{\"wakeAgent\": true, \"count\": 2}")
+        assert !rs_openbot_declines_wake("not json")
+        assert is_quiet_skip_output(0i64, "checking...\n{\"wakeAgent\": false}\n")
+        assert !is_quiet_skip_output(1i64, "{\"wakeAgent\": false}")
+        assert !run_shell_gate("echo '{\"wakeAgent\": false}'")
+        assert run_shell_gate("echo '{\"wakeAgent\": true}'")
+        assert run_shell_gate("true")
+        assert !run_shell_gate("false")
+    }
+}
+
+priv fn obptest_ins(mut ob: bsqlite.Database, sql: str, vals: Vec<str>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p: Vec<bsqlite.OwnedVal> = []
+    // A "#"-prefixed cell binds as an integer; everything else binds as text.
+    for v in vals {
+        if v.starts_with("#") { p.push(sql_int(parse_i64_or(v[1u64..v.len()].clone(), 0i64))) } else { p.push(sql_text(v)) }
+    }
+    let _ = ob.exec_params(sql, p)?
+}
+
+priv fn obptest_seed(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let ob = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move ob)
+    assert (try ob.exec("CREATE TABLE projection_channels (channel_id TEXT PRIMARY KEY, channel_json TEXT);")).is_ok()
+    assert (try ob.exec("CREATE TABLE projection_channel_messages (channel_id TEXT, message_id TEXT, sequence INTEGER, message_json TEXT);")).is_ok()
+    assert (try ob.exec("CREATE TABLE projection_threads (thread_id TEXT PRIMARY KEY, agent_id TEXT, title TEXT, active_turn_id TEXT, created_at TEXT, updated_at TEXT, last_event_sequence INTEGER);")).is_ok()
+    assert (try ob.exec("CREATE TABLE projection_agent_threads (thread_id TEXT PRIMARY KEY, agent_id TEXT, archived_at TEXT);")).is_ok()
+    assert (try ob.exec("CREATE TABLE projection_thread_messages (thread_id TEXT, message_id TEXT, turn_id TEXT, author TEXT, status TEXT, item_type TEXT, created_at TEXT, ordinal INTEGER, message_json TEXT);")).is_ok()
+    assert (try ob.exec("CREATE TABLE projection_agent_routines (routine_id TEXT PRIMARY KEY, agent_id TEXT, name TEXT, instruction TEXT, active INTEGER, timezone TEXT, created_at TEXT, check_script TEXT, ends_at TEXT);")).is_ok()
+    assert (try ob.exec("CREATE TABLE projection_routine_triggers (trigger_id TEXT PRIMARY KEY, routine_id TEXT, schedule_json TEXT);")).is_ok()
+    let ch = "INSERT INTO projection_channels VALUES (?, ?)"
+    obptest_ins(mut ob, ch, ["ch1", "{\"name\":\"Founder To-Do\",\"title\":\"Founder decisions\",\"instructions\":\"Route replies to the owner.\",\"members\":[{\"agentId\":\"agent-a\"},{\"agentId\":\"agent-b\"}],\"leadAgentId\":\"agent-a\",\"id\":\"ch1\",\"archived\":false,\"createdAt\":\"2026-12-15T06:39:13.399Z\"}"])?
+    obptest_ins(mut ob, ch, ["ch2", "{\"name\":\"Old Changes\",\"members\":[],\"leadAgentId\":null,\"archived\":true,\"createdAt\":\"2026-12-01T00:00:00Z\"}"])?
+    obptest_ins(mut ob, "INSERT INTO projection_channel_messages VALUES (?, ?, 1, ?)", ["ch1", "cm1", "{\"author\":{\"kind\":\"agent\",\"id\":\"agent-a\",\"name\":\"CEO\"},\"superseded\":false,\"message\":{\"text\":\"Approve the renewal?\",\"createdAt\":\"2026-12-15T06:40:00Z\"}}"])?
+    obptest_ins(mut ob, "INSERT INTO projection_channel_messages VALUES (?, ?, 2, ?)", ["ch1", "cm2", "{\"author\":{\"kind\":\"agent\",\"id\":\"agent-a\",\"name\":\"CEO\"},\"superseded\":true,\"message\":{\"text\":\"old draft\",\"createdAt\":\"2026-12-15T06:41:00Z\"}}"])?
+    let th = "INSERT INTO projection_threads (thread_id, agent_id, title, created_at, updated_at, last_event_sequence) VALUES (?, ?, ?, ?, ?, 1)"
+    obptest_ins(mut ob, th, ["th1", "agent-a", "Ship plan", "2026-12-15T06:39:13.399Z", "2026-12-15T07:00:00Z"])?
+    obptest_ins(mut ob, th, ["th2", "agent-a", "Old work", "2026-12-10T00:00:00Z", "2026-12-11T00:00:00Z"])?
+    obptest_ins(mut ob, th, ["th3", "agent-gone", "Orphan", "2026-12-10T00:00:00Z", "2026-12-11T00:00:00Z"])?
+    obptest_ins(mut ob, "INSERT INTO projection_agent_threads (thread_id, agent_id) VALUES (?, ?)", ["th1", "agent-a"])?
+    obptest_ins(mut ob, "INSERT INTO projection_agent_threads VALUES (?, ?, ?)", ["th2", "agent-a", "2026-12-20T00:00:00Z"])?
+    let tm_null = "INSERT INTO projection_thread_messages (thread_id, message_id, turn_id, author, status, created_at, ordinal, message_json) VALUES (?, ?, ?, ?, 'done', ?, ?, ?)"
+    let tm = "INSERT INTO projection_thread_messages VALUES (?, ?, ?, ?, 'done', ?, ?, ?, ?)"
+    obptest_ins(mut ob, tm_null, ["th1", "m1", "t1", "user", "2026-12-15T06:39:20Z", "#1", "{\"text\":\"Ship the migration\"}"])?
+    obptest_ins(mut ob, tm, ["th1", "m2", "t1", "assistant", "commentary", "2026-12-15T06:39:21Z", "#2", "{\"text\":\"running tests\"}"])?
+    obptest_ins(mut ob, tm, ["th1", "m3", "t1", "assistant", "final_answer", "2026-12-15T06:39:42Z", "#3", "{\"text\":\"Shipped.\"}"])?
+    obptest_ins(mut ob, tm, ["th1", "m4", "t2", "agent", "agent-exchange", "2026-12-15T06:50:00Z", "#4", "{\"text\":\"Done on my side\",\"senderAgentId\":\"agent-b\"}"])?
+    obptest_ins(mut ob, tm_null, ["th3", "m6", "t3", "user", "2026-12-10T00:00:01Z", "#1", "{\"text\":\"orphan\"}"])?
+    let fake_key = "${"sk-"}proj-1234567890abcdefghij123456"
+    obptest_ins(mut ob, tm_null, ["th1", "m5", "t3", "user", "2026-12-15T07:00:00Z", "#5", "{\"text\":\"my key is ${fake_key}\"}"])?
+    let rt = "INSERT INTO projection_agent_routines (routine_id, agent_id, name, instruction, active, timezone, created_at, check_script, ends_at) VALUES (?, ?, ?, ?, ?, ?, '2026-12-01T00:00:00Z', ?, ?)"
+    let rt_plain = "INSERT INTO projection_agent_routines (routine_id, agent_id, name, instruction, active, timezone, created_at) VALUES (?, ?, ?, ?, ?, ?, '2026-12-01T00:00:00Z')"
+    obptest_ins(mut ob, rt, ["r1", "agent-a", "Weekly check", "Check the album.", "#1", "America/Los_Angeles", "gate.py", ""])?
+    obptest_ins(mut ob, rt, ["r2", "agent-a", "Check-in loop", "Check in.", "#1", "Europe/Berlin", "", "2027-01-04T10:30:00.000Z"])?
+    obptest_ins(mut ob, rt_plain, ["r3", "agent-b", "One-off verify", "Verify release.", "#0", "Europe/Berlin"])?
+    obptest_ins(mut ob, rt_plain, ["r4", "agent-a", "Monthly", "Monthly report.", "#1", "Europe/Berlin"])?
+    obptest_ins(mut ob, rt, ["r5", "agent-a", "Missing gate", "Ping.", "#1", "Europe/Berlin", "nope.sh", ""])?
+    let tr = "INSERT INTO projection_routine_triggers VALUES (?, ?, ?)"
+    obptest_ins(mut ob, tr, ["t1", "r1", "{\"kind\":\"weekly\",\"time\":\"09:00\",\"weekday\":1}"])?
+    obptest_ins(mut ob, tr, ["t2", "r2", "{\"amount\":90,\"anchorAt\":\"2026-12-28T13:10:00+01:00\",\"kind\":\"interval\",\"unit\":\"minutes\"}"])?
+    obptest_ins(mut ob, tr, ["t3", "r3", "{\"kind\":\"once\",\"date\":\"2026-12-28\",\"time\":\"15:30\"}"])?
+    obptest_ins(mut ob, tr, ["t4", "r4", "{\"kind\":\"monthly\",\"time\":\"09:00\",\"day\":1}"])?
+    obptest_ins(mut ob, tr, ["t5", "r5", "{\"amount\":5,\"anchorAt\":\"2026-12-28T13:10:00+01:00\",\"kind\":\"interval\",\"unit\":\"minutes\"}"])?
+}
+
+test "openbot_projection: real OpenBot channels, threads and routines import read-only, paused and idempotent" {
+    provide { std.sys.Host } {
+        let base = "/tmp/bloodbot_obproj_${make_id("d")}"
+        let ob_dir = "${base}/OpenBot"
+        std.sys.Fs.make_dir_all("${ob_dir}/Agents/agent-a/scripts")?
+        std.sys.write_text("${ob_dir}/Agents/agent-a/scripts/gate.py", "print('{\"wakeAgent\": false}')\n")?
+        defer obtest_rm_tree(base)
+        obptest_seed("${base}/openbot.db")?
+        let src = bsqlite.Database.open("${base}/openbot.db")?
+        defer bsqlite.Database.close(move src)
+        let dst = open_store("${base}/target.db")?
+        defer bsqlite.Database.close(move dst)
+        upsert_agent(mut dst, Agent { id: "agent-a", name: "CEO", provider: "mock" })?
+        upsert_agent(mut dst, Agent { id: "agent-b", name: "CTO", provider: "mock" })?
+        let now = 1798463000000i64
+
+        let dry = MigrationReport { dry_run: true }
+        ob_migrate_projection(mut dst, mut src, ob_dir, true, now, mut dry)
+        assert list_channels(mut dst)?.is_empty()
+        assert list_routines(mut dst)?.is_empty()
+        let dry_notes = std.text.join(dry.notes, "\n")
+        assert dry_notes.contains("found openbot channels (projection_channels): 2")
+        assert dry_notes.contains("found openbot thread messages (projection_thread_messages): 4 (1 skipped)")
+
+        let live = MigrationReport { dry_run: false }
+        ob_migrate_projection(mut dst, mut src, ob_dir, false, now, mut live)
+        ob_migrate_projection(mut dst, mut src, ob_dir, false, now, mut live)
+
+        let chans = list_channels(mut dst)?
+        assert chans.len() == 2u64
+        assert ob_get_channel_lead(mut dst, "ch1") == "agent-a"
+        assert get_channel_lead(mut dst, "ch1")? == "agent-a"
+        assert get_channel_meta(mut dst, "ch1")?.instructions.contains("Route replies")
+        let cmsgs = list_channel_messages(mut dst, "ch1", 20)?
+        assert cmsgs.len() == 1u64 && cmsgs[0u64].author == "CEO"
+
+        let th2 = get_thread(mut dst, "th2")? ?? Thread { id: "", agent_id: "" }
+        assert th2.archived && th2.title == "Old work"
+        assert get_thread(mut dst, "th3")? is .None
+        let msgs = list_messages(mut dst, "th1")?
+        assert msgs.len() == 3u64
+        assert msgs[0u64].role == "user" && msgs[1u64].content == "Shipped."
+        assert msgs[2u64].content.contains("agent-b") && msgs[2u64].role == "user"
+        assert !std.json.encode(msgs).contains("sk-proj")
+
+        let rs = list_routines(mut dst)?
+        assert rs.len() == 3u64
+        for r in rs { assert !r.enabled }
+        let r1 = get_routine(mut dst, "r1")? ?? Routine { id: "", agent_id: "", name: "", schedule: "", prompt: "" }
+        assert r1.schedule == "TZ=America/Los_Angeles 0 9 * * 1"
+        assert r1.gate_cmd.contains("python3 'scripts/gate.py'") && r1.last_status == "openbot:was_active"
+        assert run_shell_gate(r1.gate_cmd) == false
+        let r2 = get_routine(mut dst, "r2")? ?? Routine { id: "", agent_id: "", name: "", schedule: "", prompt: "" }
+        assert r2.schedule == "every 90m" && r2.last_run_ms == 1798459800000i64
+        assert get_routine_meta(mut dst, "r2").ends_at_ms == 1799058600000i64
+        let r3 = get_routine(mut dst, "r3")? ?? Routine { id: "", agent_id: "", name: "", schedule: "", prompt: "" }
+        assert r3.last_status == "openbot:was_paused"
+        assert get_routine_meta(mut dst, "r3").ends_at_ms == 1798468320000i64
+        let notes = std.text.join(live.notes, "\n")
+        assert notes.contains("skipped openbot routine Monthly: unsupported monthly schedule")
+        assert notes.contains("skipped openbot routine Missing gate: check script not found")
+    }
+}

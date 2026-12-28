@@ -1,0 +1,136 @@
+namespace bloodbot
+
+// ---------------------------------------------------------------------------
+// Time-Zone-Aware Cron (`TZ=Europe/Berlin 0 9 * * 1`, `CRON_TZ=...` alias)
+// OpenBot routines carry an IANA time zone; bloodbot cron is UTC. A built-in
+// rule table (fixed offset + US/EU daylight-saving rules) keeps a migrated
+// "Monday 09:00 Los Angeles" routine at 09:00 local across DST changes
+// without shipping a tz database. Unknown zones are rejected by validation.
+// ---------------------------------------------------------------------------
+
+priv const TZ_DST_NONE: i64 = 0
+priv const TZ_DST_US: i64 = 1
+priv const TZ_DST_EU: i64 = 2
+
+/// (standard UTC offset in minutes, DST rule) for a supported zone.
+pub fn tz_rule(tz: str) -> Option<(i64, i64)> {
+    match tz.trim() {
+        "UTC" | "Etc/UTC" | "GMT" | "Etc/GMT" | "Z" => .Some((0, TZ_DST_NONE))
+        "Europe/London" | "Europe/Dublin" | "Europe/Lisbon" | "Atlantic/Canary" => .Some((0, TZ_DST_EU))
+        "Europe/Berlin" | "Europe/Paris" | "Europe/Madrid" | "Europe/Rome" | "Europe/Amsterdam"
+        | "Europe/Brussels" | "Europe/Vienna" | "Europe/Zurich" | "Europe/Stockholm" | "Europe/Oslo"
+        | "Europe/Copenhagen" | "Europe/Prague" | "Europe/Warsaw" | "Europe/Budapest" | "Europe/Belgrade"
+        | "Europe/Luxembourg" | "Europe/Monaco" | "Europe/Malta" | "Europe/Zagreb" | "Europe/Ljubljana"
+        | "Europe/Bratislava" | "Europe/Andorra" | "Europe/Tirane" => .Some((60, TZ_DST_EU))
+        "Europe/Athens" | "Europe/Helsinki" | "Europe/Kyiv" | "Europe/Kiev" | "Europe/Bucharest"
+        | "Europe/Sofia" | "Europe/Riga" | "Europe/Tallinn" | "Europe/Vilnius" => .Some((120, TZ_DST_EU))
+        "Europe/Istanbul" | "Europe/Moscow" => .Some((180, TZ_DST_NONE))
+        "America/New_York" | "America/Toronto" | "America/Detroit" | "America/Montreal" => .Some((-300, TZ_DST_US))
+        "America/Chicago" | "America/Winnipeg" => .Some((-360, TZ_DST_US))
+        "America/Denver" | "America/Edmonton" | "America/Boise" => .Some((-420, TZ_DST_US))
+        "America/Phoenix" => .Some((-420, TZ_DST_NONE))
+        "America/Los_Angeles" | "America/Vancouver" | "America/Tijuana" => .Some((-480, TZ_DST_US))
+        "America/Anchorage" => .Some((-540, TZ_DST_US))
+        "Pacific/Honolulu" => .Some((-600, TZ_DST_NONE))
+        "America/Mexico_City" | "America/Costa_Rica" => .Some((-360, TZ_DST_NONE))
+        "America/Bogota" | "America/Lima" => .Some((-300, TZ_DST_NONE))
+        "America/Sao_Paulo" | "America/Argentina/Buenos_Aires" | "America/Montevideo" => .Some((-180, TZ_DST_NONE))
+        "Africa/Lagos" => .Some((60, TZ_DST_NONE))
+        "Africa/Johannesburg" | "Africa/Cairo" => .Some((120, TZ_DST_NONE))
+        "Africa/Nairobi" | "Asia/Riyadh" => .Some((180, TZ_DST_NONE))
+        "Asia/Dubai" => .Some((240, TZ_DST_NONE))
+        "Asia/Karachi" => .Some((300, TZ_DST_NONE))
+        "Asia/Kolkata" | "Asia/Calcutta" => .Some((330, TZ_DST_NONE))
+        "Asia/Bangkok" | "Asia/Jakarta" | "Asia/Ho_Chi_Minh" => .Some((420, TZ_DST_NONE))
+        "Asia/Shanghai" | "Asia/Hong_Kong" | "Asia/Singapore" | "Asia/Taipei" | "Asia/Manila" | "Australia/Perth" => .Some((480, TZ_DST_NONE))
+        "Asia/Tokyo" | "Asia/Seoul" => .Some((540, TZ_DST_NONE))
+        "Australia/Brisbane" => .Some((600, TZ_DST_NONE))
+        _ => .None
+    }
+}
+
+pub fn tz_is_supported(tz: str) -> bool { tz_rule(tz) is .Some(_) }
+
+/// Days since 1970-01-01 for a proleptic Gregorian date (Hinnant days-from-civil).
+pub fn tz_days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let yy = if m <= 2 { y - 1 } else { y }
+    let era = if yy >= 0 { yy / 400 } else { (yy - 399) / 400 }
+    let yoe = yy - era * 400
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146_097 + doe - 719_468
+}
+
+priv fn tz_dow(days: i64) -> i64 {
+    let r = (days + 4) % 7
+    if r < 0 { r + 7 } else { r }
+}
+
+priv fn tz_year_of(unix_secs: i64) -> i64 {
+    let days = if unix_secs >= 0 { unix_secs / 86_400 } else { (unix_secs - 86_399) / 86_400 }
+    // Same civil-from-days math as the scheduler, year only.
+    let z = days + 719_468
+    let era = if z >= 0 { z / 146_097 } else { (z - 146_096) / 146_097 }
+    let doe = z - era * 146_097
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let y = yoe + era * 400
+    if month <= 2 { y + 1 } else { y }
+}
+
+/// Day number of the n-th Sunday (n >= 1) of a month.
+priv fn tz_nth_sunday(y: i64, m: i64, n: i64) -> i64 {
+    let first = tz_days_from_civil(y, m, 1)
+    let to_sun = (7 - tz_dow(first)) % 7
+    first + to_sun + (n - 1) * 7
+}
+
+/// Day number of the last Sunday of a month.
+priv fn tz_last_sunday(y: i64, m: i64) -> i64 {
+    let next_first = if m == 12 { tz_days_from_civil(y + 1, 1, 1) } else { tz_days_from_civil(y, m + 1, 1) }
+    let last = next_first - 1
+    last - tz_dow(last)
+}
+
+priv fn tz_in_dst(rule: i64, std_min: i64, unix_secs: i64) -> bool {
+    let y = tz_year_of(unix_secs)
+    if rule == TZ_DST_US {
+        // 02:00 local standard time on the 2nd Sunday of March until
+        // 02:00 local daylight time on the 1st Sunday of November.
+        let start = tz_nth_sunday(y, 3, 2) * 86_400 + 7_200 - std_min * 60
+        let end = tz_nth_sunday(y, 11, 1) * 86_400 + 7_200 - (std_min + 60) * 60
+        return unix_secs >= start && unix_secs < end
+    }
+    if rule == TZ_DST_EU {
+        // 01:00 UTC on the last Sunday of March until 01:00 UTC on the last Sunday of October.
+        let start = tz_last_sunday(y, 3) * 86_400 + 3_600
+        let end = tz_last_sunday(y, 10) * 86_400 + 3_600
+        return unix_secs >= start && unix_secs < end
+    }
+    false
+}
+
+/// UTC offset in seconds for `tz` at `unix_secs` (0 for empty/unknown zones).
+pub fn tz_offset_secs(tz: str, unix_secs: i64) -> i64 {
+    let .Some(rule) = tz_rule(tz) else { return 0 }
+    let dst = if tz_in_dst(rule.1, rule.0, unix_secs) { 60 } else { 0 }
+    (rule.0 + dst) * 60
+}
+
+/// Split an optional `TZ=<zone> ` / `CRON_TZ=<zone> ` prefix: (zone, rest).
+pub fn cron_tz_split(expr: str) -> (str, str) {
+    let t = expr.trim()
+    let plen: u64 = if t.starts_with("TZ=") { 3u64 } else if t.starts_with("CRON_TZ=") { 8u64 } else { return ("", t) }
+    let rest = t[plen..t.len()]
+    let sp = std.text.find_byte_in(rest, 0u64, rest.len(), ' ')
+    if sp >= rest.len() { return (rest.trim(), "") }
+    (rest[0u64..sp].trim(), rest[sp..rest.len()].trim())
+}
+
+/// Wall-clock seconds in the expression's zone (UTC when no prefix).
+pub fn cron_local_secs(tz: str, unix_secs: i64) -> i64 {
+    if tz.is_empty() { unix_secs } else { unix_secs + tz_offset_secs(tz, unix_secs) }
+}

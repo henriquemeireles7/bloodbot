@@ -100,6 +100,10 @@ test "fleet_bundle round-trip export -> dry-run -> apply rebases paths, files, D
         defer bsqlite.Database.close(move src_db)
         fbtest_seed_source(src_root, mut src_db)?
 
+        create_thread(mut src_db, Thread { id: "portable", agent_id: "agent-01-ceo", provider_session_id: "local-only" })?
+        add_message(mut src_db, Message { id: "old", thread_id: "portable", agent_id: "agent-01-ceo", role: "user", content: "Plan", trace_id: "local-only" })?
+        let _lead = set_channel_lead(mut src_db, "ch_hq", "agent-01-ceo", 1000i64)?
+        let _idx = src_db.exec("CREATE UNIQUE INDEX project_slug ON fleet_projects(slug)")?
         let exp = match export_fleet_bundle(mut src_db, src_root, bundle_path, 5000i64) {
             .Ok(r) => r
             .Err(e) => { write_stderr("export err: ${e}"); assert false; return }
@@ -113,6 +117,7 @@ test "fleet_bundle round-trip export -> dry-run -> apply rebases paths, files, D
         assert raw_json.contains("<OPENBOT_ROOT>/Agents/agent-01-ceo")
         assert !raw_json.contains("DECOY_URL_QUERY_999")
         assert !raw_json.contains("DECOY_HDR_999")
+        assert !raw_json.contains("local-only")
 
         // Dry-run into fresh target DB & root: must not mutate DB or disk.
         let dst_db = open_store("${base}/dst.db")?
@@ -134,6 +139,9 @@ test "fleet_bundle round-trip export -> dry-run -> apply rebases paths, files, D
         assert imp.ok && !imp.dry_run
         assert imp.agents == 2i64 && imp.channels == 1i64 && imp.routines == 1i64 && imp.tables == 1i64 && imp.files == 5i64
 
+        assert get_channel_lead(mut dst_db, "ch_hq")? == "agent-01-ceo"
+        assert list_messages(mut dst_db, "portable")?[0u64].content == "Plan"
+        assert (try dst_db.exec("INSERT INTO fleet_projects VALUES (3, 'clot', 'copy')")).is_err()
         // Verify rebased agent workspaces & folders.
         let ceo = get_agent(mut dst_db, "agent-01-ceo")? ?? Agent { id: "", name: "" }
         assert ceo.name == "CEO" && ceo.section == "0 · Core"
@@ -146,7 +154,7 @@ test "fleet_bundle round-trip export -> dry-run -> apply rebases paths, files, D
         let chans = list_channels(mut dst_db)?
         assert chans.len() == 1u64 && chans[0u64].name == "#hq" && chans[0u64].members_csv == "CEO,Dev"
         let rts = list_routines(mut dst_db)?
-        assert rts.len() == 1u64 && rts[0u64].schedule == "every 5m" && rts[0u64].run_count == 0i64
+        assert rts.len() == 1u64 && !rts[0u64].enabled && rts[0u64].schedule == "every 5m" && rts[0u64].run_count == 0i64
         let mcps = list_mcp_servers(mut dst_db, false)?
         assert mcps.len() == 2u64
         let fw = find_mcp_server(mut dst_db, "freewill")? ?? McpServerConfig { id: "", name: "", command: "" }
@@ -240,7 +248,7 @@ test "fleet_bundle rejects corrupted gzip, tampered checksum, and path traversal
         assert import_fleet_bundle(mut db, bad_sum, dst_root, false, 1000i64) is .Err(_)
 
         // 3. Path traversal in files (../escape.md, /etc/passwd, Shared/.env)
-        for evil_path in ["../escape.md", "/etc/passwd", "Agents/../../escape.md", "Shared/.env"] {
+        for evil_path in ["../escape.md", "/etc/passwd", "Agents/../../escape.md", "Shared/.env", "other/.agents/skills/foo/SKILL.md", "Agents/agent-a/repo/AGENTS.md"] {
             let p_path = "${base}/trav.gz"
             let payload = FleetBundlePayload {
                 files: [FleetBundleFile { rel_path: evil_path.clone(), content: "owned" }],
