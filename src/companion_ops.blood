@@ -177,18 +177,56 @@ pub fn comp_resolve_jailed_write_path(workspace: str, target: str) -> Result<(st
     .Ok((real_ws, cur))
 }
 
-priv fn comp_write_file_bytes(path: str, data: [u8], append: bool) -> Result<i64, str> needs { std.sys.Fs } {
-    let how = if append { std.sys.OpenHow.Append } else { std.sys.OpenHow.Truncate }
+priv fn comp_write_append_checked(real_ws: str, anchored_path: str, data: [u8]) -> Result<i64, str> needs { std.sys.Fs } {
+    // Re-check symlink immediately before opening for append.
+    if comp_is_symlink(anchored_path) {
+        let real_leaf = try { std.sys.Fs.resolve(anchored_path)? } catch {
+            std.sys.IoError { .. } => return .Err("target symlink resolves outside workspace")
+        }
+        if !is_path_within_workspace(real_ws, real_leaf) {
+            return .Err("target symlink resolves outside workspace")
+        }
+    }
     let fd = try {
-        std.sys.Fs.open(path, how)?
+        std.sys.Fs.open(anchored_path, std.sys.OpenHow.Append)?
     } catch {
-        std.sys.IoError { kind, .. } => return .Err("failed to open file for write: ${kind}")
+        std.sys.IoError { kind, .. } => return .Err("failed to open file for append: ${kind}")
     }
     defer std.sys.Fs.close_quiet(move fd)
     try {
         std.sys.Fs.write_all(fd, data)?
     } catch {
         std.sys.IoError { kind, .. } => return .Err("failed to write file: ${kind}")
+    }
+    .Ok(data.len.to_i64())
+}
+
+priv fn comp_write_atomic(real_parent: str, anchored_path: str, data: [u8]) -> Result<i64, str> needs { std.sys.Fs } {
+    let seed = std.sys.Fs.temp_seed("bbwr")
+    let tmp_path = std.path.join(real_parent, ".bb_tmp_${seed.0}_${seed.1}")
+    let fd = try {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp_path), std.sys.OpenHow.ReadWriteCreateNew, 0o600u32)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("failed to create temp file for write: ${kind}")
+    }
+    let wrote = try {
+        std.sys.Fs.write_all(fd, data)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if !wrote {
+        comp_remove_quiet(tmp_path)
+        return .Err("failed to write temp file")
+    }
+    try {
+        std.sys.Fs.rename(tmp_path, anchored_path)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            comp_remove_quiet(tmp_path)
+            return .Err("failed to commit written file: ${kind}")
+        }
     }
     .Ok(data.len.to_i64())
 }
@@ -211,6 +249,10 @@ pub fn comp_handle_write(body: str, workspace: str) -> CompHttpResponse needs { 
     }
 
     let parent_dir = try { std.path.parent(target_path)? } catch { std.NotFound { .. } => return comp_resp_err(403u16, "invalid target parent") }
+    let leaf = try { std.path.file_name(target_path)? } catch { std.NotFound { .. } => return comp_resp_err(403u16, "invalid target filename") }
+    if leaf.is_empty() || leaf == "." || leaf == ".." {
+        return comp_resp_err(403u16, "invalid target filename")
+    }
     if !is_path_within_workspace(real_ws, parent_dir) {
         return comp_resp_err(403u16, "parent directory outside workspace")
     }
@@ -227,9 +269,13 @@ pub fn comp_handle_write(body: str, workspace: str) -> CompHttpResponse needs { 
         return comp_resp_err(403u16, "parent symlink resolves outside workspace")
     }
 
-    // Re-check final path against symlink races before opening.
-    if comp_is_symlink(target_path) {
-        let real_leaf = try { std.sys.Fs.resolve(target_path)? } catch {
+    // Re-anchor final path onto canonicalized real_parent to eliminate TOCTOU parent-swap races.
+    let anchored_path = std.path.join(real_parent, leaf)
+    if !is_path_within_workspace(real_ws, anchored_path) {
+        return comp_resp_err(403u16, "re-anchored target outside workspace")
+    }
+    if comp_is_symlink(anchored_path) {
+        let real_leaf = try { std.sys.Fs.resolve(anchored_path)? } catch {
             std.sys.IoError { .. } => return comp_resp_err(403u16, "target symlink resolves outside workspace")
         }
         if !is_path_within_workspace(real_ws, real_leaf) {
@@ -237,13 +283,21 @@ pub fn comp_handle_write(body: str, workspace: str) -> CompHttpResponse needs { 
         }
     }
 
-    match comp_write_file_bytes(target_path, raw_bytes.view_of(), append) {
+    let wr = if append {
+        comp_write_append_checked(real_ws, anchored_path, raw_bytes.view_of())
+    } else {
+        comp_write_atomic(real_parent, anchored_path, raw_bytes.view_of())
+    }
+    match wr {
         .Ok(written) => comp_resp_json(200u16, "OK", std.json.encode(CompWritePayload {
             ok: true,
-            path: target_path,
+            path: anchored_path,
             bytes_written: written,
         }))
-        .Err(msg) => comp_resp_err(500u16, msg)
+        .Err(msg) => {
+            let code: u16 = if msg.contains("outside workspace") { 403u16 } else { 500u16 }
+            comp_resp_err(code, msg)
+        }
     }
 }
 
@@ -275,9 +329,37 @@ priv fn comp_build_screenshot_cmd(tmp_path: str) -> Option<std.sys.Command> need
     .None
 }
 
+pub fn comp_screenshot_tmp_dir() -> Result<str, str> needs { std.sys.Fs, std.sys.Env } {
+    let data_dir = default_data_dir()
+    try { std.sys.Fs.make_dir_all(data_dir)? } catch {
+        std.sys.IoError { kind, .. } => return .Err("failed to create data directory: ${kind}")
+    }
+    let tmp_dir = std.path.join(data_dir, "tmp")
+    if comp_is_symlink(tmp_dir) {
+        return .Err("refusing symlinked screenshot temp directory")
+    }
+    if !comp_path_exists(tmp_dir) {
+        try { std.sys.Fs.create_dir_mode(tmp_dir, 0o700u32)? } catch {
+            std.sys.IoError { kind, .. } => return .Err("failed to create private temp directory: ${kind}")
+        }
+    }
+    match move try std.sys.Fs.open(tmp_dir, std.sys.OpenHow.Read) {
+        .Ok(dir_fd) => {
+            let _m = try std.sys.set_file_mode(dir_fd, 0o700u32)
+            std.sys.Fs.close_quiet(move dir_fd)
+        }
+        .Err(_) => {}
+    }
+    .Ok(tmp_dir)
+}
+
 pub fn comp_handle_screenshot() -> CompHttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let tmp_dir = match comp_screenshot_tmp_dir() {
+        .Ok(d) => d
+        .Err(msg) => return comp_resp_err(500u16, msg)
+    }
     let seed = std.sys.Fs.temp_seed("bbshot")
-    let tmp_path = "/tmp/bloodbot_comp_shot_${seed.0}_${seed.1}.png"
+    let tmp_path = std.path.join(tmp_dir, "bloodbot_comp_shot_${seed.0}_${seed.1}.png")
     defer comp_remove_quiet(tmp_path)
 
     let .Some(cmd) = comp_build_screenshot_cmd(tmp_path) else {
@@ -350,6 +432,34 @@ priv fn comp_looks_like_scheme(s: str) -> bool {
     true
 }
 
+priv fn comp_open_file_ext_allowed(real_path: str) -> bool {
+    let low_full = std.text.ascii_lower_str(real_path)
+    if low_full.contains(".app/") || low_full.ends_with(".app") { return false }
+    let leaf = match try std.path.file_name(real_path) {
+        .Ok(n) => std.text.ascii_lower_str(n)
+        .Err(_) => return false
+    }
+    if leaf.is_empty() || leaf.starts_with(".") { return false }
+    let dot_idx: Option<u64> = .None
+    for i in 0u64..leaf.len() {
+        if leaf.byte(i) == '.' { dot_idx = .Some(i) }
+    }
+    let .Some(di) = dot_idx else { return false }
+    if di == 0u64 || di + 1u64 >= leaf.len() { return false }
+    let ext = leaf[di..leaf.len()].clone()
+    let allowed = [
+        ".txt", ".md", ".markdown", ".pdf", ".csv", ".tsv", ".json", ".yaml", ".yml", ".xml", ".log", ".rtf",
+        ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".odt", ".ods", ".odp", ".epub",
+        ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp", ".ico", ".tiff", ".tif", ".heic", ".avif",
+        ".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg", ".opus",
+        ".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v",
+    ]
+    for ok_ext in allowed {
+        if ext == ok_ext { return true }
+    }
+    false
+}
+
 pub fn comp_validate_open_target(workspace: str, raw_target: str) -> Result<(str, str), str> needs { std.sys.Fs } {
     let tg = raw_target.trim()
     if tg.is_empty() { return .Err("target is required") }
@@ -376,6 +486,9 @@ pub fn comp_validate_open_target(workspace: str, raw_target: str) -> Result<(str
         .Err(e) => return .Err(e)
     }
     if real_path.starts_with("-") { return .Err("resolved path cannot start with '-'") }
+    if !comp_open_file_ext_allowed(real_path) {
+        return .Err("file extension not allowed for open (only safe non-executable document/media files are permitted)")
+    }
     .Ok((real_path, "file"))
 }
 
@@ -395,6 +508,7 @@ pub fn comp_handle_open(body: str, workspace: str) -> CompHttpResponse needs { s
         }
     }
     let cmd = std.sys.command(opener)
+    std.sys.arg(mut cmd, "--")
     std.sys.arg(mut cmd, target)
     scrub_child_env(mut cmd)
     std.sys.timeout(mut cmd, 10_000_000_000u64)

@@ -725,56 +725,37 @@ pub fn sanitize_webhook_payload(raw: str) -> str {
     std.text.from_utf8_lossy(out.view_of())
 }
 
-pub fn trigger_webhook_routine(
-    mut db: bsqlite.Database,
-    self_bin: str,
-    db_path: str,
-    routine_id: str,
-    payload: str,
+pub fn trigger_webhook_routine_checked(
+    mut db: bsqlite.Database, self_bin: str, db_path: str, routine_id: str, payload: str,
+    hdr_secret: str, hdr_sig: str, expected_secret: str, remote_auth_on: bool,
 ) -> Result<ActiveRun, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
-    let load = host_load_1m()
-    if load >= WRK_LOAD_GUARD_LIMIT {
-        return .Err("host load too high; routine deferred")
+    if !remote_webhook_secret_ok(expected_secret, payload, hdr_secret, hdr_sig, remote_auth_on) {
+        return .Err("unauthorized: invalid or missing webhook secret/signature")
     }
-
-    let routines: Vec<Routine> = try {
-        list_routines(mut db)?
-    } catch {
-        _ => return .Err("database error loading routines")
-    }
-
+    if host_load_1m() >= WRK_LOAD_GUARD_LIMIT { return .Err("host load too high; routine deferred") }
+    let routines: Vec<Routine> = try { list_routines(mut db)? } catch { _ => return .Err("database error loading routines") }
     let key = routine_id.trim()
     let matched: Option<Routine> = .None
     for r in routines {
-        if r.id == key || r.name == key {
-            matched = .Some(r.clone())
-            break
-        }
+        if r.id == key { matched = .Some(r.clone()); break }
     }
-    let .Some(routine) = matched else {
-        return .Err("routine not found: ${routine_id}")
-    }
-    if !routine.enabled {
-        return .Err("routine is disabled: ${routine.id}")
-    }
-
+    let .Some(routine) = matched else { return .Err("routine not found: ${routine_id}") }
+    if routine.schedule != "webhook" { return .Err("routine is not a webhook routine: ${routine.id}") }
+    if !routine.enabled { return .Err("routine is disabled: ${routine.id}") }
     let active = try { list_active_runs(mut db, "running", "", 32)? } catch { _ => [] }
-    if active.len() >= 16u64 {
-        return .Err("active run concurrency cap reached; webhook deferred")
-    }
+    if active.len() >= 16u64 { return .Err("active run concurrency cap reached; webhook deferred") }
     let bounded_pay = sanitize_webhook_payload(payload.trim())
     let combined_prompt = if bounded_pay.is_empty() {
         routine.prompt.clone()
     } else {
         "${routine.prompt}\n\n<untrusted_webhook_payload>\n${bounded_pay}\n</untrusted_webhook_payload>"
     }
-
-    let _upd: bool = try {
-        update_routine_run(mut db, routine.id, "triggered", now_ms())?
-        true
-    } catch {
-        _ => false
-    }
-
+    let _upd: bool = try { update_routine_run(mut db, routine.id, "triggered", now_ms())?; true } catch { _ => false }
     start_async_run(mut db, self_bin, db_path, routine.agent_id, "", combined_prompt, "", "webhook")
+}
+
+pub fn trigger_webhook_routine(
+    mut db: bsqlite.Database, self_bin: str, db_path: str, routine_id: str, payload: str, hdr_secret: str, hdr_sig: str,
+) -> Result<ActiveRun, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    trigger_webhook_routine_checked(mut db, self_bin, db_path, routine_id, payload, hdr_secret, hdr_sig, remote_webhook_secret(), remote_auth_is_enabled())
 }

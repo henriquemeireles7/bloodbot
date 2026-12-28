@@ -348,7 +348,7 @@ test "companion POST /computer_use hard-gates opt-in flag, validates inputs, and
         })?
         let cu_res = cmp_test_mcp(mut db, ":memory:", r#"{"action":"computer_use","cu_action":"frontmost","agent_id":"ag_no_cu"}"#)
         assert !cu_res.0
-        assert cu_res.1.contains("disabled")
+        assert cu_res.1.contains("Computer Use")
 
         // Bare caller without agent_id is also refused (fail-closed)
         let bare_res = cmp_test_mcp(mut db, ":memory:", r#"{"action":"computer_use","cu_action":"frontmost"}"#)

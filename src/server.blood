@@ -14,6 +14,8 @@ pub struct HttpRequest {
     pub fetch_site: str = ""
     pub if_none_match: str = ""
     pub freewill_sig: str = ""
+    pub webhook_secret: str = ""
+    pub webhook_sig: str = ""
     pub cookie_header: str = ""
     pub forwarded_proto: str = ""
     pub forwarded_for: str = ""
@@ -164,6 +166,8 @@ pub fn parse_http_request(raw: str) -> Option<HttpRequest> {
         .Ok(r) => {
             let inm = bloodkit.http.get_header(r, "if-none-match")
             let fw_sig = bloodkit.http.get_header(r, "x-freewill-signature")
+            let wh_sec = bloodkit.http.get_header(r, "x-webhook-secret")
+            let wh_sig = bloodkit.http.get_header(r, "x-bloodbot-signature")
             let cookie = bloodkit.http.get_header(r, "cookie")
             let fproto = bloodkit.http.ascii_lower_str(bloodkit.http.get_header(r, "x-forwarded-proto"))
             let ffor = bloodkit.http.get_header(r, "x-forwarded-for")
@@ -173,6 +177,7 @@ pub fn parse_http_request(raw: str) -> Option<HttpRequest> {
                 auth_header: r.auth_header, host_header: r.host,
                 origin_header: r.origin, referer_header: r.referer, fetch_site: r.fetch_site,
                 if_none_match: inm, freewill_sig: fw_sig,
+                webhook_secret: wh_sec, webhook_sig: wh_sig,
                 cookie_header: cookie, forwarded_proto: fproto, forwarded_for: ffor,
                 accept_gzip: !ae.is_empty() && accepts_gzip(ae),
                 keep_alive: r.keep_alive, content_length: r.content_length, body: r.body,
@@ -183,7 +188,7 @@ pub fn parse_http_request(raw: str) -> Option<HttpRequest> {
 
 const HTTP_READ_TIMEOUT_MS: i64 = 5_000
 
-priv fn validate_http_head(fd: std.os.Fd, hdr_block: str, buf_len: u64, hdr_end: u64, cache: ServerCache) -> Result<HeaderMeta, HttpResponse> needs { std.sys.Net, std.sys.Clock } {
+priv fn validate_http_head(fd: std.os.Fd, hdr_block: str, buf_len: u64, hdr_end: u64, cache: ServerCache) -> Result<HeaderMeta, HttpResponse> needs { std.sys.Net, std.sys.Clock, std.sys.Env } {
     let meta = parse_headers_meta(hdr_block)
     if meta.too_large { return .Err(http_error(413u16, "Request body exceeds 8 MB limit")) }
     if meta.bad { return .Err(http_error(400u16, "Malformed or unsupported HTTP headers")) }
@@ -218,13 +223,14 @@ priv fn finish_http_request(buf: std.bytes.Bytes, have_headers: bool, hdr_end: u
         auth_header: meta.auth, host_header: meta.host,
         origin_header: meta.origin, referer_header: meta.referer, fetch_site: meta.fetch_site,
         if_none_match: meta.if_none_match, freewill_sig: meta.freewill_sig,
+        webhook_secret: meta.webhook_secret, webhook_sig: meta.webhook_sig,
         cookie_header: meta.cookie, forwarded_proto: meta.forwarded_proto, forwarded_for: meta.forwarded_for,
         accept_gzip: meta.accept_gzip,
         keep_alive: meta.keep_alive, content_length: meta.clen, body: move body,
     }, guarded)
 }
 
-priv fn read_http_request(fd: std.os.Fd, cache: ServerCache) -> ReadReqOutcome needs { std.sys.Net, std.sys.Clock } {
+priv fn read_http_request(fd: std.os.Fd, cache: ServerCache) -> ReadReqOutcome needs { std.sys.Net, std.sys.Clock, std.sys.Env } {
     let deadline = now_ms() + HTTP_READ_TIMEOUT_MS
     let buf = std.bytes.Bytes.with_capacity(4096)
     let hdr_end: u64 = 0u64
@@ -689,6 +695,7 @@ pub fn start_http_server(
         api_tok: api_tok, extra_hosts: extra_hosts, auth_cfg: auth_cfg,
         assets: move assets, ui_tag_json: ui_tag_json, last_routine_check_ms: now_ms(),
     }
+    srv_init_cache(mut cache)
 
     let display_host = if host.trim().is_empty() { "127.0.0.1" } else { host.trim() }
     write_stdout("BloodBot v${VERSION} Mission Control listening on http://${display_host}:${port}\n")

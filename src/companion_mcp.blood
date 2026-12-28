@@ -47,8 +47,13 @@ priv fn comp_extract_resolved_ipv4(text: str) -> Option<str> {
         for p in parts {
             let cand = p.trim()
             if cand.is_empty() { continue }
-            if parse_ipv4_strict(cand) is .Ok(_) {
-                return .Some(cand.clone())
+            if std.text.ascii_lower_str(cand) == "localhost" { continue }
+            if bloodkit.http.parse_ipv4_strict(cand) is .Some(ip) {
+                // Reject loopback DNS rebinding / alias redirects on resolved hostnames.
+                if (ip.addr & 0xff00_0000u32) == 0x7f00_0000u32 { continue }
+                if parse_ipv4_strict(cand) is .Ok(_) {
+                    return .Some(cand.clone())
+                }
             }
         }
     }
@@ -151,9 +156,10 @@ pub fn comp_select_companion(
 
 pub fn comp_check_agent_cu_allowed(
     mut db: bsqlite.Database,
-    args: Option<std.json.Cursor>,
+    _args: Option<std.json.Cursor>,
 ) -> Result<str, str> needs { std.sys.Fs, std.sys.Env } {
-    let caller_id = fleet_caller(mut db, args).0
+    // Never accept caller-supplied args.agent_id to spoof a computer_use=true agent.
+    let caller_id = fleet_caller(mut db, .None).0
     if caller_id.is_empty() {
         return .Err("Computer Use requires an agent with computer_use enabled")
     }
@@ -368,7 +374,7 @@ pub fn comp_mcp_user_computer(
         let rows = try { list_companions(mut db)? } catch { e => return (false, "db error: ${e}") }
         return (true, std.json.encode(rows))
     }
-    if action == "computer_use" {
+    if action == "computer_use" || action == "screenshot" {
         match comp_check_agent_cu_allowed(mut db, args) {
             .Ok(_) => {}
             .Err(msg) => return (false, msg)

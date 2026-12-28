@@ -249,8 +249,12 @@ test "remote auth: api guard enforces 401 without session, allows valid cookie/b
             method: "GET", path: "/api/health", query: "", host_header: "127.0.0.1:7777",
         }, ":memory:", ".", false)
         assert health.status == 200u16
-        assert remote_is_auth_exempt_api("POST", "/api/webhooks/freewill-crm")
-        assert remote_is_auth_exempt_api("POST", "/api/crm/wake")
+        assert remote_is_auth_exempt_api_with("POST", "/api/webhooks/freewill-crm", false, true)
+        assert !remote_is_auth_exempt_api_with("POST", "/api/webhooks/freewill-crm", false, false)
+        assert !remote_is_auth_exempt_api_with("GET", "/api/webhooks/freewill-crm", true, true)
+        assert remote_is_auth_exempt_api_with("POST", "/api/webhooks/rtn_1", true, false)
+        assert !remote_is_auth_exempt_api_with("POST", "/api/webhooks/rtn_1", false, false)
+        assert !remote_is_auth_exempt_api_with("POST", "/api/crm/wake", true, true)
         assert !remote_is_auth_exempt_api("GET", "/api/agents")
 
         // Cross-origin CSRF MUST still be blocked with 403 even with a valid bb_session cookie!

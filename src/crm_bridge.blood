@@ -658,6 +658,11 @@ pub fn process_crm_wake_event(
 // HTTP Route Handler (/api/webhooks/freewill-crm & /api/crm/wakes)
 // ---------------------------------------------------------------------------
 
+pub fn crm_webhook_auth_ok(secret: str, payload: str, sig: str, remote_auth_on: bool) -> bool {
+    if secret.is_empty() { return !remote_auth_on }
+    crm_verify_hmac_sha256(secret, payload, sig)
+}
+
 pub fn handle_crm_bridge_route_with_secret(
     mut db: bsqlite.Database, req: HttpRequest, db_path: str, secret: str,
 ) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random } fails { bsqlite.Error } {
@@ -667,7 +672,7 @@ pub fn handle_crm_bridge_route_with_secret(
         return .Some(http_json(200u16, "OK", std.json.encode(rows)))
     }
     if req.method == "POST" && req.path == "/api/webhooks/freewill-crm" {
-        if !secret.is_empty() && !crm_verify_hmac_sha256(secret, req.body, req.freewill_sig) {
+        if !crm_webhook_auth_ok(secret, req.body, req.freewill_sig, remote_auth_is_enabled()) {
             return .Some(http_error(401u16, "Unauthorized: invalid or missing X-Freewill-Signature"))
         }
         return match process_crm_wake_event(mut db, resolve_self_bin(), db_path, req.body, false) {

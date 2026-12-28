@@ -519,10 +519,13 @@ priv fn s04_attachment_post(mut db: bsqlite.Database, req: HttpRequest) -> HttpR
     }
 }
 
-priv fn s04_webhook(mut db: bsqlite.Database, rtn_id: str, body: str, db_path: str) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random } {
-    match move trigger_webhook_routine(mut db, resolve_self_bin(), db_path, rtn_id, body) {
+priv fn s04_webhook(mut db: bsqlite.Database, rtn_id: str, req: HttpRequest, db_path: str) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    match move trigger_webhook_routine(mut db, resolve_self_bin(), db_path, rtn_id, req.body, req.webhook_secret, req.webhook_sig) {
         .Ok(run) => s04_ok_json(run)
-        .Err(msg) => http_error(404u16, msg)
+        .Err(msg) => {
+            let code: u16 = if msg.starts_with("unauthorized:") { 401u16 } else if msg.starts_with("routine is not") || msg.starts_with("routine is disabled") { 403u16 } else { 404u16 }
+            http_error(code, msg)
+        }
     }
 }
 
@@ -533,7 +536,7 @@ priv fn s04_handle_attachments_webhooks(
     if req.method != "POST" { return .None }
     if req.path == "/api/attachments" { return .Some(s04_attachment_post(mut db, req)?) }
     let .Some(rtn_id) = s04_seg_after(req.path, "/api/webhooks/") else { return .None }
-    .Some(s04_webhook(mut db, rtn_id, req.body, db_path))
+    .Some(s04_webhook(mut db, rtn_id, req, db_path))
 }
 
 // ---------------------------------------------------------------------------

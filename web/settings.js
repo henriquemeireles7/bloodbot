@@ -301,13 +301,13 @@ const CM_SAFE_IMG_RE = /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=\r\n]+$
 function stExtractImageDataUrl(res) {
   const candidates = [];
   if (res && typeof res === 'object') {
-    for (const k of ['data_url', 'image_data_url', 'image', 'image_base64', 'png_base64', 'output']) {
+    for (const k of ['data_url', 'image_data_url', 'image', 'image_base64', 'png_base64', 'data_base64', 'output']) {
       if (typeof res[k] === 'string' && res[k].trim()) candidates.push(res[k].trim());
     }
     if (typeof res.output === 'string' && res.output.trim().startsWith('{')) {
       try {
         const inner = JSON.parse(res.output);
-        for (const k of ['data_url', 'image_data_url', 'image', 'image_base64', 'png_base64', 'stdout']) {
+        for (const k of ['data_url', 'image_data_url', 'image', 'image_base64', 'png_base64', 'data_base64', 'stdout']) {
           if (typeof inner[k] === 'string' && inner[k].trim()) candidates.push(inner[k].trim());
         }
       } catch {}

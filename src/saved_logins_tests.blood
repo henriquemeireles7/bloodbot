@@ -84,7 +84,7 @@ test "submit_secret refuses cross-domain injection and scrubs secrets from all e
         defer bsqlite.Database.close(move db)
         let pw = "BankVaultSecret#42"
 
-        let saved = save_saved_login(mut db, "lgn_bank", "Bank", "https://bank.example/login", "bank.example", "alice", pw, "TOTP999", "alpha", now_ms())?
+        let saved = save_saved_login(mut db, "lgn_bank", "Bank", "https://bank.example/login", "bank.example", "alice", pw, "JBSWY3DPEHPK3PXP", "alpha", now_ms())?
         assert saved is .Ok(_)
 
         let pdir = match ensure_browser_profile_dir(base, "", "alpha") { .Ok(d) => d, .Err(_) => "" }

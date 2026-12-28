@@ -138,7 +138,14 @@ priv fn login_find_row(mut db: bsqlite.Database, login_id: str) -> Option<LoginM
 // CRUD: Save, List (metadata only), Delete
 // ---------------------------------------------------------------------------
 
-priv fn login_validate_save(name: str, url: str, domain: str, password: str, profile: str) -> Result<(str, str, str), str> {
+priv fn login_is_loopback_host(host: str) -> bool {
+    let h = std.text.ascii_lower_str(host.trim())
+    h == "localhost" || h == "127.0.0.1" || h == "::1" || h == "[::1]"
+}
+
+priv fn login_validate_save(
+    name: str, url: str, domain: str, password: str, totp_secret: str, profile: str,
+) -> Result<(str, str, str, str), str> {
     let clean_name = match agt_clean_name(name, LOGIN_NAME_MAX, "Login name") { .Ok(n) => n, .Err(e) => return .Err(e) }
     if password.is_empty() { return .Err("password is required") }
     if password.len() > LOGIN_FIELD_MAX { return .Err("password exceeds 4096 bytes") }
@@ -147,8 +154,19 @@ priv fn login_validate_save(name: str, url: str, domain: str, password: str, pro
     }
     let clean_dom = normalize_login_domain(domain, url)
     if clean_dom.is_empty() { return .Err("domain or valid http/https url is required") }
+    if (clean_dom != "localhost" && !clean_dom.contains(".")) || clean_dom.contains("..") {
+        return .Err("domain must contain a dot (e.g. app.example.com) unless localhost")
+    }
+    let clean_totp = totp_secret.trim()
+    if clean_totp.len() > LOGIN_FIELD_MAX { return .Err("totp_secret exceeds 4096 bytes") }
+    if !clean_totp.is_empty() {
+        match base32_decode(clean_totp) {
+            .Ok(_) => {}
+            .Err(e) => return .Err("invalid totp_secret: ${e}")
+        }
+    }
     let clean_prof = match validate_browser_profile(profile) { .Ok(p) => p, .Err(e) => return .Err(e) }
-    .Ok((clean_name, clean_dom, clean_prof))
+    .Ok((clean_name, clean_dom, clean_prof, clean_totp))
 }
 
 pub fn save_saved_login(
@@ -164,14 +182,12 @@ pub fn save_saved_login(
     ts: i64,
 ) -> Result<SavedLoginMeta, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
     ensure_logins_table(mut db)?
-    let (clean_name, clean_dom, clean_prof) = match login_validate_save(name, url, domain, password, profile) {
+    let (clean_name, clean_dom, clean_prof, clean_totp) = match login_validate_save(name, url, domain, password, totp_secret, profile) {
         .Ok(t) => t
         .Err(e) => return .Err(e)
     }
     let clean_url = url.trim()
     let clean_user = username.trim()
-    let clean_totp = totp_secret.trim()
-    if clean_totp.len() > LOGIN_FIELD_MAX { return .Err("totp_secret exceeds 4096 bytes") }
     let has_totp = !clean_totp.is_empty()
     let login_id = if id_arg.trim().is_empty() { make_id("lgn") } else { id_arg.trim() }
     let vault_id = "vlt_${login_id}"
@@ -356,6 +372,16 @@ pub fn submit_saved_login_secret(
     let page_host = extract_url_host(page_url)
     if !login_domain_matches(page_host, row.meta.domain) {
         return .Err("Domain mismatch: login '${id}' is restricted to ${row.meta.domain}, refusing to inject on ${page_host}")
+    }
+    let page_low = std.text.ascii_lower_str(page_url.trim())
+    let saved_low = std.text.ascii_lower_str(row.meta.url.trim())
+    if page_low.starts_with("http://") {
+        if saved_low.starts_with("https://") {
+            return .Err("Protocol downgrade refused: login '${id}' requires https://, refusing http:// target")
+        }
+        if !login_is_loopback_host(page_host) && !saved_low.starts_with("http://") {
+            return .Err("Insecure http:// target refused for non-loopback domain '${page_host}'")
+        }
     }
 
     let .Some(plain_json) = v04_read_vault_plaintext_internal(mut db, row.vault_id)? else {

@@ -191,6 +191,8 @@ priv struct HeaderMeta {
     fetch_site: str = ""
     if_none_match: str = ""
     freewill_sig: str = ""
+    webhook_secret: str = ""
+    webhook_sig: str = ""
     cookie: str = ""
     forwarded_proto: str = ""
     forwarded_for: str = ""
@@ -201,7 +203,7 @@ priv struct HeaderMeta {
     too_large: bool = false
 }
 
-priv struct HeaderSeen { cl: bool = false, host: bool = false, auth: bool = false, orig: bool = false, ref_hdr: bool = false, fs: bool = false, fw_sig: bool = false, conn_close: bool = false, conn_ka: bool = false }
+priv struct HeaderSeen { cl: bool = false, host: bool = false, auth: bool = false, orig: bool = false, ref_hdr: bool = false, fs: bool = false, fw_sig: bool = false, wh_sec: bool = false, wh_sig: bool = false, conn_close: bool = false, conn_ka: bool = false }
 
 @inline
 priv fn hdr_lower_b(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32u8 } else { b } }
@@ -325,10 +327,17 @@ priv fn parse_hdr_misc(mut m: HeaderMeta, mut seen: HeaderSeen, raw: str, bs: [u
         'x' => {
             if nlen == 20u64 && hdr_eq_ci(bs, ls, colon, "x-freewill-signature") {
                 let v = raw[vs..ve].clone(); hdr_set_once(mut seen.fw_sig, mut m.bad, mut m.freewill_sig, move v)
+            } else if nlen == 16u64 && hdr_eq_ci(bs, ls, colon, "x-webhook-secret") {
+                let v = raw[vs..ve].clone(); hdr_set_once(mut seen.wh_sec, mut m.bad, mut m.webhook_secret, move v)
+            } else if nlen == 20u64 && hdr_eq_ci(bs, ls, colon, "x-bloodbot-signature") {
+                let v = raw[vs..ve].clone(); hdr_set_once(mut seen.wh_sig, mut m.bad, mut m.webhook_sig, move v)
             } else if nlen == 17u64 && hdr_eq_ci(bs, ls, colon, "x-forwarded-proto") {
                 m.forwarded_proto = hdr_lower_str(bs, vs, ve)
             } else if nlen == 15u64 && hdr_eq_ci(bs, ls, colon, "x-forwarded-for") {
-                if m.forwarded_for.is_empty() { m.forwarded_for = raw[vs..ve].clone() }
+                let v = raw[vs..ve].clone()
+                if !v.is_empty() {
+                    m.forwarded_for = if m.forwarded_for.is_empty() { v } else { "${m.forwarded_for}, ${v}" }
+                }
             }
         }
         _ => {}
@@ -487,40 +496,50 @@ priv struct ServerCache {
     extra_hosts: str = ""
     auth_cfg: RemoteAuthConfig = RemoteAuthConfig {}
     auth_limiter: RemoteRateLimiter = RemoteRateLimiter {}
+    precomputed: bool = false
+    auth_enabled: bool = false
+    session_signing_key: str = ""
+    is_loopback_bind: bool = true
+    extra_allows_ts: bool = false
+    has_webhook_secret: bool = false
+    has_crm_secret: bool = false
+    bk_cfg: bloodkit.http.ServerConfig = bloodkit.http.ServerConfig {}
     assets: Vec<StaticAsset> = []
     ui_tag_json: str = ""
-    doctor_json: str = ""
-    doctor_at_ms: i64 = 0
-    tables_user_json: str = ""
-    tables_all_json: str = ""
-    tables_at_ms: i64 = 0
-    skills_json: str = ""
-    skills_at_ms: i64 = 0
-    skills_list_sig: str = ""
-    skill_heads_json: str = ""
-    skill_heads_sig: str = ""
-    skill_heads_at_ms: i64 = 0
-    skill_headers: Vec<SkillInfo> = []
-    skill_sig: str = ""
-    skill_headers_at_ms: i64 = 0
+    doctor_json: str = "", doctor_at_ms: i64 = 0
+    tables_user_json: str = "", tables_all_json: str = "", tables_at_ms: i64 = 0
+    skills_json: str = "", skills_at_ms: i64 = 0, skills_list_sig: str = ""
+    skill_heads_json: str = "", skill_heads_sig: str = "", skill_heads_at_ms: i64 = 0
+    skill_headers: Vec<SkillInfo> = [], skill_sig: str = "", skill_headers_at_ms: i64 = 0
     default_skills_prompt: str = ""
-    agents_json: str = ""
-    agents_at_ms: i64 = 0
-    agents_lite_json: str = ""
-    agents_lite_at_ms: i64 = 0
-    agents_status_json: str = ""
-    agents_status_at_ms: i64 = 0
-    hub_json: str = ""
-    hub_at_ms: i64 = 0
-    dashboards_json: str = ""
-    dashboards_at_ms: i64 = 0
-    pulse_json: str = ""
-    pulse_at_ms: i64 = 0
-    usage_json: str = ""
-    usage_at_ms: i64 = 0
-    traces_json: str = ""
-    traces_at_ms: i64 = 0
+    agents_json: str = "", agents_at_ms: i64 = 0
+    agents_lite_json: str = "", agents_lite_at_ms: i64 = 0
+    agents_status_json: str = "", agents_status_etag: str = "", agents_status_at_ms: i64 = 0
+    hub_json: str = "", hub_at_ms: i64 = 0
+    dashboards_json: str = "", dashboards_at_ms: i64 = 0
+    pulse_json: str = "", pulse_at_ms: i64 = 0
+    usage_json: str = "", usage_at_ms: i64 = 0
+    traces_json: str = "", traces_at_ms: i64 = 0
     last_routine_check_ms: i64 = 0
+}
+
+priv fn srv_init_cache(mut cache: ServerCache) needs { std.sys.Env } {
+    if cache.auth_cfg.api_token.is_empty() && !cache.api_tok.is_empty() {
+        cache.auth_cfg.api_token = cache.api_tok.clone()
+    }
+    cache.auth_enabled = remote_auth_enabled(cache.auth_cfg)
+    cache.session_signing_key = ra_signing_key(cache.auth_cfg)
+    cache.is_loopback_bind = remote_is_loopback_bind(cache.bind_host)
+    cache.extra_allows_ts = ra_extra_allows_tailscale(cache.extra_hosts)
+    cache.has_webhook_secret = !remote_webhook_secret().is_empty()
+    cache.has_crm_secret = !crm_webhook_secret().is_empty()
+    cache.bk_cfg = bloodkit.http.ServerConfig {
+        bind_host: cache.bind_host.clone(),
+        port: cache.port,
+        api_token: cache.auth_cfg.api_token.clone(),
+        extra_hosts: cache.extra_hosts.clone(),
+    }
+    cache.precomputed = true
 }
 
 priv fn srv_invalidate_caches(mut cache: ServerCache, req: HttpRequest) {
@@ -528,7 +547,7 @@ priv fn srv_invalidate_caches(mut cache: ServerCache, req: HttpRequest) {
     cache.pulse_json = ""; cache.pulse_at_ms = 0
     cache.usage_json = ""; cache.usage_at_ms = 0
     cache.traces_json = ""; cache.traces_at_ms = 0
-    cache.agents_status_json = ""; cache.agents_status_at_ms = 0
+    cache.agents_status_json = ""; cache.agents_status_etag = ""; cache.agents_status_at_ms = 0
     if req.path.starts_with("/api/dashboards") { cache.dashboards_json = ""; cache.dashboards_at_ms = 0 }
     if req.path.starts_with("/api/hub") || req.path.starts_with("/api/mcp") { cache.hub_json = ""; cache.hub_at_ms = 0 }
     if req.path == "/api/tables/exec" || req.path.starts_with("/api/tables/") || req.path == "/api/migrate-openbot" {
@@ -540,29 +559,58 @@ priv fn srv_invalidate_caches(mut cache: ServerCache, req: HttpRequest) {
     }
 }
 
-// Session-cookie, Bearer-token, and browser-origin guard for /api/* requests,
+priv fn srv_cache_auth_on(cache: ServerCache) -> bool {
+    if cache.precomputed { return cache.auth_enabled }
+    !cache.api_tok.is_empty() || remote_auth_enabled(cache.auth_cfg)
+}
+
+priv fn srv_req_authed(req: HttpRequest, cache: ServerCache, now: i64) -> bool {
+    if cache.precomputed {
+        return remote_request_authenticated_with_key(req, cache.auth_cfg, cache.session_signing_key, now)
+    }
+    remote_request_authenticated(req, remote_effective_auth(cache), now)
+}
+
+// Session-cookie, Bearer-token, and browser-origin guard for /api/* and /sites/* requests,
 // plus Host allowlist on non-API routes to stop DNS rebinding against `/` and `/sites/*`.
-priv fn srv_guard_at(req: HttpRequest, cache: ServerCache, now: i64) -> Option<HttpResponse> {
-    let cfg = remote_effective_auth(cache)
-    let auth_on = remote_auth_enabled(cfg)
+priv fn srv_guard_at_exempt(req: HttpRequest, cache: ServerCache, now: i64, api_exempt: bool) -> Option<HttpResponse> {
+    let auth_on = srv_cache_auth_on(cache)
+    let trust_proxy = cache.auth_cfg.trust_proxy
     if !req.path.starts_with("/api/") {
-        if !req.host_header.is_empty() && !remote_host_allowed(req.host_header, cache.port, cache.bind_host, cache.extra_hosts, cfg.trust_proxy, auth_on) {
+        if !req.host_header.is_empty() && !remote_host_allowed(req.host_header, cache.port, cache.bind_host, cache.extra_hosts, trust_proxy, auth_on) {
             return .Some(http_error(403u16, "Forbidden: disallowed Host header"))
+        }
+        if auth_on && (req.path == "/sites" || req.path.starts_with("/sites/")) && !srv_req_authed(req, cache, now) {
+            return .Some(http_error(401u16, "Unauthorized: sign in or provide a valid Bearer token"))
         }
         return .None
     }
-    let needs_auth = auth_on && !remote_is_auth_exempt_api(req.method, req.path)
-    if needs_auth && !remote_request_authenticated(req, cfg, now) {
+    if auth_on && !api_exempt && !srv_req_authed(req, cache, now) {
         return .Some(http_error(401u16, "Unauthorized: sign in or provide a valid Bearer token"))
     }
+    if cache.precomputed && !auth_on && !trust_proxy && cache.is_loopback_bind && !cache.extra_allows_ts {
+        if !api_request_trusted_cfg(req, cache.bk_cfg) {
+            return .Some(http_error(403u16, "Forbidden: cross-origin request to the bloodbot API"))
+        }
+        return .None
+    }
+    let cfg = if cache.precomputed { cache.auth_cfg } else { remote_effective_auth(cache) }
     if !remote_request_trusted(req, cache.port, cache.bind_host, cfg, cache.extra_hosts) {
         return .Some(http_error(403u16, "Forbidden: cross-origin request to the bloodbot API"))
     }
     .None
 }
 
-priv fn srv_guard(req: HttpRequest, cache: ServerCache) -> Option<HttpResponse> needs { std.sys.Clock } {
-    srv_guard_at(req, cache, now_ms())
+priv fn srv_guard_at(req: HttpRequest, cache: ServerCache, now: i64) -> Option<HttpResponse> {
+    let api_exempt = remote_is_auth_exempt_api_with(req.method, req.path, cache.has_webhook_secret, cache.has_crm_secret)
+    srv_guard_at_exempt(req, cache, now, api_exempt)
+}
+
+priv fn srv_guard(req: HttpRequest, cache: ServerCache) -> Option<HttpResponse> needs { std.sys.Clock, std.sys.Env } {
+    let auth_on = srv_cache_auth_on(cache)
+    let now = if auth_on { now_ms() } else { 0i64 }
+    if cache.precomputed { return srv_guard_at(req, cache, now) }
+    srv_guard_at_exempt(req, cache, now, remote_is_auth_exempt_api(req.method, req.path))
 }
 
 priv struct SrvCached {
@@ -623,11 +671,58 @@ priv fn srv_cached_tables(mut db: bsqlite.Database, mut cache: ServerCache, req:
     c.res
 }
 
+priv fn srv_ensure_agents_status_cache(
+    mut db: bsqlite.Database, mut cache: ServerCache, db_path: str, repo_dir: str,
+) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
+    let now = now_ms()
+    if !cache.agents_status_json.is_empty() && !cache.agents_status_etag.is_empty() && (now - cache.agents_status_at_ms) <= 1_000 {
+        return .None
+    }
+    let out = route_api(mut db, HttpRequest { method: "GET", path: "/api/agents/status", query: "" }, db_path, repo_dir)
+    if out.status != 200u16 { return .Some(out) }
+    cache.agents_status_json = out.body.clone()
+    cache.agents_status_etag = out.etag.clone()
+    cache.agents_status_at_ms = now
+    .None
+}
+
+priv fn srv_cached_agents_status(
+    mut db: bsqlite.Database, mut cache: ServerCache, req: HttpRequest, db_path: str, repo_dir: str, is_stream: bool,
+) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
+    if srv_ensure_agents_status_cache(mut db, mut cache, db_path, repo_dir) is .Some(err_res) { return err_res }
+    let tag = cache.agents_status_etag.clone()
+    if is_stream {
+        let raw_id = if tag.len() >= 2u64 && tag.starts_with("\"") && tag.ends_with("\"") { tag[1u64..(tag.len() - 1u64)].clone() } else { tag.clone() }
+        let since = query_param(req.query, "since").trim()
+        let unchanged = etag_matches(req.if_none_match, tag) || (!since.is_empty() && (since == raw_id || etag_matches(since, tag)))
+        let body = if unchanged {
+            "retry: 2000\n: unchanged ${raw_id}\n\n"
+        } else {
+            let payload = "{\"digest\":${tag},\"agents\":${cache.agents_status_json}}"
+            "retry: 2000\n${bloodkit.http.encode_sse_event("fleet_status", payload, raw_id)}"
+        }
+        return HttpResponse { status: 200u16, status_text: "OK", content_type: "text/event-stream; charset=utf-8", body: body, etag: tag, is_sse: true }
+    }
+    if etag_matches(req.if_none_match, tag) {
+        return HttpResponse { status: 304u16, status_text: "Not Modified", content_type: "application/json; charset=utf-8", body: "", etag: tag, is_sse: false }
+    }
+    let res = http_json(200u16, "OK", cache.agents_status_json.clone())
+    res.etag = tag
+    res
+}
+
 priv fn srv_cached_get_ext(mut db: bsqlite.Database, mut cache: ServerCache, req: HttpRequest, db_path: str, repo_dir: str) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
-    if req.path == "/api/agents/status" || (req.path == "/api/agents" && query_param(req.query, "status") == "1") {
-        let c = srv_cached_route(mut db, req, db_path, repo_dir, cache.agents_status_json, cache.agents_status_at_ms, 1_000)
-        if c.fresh { cache.agents_status_json = c.res.body.clone(); cache.agents_status_at_ms = c.at_ms }
-        return .Some(c.res)
+    let unfiltered_status = (req.path == "/api/agents/status" && req.query.is_empty())
+        || (req.path == "/api/agents" && req.query == "status=1")
+    if unfiltered_status {
+        return .Some(srv_cached_agents_status(mut db, mut cache, req, db_path, repo_dir, false))
+    }
+    if req.path == "/api/agents/status/stream"
+        && query_param(req.query, "section").is_empty()
+        && query_param(req.query, "status").is_empty()
+        && query_param(req.query, "include_paused").is_empty()
+    {
+        return .Some(srv_cached_agents_status(mut db, mut cache, req, db_path, repo_dir, true))
     }
     if req.path == "/api/hub" && req.query.is_empty() {
         let c = srv_cached_route(mut db, req, db_path, repo_dir, cache.hub_json, cache.hub_at_ms, 5_000)

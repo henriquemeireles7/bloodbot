@@ -90,6 +90,23 @@ pub fn remote_auth_enabled(cfg: RemoteAuthConfig) -> bool {
     !cfg.api_token.is_empty() || !cfg.password.is_empty() || !cfg.password_hash.is_empty()
 }
 
+pub fn remote_auth_is_enabled() -> bool needs { std.sys.Env } {
+    remote_auth_enabled(remote_auth_from_env())
+}
+
+pub fn remote_webhook_secret() -> str needs { std.sys.Env } {
+    (std.sys.Env.var("BLOODBOT_WEBHOOK_SECRET") ?? "").trim()
+}
+
+pub fn remote_webhook_secret_ok(expected_secret: str, payload: str, hdr_secret: str, hdr_sig: str, remote_auth_on: bool) -> bool {
+    let exp = expected_secret.trim()
+    if exp.is_empty() { return !remote_auth_on }
+    let got_sec = hdr_secret.trim()
+    if !got_sec.is_empty() && bloodkit.http.constant_time_eq(got_sec, exp) { return true }
+    let got_sig = hdr_sig.trim()
+    !got_sig.is_empty() && crm_verify_hmac_sha256(exp, payload, got_sig)
+}
+
 pub fn remote_auth_mode(cfg: RemoteAuthConfig) -> str {
     let has_pw = !cfg.password.is_empty() || !cfg.password_hash.is_empty()
     let has_tok = !cfg.api_token.is_empty()
@@ -100,8 +117,14 @@ pub fn remote_auth_mode(cfg: RemoteAuthConfig) -> str {
 }
 
 pub fn remote_is_loopback_bind(host: str) -> bool {
-    let h = ascii_lower_str(host.trim())
-    h.is_empty() || h == "127.0.0.1" || h == "localhost" || h == "::1" || h == "[::1]"
+    let bs: [u8] = host
+    let (s, e) = hdr_trim_ws(bs, 0u64, bs.len)
+    if s == e { return true }
+    let n = e - s
+    if n == 9u64 && hdr_eq_ci(bs, s, e, "127.0.0.1") { return true }
+    if n == 9u64 && hdr_eq_ci(bs, s, e, "localhost") { return true }
+    if n == 3u64 && hdr_eq_ci(bs, s, e, "::1") { return true }
+    n == 5u64 && hdr_eq_ci(bs, s, e, "[::1]")
 }
 
 pub fn remote_effective_auth(cache: ServerCache) -> RemoteAuthConfig {
@@ -139,19 +162,6 @@ priv fn ra_is_valid_hex(s: str, min_len: u64, max_len: u64) -> bool {
         if ra_hex_nibble(bs[i]) == 255u8 { return false }
     }
     true
-}
-
-priv fn ra_decode_hex32(hex: str) -> Option<[u8; 32]> {
-    let bs: [u8] = hex
-    if bs.len != 64u64 { return .None }
-    let out: [u8; 32] = [0u8; 32]
-    for i in 0u64..32u64 {
-        let hi = ra_hex_nibble(bs[i * 2u64])
-        let lo = ra_hex_nibble(bs[i * 2u64 + 1u64])
-        if hi == 255u8 || lo == 255u8 { return .None }
-        out[i] = (hi << 4u8) | lo
-    }
-    .Some(out)
 }
 
 pub fn remote_sha256_hex(input: str) -> str {
@@ -240,33 +250,74 @@ pub fn remote_mint_session(cfg: RemoteAuthConfig, now: i64) -> (str, i64) needs 
     (remote_mint_session_with_nonce(cfg, exp_ms, nonce), exp_ms)
 }
 
-pub fn remote_verify_session_token(token: str, cfg: RemoteAuthConfig, now: i64) -> bool {
-    let key = ra_signing_key(cfg)
+pub fn remote_verify_session_token_with_key(token: str, key: str, now: i64) -> bool {
     if key.is_empty() || token.is_empty() { return false }
-    let parts = token.trim().split(".")
-    if parts.len() != 4u64 || parts[0u64] != "v1" { return false }
-    let exp_ms = try { std.num.parse_i64(parts[1u64])? } catch { std.Malformed { .. } | std.Overflow { .. } => return false }
+    let bs: [u8] = token
+    let (s, e) = hdr_trim_ws(bs, 0u64, bs.len)
+    if e - s < 77u64 || bs[s] != 'v' || bs[s + 1u64] != '1' || bs[s + 2u64] != '.' { return false }
+    let exp_s = s + 3u64
+    let dot2 = hdr_find_byte(bs, exp_s, e, '.')
+    if dot2 <= exp_s || dot2 >= e || dot2 - exp_s > 18u64 { return false }
+    let exp_ms: i64 = 0i64
+    for i in exp_s..dot2 {
+        let c = bs[i]
+        if c < '0' || c > '9' { return false }
+        exp_ms = exp_ms * 10i64 + (c - '0').to_i64()
+    }
     if exp_ms <= 0i64 || now >= exp_ms { return false }
-    if !ra_is_valid_hex(parts[2u64], 8u64, 64u64) { return false }
-    let .Some(tag) = ra_decode_hex32(parts[3u64]) else { return false }
-    let payload = "v1.${parts[1u64]}.${parts[2u64]}"
+    let nonce_s = dot2 + 1u64
+    let dot3 = hdr_find_byte(bs, nonce_s, e, '.')
+    if dot3 >= e { return false }
+    let nonce_len = dot3 - nonce_s
+    if nonce_len < 8u64 || nonce_len > 64u64 { return false }
+    for i in nonce_s..dot3 {
+        if ra_hex_nibble(bs[i]) == 255u8 { return false }
+    }
+    let sig_s = dot3 + 1u64
+    if e - sig_s != 64u64 { return false }
+    let tag: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        let hi = ra_hex_nibble(bs[sig_s + i * 2u64])
+        let lo = ra_hex_nibble(bs[sig_s + i * 2u64 + 1u64])
+        if hi == 255u8 || lo == 255u8 { return false }
+        tag[i] = (hi << 4u8) | lo
+    }
     let kb: [u8] = key
-    let pb: [u8] = payload
-    std.crypto.hmac_sha256_verify(kb, pb, tag)
+    std.crypto.hmac_sha256_verify(kb, bs[s..dot3], tag)
+}
+
+pub fn remote_verify_session_token(token: str, cfg: RemoteAuthConfig, now: i64) -> bool {
+    remote_verify_session_token_with_key(token, ra_signing_key(cfg), now)
 }
 
 pub fn remote_extract_cookie(cookie_header: str, name: str) -> str {
-    if cookie_header.is_empty() || name.is_empty() { return "" }
-    for part in cookie_header.split(";") {
-        let seg = part.trim()
-        let bs: [u8] = seg
-        let eq = hdr_find_byte(bs, 0u64, bs.len, '=')
-        if eq > 0u64 && eq < bs.len {
-            let k = seg[0u64..eq].trim()
-            if k == name { return seg[(eq + 1u64)..bs.len].trim() }
+    let bs: [u8] = cookie_header
+    let nb: [u8] = name
+    if bs.len == 0u64 || nb.len == 0u64 { return "" }
+    let pos: u64 = 0u64
+    while pos < bs.len {
+        let semi = hdr_find_byte(bs, pos, bs.len, ';')
+        let (ps, pe) = hdr_trim_ws(bs, pos, semi)
+        let eq = hdr_find_byte(bs, ps, pe, '=')
+        if eq > ps && eq < pe {
+            let (ks, ke) = hdr_trim_ws(bs, ps, eq)
+            if ke - ks == nb.len && std.bytes.eq(bs[ks..ke], nb) {
+                let (vs, ve) = hdr_trim_ws(bs, eq + 1u64, pe)
+                return cookie_header[vs..ve].clone()
+            }
         }
+        pos = if semi < bs.len { semi + 1u64 } else { bs.len }
     }
     ""
+}
+
+pub fn remote_request_authenticated_with_key(req: HttpRequest, cfg: RemoteAuthConfig, signing_key: str, now: i64) -> bool {
+    if signing_key.is_empty() && !remote_auth_enabled(cfg) { return true }
+    if !cfg.api_token.is_empty() && comp_check_bearer(req.auth_header, cfg.api_token) {
+        return true
+    }
+    let tok = remote_extract_cookie(req.cookie_header, REMOTE_SESSION_COOKIE)
+    !tok.is_empty() && remote_verify_session_token_with_key(tok, signing_key, now)
 }
 
 pub fn remote_request_authenticated(req: HttpRequest, cfg: RemoteAuthConfig, now: i64) -> bool {
@@ -275,10 +326,7 @@ pub fn remote_request_authenticated(req: HttpRequest, cfg: RemoteAuthConfig, now
         return true
     }
     let tok = remote_extract_cookie(req.cookie_header, REMOTE_SESSION_COOKIE)
-    if !tok.is_empty() && remote_verify_session_token(tok, cfg, now) {
-        return true
-    }
-    false
+    !tok.is_empty() && remote_verify_session_token(tok, cfg, now)
 }
 
 priv fn ra_forwarded_proto_https(hdr: str) -> bool {
@@ -305,11 +353,16 @@ pub fn remote_build_logout_cookie(is_https: bool) -> str {
     "Set-Cookie: ${REMOTE_SESSION_COOKIE}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0${sec}\r\n"
 }
 
-pub fn remote_is_auth_exempt_api(method: str, path: str) -> bool {
+pub fn remote_is_auth_exempt_api_with(method: str, path: str, has_webhook_secret: bool, has_crm_secret: bool) -> bool {
     if method == "GET" && (path == "/api/health" || path == "/api/auth/status") { return true }
     if method == "POST" && (path == "/api/auth/login" || path == "/api/auth/logout") { return true }
-    if path.starts_with("/api/webhooks/") || path == "/api/crm/wake" { return true }
+    if method == "POST" && path == "/api/webhooks/freewill-crm" { return has_crm_secret }
+    if method == "POST" && path.starts_with("/api/webhooks/") { return has_webhook_secret }
     false
+}
+
+pub fn remote_is_auth_exempt_api(method: str, path: str) -> bool needs { std.sys.Env } {
+    remote_is_auth_exempt_api_with(method, path, !remote_webhook_secret().is_empty(), !crm_webhook_secret().is_empty())
 }
 
 // ---------------------------------------------------------------------------
@@ -382,6 +435,7 @@ priv fn ra_extra_matches(extra_csv: str, host_only: str) -> bool {
 }
 
 priv fn ra_extra_allows_tailscale(extra_csv: str) -> bool {
+    if extra_csv.is_empty() { return false }
     for item in extra_csv.split(",") {
         let t = ascii_lower_str(item.trim())
         if t == "tailscale" || t == "*.ts.net" || t == "ts.net" { return true }
@@ -471,10 +525,18 @@ pub fn remote_request_trusted(
 
 pub fn remote_client_key(req: HttpRequest, cfg: RemoteAuthConfig) -> str {
     if cfg.trust_proxy && !req.forwarded_for.is_empty() {
-        let first = req.forwarded_for.split(",")[0u64].trim()
-        if !first.is_empty() {
-            let lim = std.num.min(64u64, first.len())
-            return first[0u64..lim].clone()
+        let bs: [u8] = req.forwarded_for
+        let end = bs.len
+        while end > 0u64 {
+            let i = end
+            while i > 0u64 && bs[i - 1u64] != ',' { i -= 1u64 }
+            let (ts, te) = hdr_trim_ws(bs, i, end)
+            if te > ts {
+                let lim = std.num.min(ts + 64u64, te)
+                return req.forwarded_for[ts..lim].clone()
+            }
+            if i == 0u64 { break }
+            end = i - 1u64
         }
     }
     "default"

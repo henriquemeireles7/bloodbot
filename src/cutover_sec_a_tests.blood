@@ -1,0 +1,335 @@
+namespace bloodbot
+
+// ---------------------------------------------------------------------------
+// Cutover Gate Part 1 (cl-c792) Attack & Speed Round 1 Verification Tests:
+//   1. CRITICAL #1: Webhook auth exemption, fail-open CRM, routine webhook hardening
+//   2. HIGH #8: X-Forwarded-For multi-header concat + rightmost IP rate-limit key
+//   3. MEDIUM #9: /sites/* remote auth enforcement
+//   4. HIGH #6 + MEDIUM #11 + #12: Companion write atomic re-anchor, private tmpdir,
+//      open extension allowlist, CU agent_id spoof block, screenshot CU gate,
+//      localhost DNS-alias block, settings.js data_base64 preview fix
+//   5. MEDIUM #10: Saved login HTTPS->HTTP downgrade & domain/TOTP validation
+//   6. Speed Round 1: ServerCache precompute, zero-alloc auth helpers, 304 ETag cache
+// ---------------------------------------------------------------------------
+
+priv fn csa_rm_tree(dir: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove_tree(dir)
+}
+
+test "cutover sec A #1: webhook auth exemption requires POST + dedicated secret and CRM fails closed" {
+    // General webhooks exempt ONLY on POST + BLOODBOT_WEBHOOK_SECRET configured
+    assert remote_is_auth_exempt_api_with("POST", "/api/webhooks/rtn_abc", true, false)
+    assert !remote_is_auth_exempt_api_with("POST", "/api/webhooks/rtn_abc", false, true)
+    assert !remote_is_auth_exempt_api_with("GET", "/api/webhooks/rtn_abc", true, true)
+    assert !remote_is_auth_exempt_api_with("DELETE", "/api/webhooks/rtn_abc", true, true)
+
+    // CRM webhook exempt ONLY on POST + CRM secret configured
+    assert remote_is_auth_exempt_api_with("POST", "/api/webhooks/freewill-crm", false, true)
+    assert !remote_is_auth_exempt_api_with("POST", "/api/webhooks/freewill-crm", true, false)
+    assert !remote_is_auth_exempt_api_with("GET", "/api/webhooks/freewill-crm", true, true)
+
+    // Removed legacy /api/crm/wake blanket exemption
+    assert !remote_is_auth_exempt_api_with("POST", "/api/crm/wake", true, true)
+    assert !remote_is_auth_exempt_api_with("GET", "/api/crm/wake", true, true)
+
+    // Guard returns 401 when remote auth is on and webhook secret is absent
+    let cfg = RemoteAuthConfig { password: "pw-1", session_secret: "sk-1" }
+    let cache_none = ServerCache { port: 7777u16, bind_host: "127.0.0.1", auth_cfg: cfg.clone(), has_webhook_secret: false, has_crm_secret: false }
+    let cache_wh = ServerCache { port: 7777u16, bind_host: "127.0.0.1", auth_cfg: cfg.clone(), has_webhook_secret: true, has_crm_secret: false }
+    let cache_crm = ServerCache { port: 7777u16, bind_host: "127.0.0.1", auth_cfg: cfg.clone(), has_webhook_secret: false, has_crm_secret: true }
+    let cache_both = ServerCache { port: 7777u16, bind_host: "127.0.0.1", auth_cfg: cfg, has_webhook_secret: true, has_crm_secret: true }
+    let wh_req = HttpRequest { method: "POST", path: "/api/webhooks/rtn_abc", query: "", host_header: "127.0.0.1:7777" }
+    let crm_req = HttpRequest { method: "POST", path: "/api/webhooks/freewill-crm", query: "", host_header: "127.0.0.1:7777" }
+    let wh_get = HttpRequest { method: "GET", path: "/api/webhooks/rtn_abc", query: "", host_header: "127.0.0.1:7777" }
+    assert srv_guard_at(wh_req, cache_none, 1000i64) is .Some(r1) && r1.status == 401u16
+    assert srv_guard_at(crm_req, cache_wh, 1000i64) is .Some(r2) && r2.status == 401u16
+    assert srv_guard_at(wh_get, cache_both, 1000i64) is .Some(r3) && r3.status == 401u16
+    assert srv_guard_at(wh_req, cache_wh, 1000i64) is .None
+    assert srv_guard_at(crm_req, cache_crm, 1000i64) is .None
+
+    // CRM fail-closed when secret is empty and remote auth is active
+    let body = "{\"event_id\":\"ev_fc\"}"
+    assert !crm_webhook_auth_ok("", body, "", true)
+    assert crm_webhook_auth_ok("", body, "", false)
+    let sig = crm_sign_hmac_sha256("wh_crm_sec", body)
+    assert crm_webhook_auth_ok("wh_crm_sec", body, sig, true)
+    assert !crm_webhook_auth_ok("wh_crm_sec", body, "sha256=bad", true)
+}
+
+test "cutover sec A #1: webhook routines enforce schedule==webhook, id-only match, and secret/HMAC auth" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        init_schema(mut db)?
+        upsert_agent(mut db, Agent {
+            id: "ag_wh", name: "WhAgent", provider: "mock", paused: true, created_ms: 1, updated_ms: 1,
+        })?
+        upsert_routine(mut db, Routine {
+            id: "rtn_cron_1", name: "DailyReport", agent_id: "ag_wh",
+            schedule: "0 9 * * *", prompt: "run daily", enabled: true, created_ms: 1,
+        })?
+        upsert_routine(mut db, Routine {
+            id: "rtn_wh_opaque_9", name: "StripeHook", agent_id: "ag_wh",
+            schedule: "webhook", prompt: "handle event", enabled: true, created_ms: 1,
+        })?
+
+        let sec = "whsec_routine_test_42"
+        let pay = "{\"event\":\"paid\"}"
+        let good_sig = crm_sign_hmac_sha256(sec, pay)
+
+        // Header parser extracts X-Webhook-Secret and X-BloodBot-Signature and rejects duplicates
+        let raw_hdrs = "POST /api/webhooks/rtn_wh_opaque_9 HTTP/1.1\r\nHost: 127.0.0.1:7777\r\nX-Webhook-Secret: ${sec}\r\nX-BloodBot-Signature: ${good_sig}\r\nContent-Length: ${pay.len()}"
+        let meta = parse_headers_meta(raw_hdrs)
+        assert !meta.bad && meta.webhook_secret == sec && meta.webhook_sig == good_sig
+        let dup_sec = parse_headers_meta("POST /api/webhooks/x HTTP/1.1\r\nHost: 127.0.0.1:7777\r\nX-Webhook-Secret: a\r\nX-Webhook-Secret: b")
+        assert dup_sec.bad
+        let dup_sig = parse_headers_meta("POST /api/webhooks/x HTTP/1.1\r\nHost: 127.0.0.1:7777\r\nX-BloodBot-Signature: a\r\nX-BloodBot-Signature: b")
+        assert dup_sig.bad
+
+        // Missing/wrong secret rejected
+        assert trigger_webhook_routine_checked(mut db, "bloodbot", ":memory:", "rtn_wh_opaque_9", pay, "", "", sec, false) is .Err(e1) && e1.starts_with("unauthorized:")
+        assert trigger_webhook_routine_checked(mut db, "bloodbot", ":memory:", "rtn_wh_opaque_9", pay, "wrong", "", sec, false) is .Err(e2) && e2.starts_with("unauthorized:")
+        assert trigger_webhook_routine_checked(mut db, "bloodbot", ":memory:", "rtn_wh_opaque_9", pay, "", "sha256=0000", sec, false) is .Err(e3) && e3.starts_with("unauthorized:")
+        // Empty secret + remote auth enabled fails closed
+        assert trigger_webhook_routine_checked(mut db, "bloodbot", ":memory:", "rtn_wh_opaque_9", pay, "", "", "", true) is .Err(e4) && e4.starts_with("unauthorized:")
+
+        // Cron routine rejected even with valid secret and exact ID
+        assert trigger_webhook_routine_checked(mut db, "bloodbot", ":memory:", "rtn_cron_1", pay, sec, "", sec, true) is .Err(e5) && e5.contains("not a webhook routine")
+
+        // Human-readable name match rejected (must use opaque ID only)
+        assert trigger_webhook_routine_checked(mut db, "bloodbot", ":memory:", "StripeHook", pay, sec, "", sec, true) is .Err(e6) && e6.contains("not found")
+
+        // Valid opaque ID + X-Webhook-Secret or X-BloodBot-Signature clears all webhook gates (reaches paused agent check)
+        assert trigger_webhook_routine_checked(mut db, "bloodbot", ":memory:", "rtn_wh_opaque_9", pay, sec, "", sec, true) is .Err(e7) && e7.contains("paused")
+        assert trigger_webhook_routine_checked(mut db, "bloodbot", ":memory:", "rtn_wh_opaque_9", pay, "", good_sig, sec, true) is .Err(e8) && e8.contains("paused")
+    }
+}
+
+test "cutover sec A #8: X-Forwarded-For concatenates duplicate headers and rate-limits rightmost proxy IP" {
+    provide { std.sys.Host } {
+        let hdr = "POST /api/auth/login HTTP/1.1\r\nHost: bot.example.com\r\nX-Forwarded-For: 1.2.3.4\r\nX-Forwarded-For: 203.0.113.55"
+        let meta = parse_headers_meta(hdr)
+        assert !meta.bad && meta.forwarded_for == "1.2.3.4, 203.0.113.55"
+
+        let cfg = RemoteAuthConfig { password: "pw-1", trust_proxy: true }
+        let k1 = remote_client_key(HttpRequest { method: "POST", path: "/api/auth/login", query: "", forwarded_for: "1.1.1.1, 203.0.113.55" }, cfg)
+        assert k1 == "203.0.113.55"
+        let k2 = remote_client_key(HttpRequest { method: "POST", path: "/api/auth/login", query: "", forwarded_for: "1.1.1.1, 203.0.113.55,   " }, cfg)
+        assert k2 == "203.0.113.55"
+
+        // Attacker rotating spoofed leftmost XFF IP still hits 429 lockout on rightmost proxy IP
+        let cache = ServerCache { port: 7777u16, bind_host: "127.0.0.1", extra_hosts: "bot.example.com", auth_cfg: cfg }
+        for i in 0u64..10u64 {
+            let r = handle_remote_auth_route(mut cache, HttpRequest {
+                method: "POST", path: "/api/auth/login", query: "",
+                host_header: "bot.example.com", forwarded_for: "198.51.100.${i + 1u64}, 203.0.113.77",
+                body: "{\"password\":\"wrong\"}",
+            }) ?? HttpResponse {}
+            assert r.status == 401u16
+        }
+        let locked = handle_remote_auth_route(mut cache, HttpRequest {
+            method: "POST", path: "/api/auth/login", query: "",
+            host_header: "bot.example.com", forwarded_for: "198.51.100.99, 203.0.113.77",
+            body: "{\"password\":\"pw-1\"}",
+        }) ?? HttpResponse {}
+        assert locked.status == 429u16
+    }
+}
+
+test "cutover sec A #9: /sites/* requires authentication when remote auth is enabled" {
+    let cfg = RemoteAuthConfig { password: "pw-1", api_token: "tok-s1", session_secret: "sk-s1" }
+    let cache = ServerCache { port: 7777u16, bind_host: "127.0.0.1", auth_cfg: cfg.clone() }
+    let tok = remote_mint_session_with_nonce(cfg, 5_000_000i64, "aabbccdd11223344")
+
+    let unauth_site = HttpRequest { method: "GET", path: "/sites/demo/index.html", query: "", host_header: "127.0.0.1:7777" }
+    assert srv_guard_at(unauth_site, cache, 1_000_000i64) is .Some(d1) && d1.status == 401u16
+    let unauth_root = HttpRequest { method: "GET", path: "/sites", query: "", host_header: "127.0.0.1:7777" }
+    assert srv_guard_at(unauth_root, cache, 1_000_000i64) is .Some(d2) && d2.status == 401u16
+
+    // Valid session cookie or Bearer token allows /sites/*
+    let cookie_site = HttpRequest {
+        method: "GET", path: "/sites/demo/index.html", query: "",
+        host_header: "127.0.0.1:7777", cookie_header: "bb_session=${tok}",
+    }
+    assert srv_guard_at(cookie_site, cache, 1_000_000i64) is .None
+    let bearer_site = HttpRequest {
+        method: "GET", path: "/sites/demo/index.html", query: "",
+        host_header: "127.0.0.1:7777", auth_header: "Bearer tok-s1",
+    }
+    assert srv_guard_at(bearer_site, cache, 1_000_000i64) is .None
+
+    // With remote auth disabled on localhost, /sites/* remains allowed
+    let local_cache = ServerCache { port: 7777u16, bind_host: "127.0.0.1" }
+    assert srv_guard_at(unauth_site, local_cache, 1_000_000i64) is .None
+}
+
+test "cutover sec A #6/#11/#12: companion atomic write, private tmpdir, safe open extensions, CU spoof/screenshot gate, localhost DNS block, UI fix" {
+    provide { std.sys.Host } {
+        let base = "/tmp/bloodbot_csa_comp_${make_id("t")}"
+        let ws = "${base}/ws"
+        std.sys.Fs.make_dir_all(ws)?
+        defer csa_rm_tree(base)
+
+        // 1. Atomic write re-anchors onto real_parent and leaves no temp artifacts
+        let tok = "csa_tok_1"
+        let wr = comp_handle_write(r#"{"path":"dir/report.txt","content":"atomic-v1"}"#, ws)
+        assert wr.status == 200u16 && std.sys.Fs.read_text("${ws}/dir/report.txt")? == "atomic-v1"
+        let wr2 = comp_handle_write(r#"{"path":"dir/report.txt","content":"atomic-v2"}"#, ws)
+        assert wr2.status == 200u16 && std.sys.Fs.read_text("${ws}/dir/report.txt")? == "atomic-v2"
+        let wr_app = comp_handle_write(r#"{"path":"dir/report.txt","content":"+tail","append":true}"#, ws)
+        assert wr_app.status == 200u16 && std.sys.Fs.read_text("${ws}/dir/report.txt")? == "atomic-v2+tail"
+        for ent in std.sys.Fs.list("${ws}/dir")? {
+            assert !ent.name.starts_with(".bb_tmp_")
+        }
+
+        // 2. Private screenshot temp dir lives under default_data_dir()/tmp (not world-readable /tmp)
+        let stmp = comp_screenshot_tmp_dir()
+        assert stmp is .Ok(d) && d == std.path.join(default_data_dir(), "tmp") && std.sys.Fs.exists(d)?
+
+        // 3. Open target rejects executable/launcher extensions and allows safe document/media files
+        let bad_files = [
+            "pwn.app", "run.command", "evil.sh", "run.scpt", "run.applescript",
+            "phish.webloc", "phish.inetloc", "open.terminal", "evil.desktop",
+            "bad.exe", "bad.bat", "inst.pkg", "disk.dmg", "noext",
+        ]
+        for bf in bad_files {
+            std.sys.write_text("${ws}/${bf}", "x")?
+            assert comp_validate_open_target(ws, bf) is .Err(_)
+        }
+        std.sys.Fs.make_dir_all("${ws}/Trap.app/Contents")?
+        std.sys.write_text("${ws}/Trap.app/Contents/info.txt", "x")?
+        assert comp_validate_open_target(ws, "Trap.app/Contents/info.txt") is .Err(_)
+        std.sys.write_text("${ws}/notes.pdf", "pdf")?
+        std.sys.write_text("${ws}/shot.png", "png")?
+        assert comp_validate_open_target(ws, "notes.pdf") is .Ok(p1) && p1.1 == "file"
+        assert comp_validate_open_target(ws, "shot.png") is .Ok(p2) && p2.1 == "file"
+
+        // 4. CU agent_id spoof attack blocked AND screenshot gated behind CU check
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        init_schema(mut db)?
+        upsert_agent(mut db, Agent {
+            id: "ag_cu_yes", name: "AdminCU", provider: "mock", computer_use: true, created_ms: 1, updated_ms: 1,
+        })?
+        let spoof_cu = call_mcp_tool(mut db, ":memory:", "user_computer", .Some(std.json.Cursor.new(std.bytes.of_str(r#"{"action":"computer_use","cu_action":"frontmost","agent_id":"ag_cu_yes"}"#))))
+        assert !spoof_cu.0 && spoof_cu.1.contains("Computer Use")
+        let spoof_shot = call_mcp_tool(mut db, ":memory:", "user_computer", .Some(std.json.Cursor.new(std.bytes.of_str(r#"{"action":"screenshot","agent_id":"ag_cu_yes"}"#))))
+        assert !spoof_shot.0 && spoof_shot.1.contains("Computer Use")
+
+        // 5. DNS resolver rejects literal "localhost" and loopback redirects
+        assert comp_extract_resolved_ipv4("name: localhost\nip_address: 127.0.0.1\n") is .None
+        assert comp_extract_resolved_ipv4("127.0.1.1 STREAM evil.local\n") is .None
+        assert comp_extract_resolved_ipv4("name: LOCALHOST\n") is .None
+        assert comp_extract_resolved_ipv4("169.254.169.254 STREAM meta.local\n") is .None
+        assert comp_extract_resolved_ipv4("100.64.12.9 STREAM mac.tail.ts.net\n") is .Some(ip) && ip == "100.64.12.9"
+
+        // 6. Settings UI screenshot extractor includes data_base64
+        let settings_js = embedded_web_asset("web/settings.js")
+        assert settings_js.contains("'data_base64'")
+        let _keep = tok
+    }
+}
+
+test "cutover sec A #10: saved logins block HTTPS->HTTP downgrade, single-label domains, and invalid TOTP at save" {
+    provide { std.sys.Host } {
+        let base = "/tmp/bloodbot_csa_lgn_${make_id("t")}"
+        defer csa_rm_tree(base)
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        let pw = "VaultSecret#2026"
+
+        // Single-label public suffixes rejected; localhost allowed
+        assert save_saved_login(mut db, "l1", "BadCom", "", "com", "u", pw, "", "shared", 100i64)? is .Err(_)
+        assert save_saved_login(mut db, "l2", "BadOrg", "", "org", "u", pw, "", "shared", 100i64)? is .Err(_)
+        assert save_saved_login(mut db, "l3", "Local", "http://localhost:8080/login", "localhost", "u", pw, "", "shared", 100i64)? is .Ok(_)
+
+        // Invalid Base32 TOTP rejected at save time without leaking secret
+        let bad_totp = "NOT-VALID-BASE32-999"
+        let r_bad_t = save_saved_login(mut db, "l4", "BadTOTP", "https://app.example.com", "app.example.com", "u", pw, bad_totp, "shared", 100i64)?
+        assert r_bad_t is .Err(em) && em.contains("totp_secret") && !em.contains(bad_totp)
+
+        // HTTPS->HTTP downgrade refused (even on localhost when saved URL is https://)
+        assert save_saved_login(mut db, "l_https", "Bank", "https://bank.example/login", "bank.example", "alice", pw, "JBSWY3DPEHPK3PXP", "dg", 100i64)? is .Ok(_)
+        assert save_saved_login(mut db, "l_domonly", "Corp", "", "corp.example", "alice", pw, "", "dg", 100i64)? is .Ok(_)
+        assert save_saved_login(mut db, "l_lochttps", "LocalTLS", "https://localhost:8443/login", "localhost", "alice", pw, "", "dg", 100i64)? is .Ok(_)
+
+        let pdir = match ensure_browser_profile_dir(base, "", "dg") { .Ok(d) => d, .Err(_) => "" }
+        assert !pdir.is_empty()
+
+        let _ = br_write_private_file(br_session_path(pdir), r#"{"url":"http://bank.example/login","title":"HTTP","html":"","inputs":[],"updated_ms":1}"#)
+        let d1 = submit_saved_login_secret(mut db, "l_https", "password", "#p", "", "", false, "dg", "", base, 200i64)?
+        assert d1 is .Err(m1) && m1.contains("Protocol downgrade") && !m1.contains(pw)
+
+        let _ = br_write_private_file(br_session_path(pdir), r#"{"url":"http://corp.example/login","title":"HTTP","html":"","inputs":[],"updated_ms":1}"#)
+        let d2 = submit_saved_login_secret(mut db, "l_domonly", "password", "#p", "", "", false, "dg", "", base, 200i64)?
+        assert d2 is .Err(m2) && m2.contains("Insecure http://") && !m2.contains(pw)
+
+        let _ = br_write_private_file(br_session_path(pdir), r#"{"url":"http://localhost:8443/login","title":"HTTP","html":"","inputs":[],"updated_ms":1}"#)
+        let d3 = submit_saved_login_secret(mut db, "l_lochttps", "password", "#p", "", "", false, "dg", "", base, 200i64)?
+        assert d3 is .Err(m3) && m3.contains("Protocol downgrade") && !m3.contains(pw)
+    }
+}
+
+test "speed round 1: ServerCache precompute, zero-alloc auth helpers, and 304 ETag + stream cache" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        init_schema(mut db)?
+        upsert_agent(mut db, Agent { id: "ag_s1", name: "Ops1", section: "ops", provider: "mock", created_ms: 1, updated_ms: 1 })?
+        upsert_agent(mut db, Agent { id: "ag_s2", name: "Dev1", section: "dev", provider: "mock", created_ms: 1, updated_ms: 1 })?
+
+        // 1. ServerCache precomputation
+        let cfg = RemoteAuthConfig { password: "pw-1", session_secret: "sk-1" }
+        let cache = ServerCache { port: 7777u16, bind_host: "127.0.0.1", extra_hosts: "*.ts.net", auth_cfg: cfg.clone() }
+        srv_init_cache(mut cache)
+        assert cache.precomputed && cache.auth_enabled && !cache.session_signing_key.is_empty()
+        assert cache.is_loopback_bind && cache.extra_allows_ts && cache.bk_cfg.port == 7777u16
+
+        // 2. Zero-alloc remote_verify_session_token_with_key, remote_extract_cookie, remote_is_loopback_bind
+        let tok = remote_mint_session_with_nonce(cfg, 9_000_000i64, "0011223344556677")
+        assert remote_verify_session_token_with_key(tok, cache.session_signing_key, 1_000_000i64)
+        assert !remote_verify_session_token_with_key(tok, cache.session_signing_key, 9_000_000i64)
+        assert remote_extract_cookie("a=1; bb_session = ${tok} ; b=2", "bb_session") == tok
+        assert remote_extract_cookie("a=1; b=2", "bb_session").is_empty()
+        assert remote_is_loopback_bind(" LOCALHOST ") && remote_is_loopback_bind("[::1]") && !remote_is_loopback_bind("0.0.0.0")
+
+        // 3. 304 ETag cache on /api/agents/status, /api/agents?status=1, and /api/agents/status/stream
+        let lcache = ServerCache { port: 7777u16, bind_host: "127.0.0.1" }
+        srv_init_cache(mut lcache)
+        let r1 = srv_respond(mut db, mut lcache, HttpRequest { method: "GET", path: "/api/agents/status", query: "", host_header: "127.0.0.1:7777" }, ":memory:", ".", true)
+        assert r1.status == 200u16 && !r1.etag.is_empty() && lcache.agents_status_etag == r1.etag && !lcache.agents_status_json.is_empty()
+
+        // Cache hit emits ETag header
+        let r2 = srv_respond(mut db, mut lcache, HttpRequest { method: "GET", path: "/api/agents", query: "status=1", host_header: "127.0.0.1:7777" }, ":memory:", ".", true)
+        assert r2.status == 200u16 && r2.etag == r1.etag
+
+        // Matching If-None-Match hits 304 directly
+        let r304 = srv_respond(mut db, mut lcache, HttpRequest {
+            method: "GET", path: "/api/agents/status", query: "",
+            host_header: "127.0.0.1:7777", if_none_match: r1.etag.clone(),
+        }, ":memory:", ".", true)
+        assert r304.status == 304u16 && r304.body.is_empty() && r304.etag == r1.etag
+
+        // Unfiltered SSE stream serves unchanged heartbeat from cache
+        let sse_unch = srv_respond(mut db, mut lcache, HttpRequest {
+            method: "GET", path: "/api/agents/status/stream", query: "",
+            host_header: "127.0.0.1:7777", if_none_match: r1.etag.clone(),
+        }, ":memory:", ".", true)
+        assert sse_unch.status == 200u16 && sse_unch.is_sse && sse_unch.body.contains(": unchanged")
+
+        // Filtered query bypasses unfiltered cache and returns only matching section
+        let filt = srv_respond(mut db, mut lcache, HttpRequest {
+            method: "GET", path: "/api/agents/status", query: "section=ops", host_header: "127.0.0.1:7777",
+        }, ":memory:", ".", true)
+        assert filt.status == 200u16 && filt.body.contains("Ops1") && !filt.body.contains("Dev1")
+
+        // Mutation invalidates both json and etag; cold 304 poll still repopulates cache!
+        srv_invalidate_caches(mut lcache, HttpRequest { method: "POST", path: "/api/agents", query: "" })
+        assert lcache.agents_status_json.is_empty() && lcache.agents_status_etag.is_empty()
+        let cold_304 = srv_respond(mut db, mut lcache, HttpRequest {
+            method: "GET", path: "/api/agents/status", query: "",
+            host_header: "127.0.0.1:7777", if_none_match: r1.etag.clone(),
+        }, ":memory:", ".", true)
+        assert cold_304.status == 304u16 && !lcache.agents_status_json.is_empty() && lcache.agents_status_etag == r1.etag
+    }
+}
