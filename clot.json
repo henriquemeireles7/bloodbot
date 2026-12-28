@@ -25,7 +25,7 @@
   "wt_pool_size": 4,
   "wt_max_age_min": 60,
   "wt_deps_cache": true,
-  "gate_max_load": 12.0,
+  "gate_max_load": 0.0,
   "ci_autostart": true,
   "skip_dirs": [
     ".git",
@@ -63,9 +63,6 @@
     {
       "id": "blood-test",
       "cmd": "blood test",
-      "after": [
-        "blood-check"
-      ],
       "inputs": [
         "src/",
         "skills/",
@@ -94,9 +91,6 @@
     {
       "id": "build",
       "cmd": "mkdir -p build && blood build -o build/bloodbot && ./build/bloodbot version && ./build/bloodbot doctor --json >/dev/null",
-      "after": [
-        "blood-test"
-      ],
       "inputs": [
         "src/",
         "web/",
@@ -120,6 +114,13 @@
       "min_tests": 169
     }
   ],
+  "merge_queue": {
+    "parallel": 2,
+    "batch_min": 1,
+    "batch_max": 3,
+    "retry_flaky": true,
+    "pending_failure_depth": 1
+  },
   "land_remote": "origin",
   "land_branch": "main",
   "commit_rules": {
