@@ -13,6 +13,7 @@ const INSP = {
   globalTs: 0,
   routines: [],
   saving: false,
+  patchChain: Promise.resolve(),
 };
 
 async function uiSyncInspector() {
@@ -182,20 +183,27 @@ async function uiLoadInspectorCounts(aid) {
   setTxt('in-rtn-cnt', `${INSP.counts.routines} configured`);
 }
 
-async function uiPatchAgent(patch, quiet) {
+function uiPatchAgent(patch, quiet) {
   const aid = S.curAgent;
-  if (!aid || INSP.saving) return;
-  INSP.saving = true;
-  try {
-    const r = await api(`/api/agents/${encodeURIComponent(aid)}/patch`, { method: 'POST', body: JSON.stringify(patch) });
-    if (r && r.ok === false) { toast(r.error || 'Could not save agent'); if (INSP.agent) uiPaintInspectorFields(INSP.agent); return; }
-    const item = (S.agents || []).find((a) => a.id === aid);
-    if (item && r && r.id) Object.assign(item, r);
-    if (INSP.agent && r && r.id) Object.assign(INSP.agent, r);
-    if (typeof renderAgentList === 'function') renderAgentList();
-    uiRenderTopTabs();
-    if (!quiet) toast('Saved');
-  } finally { INSP.saving = false; }
+  if (!aid) return Promise.resolve();
+  INSP.patchChain = (INSP.patchChain || Promise.resolve()).then(async () => {
+    INSP.saving = true;
+    try {
+      const r = await api(`/api/agents/${encodeURIComponent(aid)}/patch`, { method: 'POST', body: JSON.stringify(patch) });
+      if (r && r.ok === false) {
+        toast(r.error || 'Could not save agent');
+        if (INSP.agent && INSP.agent.id === aid) uiPaintInspectorFields(INSP.agent);
+        return;
+      }
+      const item = (S.agents || []).find((a) => a.id === aid);
+      if (item && r && r.id) Object.assign(item, r);
+      if (INSP.agent && INSP.agent.id === aid && r && r.id) Object.assign(INSP.agent, r);
+      if (typeof renderAgentList === 'function') renderAgentList();
+      uiRenderTopTabs();
+      if (!quiet) toast('Saved');
+    } finally { INSP.saving = false; }
+  });
+  return INSP.patchChain;
 }
 
 function uiSaveInspIdentity() {

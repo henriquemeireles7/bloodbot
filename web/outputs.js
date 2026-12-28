@@ -5,6 +5,7 @@ const OUT = {
   dashboards: [],
   sites: [],
   waits: [],
+  routines: [],
   rtnTests: {},
 };
 
@@ -305,8 +306,141 @@ async function deleteSiteUI(slug) {
 }
 
 // ---------------------------------------------------------------------------
-// 3. Routine Test & Delete + Open Event Waits (v-routines)
+// 3. Routine CRUD (Create/Edit/Toggle/Test/Delete/Webhook) & Event Waits
 // ---------------------------------------------------------------------------
+
+function outRoutineOutcomeBadge(r) {
+  const st = String(r.last_status || '').trim();
+  if (!st || st === 'never') return '';
+  const low = st.toLowerCase();
+  const cls = low === 'ok' ? 'ok'
+    : (low === 'failed' || low === 'error') ? 'red'
+    : low.startsWith('skipped') ? 'wr'
+    : 'in';
+  const rel = r.last_run_ms && typeof uiFmtRelTime === 'function' ? ` · ${uiFmtRelTime(r.last_run_ms)}` : '';
+  return `<span class="badge ${cls}" title="Last outcome: ${esc(st)}${esc(rel)}">${esc(st)}</span>`;
+}
+
+function outRenderRoutines(rtns) {
+  OUT.routines = Array.isArray(rtns) ? rtns : [];
+  const box = el('r-list');
+  if (!box) return;
+  if (!OUT.routines.length) {
+    box.innerHTML = '<div class="muted">No cron routines configured yet.</div>';
+    return;
+  }
+  const relFn = typeof uiFmtRelTime === 'function' ? uiFmtRelTime : fmtT;
+  box.innerHTML = OUT.routines.map((r) => {
+    const ag = (S.agents || []).find((a) => a.id === r.agent_id);
+    const agName = ag ? ag.name : r.agent_id;
+    const isWebhook = String(r.schedule || '').trim().toLowerCase() === 'webhook';
+    const whPath = `/api/webhooks/${encodeURIComponent(r.id)}`;
+    const whBar = isWebhook
+      ? `<div class="rtn-wh-bar"><span class="mono" title="${esc(location.origin + whPath)}">${esc(whPath)}</span><button class="xs" onclick="copyWebhook(${ja(r.id)})">Copy URL</button></div>`
+      : '';
+    const lastMeta = r.last_run_ms ? ` · last ${relFn(r.last_run_ms)}` : '';
+    return `<div class="item" data-rtn="${esc(r.id)}">
+      <div class="row sp">
+        <div class="row" style="gap:6px">
+          <strong>${esc(r.name)}</strong>
+          <span class="badge ${r.enabled ? 'ok' : 'wr'}">${esc(r.schedule)}</span>
+          ${outRoutineOutcomeBadge(r)}
+        </div>
+        <label class="switch" title="${r.enabled ? 'Enabled — click to disable' : 'Disabled — click to enable'}"><input type="checkbox"${r.enabled ? ' checked' : ''} onchange="toggleRoutineEnabledUI(${ja(r.id)},this.checked)"><span class="switch-track"></span></label>
+      </div>
+      <div class="muted">${esc(r.prompt)}</div>
+      ${whBar}
+      <div class="row sp">
+        <span class="mono muted">agent: ${esc(agName)} · gate: ${esc(r.gate_cmd || 'none')} · runs: ${r.run_count}${esc(lastMeta)}</span>
+        <div class="row" style="gap:4px">
+          <button class="xs" onclick="openEditRoutineModal(${ja(r.id)})">Edit</button>
+          <button class="xs" onclick="testRoutineUI(${ja(r.id)})">Test Now</button>
+          ${isWebhook ? '' : `<button class="xs" onclick="copyWebhook(${ja(r.id)})">Webhook</button>`}
+          <button class="xs pri" onclick="triggerWebhookUI(${ja(r.id)})">Trigger</button>
+          <button class="xs bad" onclick="deleteRoutineUI(${ja(r.id)},${ja(r.name)})">Delete</button>
+        </div>
+      </div>
+      <div id="rtn-test-${esc(r.id)}">${outRenderRoutineTest(r.id)}</div>
+    </div>`;
+  }).join('');
+}
+
+async function toggleRoutineEnabledUI(id, enabled) {
+  const r = await api(`/api/routines/${encodeURIComponent(id)}/patch`, { method: 'POST', body: JSON.stringify({ enabled: !!enabled }) });
+  if (outFail(r)) { if (typeof loadRoutinesTab === 'function') loadRoutinesTab(); return; }
+  toast(enabled ? 'Routine enabled' : 'Routine disabled');
+  if (typeof loadRoutinesTab === 'function') loadRoutinesTab();
+}
+
+function openEditRoutineModal(id) {
+  const r = OUT.routines.find((x) => x.id === id);
+  if (!r) { toast('Routine not found'); return; }
+  const agOpts = (S.agents || []).map((a) => `<option value="${esc(a.id)}"${a.id === r.agent_id ? ' selected' : ''}>${esc(a.name)}</option>`).join('');
+  showModal(`<h3>Edit Routine — ${esc(r.name)}</h3>
+    <div class="col">
+      <input id="er-name" placeholder="Routine name *" value="${esc(r.name)}">
+      <select id="er-ag">${agOpts || `<option value="${esc(r.agent_id)}">${esc(r.agent_id)}</option>`}</select>
+      <input id="er-sched" placeholder="Cron (e.g. */15 * * * *) or webhook" value="${esc(r.schedule)}">
+      <input id="er-gate" placeholder="$0 gate (empty or board)" value="${esc(r.gate_cmd || '')}">
+      <textarea id="er-prompt" placeholder="Prompt when due or triggered…">${esc(r.prompt || '')}</textarea>
+      <label class="row muted"><input type="checkbox" id="er-en"${r.enabled ? ' checked' : ''} style="width:auto"> Enabled</label>
+    </div>
+    <div class="row sp"><button onclick="closeModal()">Cancel</button><button class="pri" onclick="submitEditRoutine(${ja(r.id)})">Save Routine</button></div>`);
+  setTimeout(() => el('er-name')?.focus(), 30);
+}
+
+async function submitEditRoutine(id) {
+  const payload = {
+    name: (el('er-name')?.value || '').trim(),
+    agent_id: el('er-ag')?.value || '',
+    schedule: (el('er-sched')?.value || '').trim(),
+    gate_cmd: (el('er-gate')?.value || '').trim(),
+    prompt: (el('er-prompt')?.value || '').trim(),
+    enabled: !!el('er-en')?.checked,
+  };
+  if (!payload.name || !payload.schedule || !payload.prompt) {
+    toast('Name, schedule, and prompt are required');
+    return;
+  }
+  const r = await api(`/api/routines/${encodeURIComponent(id)}/patch`, { method: 'POST', body: JSON.stringify(payload) });
+  if (outFail(r)) return;
+  closeModal();
+  toast('Routine updated');
+  if (typeof loadRoutinesTab === 'function') loadRoutinesTab();
+}
+
+// ---------------------------------------------------------------------------
+// 4. Folder Grant Approval Cards (add_folders / add_agent_folders)
+// ---------------------------------------------------------------------------
+
+function outRenderFolderApprovalCard(a, compact) {
+  let payload = {};
+  try { const p = JSON.parse(a.options_json || '{}'); if (p && typeof p === 'object' && !Array.isArray(p)) payload = p; } catch {}
+  const targetId = payload.agent_id || a.agent_id || '';
+  const ag = (S.agents || []).find((x) => x.id === targetId);
+  const agName = ag ? ag.name : (targetId || 'agent');
+  let folders = Array.isArray(payload.folders) ? payload.folders.filter((f) => typeof f === 'string' && f.trim()) : [];
+  if (!folders.length && a.detail) {
+    folders = String(a.detail).split('\n').map((l) => l.trim()).filter((l) => l.startsWith('- /')).map((l) => l.slice(2).trim());
+  }
+  let reason = '';
+  if (a.detail) {
+    const m = /Reason:\s*([\s\S]+)$/i.exec(String(a.detail));
+    if (m) reason = m[1].trim();
+    else if (!String(a.detail).startsWith('Requested folders:')) reason = String(a.detail).trim();
+  }
+  const chips = folders.length
+    ? `<div class="chip-list apr-folders">${folders.map((f) => `<span class="chip" title="${esc(f)}"><span>${esc(f)}</span></span>`).join('')}</div>`
+    : `<div class="muted">${esc(a.detail || 'Folder access request')}</div>`;
+  const actions = `<div class="row" style="gap:6px"><button class="sm ok" onclick="decideApr(${ja(a.id)},'approved','Approved folder access')">Approve</button><button class="sm bad" onclick="decideApr(${ja(a.id)},'rejected','Rejected folder access')">Reject</button></div>`;
+  return `<div class="${compact ? 'inline-card' : 'item'}" data-apr="${esc(a.id)}">
+    <div class="row sp"><strong>${esc(a.title || `Grant folder access to ${agName}`)}</strong><div class="row" style="gap:4px"><span class="badge in">add_folders</span><span class="badge ${a.risk === 'high' ? 'red' : 'wr'}">${esc(a.risk || 'medium')}</span></div></div>
+    <div class="muted">Agent: <strong style="color:var(--tx)">${esc(agName)}</strong> <span class="mono">(${esc(targetId)})</span></div>
+    ${chips}
+    ${reason ? `<div class="muted">Reason: ${esc(reason)}</div>` : ''}
+    <div class="row sp"><span class="mono muted">${esc(targetId)} · ${fmtT(a.created_ms)}</span>${actions}</div>
+  </div>`;
+}
 
 function outRenderRoutineTest(id) {
   const t = OUT.rtnTests[id];

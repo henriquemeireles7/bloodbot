@@ -132,13 +132,16 @@ function agMoveMenu(btn, id) {
 }
 // One shared move menu instead of a section list inside every card.
 function agCard(a) {
-  const live = typeof uiAgentLive === 'function' ? uiAgentLive(a) : { status: a.paused ? 'paused' : 'idle', queued: 0, queuedWhy: '', waits: 0, lastAct: a.updated_ms || 0 };
+  const live = typeof uiAgentLive === 'function' ? uiAgentLive(a) : { status: a.paused ? 'paused' : 'idle', queued: 0, queuedWhy: '', waits: 0, turnStarted: 0, turnElapsed: 0, lastAct: a.updated_ms || 0 };
   const rel = typeof uiFmtRelTime === 'function' ? uiFmtRelTime(live.lastAct) : '';
-  const qPill = live.queued > 0 ? `<span class="ag-pill q" title="${esc(live.queuedWhy || `${live.queued} queued`)}">${live.queued} queued</span>` : '';
-  const wPill = live.waits > 0 ? `<span class="ag-pill w" title="${live.waits} open waits">${live.waits} waits</span>` : '';
+  const qPill = live.queued > 0 ? `<span class="ag-pill q" title="${esc(live.queuedWhy || `${live.queued} queued`)}">Q${live.queued}</span>` : '';
+  const wPill = live.waits > 0 ? `<span class="ag-pill w" title="${live.waits} open event wait${live.waits === 1 ? '' : 's'}">W${live.waits}</span>` : '';
   const safeHue = typeof a.avatar_hue === 'number' && a.avatar_hue >= 0 && a.avatar_hue <= 359 ? Math.round(a.avatar_hue) : -1;
   const hueDot = safeHue >= 0 ? `<span class="hue-swatch" style="width:10px;height:10px;flex:0 0 10px;background:hsl(${safeHue} 72% 48%)" title="Avatar hue ${safeHue}°"></span>` : '';
-  return `<div class="card" data-card="${esc(a.id)}"><div class="row sp"><div class="row" style="gap:6px"><span class="st-inline-dot ${live.status}" title="${esc(live.status)}"></span>${hueDot}<strong>${esc(a.name)}</strong></div><div class="row" style="gap:4px">${qPill}${wPill}<span class="badge ${live.status === 'working' ? 'ok' : a.paused ? 'wr' : 'in'}">${esc(live.status === 'working' ? 'working' : a.paused ? 'paused' : a.provider)}</span></div></div><div class="muted">${esc(a.title || 'General Agent')}${rel ? ` · active ${esc(rel)}` : ''}</div><div class="mono muted">model: ${esc(a.model || 'default')}${a.reasoning_effort ? ` (${esc(a.reasoning_effort)})` : ''}<br>access: ${esc(a.access || 'workspace')} · browser: ${esc(a.browser_profile || 'shared')} · CU: ${a.computer_use ? 'on' : 'off'}<br>ws: ${esc(a.workspace)}${(a.folders || []).length ? ` (+${a.folders.length} folders)` : ''}</div><div class="row sp"><button class="sm" data-act="move" data-id="${esc(a.id)}">${esc(a.section || 'general')} ▾</button><button class="sm pri" data-act="newchat" data-id="${esc(a.id)}">+ New chat</button></div><div class="row"><button class="sm" data-act="edit" data-id="${esc(a.id)}">Edit</button><button class="sm" data-act="skills" data-id="${esc(a.id)}">Skills</button><button class="sm" data-act="pause" data-id="${esc(a.id)}">${a.paused ? 'Resume' : 'Pause'}</button><button class="sm" data-act="mem" data-id="${esc(a.id)}">Memories</button><button class="sm bad" data-act="del" data-id="${esc(a.id)}">Delete</button></div></div>`;
+  const stHtml = live.status === 'working'
+    ? `working · <span data-turn-timer="${live.turnStarted}">${esc(typeof uiFmtElapsed === 'function' ? uiFmtElapsed(live.turnStarted, live.turnElapsed) : '')}</span>`
+    : esc(a.paused ? 'paused' : a.provider);
+  return `<div class="card" data-card="${esc(a.id)}"><div class="row sp"><div class="row" style="gap:6px"><span class="st-inline-dot ${live.status}" title="${esc(live.status)}"></span>${hueDot}<strong>${esc(a.name)}</strong></div><div class="row" style="gap:4px">${qPill}${wPill}<span class="badge ${live.status === 'working' ? 'ok' : a.paused ? 'wr' : 'in'}">${stHtml}</span></div></div><div class="muted">${esc(a.title || 'General Agent')}${rel ? ` · active ${esc(rel)}` : ''}</div><div class="mono muted">model: ${esc(a.model || 'default')}${a.reasoning_effort ? ` (${esc(a.reasoning_effort)})` : ''}<br>access: ${esc(a.access || 'workspace')} · browser: ${esc(a.browser_profile || 'shared')} · CU: ${a.computer_use ? 'on' : 'off'} · notif: ${a.notifications === false ? 'off' : 'on'}<br>ws: ${esc(a.workspace)}${(a.folders || []).length ? ` (+${a.folders.length} folders)` : ''}${(a.backup_models || []).length ? ` · ${a.backup_models.length} backup` : ''}</div><div class="row sp"><button class="sm" data-act="move" data-id="${esc(a.id)}">${esc(a.section || 'general')} ▾</button><button class="sm pri" data-act="newchat" data-id="${esc(a.id)}">+ New chat</button></div><div class="row"><button class="sm" data-act="edit" data-id="${esc(a.id)}">Edit</button><button class="sm" data-act="skills" data-id="${esc(a.id)}">Skills</button><button class="sm" data-act="pause" data-id="${esc(a.id)}">${a.paused ? 'Resume' : 'Pause'}</button><button class="sm" data-act="mem" data-id="${esc(a.id)}">Memories</button><button class="sm bad" data-act="del" data-id="${esc(a.id)}">Delete</button></div></div>`;
 }
 function agRenderGrid() {
   const grid = el('ag-grid'); if (!grid) return;
@@ -300,7 +303,9 @@ async function saveAgent() {
   const url = AG.editId ? `/api/agents/${encodeURIComponent(AG.editId)}/patch` : '/api/agents/new';
   const r = await api(url, { method: 'POST', body });
   if (agFail(r)) return;
-  toast(AG.editId ? 'Agent updated' : 'Agent created'); agResetForm(); loadAgents();
+  const wasEdit = AG.editId;
+  toast(wasEdit ? 'Agent updated' : 'Agent created'); agResetForm(); await loadAgents();
+  if (wasEdit && S.curAgent === wasEdit && typeof uiSyncInspector === 'function') uiSyncInspector();
 }
 async function togglePause(id) {
   const a = S.agents.find((x) => x.id === id); if (!a) return;

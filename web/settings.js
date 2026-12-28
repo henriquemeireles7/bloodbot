@@ -26,7 +26,18 @@ function stMcpRow(m) {
 }
 
 function stCompanionRow(c) {
-  return `<div class="item"><div class="row sp"><strong>${esc(c.name)}</strong><div class="row"><span class="badge in">${esc(c.os_name)}</span><span class="badge ok">${esc(c.status)}</span><button class="xs bad" onclick="delCompanion(${ja(c.id)})">×</button></div></div><div class="mono muted">${esc(c.host)}:${c.port} · token ${esc(c.token_hint || '****')}</div><div class="row nw"><input id="cm-cmd-${esc(c.id)}" placeholder="Remote command (e.g. uname -a)"><button class="sm pri" onclick="runCompanion(${ja(c.id)})">Run</button></div><pre class="code" id="cm-out-${esc(c.id)}" style="display:none;max-height:140px"></pre></div>`;
+  return `<div class="item" data-cmp="${esc(c.id)}">
+    <div class="row sp"><strong>${esc(c.name)}</strong><div class="row"><span class="badge in">${esc(c.os_name)}</span><span class="badge ok" id="cm-st-${esc(c.id)}">${esc(c.status)}</span><button class="xs bad" onclick="delCompanion(${ja(c.id)})">×</button></div></div>
+    <div class="mono muted">${esc(c.host)}:${c.port} · token ${esc(c.token_hint || '****')}</div>
+    <div class="row cm-actions">
+      <button class="sm" onclick="companionAction(${ja(c.id)},'health')">Ping</button>
+      <button class="sm" onclick="companionAction(${ja(c.id)},'list')">List files</button>
+      <button class="sm" onclick="companionAction(${ja(c.id)},'screenshot')">Screenshot</button>
+    </div>
+    <div class="row nw"><input id="cm-cmd-${esc(c.id)}" placeholder="Remote command (e.g. uname -a)" onkeydown="if(event.key==='Enter'){event.preventDefault();runCompanion(${ja(c.id)})}"><button class="sm pri" onclick="runCompanion(${ja(c.id)})">Run</button></div>
+    <div class="cm-shot" id="cm-shot-${esc(c.id)}" style="display:none"></div>
+    <pre class="code" id="cm-out-${esc(c.id)}" style="display:none;max-height:160px"></pre>
+  </div>`;
 }
 
 function stLoginRow(l) {
@@ -274,9 +285,125 @@ async function saveCompanion() {
   el('cm-name').value = ''; el('cm-host').value = ''; el('cm-tok').value = ''; toast('Companion node paired'); loadVaultTab();
 }
 async function delCompanion(id) { await api(`/api/companions/${encodeURIComponent(id)}`, { method: 'DELETE' }); toast('Companion removed'); loadVaultTab(); }
+async function stCompanionCall(id, payload) {
+  const ep = `/api/companions/${encodeURIComponent(id)}/exec`;
+  const r = await fetch(ep, { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+  if (r.status === 404) {
+    const act = payload.action === 'exec' ? 'run' : payload.action;
+    return api(`/api/companions/${encodeURIComponent(id)}/run`, { method: 'POST', body: JSON.stringify({ ...payload, action: act }) });
+  }
+  if (r.status === 401 && typeof bbAuthHandle401 === 'function') bbAuthHandle401();
+  const txt = await r.text();
+  try { return JSON.parse(txt); } catch { return { ok: false, error: txt }; }
+}
+
+const CM_SAFE_IMG_RE = /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=\r\n]+$/;
+function stExtractImageDataUrl(res) {
+  const candidates = [];
+  if (res && typeof res === 'object') {
+    for (const k of ['data_url', 'image_data_url', 'image', 'image_base64', 'png_base64', 'output']) {
+      if (typeof res[k] === 'string' && res[k].trim()) candidates.push(res[k].trim());
+    }
+    if (typeof res.output === 'string' && res.output.trim().startsWith('{')) {
+      try {
+        const inner = JSON.parse(res.output);
+        for (const k of ['data_url', 'image_data_url', 'image', 'image_base64', 'png_base64', 'stdout']) {
+          if (typeof inner[k] === 'string' && inner[k].trim()) candidates.push(inner[k].trim());
+        }
+      } catch {}
+    }
+  }
+  for (const raw of candidates) {
+    const clean = raw.replace(/\s+/g, '');
+    if (CM_SAFE_IMG_RE.test(clean)) return clean;
+    if (clean.startsWith('iVBORw0KGgo') && /^[A-Za-z0-9+/=]+$/.test(clean)) return `data:image/png;base64,${clean}`;
+  }
+  return '';
+}
+
+function stRenderCompanionShot(id, dataUrl) {
+  const host = el('cm-shot-' + id);
+  if (!host) return;
+  host.textContent = '';
+  if (!dataUrl || !CM_SAFE_IMG_RE.test(dataUrl)) { host.style.display = 'none'; return; }
+  const bar = document.createElement('div');
+  bar.className = 'row sp';
+  const lbl = document.createElement('span');
+  lbl.className = 'muted';
+  lbl.textContent = 'Screenshot preview';
+  const closeBtn = document.createElement('button');
+  closeBtn.className = 'xs';
+  closeBtn.type = 'button';
+  closeBtn.textContent = 'Hide';
+  closeBtn.onclick = () => { host.style.display = 'none'; host.textContent = ''; };
+  bar.append(lbl, closeBtn);
+  const img = document.createElement('img');
+  img.className = 'cm-shot-img';
+  img.alt = 'Companion screenshot preview';
+  img.src = dataUrl;
+  host.append(bar, img);
+  host.style.display = 'flex';
+}
+
+async function companionAction(id, action) {
+  const out = el('cm-out-' + id);
+  const st = el('cm-st-' + id);
+  if (action !== 'screenshot') stRenderCompanionShot(id, '');
+  if (out) { out.style.display = 'block'; out.textContent = `Running ${action}…`; }
+  const t0 = Date.now();
+  const payload = action === 'list' ? { action: 'list', path: '.' } : { action };
+  const r = await stCompanionCall(id, payload);
+  const ms = Date.now() - t0;
+  if (action === 'screenshot') {
+    const imgUrl = stExtractImageDataUrl(r);
+    if (r && r.ok && imgUrl) {
+      stRenderCompanionShot(id, imgUrl);
+      if (out) out.style.display = 'none';
+      toast(`Screenshot captured (${ms} ms)`);
+      return;
+    }
+    stRenderCompanionShot(id, '');
+    if (out) out.textContent = (r && r.ok ? 'No image returned: ' : '[error] ') + (r?.output || r?.error || JSON.stringify(r));
+    return;
+  }
+  if (action === 'health') {
+    if (st) {
+      st.textContent = r && r.ok ? 'online' : 'unreachable';
+      st.className = `badge ${r && r.ok ? 'ok' : 'red'}`;
+    }
+    let detail = r?.output || r?.error || '';
+    try {
+      const p = JSON.parse(r?.output || '{}');
+      if (p && p.ok) detail = `✓ online (${ms} ms) · role=${p.role || 'companion'} · v${p.version || '?'}`;
+    } catch {}
+    if (out) out.textContent = (r && r.ok ? '' : '[error] ') + (detail || JSON.stringify(r));
+    return;
+  }
+  if (action === 'list') {
+    try {
+      const p = JSON.parse(r?.output || '{}');
+      if (p && Array.isArray(p.entries)) {
+        const lines = p.entries.map((e) => `${e.kind === 'dir' ? '[dir]  ' : '[file] '}${e.name}`);
+        if (out) out.textContent = `${p.path || '.'} (${p.entries.length} items)\n` + (lines.join('\n') || '(empty)');
+        return;
+      }
+    } catch {}
+  }
+  if (out) out.textContent = (r && r.ok ? '' : '[error] ') + (r?.output || r?.error || JSON.stringify(r));
+}
+
 async function runCompanion(id) {
   const cmd = el('cm-cmd-' + id)?.value.trim(); if (!cmd) { toast('Enter a command to run'); return; }
   const out = el('cm-out-' + id); out.style.display = 'block'; out.textContent = 'Running on companion…';
-  const r = await api(`/api/companions/${encodeURIComponent(id)}/run`, { method: 'POST', body: JSON.stringify({ action: 'exec', cmd }) });
-  out.textContent = (r.ok ? '' : '[error] ') + (r.output || JSON.stringify(r));
+  const r = await stCompanionCall(id, { action: 'run', cmd });
+  let text = r?.output || r?.error || JSON.stringify(r);
+  if (typeof r?.output === 'string' && r.output.trim().startsWith('{')) {
+    try {
+      const p = JSON.parse(r.output);
+      if (typeof p.stdout === 'string' || typeof p.stderr === 'string') {
+        text = `${p.stdout || ''}${p.stderr ? (p.stdout ? '\n' : '') + '[stderr] ' + p.stderr : ''}`.trim() || `(exit ${p.exit_code ?? 0})`;
+      }
+    } catch {}
+  }
+  out.textContent = (r && r.ok ? '' : '[error] ') + text;
 }

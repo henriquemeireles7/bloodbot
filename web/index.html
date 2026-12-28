@@ -125,6 +125,9 @@
             <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2 4h12M4.5 8h7M6.5 12h3"/></svg>
           </button>
         </div>
+        <button class="icon-btn" onclick="histOpen()" title="Search all chats (Cmd+Shift+F)" aria-label="Search chat history">
+          <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L14 14M7 5v2l1.4 1"/></svg>
+        </button>
         <button class="icon-btn" onclick="uiOpenNewAgentModal()" title="New agent">
           <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M8 3V13M3 8H13"/></svg>
         </button>
@@ -422,10 +425,10 @@
             <div class="grid g2">
               <input id="rf-name" placeholder="Routine name">
               <select id="rf-ag"></select>
-              <input id="rf-sched" placeholder="Cron (e.g. */15 * * * *)" value="*/30 * * * *">
-              <input id="rf-gate" placeholder="$0 gate (board or shell cmd)">
+              <input id="rf-sched" placeholder="Cron (e.g. */15 * * * *) or webhook" value="*/30 * * * *">
+              <input id="rf-gate" placeholder="$0 gate (empty or board)">
               <textarea id="rf-prompt" placeholder="Prompt when due or webhook triggered…" style="grid-column:1/-1"></textarea>
-              <div class="row"><button class="sm pri" onclick="saveRoutine()">+ Add Routine</button></div>
+              <div class="row sp" style="grid-column:1/-1"><label class="row muted"><input type="checkbox" id="rf-en" checked style="width:auto"> Enabled</label><button class="sm pri" onclick="saveRoutine()">+ Add Routine</button></div>
             </div>
             <div class="col" id="r-list"></div>
           </div>
@@ -543,6 +546,10 @@
         <div class="msgs-empty" id="insp-empty" style="display:none"><div>Select an agent to view settings.</div></div>
 
         <div class="col" id="insp-main" style="gap:11px">
+          <div class="insp-quick-bar">
+            <button type="button" class="sm pri" id="in-newchat-btn" onclick="uiStartNewChat(S.curAgent)">+ New chat</button>
+            <button type="button" class="sm" id="in-skills-btn" onclick="uiOpenInspSub('skills')">Skills</button>
+          </div>
           <div class="insp-field"><label class="insp-lbl" for="in-name">Name</label><input id="in-name" placeholder="Agent name" onblur="uiSaveInspIdentity()" onkeydown="if(event.key==='Enter'){this.blur()}"></div>
           <div class="insp-field"><label class="insp-lbl" for="in-title">Title</label><input id="in-title" placeholder="Role or tagline" onblur="uiSaveInspIdentity()" onkeydown="if(event.key==='Enter'){this.blur()}"></div>
           <div class="insp-field"><label class="insp-lbl" for="in-desc">Description</label><textarea id="in-desc" rows="3" placeholder="What this agent does…" onblur="uiSaveInspDesc()"></textarea></div>
@@ -691,6 +698,22 @@
   </div>
 </div>
 
+<div class="hist-bg" id="hist-bg" role="dialog" aria-modal="true" aria-label="Search chat history" onclick="if(event.target===this)histClose()">
+  <div class="hist-box" id="hist-box">
+    <div class="hist-top">
+      <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="7" cy="7" r="4.8"/><path d="M10.7 10.7L14 14"/></svg>
+      <input id="hist-q" placeholder="Search across all agents &amp; chats… (empty shows recent)" oninput="histOnQueryInput(this.value)" onkeydown="if(event.key==='Enter'){event.preventDefault();histSearch(false)}">
+      <select id="hist-ag" aria-label="Filter by agent" onchange="histOnAgentChange(this.value)"></select>
+      <span class="badge" id="hist-cnt">0 recents</span>
+      <button type="button" class="icon-btn" onclick="histClose()" title="Close (Esc)" aria-label="Close history search">×</button>
+    </div>
+    <div class="hist-body">
+      <div class="hist-list" id="hist-list"><div class="muted hist-empty">Loading recent chats…</div></div>
+      <div class="hist-reader" id="hist-reader"><div class="muted hist-empty">Select a conversation on the left to read it here.</div></div>
+    </div>
+  </div>
+</div>
+
 <div class="modalbg" id="modalbg" onclick="if(event.target===this)closeModal()"><div class="modal" id="modal"></div></div>
 <div class="toast" id="toast"></div>
 <div class="onb" id="onb"><div class="onb-box" id="onb-box"></div></div>
@@ -727,6 +750,7 @@
 <script src="/chrome.js"></script>
 <script src="/inspector.js"></script>
 <script src="/ux.js"></script>
+<script src="/history.js"></script>
 <script src="/auth.js"></script>
 <script src="/app.js"></script>
 <script src="/agents.js"></script>

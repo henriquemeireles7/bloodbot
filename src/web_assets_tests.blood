@@ -3,7 +3,7 @@ namespace bloodbot
 // Fails when web/ changed but `bun tools/gen-web-assets.ts` was not re-run.
 test "baked web assets match web/ on disk" {
     provide { std.sys.Host } {
-        let names: Vec<str> = ["index.html", "tokens.css", "layout.css", "views.css", "chrome.js", "inspector.js", "ux.js", "auth.js", "app.js", "blocks.js", "library.js", "agents.js", "settings.js", "skills.js", "outputs.js", "onboard.js", "notify.js", "sw.js", "manifest.webmanifest"]
+        let names: Vec<str> = ["index.html", "tokens.css", "layout.css", "views.css", "chrome.js", "inspector.js", "ux.js", "history.js", "auth.js", "app.js", "blocks.js", "library.js", "agents.js", "settings.js", "skills.js", "outputs.js", "onboard.js", "notify.js", "sw.js", "manifest.webmanifest"]
         for n in names {
             let rel = "web/${n}"
             let disk = try { std.sys.Fs.read_text(rel)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
@@ -216,4 +216,41 @@ test "wave 3 ecosystem mcp hub panel renders in settings with connect, disconnec
     assert st.contains("/api/hub") && st.contains("/api/hub/connect") && st.contains("/api/hub/disconnect") && st.contains("/api/hub/health")
     assert st.contains("Open-Source Infra") && st.contains("Commercial Apps")
     assert st.contains("hub-conn") && st.contains("hub-disc") && st.contains("hub-health")
+}
+
+test "history search reader, live fleet sse, routine crud, folder approval cards, and companion quick actions are wired" {
+    let index = embedded_web_asset("web/index.html")
+    let hist = embedded_web_asset("web/history.js")
+    let chrome = embedded_web_asset("web/chrome.js")
+    let ag = embedded_web_asset("web/agents.js")
+    let out = embedded_web_asset("web/outputs.js")
+    let app = embedded_web_asset("web/app.js")
+    let st = embedded_web_asset("web/settings.js")
+    let sw = embedded_web_asset("web/sw.js")
+    let css = embedded_web_asset("web/views.css")
+
+    // 1. Cross-chat history search & paginated reader (cl-f97b)
+    assert index.contains("<script src=\"/history.js\"></script>") && index.contains("id=\"hist-bg\"")
+    assert index.contains("onclick=\"histOpen()\"") && sw.contains("'/history.js'")
+    assert hist.contains("/api/history/search?") && hist.contains("/api/history/") && hist.contains("before_ms")
+    assert hist.contains("Load earlier messages") && hist.contains("Open in Chat") && hist.contains("uiBuildCmdKItems")
+    assert hist.contains("e.shiftKey") && hist.contains("esc(")
+
+    // 2. Live fleet status SSE badges + turn elapsed timer + ETag fallback (cl-7ba8)
+    assert chrome.contains("/api/agents/status/stream") && chrome.contains("'fleet_status'")
+    assert chrome.contains("If-None-Match") && chrome.contains("data-turn-timer") && chrome.contains("uiFmtElapsed")
+    assert ag.contains("data-turn-timer") && ag.contains("uiFmtElapsed")
+
+    // 3. Routine CRUD + Edit modal + Webhook URL bar + outcome badges (cl-8acb)
+    assert out.contains("openEditRoutineModal") && out.contains("toggleRoutineEnabledUI") && out.contains("outRoutineOutcomeBadge")
+    assert out.contains("/api/routines/") && out.contains("/patch") && out.contains("/api/webhooks/")
+
+    // 4. Inspector quick actions + add_agent_folders approval cards (cl-0b32)
+    assert index.contains("id=\"in-newchat-btn\"") && index.contains("id=\"in-skills-btn\"")
+    assert app.contains("outRenderFolderApprovalCard") && out.contains("add_folders") && out.contains("'rejected'")
+
+    // 5. Companion quick actions: Ping, List files, Screenshot with safe data URL validation (cl-b69d)
+    assert st.contains("/exec") && st.contains("companionAction") && st.contains("'health'") && st.contains("'list'") && st.contains("'screenshot'")
+    assert st.contains("CM_SAFE_IMG_RE") && st.contains("createElement('img')")
+    assert css.contains(".hist-box") && css.contains(".cm-shot-img") && css.contains("min-height: 44px")
 }

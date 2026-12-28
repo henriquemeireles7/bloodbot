@@ -13,6 +13,11 @@ const UI = {
   unreadByAgent: {},
   statusByAgent: {},
   statusTs: 0,
+  statusEtag: '',
+  statusSse: null,
+  statusSseOk: false,
+  statusSseLastMs: 0,
+  turnTickTimer: null,
   usage: null,
   providers: [],
   hist: [],
@@ -157,6 +162,14 @@ function uiFmtRelTime(ms) {
   return uiFmtShortTime(ms);
 }
 
+function uiFmtElapsed(startedAt, elapsedMs) {
+  const s = Number(startedAt || 0);
+  const ms = s > 0 ? Math.max(0, Date.now() - s) : Math.max(0, Number(elapsedMs || 0));
+  if (ms < 60000) return `${Math.floor(ms / 1000)}s`;
+  if (ms < 3600000) return `${Math.floor(ms / 60000)}m`;
+  return `${Math.floor(ms / 3600000)}h`;
+}
+
 function uiAgentLive(a) {
   const live = (a && UI.statusByAgent[a.id]) || null;
   const busy = live ? live.status === 'working' : uiIsAgentBusy(a.id);
@@ -167,14 +180,30 @@ function uiAgentLive(a) {
     queued: Number(live?.queued_messages || 0),
     queuedWhy: live?.queued_why || '',
     waits: Number(live?.open_waits || 0),
+    turnStarted: Number(live?.turn_started_at || 0),
+    turnElapsed: Number(live?.turn_elapsed_ms || 0),
     lastAct: Number(live?.last_activity_at || a.updated_ms || 0),
   };
 }
 
-async function uiRefreshFleetStatus(force) {
-  if (!force && Date.now() - UI.statusTs < 4000) return;
-  UI.statusTs = Date.now();
-  const rows = await api('/api/agents/status').catch(() => null);
+function uiSyncTurnTimer() {
+  const anyWorking = Object.values(UI.statusByAgent).some((r) => r && r.status === 'working');
+  if (!anyWorking) {
+    if (UI.turnTickTimer) { clearInterval(UI.turnTickTimer); UI.turnTickTimer = null; }
+    return;
+  }
+  if (UI.turnTickTimer) return;
+  UI.turnTickTimer = setInterval(() => {
+    const nodes = document.querySelectorAll('[data-turn-timer]');
+    if (!nodes.length) return;
+    nodes.forEach((n) => {
+      const started = Number(n.dataset.turnTimer || 0);
+      if (started > 0) n.textContent = uiFmtElapsed(started, 0);
+    });
+  }, 1000);
+}
+
+function uiApplyFleetStatusRows(rows) {
   if (!Array.isArray(rows)) return;
   const by = {};
   for (const r of rows) {
@@ -191,8 +220,54 @@ async function uiRefreshFleetStatus(force) {
     }
   }
   UI.statusByAgent = by;
+  uiSyncTurnTimer();
   if (typeof renderAgentList === 'function') renderAgentList();
   if (S.tab === 'agents' && typeof agRenderGrid === 'function') agRenderGrid();
+}
+
+async function uiRefreshFleetStatus(force) {
+  if (typeof bbAuthLocked === 'function' && bbAuthLocked()) return;
+  if (!force && Date.now() - UI.statusTs < 4000) return;
+  UI.statusTs = Date.now();
+  try {
+    const headers = UI.statusEtag ? { 'If-None-Match': UI.statusEtag } : {};
+    const res = await fetch('/api/agents/status', { credentials: 'same-origin', headers });
+    if (res.status === 304) return;
+    if (res.status === 401) { if (typeof bbAuthHandle401 === 'function') bbAuthHandle401(); return; }
+    if (!res.ok) return;
+    const etag = res.headers.get('ETag');
+    if (etag) UI.statusEtag = etag;
+    const rows = await res.json();
+    uiApplyFleetStatusRows(rows);
+  } catch {}
+}
+
+function uiStopFleetStatusSSE() {
+  if (UI.statusSse) { UI.statusSse.close(); UI.statusSse = null; }
+  UI.statusSseOk = false;
+}
+
+function uiStartFleetStatusSSE() {
+  if (typeof bbAuthLocked === 'function' && bbAuthLocked()) return;
+  uiStopFleetStatusSSE();
+  if (typeof EventSource === 'undefined') { uiRefreshFleetStatus(true); return; }
+  const es = UI.statusSse = new EventSource('/api/agents/status/stream');
+  window.addEventListener('pagehide', uiStopFleetStatusSSE, { once: true });
+  es.addEventListener('fleet_status', (e) => {
+    UI.statusSseOk = true;
+    UI.statusSseLastMs = Date.now();
+    try {
+      const data = JSON.parse(e.data);
+      if (data && data.digest) UI.statusEtag = data.digest;
+      if (data && Array.isArray(data.agents)) uiApplyFleetStatusRows(data.agents);
+    } catch {}
+  });
+  es.onerror = () => {
+    if (Date.now() - UI.statusSseLastMs > 6000) {
+      UI.statusSseOk = false;
+      uiRefreshFleetStatus(false);
+    }
+  };
 }
 
 async function uiStartNewChat(agentId) {
@@ -234,8 +309,15 @@ function uiPinTileHtml(a) {
   const live = uiAgentLive(a);
   const badge = live.busy ? '<span class="av-live" title="Working…"><i></i><i></i><i></i></span>' : u > 0 ? `<span class="av-unread">${u}</span>` : '';
   const dotTip = live.status === 'working' ? 'Working' : live.status === 'paused' ? 'Paused' : 'Idle';
-  const extra = `${live.queued > 0 ? ` · ${live.queued} queued` : ''}${live.waits > 0 ? ` · ${live.waits} wait${live.waits === 1 ? '' : 's'}` : ''}`;
-  return `<div class="pin-tile${on}${paused}${live.busy ? ' busy' : ''}" draggable="true" data-ag="${esc(a.id)}" title="${esc(a.name)}${a.title ? ' — ' + a.title : ''} (${dotTip}${extra})"><button class="pin-new-btn" title="New chat with ${esc(a.name)}" onclick="event.stopPropagation();uiStartNewChat(${ja(a.id)})">+</button><div class="pin-av-wrap">${uiAvatarSvg(a, 44)}<span class="st-dot ${live.status}" title="${dotTip}"></span>${badge}</div><div class="pin-name">${esc(a.name)}</div><div class="pin-sub">${esc(live.queued > 0 ? `${live.queued} queued` : live.waits > 0 ? `${live.waits} wait${live.waits === 1 ? '' : 's'}` : (a.title || a.provider))}</div></div>`;
+  const whyTip = live.queuedWhy ? ` (${live.queuedWhy})` : '';
+  const extra = `${live.queued > 0 ? ` · ${live.queued} queued${whyTip}` : ''}${live.waits > 0 ? ` · ${live.waits} wait${live.waits === 1 ? '' : 's'}` : ''}`;
+  const elapsed = live.busy ? `<span class="ag-elapsed" data-turn-timer="${live.turnStarted}">${esc(uiFmtElapsed(live.turnStarted, live.turnElapsed))}</span>` : '';
+  const qPill = live.queued > 0 ? `<span class="ag-pill q" title="${esc(live.queuedWhy || `${live.queued} queued`)}">Q${live.queued}</span>` : '';
+  const wPill = live.waits > 0 ? `<span class="ag-pill w" title="${live.waits} open event wait${live.waits === 1 ? '' : 's'}">W${live.waits}</span>` : '';
+  const subHtml = (elapsed || qPill || wPill)
+    ? `<span class="ag-meta-badges" style="justify-content:center">${elapsed}${qPill}${wPill}</span>`
+    : esc(a.title || a.provider);
+  return `<div class="pin-tile${on}${paused}${live.busy ? ' busy' : ''}" draggable="true" data-ag="${esc(a.id)}" title="${esc(a.name)}${a.title ? ' — ' + a.title : ''} (${dotTip}${extra})"><button class="pin-new-btn" title="New chat with ${esc(a.name)}" onclick="event.stopPropagation();uiStartNewChat(${ja(a.id)})">+</button><div class="pin-av-wrap">${uiAvatarSvg(a, 44)}<span class="st-dot ${live.status}" title="${dotTip}"></span>${badge}</div><div class="pin-name">${esc(a.name)}</div><div class="pin-sub">${subHtml}</div></div>`;
 }
 
 function uiAgentRowHtml(a) {
@@ -249,7 +331,10 @@ function uiAgentRowHtml(a) {
   const wBadge = live.waits > 0 ? `<span class="ag-pill w" title="${live.waits} open event wait${live.waits === 1 ? '' : 's'}">W${live.waits}</span>` : '';
   const relTs = uiFmtRelTime(live.lastAct || prev.ms);
   const subBadges = (qBadge || wBadge) ? `<span class="ag-meta-badges">${qBadge}${wBadge}</span>` : '';
-  return `<div class="ag-row${on}${paused}${u > 0 ? ' has-unread' : ''}${live.busy ? ' busy' : ''}" draggable="true" data-ag="${esc(a.id)}"><div class="ag-row-av">${uiAvatarSvg(a, 34)}<span class="st-dot ${live.status}" title="${dotTip}"></span>${badge}</div><div class="ag-row-body"><div class="ag-row-top"><div class="ag-row-title"><span class="ag-row-name">${esc(a.name)}</span>${role}</div><div class="ag-meta-badges"><span class="ag-row-time" title="Last activity">${esc(relTs)}</span><button class="ag-new-btn" title="+ New chat" onclick="event.stopPropagation();uiStartNewChat(${ja(a.id)})">+</button></div></div><div class="ag-row-sub"><div class="ag-row-prev">${esc(live.busy ? 'Working…' : prev.text)}</div>${subBadges}</div></div></div>`;
+  const prevHtml = live.busy
+    ? `Working · <span class="ag-elapsed" data-turn-timer="${live.turnStarted}">${esc(uiFmtElapsed(live.turnStarted, live.turnElapsed))}</span>`
+    : esc(prev.text);
+  return `<div class="ag-row${on}${paused}${u > 0 ? ' has-unread' : ''}${live.busy ? ' busy' : ''}" draggable="true" data-ag="${esc(a.id)}"><div class="ag-row-av">${uiAvatarSvg(a, 34)}<span class="st-dot ${live.status}" title="${dotTip}"></span>${badge}</div><div class="ag-row-body"><div class="ag-row-top"><div class="ag-row-title"><span class="ag-row-name">${esc(a.name)}</span>${role}</div><div class="ag-meta-badges"><span class="ag-row-time" title="Last activity">${esc(relTs)}</span><button class="ag-new-btn" title="+ New chat" onclick="event.stopPropagation();uiStartNewChat(${ja(a.id)})">+</button></div></div><div class="ag-row-sub"><div class="ag-row-prev">${prevHtml}</div>${subBadges}</div></div></div>`;
 }
 
 const FOLDER_SVG = '<svg class="sec-folder" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35"><path d="M2 4.5C2 3.7 2.7 3 3.5 3H6.2L7.5 4.4H12.5C13.3 4.4 14 5.1 14 5.9V11.5C14 12.3 13.3 13 12.5 13H3.5C2.7 13 2 12.3 2 11.5V4.5Z"/></svg>';
@@ -267,7 +352,7 @@ function uiRenderSidebar(box, bySec) {
   const busyIds = (S.runs || []).filter((r) => r.status === 'running' || r.status === 'queued').map((r) => r.agent_id).join(',');
   const sig = `${S.curAgent}|${UI.filter}|${q}|${totalUnread}|${busyIds}|${[...UI.collapsed].join(',')}|${[...UI.pinned].join(',')}|${all.map((a) => {
     const lv = uiAgentLive(a);
-    return `${a.id}:${a.name}:${a.section}:${a.paused}:${a.avatar_hue ?? -1}:${lv.status}:${lv.queued}:${lv.waits}:${lv.lastAct}:${UI.colors[a.id] || ''}:${uiUnreadCount(a.id)}:${uiAgentPreview(a).ms}`;
+    return `${a.id}:${a.name}:${a.section}:${a.paused}:${a.avatar_hue ?? -1}:${lv.status}:${lv.turnStarted}:${lv.queued}:${lv.queuedWhy}:${lv.waits}:${lv.lastAct}:${UI.colors[a.id] || ''}:${uiUnreadCount(a.id)}:${uiAgentPreview(a).ms}`;
   }).join(',')}`;
   if (box._uiSig === sig) return;
   box._uiSig = sig;
@@ -547,10 +632,12 @@ function uiWireChrome() {
       toast(UI.pinned.has(row.dataset.ag) ? 'Pinned to top grid' : 'Unpinned from top grid');
     });
   }
-  setTimeout(() => { uiRefreshFleetStatus(true); }, 60);
+  setTimeout(() => { uiRefreshFleetStatus(true); uiStartFleetStatusSSE(); }, 60);
   setTimeout(() => { uiRefreshRings(); uiRefreshAllThreads(); }, 180);
   setInterval(uiRefreshRings, 45000);
-  setInterval(() => uiRefreshFleetStatus(false), 15000);
+  setInterval(() => {
+    if (!UI.statusSseOk || (Date.now() - UI.statusSseLastMs > 8000)) uiRefreshFleetStatus(false);
+  }, 10000);
   uiApplyTheme(document.documentElement.dataset.theme || 'dark');
 }
 

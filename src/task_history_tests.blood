@@ -243,3 +243,33 @@ test "background tasks message_task and close_task fire task event waits and wak
         assert get_wait(mut db, wid_inner)? is .Some(wi_done) && wi_done.status == "closed" && wi_done.payload_json.contains("task closed")
     }
 }
+
+test "history HTTP endpoints handle empty query, quotes, before_ms pagination, and task_id lookup" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        upsert_agent(mut db, Agent { id: "ag_q", name: "Quoter", provider: "mock" })?
+        let st = match start_agent_task(mut db, ":memory:", "ag_q", "ag_q", "Quote \"Test\"", "say \"hello\" world", false, 1000)? {
+            .Ok(s) => s
+            .Err(_) => { assert false; return }
+        }
+        add_message(mut db, Message { id: "qm1", thread_id: st.thread_id.clone(), agent_id: "ag_q", role: "assistant", content: "reply one", created_ms: 2000 })?
+        add_message(mut db, Message { id: "qm2", thread_id: st.thread_id.clone(), agent_id: "ag_q", role: "user", content: "reply two", created_ms: 3000 })?
+
+        // Empty query via HTTP returns recent chats
+        let h_empty = route_api(mut db, thtest_req("GET", "/api/history/search", "q=&limit=25", ""), ":memory:", ".")
+        assert h_empty.status == 200u16 && h_empty.body.contains(st.thread_id) && h_empty.body.contains(st.task_id)
+
+        // Quoted and unmatched-quote queries never fail FTS5 parsing
+        let h_q1 = route_api(mut db, thtest_req("GET", "/api/history/search", "q=%22hello%22&limit=25", ""), ":memory:", ".")
+        assert h_q1.status == 200u16 && h_q1.body.contains(st.thread_id)
+        let h_q2 = route_api(mut db, thtest_req("GET", "/api/history/search", "q=%22%22%22&limit=25", ""), ":memory:", ".")
+        assert h_q2.status == 200u16 && h_q2.body.contains("\"total\":0")
+
+        // Paginated before_ms read over HTTP by thread_id and by task_id
+        let h_bef = route_api(mut db, thtest_req("GET", "/api/history/${st.thread_id}", "limit=50&before_ms=2500", ""), ":memory:", ".")
+        assert h_bef.status == 200u16 && h_bef.body.contains("\"total\":2") && h_bef.body.contains("reply one") && !h_bef.body.contains("reply two")
+        let h_tsk = route_api(mut db, thtest_req("GET", "/api/history/${st.task_id}", "limit=10", ""), ":memory:", ".")
+        assert h_tsk.status == 200u16 && h_tsk.body.contains("\"total\":3") && h_tsk.body.contains(st.task_id)
+    }
+}

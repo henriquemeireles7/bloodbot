@@ -129,6 +129,7 @@ function renderApprovalCard(a, compact) {
   let opts = [];
   try { const p = JSON.parse(a.options_json || '[]'); if (Array.isArray(p)) opts = p; } catch {}
   CARDS[a.id] = a;
+  if ((a.kind === 'add_folders' || a.kind === 'add_agent_folders') && typeof outRenderFolderApprovalCard === 'function') return outRenderFolderApprovalCard(a, compact);
   const kind = a.kind || 'action', isTake = kind === 'takeover', isQ = kind === 'question', isC = kind === 'confirm' && opts.length === 2;
   const typed = `<div class="row ask-row"><input class="ask-in" placeholder="Type an answer…" onkeydown="if(event.key==='Enter'){event.preventDefault();askTyped(${ja(a.id)},this)}"><button class="sm pri" onclick="askTyped(${ja(a.id)},this.previousElementSibling)">Send</button></div>`;
   const actions = isC
@@ -740,11 +741,15 @@ async function loadRoutinesTab() {
   const [rtns, ags] = await Promise.all([api('/api/routines'), api('/api/agents?lite=1')]);
   S.agents = ags; el('b-rtn').textContent = rtns.length;
   el('rf-ag').innerHTML = ags.map((a) => `<option value="${esc(a.id)}">${esc(a.name)}</option>`).join('') || '<option value="default">default</option>';
-  el('r-list').innerHTML = rtns.length ? rtns.map((r) => `<div class="item"><div class="row sp"><strong>${esc(r.name)}</strong><span class="badge ${r.enabled ? 'ok' : 'wr'}">${esc(r.schedule)}</span></div><div class="muted">${esc(r.prompt)}</div><div class="row sp"><span class="mono muted">agent: ${esc(r.agent_id)} · gate: ${esc(r.gate_cmd || 'none')} · runs: ${r.run_count}</span><div class="row"><button class="xs" onclick="testRoutineUI(${ja(r.id)})">Test</button><button class="xs" onclick="copyWebhook(${ja(r.id)})">Copy Webhook</button><button class="xs pri" onclick="triggerWebhookUI(${ja(r.id)})">Trigger</button><button class="xs bad" onclick="deleteRoutineUI(${ja(r.id)},${ja(r.name)})">Delete</button></div></div><div id="rtn-test-${esc(r.id)}">${typeof outRenderRoutineTest === 'function' ? outRenderRoutineTest(r.id) : ''}</div></div>`).join('') : '<div class="muted">No cron routines configured yet.</div>';
+  if (typeof outRenderRoutines === 'function') outRenderRoutines(rtns);
   if (typeof loadWaits === 'function') loadWaits();
   loadMailbox(); loadMission();
 }
-async function saveRoutine() { await api('/api/routines', { method: 'POST', body: JSON.stringify({ name: el('rf-name').value || 'Routine', agent_id: el('rf-ag').value, schedule: el('rf-sched').value || '*/30 * * * *', gate_cmd: el('rf-gate').value, prompt: el('rf-prompt').value, enabled: true }) }); el('rf-name').value = ''; el('rf-prompt').value = ''; toast('Routine saved'); loadRoutinesTab(); }
+async function saveRoutine() {
+  const r = await api('/api/routines', { method: 'POST', body: JSON.stringify({ name: el('rf-name').value || 'Routine', agent_id: el('rf-ag').value, schedule: el('rf-sched').value || '*/30 * * * *', gate_cmd: el('rf-gate').value, prompt: el('rf-prompt').value, enabled: el('rf-en') ? el('rf-en').checked : true }) });
+  if (r && r.ok === false) { toast(r.error || 'Could not save routine'); return; }
+  el('rf-name').value = ''; el('rf-prompt').value = ''; toast('Routine saved'); loadRoutinesTab();
+}
 async function runDueRoutines() { const r = await api('/api/routines/run-due', { method: 'POST', body: '{}' }); toast(`Checked routines — ${(r.ran || []).length} ran`); loadRoutinesTab(); }
 async function loadMailbox() { const msgs = await api('/api/mailbox'); el('mb-list').innerHTML = msgs.length ? msgs.map((m) => `<div class="item"><div class="row sp"><strong>${esc(m.subject || '(no subject)')}</strong><span class="badge">${esc(m.status)}</span></div><div class="muted">${esc(m.from_agent)} → ${esc(m.to_agent)}</div><div>${esc(m.body)}</div></div>`).join('') : '<div class="muted">Mailbox empty.</div>'; }
 async function sendMail() { await api('/api/mailbox', { method: 'POST', body: JSON.stringify({ from_agent: el('mb-from').value || 'founder', to_agent: el('mb-to').value, subject: el('mb-sub').value, body: el('mb-body').value }) }); el('mb-sub').value = ''; el('mb-body').value = ''; toast('Mail sent'); loadMailbox(); }
@@ -754,7 +759,7 @@ async function sendMail() { await api('/api/mailbox', { method: 'POST', body: JS
 // SSE Live Pulse & Boot
 let _sse = null, _booted = false;
 function refreshAll() { go(S.tab); }
-function stopSSE() { if (_sse) { _sse.close(); _sse = null; } }
+function stopSSE() { if (_sse) { _sse.close(); _sse = null; } if (typeof uiStopFleetStatusSSE === 'function') uiStopFleetStatusSSE(); }
 function startSSE() {
   stopSSE();
   let lastPulse = 0;
@@ -764,7 +769,7 @@ function startSSE() {
   es.addEventListener('pulse', (e) => { lastPulse = Date.now(); el('sse-dot').classList.add('live'); el('sse-txt').textContent = 'Live pulse active'; try { renderPulse(JSON.parse(e.data)); } catch {} if (typeof uiRefreshFleetStatus === 'function') uiRefreshFleetStatus(false); });
   es.onerror = () => { if (Date.now() - lastPulse > 10000) { el('sse-dot').classList.remove('live'); el('sse-txt').textContent = 'Reconnecting…'; } };
 }
-function bbBootApp() { if (!_booted) { _booted = true; wireComposerFiles(); } loadChatTab(); startSSE(); }
+function bbBootApp() { if (!_booted) { _booted = true; wireComposerFiles(); } loadChatTab(); startSSE(); if (typeof uiStartFleetStatusSSE === 'function') uiStartFleetStatusSSE(); }
 if (typeof bbAuthBoot === 'function') bbAuthBoot(bbBootApp); else bbBootApp();
 // After `bloodbot update` or a rebuild, an open window would keep showing
 // the old UI. Watch the server version and reload when it changes; if the
