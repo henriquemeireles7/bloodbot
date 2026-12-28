@@ -116,12 +116,15 @@ priv fn mcp04_write_config_servers(
 
 // The bridge's own env names the run and chat, so tools like
 // attach_files_to_response act on the chat the agent is answering.
-priv fn mcp04_write_run_env(mut w: std.json.Writer, run_id: str, thread_id: str) {
-    if run_id.is_empty() { return }
+priv fn mcp04_write_run_env(mut w: std.json.Writer, run_id: str, thread_id: str, home: str) needs { std.sys.Env } {
     w.key("env")
     w.begin_object()
-    w.field_str("BLOODBOT_RUN_ID", run_id)
-    w.field_str("BLOODBOT_THREAD_ID", thread_id)
+    w.field_str("BLOODBOT_HOME", home)
+    w.field_str("BLOODBOT_SPACE_ID", sk_current_space())
+    if !run_id.is_empty() {
+        w.field_str("BLOODBOT_RUN_ID", run_id)
+        w.field_str("BLOODBOT_THREAD_ID", thread_id)
+    }
     w.end_object()
 }
 
@@ -161,7 +164,7 @@ priv fn mcp04_write_config_run(
     w.key("mcpServers")
     w.begin_object()
     mcp04_write_entry(mut w, "bloodbot", bin, ["mcp-bridge", "--db", db])
-    mcp04_write_run_env(mut w, run_id, thread_id)
+    mcp04_write_run_env(mut w, run_id, thread_id, dir)
     w.end_object()
 
     let seen_names: Vec<str> = ["bloodbot"]

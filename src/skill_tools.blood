@@ -1,7 +1,7 @@
 namespace bloodbot
 
 // Skills a person or an agent creates, revises, switches off and removes.
-// New skills live in <data dir>/skills/<name>/SKILL.md. Ids of skills that
+// Operator skills live in <data dir>/skills. Bot skills have a separate root. Ids of skills that
 // are off sit one per line in <data dir>/skills-disabled.txt, which every
 // skill scan reads once, so turns, the UI and MCP all agree.
 
@@ -11,6 +11,47 @@ priv const SK_BODY_MAX: u64 = 200_000u64
 
 pub fn global_skills_dir() -> str needs { std.sys.Env } {
     std.path.join(default_data_dir(), "skills")
+}
+
+// The daemon selects a local space, never a tool argument or a skill header.
+// A separate BLOODBOT_HOME is its own workspace even without an explicit id.
+priv fn sk_space(raw: str) -> str {
+    let .Ok(id) = clean_skill_name(raw) else { return "" }
+    if id != raw || new_bot_skill_space(id) is .Err(_) { return "" }
+    id
+}
+
+priv fn sk_current_space() -> str needs { std.sys.Env } {
+    sk_space(std.sys.Env.var("BLOODBOT_SPACE_ID") ?? "local")
+}
+
+priv fn bot_skills_dir() -> str needs { std.sys.Env } {
+    let id = sk_current_space()
+    if id.is_empty() { return "" }
+    std.path.join(default_data_dir(), "bot-${id}-skills")
+}
+
+priv fn sk_plain_dir(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.lstat(path)?.kind is .Dir } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn sk_toggle_key(s: SkillInfo) -> str needs { std.sys.Env } {
+    if s.scope == "bot" { "bot:${sk_current_space()}:${s.id}" } else { s.id.clone() }
+}
+
+priv fn sk_bot_guard(s: SkillInfo) -> str needs { std.sys.Fs, std.sys.Env } {
+    let space = sk_current_space()
+    let owner = if s.scope == "bot" { space.clone() } else { "global" }
+    let dec = check_bot_skill_edit(space, owner, s.scope)
+    if !dec.allowed { return dec.reason }
+    let root = bot_skills_dir()
+    let .Ok(name) = clean_skill_name(s.name) else { return "Invalid bot skill name" }
+    let dir = std.path.join(root, name)
+    if !sk_plain_dir(root) || !sk_plain_dir(dir) || s.source_path != std.path.join(dir, "SKILL.md") {
+        return "Skill is outside the current bot workspace"
+    }
+    let plain = try { std.sys.Fs.lstat(s.source_path)?.kind is .File } catch { std.sys.IoError { .. } => false }
+    if plain { "" } else { "Expected a regular skill file" }
 }
 
 pub fn skills_disabled_path() -> str needs { std.sys.Env } {
@@ -41,7 +82,7 @@ pub fn mark_disabled_skills(mut skills: Vec<SkillInfo>) needs { std.sys.Fs, std.
     if off.is_empty() { return }
     let i = 0u64
     while i < skills.len() {
-        if sk_has(off.view_of(), skills[i].id) { skills[i].enabled = false }
+        if sk_has(off.view_of(), sk_toggle_key(skills[i])) { skills[i].enabled = false }
         i += 1u64
     }
 }
@@ -135,21 +176,40 @@ priv fn sk_write(path: str, text: str) -> Result<bool, str> needs { std.sys.Fs }
 
 /// Writes a new global skill. Refuses a name that is taken.
 pub fn create_skill(repo_dir: str, raw_name: str, raw_desc: str, raw_body: str) -> Result<SkillInfo, str> needs { std.sys.Fs, std.sys.Env } {
+    sk_create_skill(repo_dir, raw_name, raw_desc, raw_body, false)
+}
+
+priv fn sk_create_skill(repo_dir: str, raw_name: str, raw_desc: str, raw_body: str, bot: bool) -> Result<SkillInfo, str> needs { std.sys.Fs, std.sys.Env } {
     let name = match clean_skill_name(raw_name) { .Err(m) => return .Err(m), .Ok(n) => n }
     let desc = match clean_skill_desc(raw_desc) { .Err(m) => return .Err(m), .Ok(d) => d }
     let body = match clean_skill_body(raw_body) { .Err(m) => return .Err(m), .Ok(b) => b }
     if find_skill(repo_dir, name) is .Some(s) { return .Err("A skill named ${name} already exists at ${s.source_path}; change it with revise_skill") }
-    let dir = std.path.join(global_skills_dir(), name)
-    sk_mkdir_all(dir)
+    let root = if bot { bot_skills_dir() } else { global_skills_dir() }
+    if root.is_empty() { return .Err("Bot needs a valid local space") }
+    let dir = std.path.join(root, name)
+    if bot {
+        sk_mkdir_all(root)
+        if !sk_plain_dir(root) { return .Err("Expected a regular bot skills directory") }
+        try { std.sys.Fs.create_dir(dir)? } catch { std.sys.IoError { .. } => return .Err("Could not create a new bot skill folder") }
+        if !sk_plain_dir(dir) { return .Err("Invalid bot skill folder") }
+    } else { sk_mkdir_all(dir) }
     let path = std.path.join(dir, "SKILL.md")
     let text = sk_render(name, desc, "", body)
     match sk_write(path, text) { .Err(m) => return .Err(m), .Ok(_) => {} }
-    .Ok(parse_skill_md(path, "global", text))
+    .Ok(parse_skill_md(path, if bot { "bot" } else { "global" }, text))
 }
 
 /// Changes the description and/or body. Other front matter stays as it was.
 pub fn revise_skill(repo_dir: str, key: str, new_desc: Option<str>, new_body: Option<str>) -> Result<SkillInfo, str> needs { std.sys.Fs, std.sys.Env } {
+    sk_revise_skill(repo_dir, key, new_desc, new_body, false)
+}
+
+priv fn sk_revise_skill(repo_dir: str, key: str, new_desc: Option<str>, new_body: Option<str>, bot: bool) -> Result<SkillInfo, str> needs { std.sys.Fs, std.sys.Env } {
     let .Some(s) = find_skill(repo_dir, key) else { return .Err("No skill ${key}") }
+    if bot {
+        let reason = sk_bot_guard(s)
+        if !reason.is_empty() { return .Err(reason) }
+    }
     let content = try { std.sys.Fs.read_text(s.source_path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return .Err("Could not read ${s.source_path}") }
     let desc = match clean_skill_desc(new_desc ?? s.description) { .Err(m) => return .Err(m), .Ok(d) => d }
     let body = match clean_skill_body(new_body ?? s.body) { .Err(m) => return .Err(m), .Ok(b) => b }
@@ -181,8 +241,16 @@ priv fn sk_set_off(id: str, off: bool) -> Result<bool, str> needs { std.sys.Fs, 
 
 /// Turns a skill on or off for every agent.
 pub fn set_skill_enabled(repo_dir: str, key: str, on: bool) -> Result<SkillInfo, str> needs { std.sys.Fs, std.sys.Env } {
+    sk_set_skill_enabled(repo_dir, key, on, false)
+}
+
+priv fn sk_set_skill_enabled(repo_dir: str, key: str, on: bool, bot: bool) -> Result<SkillInfo, str> needs { std.sys.Fs, std.sys.Env } {
     let .Some(s) = find_skill(repo_dir, key) else { return .Err("No skill ${key}") }
-    match sk_set_off(s.id, !on) { .Err(m) => return .Err(m), .Ok(_) => {} }
+    if bot {
+        let reason = sk_bot_guard(s)
+        if !reason.is_empty() { return .Err(reason) }
+    }
+    match sk_set_off(sk_toggle_key(s), !on) { .Err(m) => return .Err(m), .Ok(_) => {} }
     let out = s
     out.enabled = on
     out.body = ""
@@ -201,8 +269,16 @@ priv fn sk_remove_target(path: str) -> str {
 
 /// Deletes a skill's folder. Skills checked into the repo stay.
 pub fn uninstall_skill(repo_dir: str, key: str, confirm: bool) -> Result<SkillInfo, str> needs { std.sys.Fs, std.sys.Env } {
+    sk_uninstall_skill(repo_dir, key, confirm, false)
+}
+
+priv fn sk_uninstall_skill(repo_dir: str, key: str, confirm: bool, bot: bool) -> Result<SkillInfo, str> needs { std.sys.Fs, std.sys.Env } {
     if !confirm { return .Err("uninstall_skill needs confirm:true") }
     let .Some(s) = find_skill(repo_dir, key) else { return .Err("No skill ${key}") }
+    if bot {
+        let reason = sk_bot_guard(s)
+        if !reason.is_empty() { return .Err(reason) }
+    }
     if s.scope == "repo" { return .Err("${s.name} is checked into the repo at ${s.source_path}; remove it there with git") }
     let target = sk_remove_target(s.source_path)
     if target.is_empty() { return .Err("${s.source_path} is not inside a skills folder; remove it by hand") }
@@ -211,7 +287,7 @@ pub fn uninstall_skill(repo_dir: str, key: str, confirm: bool) -> Result<SkillIn
         ""
     } catch { e => "Could not remove ${target}: ${e}" }
     if !removed.is_empty() { return .Err(removed) }
-    let _ = sk_set_off(s.id, false)
+    let _ = sk_set_off(sk_toggle_key(s), false)
     let out = s
     out.body = ""
     .Ok(out)

@@ -32,7 +32,7 @@ test "skills are created, read, revised, switched and removed by MCP" {
             let repo = "/skrepo"
             sktest_seed("/skrepo/skills/repo-skill/SKILL.md", "/skrepo/skills/repo-skill", "---\nname: repo-skill\ndescription: From git\n---\n\nRepo steps\n")
             let mk = sktest_call(repo, "create_skill", r#"{"name":"Deploy-Check","description":"Use before a deploy","body":"1. Run tests\n2. Ship"}"#)
-            assert mk.0 && mk.1.contains("\"id\":\"deploy-check\"") && mk.1.contains(global_skills_dir())
+            assert mk.0 && mk.1.contains("\"id\":\"deploy-check\"") && mk.1.contains(bot_skills_dir())
             assert !sktest_call(repo, "create_skill", r#"{"name":"deploy-check","description":"again","body":"x"}"#).0
             assert !sktest_call(repo, "create_skill", r#"{"name":"bad name","description":"d","body":"x"}"#).0
             let rd = sktest_call(repo, "read_skill", r#"{"name":"deploy-check"}"#)
@@ -49,7 +49,7 @@ test "skills are created, read, revised, switched and removed by MCP" {
             assert sktest_call(repo, "uninstall_skill", r#"{"name":"deploy-check","confirm":true}"#).0
             assert find_skill(repo, "deploy-check") is .None
             let keep = sktest_call(repo, "uninstall_skill", r#"{"name":"repo-skill","confirm":true}"#)
-            assert !keep.0 && keep.1.contains("git") && find_skill(repo, "repo-skill") is .Some(_)
+            assert !keep.0 && keep.1.contains("global") && find_skill(repo, "repo-skill") is .Some(_)
         }
     }
 }
@@ -76,6 +76,24 @@ test "a revise keeps other front matter and the routes manage skills" {
             assert sktest_post(repo, "/api/skills/web-skill/delete", "").status == 200u16
             assert find_skill(repo, "web-skill") is .None && read_disabled_skills().is_empty()
             assert sktest_post(repo, "/api/skills/nope/save", r#"{"body":"x"}"#).status == 400u16
+        }
+    }
+}
+
+test "bot skill writes cannot target operator skills or select a different space" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            let repo = "/skrepo3"
+            assert sk_space("demo-1") == "demo-1"
+            for bad in ["global", "shared", "../x", "", "Work", " per "] { assert sk_space(bad).is_empty() }
+            assert create_skill(repo, "keeper", "Operator workflow", "Original") is .Ok(_)
+            for op in ["revise_skill", "set_skill_enabled", "uninstall_skill"] {
+                let res = sktest_call(repo, op, r#"{"name":"keeper","space_id":"other","owner_kind":"bot","body":"Changed","enabled":false,"confirm":true}"#)
+                assert !res.0 && res.1.contains("global")
+            }
+            assert find_skill(repo, "keeper") is .Some(k) && k.enabled && k.body == "Original"
+            assert sktest_call(repo, "create_skill", r#"{"name":"local-only","space_id":"other","description":"Example","body":"Steps"}"#).0
+            assert find_skill(repo, "local-only") is .Some(s) && s.scope == "bot" && s.source_path.starts_with(bot_skills_dir())
         }
     }
 }

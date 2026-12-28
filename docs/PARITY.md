@@ -54,6 +54,10 @@ Rules for ticking an item:
 - [x] Revise, enable, disable and uninstall skills (MCP `revise_skill`, `set_skill_enabled`, `uninstall_skill`)
 - [x] Skill editor in the web UI
 
+Bot-created skills live in `$BLOODBOT_HOME/bot-<space>-skills`. The default space is `local`. To separate workspaces under one data directory, launch each daemon with its own `BLOODBOT_SPACE_ID` (1 to 64 lowercase letters, digits, underscores or hyphens, excluding `global` and `shared`). This setting scopes bot skills only. Use separate data directories for full separation. Invalid IDs disable bot skill writes.
+
+The built-in MCP bridge can read operator skills and change only bot-owned skills in its configured space. Skill names, descriptions and tool arguments cannot change ownership. Global skills created in the web editor stay under operator control.
+
 ## 5. Memory
 - [x] Remember and search memories (API + MCP)
 - [x] Forget and list memories by MCP; essential vs searchable inclusion injected into the prompt
