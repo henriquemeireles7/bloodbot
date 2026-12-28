@@ -102,13 +102,14 @@ priv fn dispatch_provider(
             turn_opts_for(agent),
             mut sink,
         )
-        "gemini" | "antigravity" => run_gemini_turn(
+        "gemini" | "antigravity" => run_gemini_turn_with_opts(
             user_prompt,
             system_prompt,
             agent.workspace,
             agent.model,
             existing_session_id,
             mcp_config_path,
+            turn_opts_for(agent),
             mut sink,
         )
         "opencode" => run_opencode_turn(
@@ -118,6 +119,7 @@ priv fn dispatch_provider(
             agent.model,
             existing_session_id,
             mcp_config_path,
+            turn_opts_for(agent),
             mut sink,
         )
         "mock" => run_mock_turn(
@@ -188,6 +190,17 @@ priv fn rt_elapsed_ms(reported_ms: i64, start_ms: i64, end_ms: i64) -> i64 {
     if reported_ms > 0 { reported_ms } else if end_ms >= start_ms { end_ms - start_ms } else { 0 }
 }
 
+priv fn rt_eff_model(switched_provider: bool, prov_model: str, agent_model: str) -> str {
+    if !prov_model.is_empty() { prov_model.clone() }
+    else if switched_provider { "" }
+    else { agent_model.clone() }
+}
+
+priv fn rt_next_sid(switched_provider: bool, prov_sid: str, existing_sid: str) -> str {
+    if switched_provider || prov_sid.is_empty() { existing_sid.clone() }
+    else { prov_sid.clone() }
+}
+
 pub fn run_agent_turn(
     mut db: bsqlite.Database,
     agent_id: str,
@@ -254,8 +267,9 @@ pub fn run_agent_turn_live(
     }
 
     // 3. Persist user Message
+    let user_msg_id = make_id("msg")
     let user_msg = Message {
-        id: make_id("msg"),
+        id: user_msg_id.clone(),
         thread_id: eff_tid.clone(),
         agent_id: agent.id.clone(),
         role: "user",
@@ -283,17 +297,35 @@ pub fn run_agent_turn_live(
     let root_span_id = make_id("sp")
     let provider_span_id = make_id("sp")
     let provider_start_ms = now_ms()
-    let prov_res = dispatch_provider(agent, user_prompt, sys_prompt, existing_sid, mcp_config_path, mut sink)
+    let primary_res = dispatch_provider(agent, user_prompt, sys_prompt, existing_sid, mcp_config_path, mut sink)
+    let fo = try_provider_failover(
+        mut db,
+        FailoverCtx {
+            agent: agent.clone(),
+            thread_id: eff_tid.clone(),
+            trace_id: trace_id.clone(),
+            root_span_id: root_span_id.clone(),
+            user_msg_id: user_msg_id.clone(),
+            user_prompt: user_prompt.clone(),
+            effective_sys: sys_prompt.clone(),
+            existing_sid: existing_sid.clone(),
+            mcp_config_path: mcp_config_path.clone(),
+        },
+        primary_res,
+        mut sink,
+    )
+    let prov_res = fo.res
     let end_ms = now_ms()
 
     let elapsed_ms = rt_elapsed_ms(prov_res.duration_ms, start_ms, end_ms)
     let status_str = if prov_res.ok { "ok" } else { "error" }
     let eff_provider = if prov_res.provider.is_empty() { agent.provider.clone() } else { prov_res.provider.clone() }
-    let eff_model = if prov_res.model.is_empty() { agent.model.clone() } else { prov_res.model.clone() }
-    let next_sid = if !prov_res.session_id.is_empty() { prov_res.session_id.clone() } else { existing_sid.clone() }
+    let eff_model = rt_eff_model(fo.switched_provider, prov_res.model, agent.model)
+    let next_sid = rt_next_sid(fo.switched_provider, prov_res.session_id, existing_sid)
 
-    // 6. Persist tool trace spans (steps 6-10 commit as one batch)
+    // 6. Persist fallback & tool trace spans (steps 6-10 commit as one batch)
     let post_batch = begin_write_batch(mut db)
+    for fb_span in fo.fallback_spans { rt_save_span(mut db, fb_span) }
     for tc in prov_res.tool_calls {
         let tc_err = if tc.status == "error" { truncate_preview(tc.output_preview, 200u64) } else { "" }
         let tool_span = TraceSpan {

@@ -1,0 +1,172 @@
+namespace bloodbot
+
+priv fn fb_test_msg(id: str, role: str, content: str) -> Message {
+    Message { id: id.clone(), thread_id: "th_fb", agent_id: "ag_fb", role: role.clone(), content: content.clone() }
+}
+
+test "parse_backup_target parses cross-provider, acp, bare provider, and same-provider specs" {
+    assert parse_backup_target("codex:gpt-5", "claude") == BackupTarget { provider: "codex", model: "gpt-5" }
+    assert parse_backup_target("opencode:opencode/big-pickle", "claude") == BackupTarget { provider: "opencode", model: "opencode/big-pickle" }
+    assert parse_backup_target("acp:goose", "claude") == BackupTarget { provider: "acp:goose", model: "" }
+    assert parse_backup_target("acp:goose:fast", "claude") == BackupTarget { provider: "acp:goose", model: "fast" }
+    assert parse_backup_target("gemini", "claude") == BackupTarget { provider: "gemini", model: "" }
+    assert parse_backup_target("sonnet", "claude") == BackupTarget { provider: "claude", model: "sonnet" }
+    assert parse_backup_target("codex:", "claude") == BackupTarget { provider: "codex", model: "" }
+    assert parse_backup_target("", "claude") == BackupTarget { provider: "", model: "" }
+    assert parse_backup_target("   ", "claude") == BackupTarget { provider: "", model: "" }
+    assert parse_backup_target("custom:local-7b", "opencode") == BackupTarget { provider: "opencode", model: "custom:local-7b" }
+    assert parse_backup_target("  CLAUDE:haiku  ", "codex") == BackupTarget { provider: "claude", model: "haiku" }
+    assert parse_backup_target("mock:backup-1", "claude") == BackupTarget { provider: "mock", model: "backup-1" }
+}
+
+test "same_provider_backups keeps only same-provider model names for claude fallback flags" {
+    let raw: Vec<str> = ["sonnet", "codex:gpt-5", "claude:haiku", "claude:", "gemini", "acp:goose:fast", "sonnet", "mock:v1"]
+    let same = same_provider_backups(raw.view_of(), "claude")
+    assert same.len() == 2u64
+    assert same[0u64] == "sonnet"
+    assert same[1u64] == "haiku"
+
+    let only_cross: Vec<str> = ["codex:o3", "opencode:opencode/big-pickle"]
+    assert same_provider_backups(only_cross.view_of(), "claude").is_empty()
+}
+
+test "should_failover_turn matches limits, missing cli, and cross-provider auth only" {
+    let now_s = 1_735_000_000i64
+
+    let ok_res = ProviderTurnResult { ok: true, provider: "claude", reply: "All set." }
+    assert should_failover_turn("claude", "codex", ok_res, now_s) == ""
+
+    let usage_err = ProviderTurnResult { ok: false, provider: "claude", error: "Claude AI usage limit reached|1735300000" }
+    assert should_failover_turn("claude", "claude", usage_err, now_s) == "usage_limit"
+    assert should_failover_turn("claude", "codex", usage_err, now_s) == "usage_limit"
+
+    let usage_in_reply = ProviderTurnResult { ok: false, provider: "claude", reply: "5-hour limit reached · resets 3pm" }
+    assert should_failover_turn("claude", "codex", usage_in_reply, now_s) == "usage_limit"
+
+    let rate_err = ProviderTurnResult { ok: false, provider: "codex", error: "HTTP 429 Too Many Requests" }
+    assert should_failover_turn("codex", "codex", rate_err, now_s) == "rate_limit"
+
+    let missing_err = ProviderTurnResult { ok: false, provider: "gemini", error: "command not found: gemini" }
+    assert should_failover_turn("gemini", "gemini", missing_err, now_s) == "missing_cli"
+
+    let auth_err = ProviderTurnResult { ok: false, provider: "claude", error: "Not logged in · Please run /login" }
+    assert should_failover_turn("claude", "claude", auth_err, now_s) == ""
+    assert should_failover_turn("claude", "codex", auth_err, now_s) == "auth"
+
+    let unsup_err = ProviderTurnResult { ok: false, provider: "unknown_prov", error: "unsupported provider: unknown_prov" }
+    assert should_failover_turn("unknown_prov", "mock", unsup_err, now_s) == "provider_error"
+    assert should_failover_turn("unknown_prov", "unknown_prov", unsup_err, now_s) == ""
+
+    let cli_missing = ProviderTurnResult { ok: false, provider: "claude", error: "claude subscription cli not found" }
+    assert should_failover_turn("claude", "mock", cli_missing, now_s) == "missing_cli"
+
+    let other_err = ProviderTurnResult { ok: false, provider: "claude", error: "unexpected parse glitch" }
+    assert should_failover_turn("claude", "codex", other_err, now_s) == ""
+}
+
+test "build_failover_context formats up to last 6 non-empty messages and caps byte size" {
+    let empty_only: Vec<Message> = [fb_test_msg("m1", "user", "   ")]
+    assert build_failover_context(empty_only.view_of(), 2400u64) == ""
+
+    let msgs: Vec<Message> = [
+        fb_test_msg("m1", "user", "first-old"),
+        fb_test_msg("m2", "assistant", "second-old"),
+        fb_test_msg("m3", "user", "   "),
+        fb_test_msg("m4", "user", "msg-3"),
+        fb_test_msg("m5", "assistant", "msg-4"),
+        fb_test_msg("m6", "user", "msg-5"),
+        fb_test_msg("m7", "assistant", "msg-6"),
+        fb_test_msg("m8", "user", "msg-7"),
+        fb_test_msg("m9", "assistant", "msg-8"),
+    ]
+    let ctx = build_failover_context(msgs.view_of(), 2400u64)
+    assert ctx.starts_with("## Prior conversation context (continued after provider failover)\n")
+    assert !ctx.contains("first-old")
+    assert !ctx.contains("second-old")
+    assert ctx.contains("- user: msg-3\n")
+    assert ctx.contains("- assistant: msg-8\n")
+    assert ctx.len() <= 2400u64
+
+    let capped = build_failover_context(msgs.view_of(), 120u64)
+    assert capped.len() <= 120u64
+    assert capped.starts_with("## Prior conversation context")
+    assert build_failover_context(msgs.view_of(), 0u64) == ""
+}
+
+test "run_agent_turn fails over cross-provider, preserves session id, and records usage and fallback trace" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        init_schema(mut db)?
+
+        upsert_agent(mut db, Agent {
+            id: "ag_failover",
+            name: "Failover Agent",
+            provider: "broken_primary",
+            model: "primary-v1",
+            workspace: ".",
+            instructions: "Be helpful.",
+            backup_models: ["broken_primary:primary-v1", "mock:backup-v1", "mock:backup-v1"],
+            created_ms: 1000,
+            updated_ms: 1000,
+        })?
+
+        create_thread(mut db, Thread {
+            id: "th_preserve",
+            agent_id: "ag_failover",
+            title: "Existing session",
+            provider_session_id: "primary_sess_keep_42",
+            status: "idle",
+            created_ms: 1000,
+            updated_ms: 1000,
+        })?
+        add_message(mut db, Message {
+            id: "msg_prior_1",
+            thread_id: "th_preserve",
+            agent_id: "ag_failover",
+            role: "user",
+            content: "Earlier question",
+            created_ms: 1001,
+        })?
+        add_message(mut db, Message {
+            id: "msg_prior_2",
+            thread_id: "th_preserve",
+            agent_id: "ag_failover",
+            role: "assistant",
+            content: "Earlier answer",
+            created_ms: 1002,
+        })?
+
+        let outcome = run_agent_turn(mut db, "ag_failover", "th_preserve", "continue work", "", "")
+        assert outcome.ok
+        assert outcome.provider == "mock"
+        assert outcome.model == "backup-v1"
+        assert outcome.session_id == "primary_sess_keep_42"
+        assert outcome.reply == "[mock:backup-v1] continue work"
+
+        // Primary provider session id must NOT be clobbered by the backup provider's session id.
+        assert get_thread(mut db, "th_preserve")? is .Some(th) && th.provider_session_id == "primary_sess_keep_42" && th.status == "idle"
+
+        // UsageEvent records the backup provider/model that actually served the turn.
+        let usage = list_usage(mut db, 10)?
+        assert usage.len() == 1u64
+        assert usage[0u64].provider == "mock"
+        assert usage[0u64].model == "backup-v1"
+        assert usage[0u64].status == "ok"
+
+        // TraceSpans include a fallback span with kind == "fallback".
+        let spans = list_traces(mut db, outcome.trace_id, "", 50)?
+        let has_fallback = false
+        let has_mock_provider = false
+        for sp in spans {
+            if sp.kind == "fallback" && sp.name == "provider.fallback" && sp.status == "fallback" && sp.input_preview.contains("broken_primary:primary-v1 -> mock:backup-v1") && sp.error_msg == "provider_error" {
+                has_fallback = true
+            }
+            if sp.kind == "provider" && sp.name == "mock" && sp.status == "ok" {
+                has_mock_provider = true
+            }
+        }
+        assert has_fallback
+        assert has_mock_provider
+    }
+}

@@ -1,0 +1,312 @@
+namespace bloodbot
+
+// Cross-provider quota/limit backup failover and backup target parsing.
+// Backup specs support:
+//   - "sonnet"                        -> same provider, model "sonnet"
+//   - "codex:gpt-5"                   -> provider "codex", model "gpt-5"
+//   - "opencode:opencode/big-pickle"  -> provider "opencode", model "opencode/big-pickle"
+//   - "acp:goose" / "acp:goose:fast"  -> provider "acp:goose", model "" / "fast"
+//   - "gemini" / "codex:"             -> provider with default model ""
+
+priv const FAILOVER_CONTEXT_HEADER: str = "## Prior conversation context (continued after provider failover)\n"
+priv const FAILOVER_MAX_MESSAGES: u64 = 6u64
+priv const FAILOVER_PER_MSG_BYTES: u64 = 600u64
+priv const FAILOVER_CONTEXT_MAX_BYTES: u64 = 2400u64
+
+@derive(Eq, Show)
+pub struct BackupTarget {
+    pub provider: str = ""
+    pub model: str = ""
+}
+
+pub struct FailoverCtx {
+    pub agent: Agent
+    pub thread_id: str
+    pub trace_id: str
+    pub root_span_id: str
+    pub user_msg_id: str
+    pub user_prompt: str
+    pub effective_sys: str
+    pub existing_sid: str
+    pub mcp_config_path: str
+}
+
+pub struct FailoverOutcome {
+    pub res: ProviderTurnResult
+    pub switched_provider: bool = false
+    pub fallback_spans: Vec<TraceSpan> = []
+}
+
+priv fn is_known_backup_provider(p: str) -> bool {
+    match p {
+        "claude" | "codex" | "gemini" | "antigravity" | "opencode" | "mock" => true
+        _ => false
+    }
+}
+
+priv fn find_colon(s: str) -> Option<u64> {
+    try { .Some(s.find(":")?) } catch { NotFound { .. } => .None }
+}
+
+priv fn parse_acp_backup_target(spec: str) -> BackupTarget {
+    let rest = spec[4u64..spec.len()].trim()
+    if rest.is_empty() { return BackupTarget {} }
+    match find_colon(rest) {
+        .Some(col) => {
+            let name = rest[0u64..col].trim()
+            let model = rest[col + 1u64..rest.len()].trim()
+            if name.is_empty() { return BackupTarget {} }
+            BackupTarget { provider: "acp:${name}", model }
+        }
+        .None => BackupTarget { provider: "acp:${rest}", model: "" }
+    }
+}
+
+/// Parses a backup entry into `(provider, model)` relative to `primary_provider`.
+pub fn parse_backup_target(spec: str, primary_provider: str) -> BackupTarget {
+    let t = spec.trim()
+    if t.is_empty() { return BackupTarget {} }
+    let low = std.text.ascii_lower_str(t)
+    if low.starts_with("acp:") { return parse_acp_backup_target(t) }
+    if find_colon(t) is .Some(col) {
+        let left = std.text.ascii_lower_str(t[0u64..col].trim())
+        let right = t[col + 1u64..t.len()].trim()
+        if is_known_backup_provider(left) {
+            return BackupTarget { provider: left, model: right }
+        }
+        return BackupTarget { provider: primary_provider.clone(), model: t }
+    }
+    if is_known_backup_provider(low) {
+        return BackupTarget { provider: low, model: "" }
+    }
+    BackupTarget { provider: primary_provider.clone(), model: t }
+}
+
+/// Returns deduplicated model names from `backups` that target `provider`.
+pub fn same_provider_backups(backups: [str], provider: str) -> Vec<str> {
+    let want = std.text.ascii_lower_str(provider.trim())
+    let out: Vec<str> = []
+    for raw in backups {
+        let t = parse_backup_target(raw, want)
+        if std.text.ascii_lower_str(t.provider) != want || t.model.is_empty() { continue }
+        if !ags_has(out.view_of(), t.model) { out.push(t.model) }
+    }
+    out
+}
+
+priv fn cross_provider_reason(kind: str, raw_err: str, raw_reply: str) -> str {
+    if kind == "auth" { return "auth" }
+    let combined = std.text.ascii_lower_str("${raw_err}\n${raw_reply}")
+    if has_any(combined, ["not found", "failed to spawn"]) { return "missing_cli" }
+    if combined.contains("unsupported provider") { return "provider_error" }
+    ""
+}
+
+/// Non-empty reason when a failed primary turn should fail over to `target_provider`.
+pub fn should_failover_turn(primary_provider: str, target_provider: str, res: ProviderTurnResult, now_s: i64) -> str {
+    if res.ok && !res.reply.trim().is_empty() { return "" }
+    let err_info = classify_provider_error(primary_provider, res.error, now_s)
+    let kind = if !err_info.kind.is_empty() {
+        err_info.kind
+    } else {
+        classify_provider_error(primary_provider, res.reply, now_s).kind
+    }
+    if kind == "usage_limit" || kind == "rate_limit" || kind == "missing_cli" { return kind }
+    let p_low = std.text.ascii_lower_str(primary_provider.trim())
+    let t_low = std.text.ascii_lower_str(target_provider.trim())
+    if t_low.is_empty() || t_low == p_low { return "" }
+    cross_provider_reason(kind, res.error, res.reply)
+}
+
+priv fn failover_role(msg: Message) -> str {
+    let r = msg.role.trim()
+    if r.is_empty() { "message" } else { r }
+}
+
+priv fn failover_line(msg: Message, max_body: u64) -> str {
+    let role = failover_role(msg)
+    let body = truncate_preview(msg.content.trim(), max_body)
+    "- ${role}: ${body}\n"
+}
+
+priv fn append_bounded_line(mut out: std.bytes.Bytes, msg: Message, max_bytes: u64) -> bool {
+    let rem = if max_bytes > out.len() { max_bytes - out.len() } else { 0u64 }
+    let line = failover_line(msg, FAILOVER_PER_MSG_BYTES)
+    if line.len() <= rem {
+        out.push_str(line)
+        return true
+    }
+    let overhead = failover_role(msg).len() + 8u64
+    if rem <= overhead { return false }
+    let clipped = failover_line(msg, rem - overhead)
+    if clipped.len() <= rem { out.push_str(clipped) }
+    false
+}
+
+/// Formats up to the last 6 non-empty thread messages for cross-provider continuation,
+/// capped at `max_bytes`.
+pub fn build_failover_context(msgs: [Message], max_bytes: u64) -> str {
+    if max_bytes == 0u64 { return "" }
+    let kept: Vec<Message> = []
+    for m in msgs {
+        if !m.content.trim().is_empty() { kept.push(m.clone()) }
+    }
+    if kept.is_empty() { return "" }
+    if max_bytes <= FAILOVER_CONTEXT_HEADER.len() {
+        let cut = FAILOVER_CONTEXT_HEADER.floor_char_boundary(max_bytes)
+        return FAILOVER_CONTEXT_HEADER[0u64..cut].clone()
+    }
+    let start = if kept.len() > FAILOVER_MAX_MESSAGES { kept.len() - FAILOVER_MAX_MESSAGES } else { 0u64 }
+    let out = std.bytes.Bytes.with_capacity(max_bytes)
+    out.push_str(FAILOVER_CONTEXT_HEADER)
+    let i = start
+    while i < kept.len() {
+        if !append_bounded_line(mut out, kept[i], max_bytes) { break }
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn has_backup_target(targets: [BackupTarget], cand: BackupTarget) -> bool {
+    for t in targets {
+        if t.provider == cand.provider && t.model == cand.model { return true }
+    }
+    false
+}
+
+/// Returns ordered, deduplicated backup targets excluding the agent's primary `(provider, model)`.
+pub fn collect_backup_targets(agent: Agent) -> Vec<BackupTarget> {
+    let primary_p = std.text.ascii_lower_str(agent.provider.trim())
+    let primary_m = agent.model.trim()
+    let out: Vec<BackupTarget> = []
+    for spec in agent.backup_models {
+        let t = parse_backup_target(spec, primary_p)
+        if t.provider.is_empty() { continue }
+        if t.provider == primary_p && t.model == primary_m { continue }
+        if !has_backup_target(out.view_of(), t) { out.push(t) }
+    }
+    out
+}
+
+priv fn backup_agent_for(agent: Agent, target: BackupTarget) -> Agent {
+    Agent {
+        id: agent.id.clone(),
+        name: agent.name.clone(),
+        title: agent.title.clone(),
+        description: agent.description.clone(),
+        provider: target.provider.clone(),
+        model: target.model.clone(),
+        workspace: agent.workspace.clone(),
+        instructions: agent.instructions.clone(),
+        section: agent.section.clone(),
+        paused: agent.paused,
+        skills_csv: agent.skills_csv.clone(),
+        browser_enabled: agent.browser_enabled,
+        created_ms: agent.created_ms,
+        updated_ms: agent.updated_ms,
+        reasoning_effort: agent.reasoning_effort.clone(),
+        access: agent.access.clone(),
+        computer_use: agent.computer_use,
+        notifications: agent.notifications,
+        avatar_hue: agent.avatar_hue,
+        folders: agent.folders.clone(),
+        backup_models: [],
+        browser_profile: agent.browser_profile.clone(),
+    }
+}
+
+priv fn load_prior_failover_context(mut db: bsqlite.Database, thread_id: str, skip_msg_id: str) -> str needs { std.sys.Fs } {
+    let all: Vec<Message> = try { list_messages(mut db, thread_id)? } catch { _ => [] }
+    let prior: Vec<Message> = []
+    for m in all {
+        if m.id != skip_msg_id { prior.push(m.clone()) }
+    }
+    build_failover_context(prior.view_of(), FAILOVER_CONTEXT_MAX_BYTES)
+}
+
+priv fn ensure_prior_ctx(mut db: bsqlite.Database, ctx: FailoverCtx, mut loaded: bool, mut cached: str) -> str needs { std.sys.Fs } {
+    if !loaded && !ctx.existing_sid.is_empty() {
+        cached = load_prior_failover_context(mut db, ctx.thread_id, ctx.user_msg_id)
+        loaded = true
+    }
+    cached.clone()
+}
+
+priv fn prepend_failover_context(ctx: str, sys_prompt: str) -> str {
+    if ctx.is_empty() { return sys_prompt.clone() }
+    if sys_prompt.is_empty() { return ctx.clone() }
+    "${ctx}\n\n${sys_prompt}"
+}
+
+priv fn make_fallback_span(ctx: FailoverCtx, target: BackupTarget, reason: str, started_ms: i64, ended_ms: i64) -> TraceSpan needs { std.sys.Clock, std.sys.Random } {
+    let dur = if ended_ms >= started_ms { ended_ms - started_ms } else { 0i64 }
+    let route = "${ctx.agent.provider}:${ctx.agent.model} -> ${target.provider}:${target.model}"
+    TraceSpan {
+        id: make_id("sp"),
+        trace_id: ctx.trace_id.clone(),
+        parent_span_id: ctx.root_span_id.clone(),
+        agent_id: ctx.agent.id.clone(),
+        thread_id: ctx.thread_id.clone(),
+        kind: "fallback",
+        name: "provider.fallback",
+        status: "fallback",
+        input_preview: truncate_preview(route, 240u64),
+        output_preview: "",
+        error_msg: reason.clone(),
+        started_ms,
+        ended_ms,
+        duration_ms: dur,
+    }
+}
+
+priv fn turn_succeeded(res: ProviderTurnResult) -> bool {
+    res.ok && !res.reply.trim().is_empty()
+}
+
+priv fn attempt_backup_target(
+    ctx: FailoverCtx,
+    target: BackupTarget,
+    reason: str,
+    cross: bool,
+    prior_ctx: str,
+    mut sink: LiveSink,
+) -> (ProviderTurnResult, TraceSpan) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let fb_start = now_ms()
+    live_emit(mut sink, "status", "Switching to backup ${target.provider} (${reason})...", "")
+    let backup_sid = if cross { "" } else { ctx.existing_sid.clone() }
+    let backup_sys = if cross { prepend_failover_context(prior_ctx, ctx.effective_sys) } else { ctx.effective_sys.clone() }
+    let backup_agent = backup_agent_for(ctx.agent, target)
+    let bak_res = dispatch_provider(backup_agent, ctx.user_prompt, backup_sys, backup_sid, ctx.mcp_config_path, mut sink)
+    if bak_res.provider.is_empty() { bak_res.provider = target.provider.clone() }
+    if bak_res.model.is_empty() && !target.model.is_empty() { bak_res.model = target.model.clone() }
+    let span = make_fallback_span(ctx, target, reason, fb_start, now_ms())
+    (bak_res, span)
+}
+
+/// Attempts configured backup models/providers in order when the primary turn fails.
+pub fn try_provider_failover(
+    mut db: bsqlite.Database,
+    ctx: FailoverCtx,
+    primary_res: ProviderTurnResult,
+    mut sink: LiveSink,
+) -> FailoverOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if turn_succeeded(primary_res) || ctx.agent.backup_models.is_empty() {
+        return FailoverOutcome { res: primary_res.clone() }
+    }
+    let spans: Vec<TraceSpan> = []
+    let prior_loaded = false
+    let prior_ctx = ""
+    let primary_low = std.text.ascii_lower_str(ctx.agent.provider.trim())
+    for target in collect_backup_targets(ctx.agent) {
+        let reason = should_failover_turn(ctx.agent.provider, target.provider, primary_res, now_ms() / 1000i64)
+        if reason.is_empty() { continue }
+        let cross = target.provider != primary_low
+        let prior = if cross { ensure_prior_ctx(mut db, ctx, mut prior_loaded, mut prior_ctx) } else { "" }
+        let (bak_res, span) = attempt_backup_target(ctx, target, reason, cross, prior, mut sink)
+        spans.push(span)
+        if turn_succeeded(bak_res) {
+            return FailoverOutcome { res: bak_res, switched_provider: cross, fallback_spans: spans }
+        }
+    }
+    FailoverOutcome { res: primary_res.clone(), switched_provider: false, fallback_spans: spans }
+}

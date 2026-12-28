@@ -175,14 +175,19 @@ pub fn gemini_resume_failed(parsed: ProviderTurnResult, err_txt: str, code: i64,
     err_txt.contains("Error resuming session") || (code == 42 && stdout.trim().is_empty())
 }
 
-priv fn gemini_cli_once(bin: str, prompt: str, cwd: str, model: str, session_id: str, env: [str], mut sink: LiveSink, start_ms: i64) -> ProviderTurnResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+pub fn gemini_cli_args(prompt: str, model: str, session_id: str, opts: TurnOpts) -> Vec<str> {
+    let args: Vec<str> = ["--prompt=${prompt}", "--output-format", "stream-json"]
+    if !model.is_empty() { args.push("-m"); args.push(model.clone()) }
+    if !session_id.is_empty() { args.push("--resume"); args.push(session_id.clone()) }
+    for a in gemini_opt_args(opts) { args.push(a.clone()) }
+    args
+}
+
+priv fn gemini_cli_once(bin: str, prompt: str, cwd: str, model: str, session_id: str, opts: TurnOpts, env: [str], mut sink: LiveSink, start_ms: i64) -> ProviderTurnResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     if !model.is_empty() && !is_safe_cli_token(model) { return err_turn("gemini", model, 0, "invalid model name") }
     if !session_id.is_empty() && !is_safe_cli_token(session_id) { return err_turn("gemini", model, 0, "invalid session_id") }
     let cmd = std.sys.command(bin)
-    std.sys.arg(mut cmd, "--prompt=${prompt}")
-    arg2(mut cmd, "--output-format", "stream-json")
-    if !model.is_empty() { arg2(mut cmd, "-m", model) }
-    if !session_id.is_empty() { arg2(mut cmd, "--resume", session_id) }
+    for a in gemini_cli_args(prompt, model, session_id, opts) { std.sys.arg(mut cmd, a) }
     if !cwd.is_empty() && path_exists(cwd) { std.sys.in_dir(mut cmd, cwd) }
     cmd.env = .Some(env.to_vec())
     std.sys.timeout(mut cmd, DEFAULT_TURN_TIMEOUT_NS)
@@ -201,13 +206,28 @@ priv fn gemini_cli_once(bin: str, prompt: str, cwd: str, model: str, session_id:
     }
 }
 
-pub fn run_gemini_cli_turn(bin: str, prompt: str, system_prompt: str, cwd: str, model: str, session_id: str, mcp_config_path: str, mut sink: LiveSink, start_ms: i64) -> ProviderTurnResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+pub fn run_gemini_cli_turn_with_opts(bin: str, prompt: str, system_prompt: str, cwd: str, model: str, session_id: str, mcp_config_path: str, opts: TurnOpts, mut sink: LiveSink, start_ms: i64) -> ProviderTurnResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     // A resumed session already holds the system prompt from its first turn;
     // sending it again would add ~20 KB to the history on every turn.
     let full = combine_system_and_prompt(gemini_escape_at(system_prompt), prompt)
     let env = gemini_child_env(cwd, gemini_mcp_from_file(mcp_config_path))
-    if session_id.is_empty() { return gemini_cli_once(bin, full, cwd, model, "", env.view_of(), mut sink, start_ms) }
-    let first = gemini_cli_once(bin, prompt, cwd, model, session_id, env.view_of(), mut sink, start_ms)
+    if session_id.is_empty() { return gemini_cli_once(bin, full, cwd, model, "", opts, env.view_of(), mut sink, start_ms) }
+    let first = gemini_cli_once(bin, prompt, cwd, model, session_id, opts, env.view_of(), mut sink, start_ms)
     if first.error != GEMINI_LOST_SESSION { return first }
-    gemini_cli_once(bin, full, cwd, model, "", env.view_of(), mut sink, start_ms)
+    gemini_cli_once(bin, full, cwd, model, "", opts, env.view_of(), mut sink, start_ms)
+}
+
+pub fn run_gemini_cli_turn(bin: str, prompt: str, system_prompt: str, cwd: str, model: str, session_id: str, mcp_config_path: str, mut sink: LiveSink, start_ms: i64) -> ProviderTurnResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    run_gemini_cli_turn_with_opts(bin, prompt, system_prompt, cwd, model, session_id, mcp_config_path, TurnOpts {}, mut sink, start_ms)
+}
+
+pub fn run_gemini_turn_with_opts(prompt: str, system_prompt: str, cwd: str, model: str, session_id: str, mcp_config_path: str, opts: TurnOpts, mut sink: LiveSink) -> ProviderTurnResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if gemini_opt_args(opts).is_empty() {
+        return run_gemini_turn(prompt, system_prompt, cwd, model, session_id, mcp_config_path, mut sink)
+    }
+    let bin = find_gemini_bin()
+    if bin.is_empty() || bin.ends_with("antigravity") || bin.contains("antigravity") {
+        return run_gemini_turn(prompt, system_prompt, cwd, model, session_id, mcp_config_path, mut sink)
+    }
+    run_gemini_cli_turn_with_opts(bin, prompt, system_prompt, cwd, model, session_id, mcp_config_path, opts, mut sink, now_ms())
 }

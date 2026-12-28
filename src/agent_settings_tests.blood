@@ -40,11 +40,14 @@ test "an agent narrows its reach and only the user widens it" {
     assert agstest_patch(mut a, r#"{"access":"root"}"#, false) is .Err(_)
 }
 
-test "run settings become claude and codex arguments" {
-    let ws = TurnOpts { effort: "max", folders: ["/a", "/b"], fallback: ["sonnet", "haiku"] }
+test "run settings become claude, codex, gemini and opencode arguments" {
+    let ws = TurnOpts { effort: "max", folders: ["/a", "/b"], fallback: ["sonnet", "codex:o3", "claude:haiku", "mock:v1"] }
     let c = claude_opt_args(ws)
     assert c.len() == 9u64 && c[0u64] == "--add-dir" && c[1u64] == "/a" && c[2u64] == "/b" && c[3u64] == "--effort" && c[4u64] == "max"
     assert c[5u64] == "--permission-mode" && c[6u64] == "acceptEdits" && c[7u64] == "--fallback-model" && c[8u64] == "sonnet,haiku"
+    let cross_only = TurnOpts { fallback: ["codex:o3", "gemini"] }
+    let c_cross = claude_opt_args(cross_only)
+    assert c_cross.len() == 2u64 && !agstest_has(c_cross.view_of(), "--fallback-model")
     let x = codex_opt_args(ws)
     assert agstest_has(x.view_of(), "model_reasoning_effort=\"xhigh\"") && agstest_has(x.view_of(), "sandbox_mode=\"workspace-write\"")
     assert agstest_has(x.view_of(), "sandbox_workspace_write.writable_roots=[\"/a\",\"/b\"]")
@@ -53,6 +56,16 @@ test "run settings become claude and codex arguments" {
     assert c2.len() == 2u64 && c2[1u64] == "bypassPermissions"
     let x2 = codex_opt_args(full)
     assert x2.len() == 4u64 && x2[1u64] == "model_reasoning_effort=\"none\"" && x2[3u64] == "sandbox_mode=\"danger-full-access\""
+    let g_ws = gemini_opt_args(ws)
+    assert g_ws.len() == 2u64 && g_ws[0u64] == "--include-directories" && g_ws[1u64] == "/a,/b"
+    let g_full = gemini_opt_args(TurnOpts { access: "full", folders: ["/srv"] })
+    assert g_full.len() == 4u64 && g_full[0u64] == "--approval-mode" && g_full[1u64] == "yolo" && g_full[2u64] == "--include-directories" && g_full[3u64] == "/srv"
+    assert gemini_opt_args(TurnOpts {}).is_empty()
+    let oc_ws = opencode_opt_args(ws)
+    assert oc_ws.len() == 2u64 && oc_ws[0u64] == "--variant" && oc_ws[1u64] == "max"
+    let oc_full = opencode_opt_args(TurnOpts { access: "full", effort: "high" })
+    assert oc_full.len() == 3u64 && oc_full[0u64] == "--variant" && oc_full[1u64] == "high" && oc_full[2u64] == "--auto"
+    assert opencode_opt_args(TurnOpts { effort: "none" }).is_empty()
     assert turn_opts_for(Agent { id: "ag_1", name: "Ops", reasoning_effort: "low", access: "full" }) == TurnOpts { effort: "low", access: "full" }
 }
 

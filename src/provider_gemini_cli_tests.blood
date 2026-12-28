@@ -73,3 +73,18 @@ test "a lost gemini session is spotted from stderr or exit 42 with no events" {
     let replied = ProviderTurnResult { provider: "gemini", reply: "hi" }
     assert !gemini_resume_failed(replied, "Error resuming session", 42, "")
 }
+
+test "gemini cli args include model, resume, approval mode, and extra folders from TurnOpts" {
+    let opts = TurnOpts { access: "full", folders: ["/data", "/logs"] }
+    let args = gemini_cli_args("hello", "gemini-2.5-pro", "sess-1", opts)
+    assert args.len() == 11u64
+    assert args[0u64] == "--prompt=hello"
+    assert args[1u64] == "--output-format" && args[2u64] == "stream-json"
+    assert args[3u64] == "-m" && args[4u64] == "gemini-2.5-pro"
+    assert args[5u64] == "--resume" && args[6u64] == "sess-1"
+    assert args[7u64] == "--approval-mode" && args[8u64] == "yolo"
+    assert args[9u64] == "--include-directories" && args[10u64] == "/data,/logs"
+
+    let base = gemini_cli_args("hi", "", "", TurnOpts {})
+    assert base.len() == 3u64 && base[0u64] == "--prompt=hi"
+}

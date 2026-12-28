@@ -176,11 +176,10 @@ pub fn claude_opt_args(o: TurnOpts) -> Vec<str> {
     match o.effort { "low" | "medium" | "high" | "xhigh" | "max" => { out.push("--effort"); out.push(o.effort.clone()) }, _ => {} }
     out.push("--permission-mode")
     out.push(if o.access == "full" { "bypassPermissions" } else { "acceptEdits" })
-    if !o.fallback.is_empty() {
-        let joined = ""
-        for m in o.fallback { joined = if joined.is_empty() { m.clone() } else { "${joined},${m}" } }
+    let same = same_provider_backups(o.fallback.view_of(), "claude")
+    if !same.is_empty() {
         out.push("--fallback-model")
-        out.push(joined)
+        out.push(std.text.join(same, ","))
     }
     out
 }
@@ -197,6 +196,36 @@ pub fn codex_opt_args(o: TurnOpts) -> Vec<str> {
     if !o.folders.is_empty() {
         out.push("-c")
         out.push("sandbox_workspace_write.writable_roots=${std.json.encode(o.folders)}")
+    }
+    out
+}
+
+/// Extra `gemini` arguments: full-access approval mode and extra folders.
+pub fn gemini_opt_args(o: TurnOpts) -> Vec<str> {
+    let out: Vec<str> = []
+    if o.access == "full" {
+        out.push("--approval-mode")
+        out.push("yolo")
+    }
+    if !o.folders.is_empty() {
+        out.push("--include-directories")
+        out.push(std.text.join(o.folders, ","))
+    }
+    out
+}
+
+/// Extra `opencode run` arguments: reasoning variant and full-access auto-approval.
+pub fn opencode_opt_args(o: TurnOpts) -> Vec<str> {
+    let out: Vec<str> = []
+    match o.effort {
+        "minimal" | "low" | "medium" | "high" | "xhigh" | "max" => {
+            out.push("--variant")
+            out.push(o.effort.clone())
+        }
+        _ => {}
+    }
+    if o.access == "full" {
+        out.push("--auto")
     }
     out
 }

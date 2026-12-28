@@ -105,3 +105,19 @@ test "opencode versions: major number from any format, standalone only for 2.x w
     assert !standalone_for_version("1.19.6", "{}")
     assert !standalone_for_version("", "{}")
 }
+
+test "opencode run args include TurnOpts variant and auto flags before prompt separator" {
+    let opts = TurnOpts { effort: "high", access: "full" }
+    let args = opencode_run_args("opencode/big-pickle", "ses_1", true, opts, "hello world")
+    assert args.len() == 13u64
+    assert args[0u64] == "run" && args[1u64] == "--format" && args[2u64] == "json"
+    assert args[3u64] == "--standalone"
+    assert args[4u64] == "-m" && args[5u64] == "opencode/big-pickle"
+    assert args[6u64] == "-s" && args[7u64] == "ses_1"
+    assert args[8u64] == "--variant" && args[9u64] == "high"
+    assert args[10u64] == "--auto"
+    assert args[11u64] == "--" && args[12u64] == "hello world"
+
+    let plain = opencode_run_args("", "", false, TurnOpts {}, "-dash")
+    assert plain.len() == 5u64 && plain[3u64] == "--" && plain[4u64] == "-dash"
+}
