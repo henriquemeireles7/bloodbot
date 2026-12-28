@@ -440,6 +440,9 @@ priv fn sc_handle_get(mut db: bsqlite.Database, req: HttpRequest) -> Option<Http
     if seg_between(req.path, "/api/threads/", "/side-chat-draft") is .Some(tid) {
         return .Some(ok_json(get_side_chat_draft(mut db, tid, query_param(req.query, "anchor_message_id"))?))
     }
+    if seg_between(req.path, "/api/side-chats/", "/reply") is .Some(sid) {
+        return .Some(ok_json(OkPayload { ok: true, id: sc_active_reply(mut db, sid)?, message: "" }))
+    }
     if seg_between(req.path, "/api/side-chats/", "/messages") is .Some(sid) {
         return match list_side_chat_messages(mut db, sid)? {
             .Ok(msgs) => .Some(ok_json(msgs))
@@ -497,6 +500,7 @@ priv fn sc_handle_put_delete(mut db: bsqlite.Database, req: HttpRequest) -> Opti
             }
         }
         if seg_after(req.path, "/api/side-chats/") is .Some(sid) {
+            if !sc_drop_reply_thread(mut db, sid)? { return .Some(http_error(409u16, "Stop the active reply or check thread ownership first")) }
             return .Some(ok_json(delete_side_chat(mut db, sid)?))
         }
     }

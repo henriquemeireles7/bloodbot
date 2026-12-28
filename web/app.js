@@ -476,7 +476,7 @@ function finishActiveStream() {
 async function stopActiveChatRun() { if (!S.activeRunId) return; await stopRunById(S.activeRunId); if (S.curThread) openThread(S.curThread); }
 async function sendOrSteer() {
   window.bbNotify?.askOnce();
-  const prompt = el('c-in').value.trim(); if (!prompt && (S.activeRunId || !S.pendingAtts.length)) return; if (!S.activeRunId && typeof cxRunSlash === 'function' && cxRunSlash(prompt)) return;
+  const prompt = el('c-in').value.trim(); if (!prompt && (S.activeRunId || !S.pendingAtts.length)) return; if ((!S.activeRunId || /^\/btw(?:\s|$)/i.test(prompt)) && typeof cxRunSlash === 'function' && cxRunSlash(prompt)) return;
   if (S.uploading && !S.activeRunId) { toast('Wait for the upload to finish'); return; }
   if (S.activeRunId) {
     el('c-in').value = '';

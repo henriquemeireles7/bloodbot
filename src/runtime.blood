@@ -220,7 +220,11 @@ priv fn rt_open_thread(
 }
 
 priv fn rt_save_message(mut db: bsqlite.Database, msg: Message) needs { std.sys.Fs, std.sys.Clock } {
-    let _ok: bool = try { add_message(mut db, msg)?; true } catch { _ => false }
+    let _ok: bool = try {
+        add_message(mut db, msg)?
+        if msg.role == "assistant" && msg.thread_id.starts_with("sc_") { sc_save_reply(mut db, msg)? }
+        true
+    } catch { _ => false }
 }
 
 priv fn rt_save_span(mut db: bsqlite.Database, span: TraceSpan) needs { std.sys.Fs, std.sys.Clock } {

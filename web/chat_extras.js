@@ -298,7 +298,7 @@ async function _cxLoadSkills() {
   } catch { return []; }
 }
 async function _cxUpdateSlash(val) {
-  if (!val || !val.startsWith('/') || val.includes('\n')) { _cxCloseMenu('cx-slash', CX.slash); return; }
+  if (!val || !val.startsWith('/') || val.includes('\n') || /^\/btw\s/i.test(val)) { _cxCloseMenu('cx-slash', CX.slash); return; }
   const low = val.toLowerCase();
   if (low.startsWith('/skill ')) {
     const q = low.slice(7).trim(), skills = await _cxLoadSkills();

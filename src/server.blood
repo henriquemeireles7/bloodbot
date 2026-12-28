@@ -446,6 +446,11 @@ priv fn handle_agents_chat_route(
         if seg_between(req.path, "/api/threads/", "/messages") is .Some(tid) { return .Some(ok_json(chat_messages_with_pins(mut db, tid)?)) }
         if req.path == "/api/messages/search" { return .Some(ok_json(search_messages(mut db, query_param(req.query, "q"), srv_parse_i64_or(query_param(req.query, "limit"), 50))?)) }
     }
+    if req.method == "POST" {
+        if seg_between(req.path, "/api/side-chats/", "/reply") is .Some(sid) {
+            return .Some(sc_start_reply(mut db, sid, req, db_path)?)
+        }
+    }
     if req.method == "POST" && req.path == "/api/chat/send" { return .Some(srv_chat_send(mut db, req, db_path, discover_skill_headers(repo_dir).view_of())?) }
     .None
 }

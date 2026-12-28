@@ -1,0 +1,33 @@
+namespace bloodbot
+
+test "side replies use only the selected message of the same parent and never resume its session" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        init_schema(mut db)?
+        upsert_agent(mut db, Agent { id: "agent", name: "Test", provider: "mock", workspace: "." })?
+        create_thread(mut db, Thread { id: "parent", agent_id: "agent", title: "Main" })?
+        create_thread(mut db, Thread { id: "other", agent_id: "agent", title: "Elsewhere" })?
+        add_message(mut db, Message { id: "quoted", thread_id: "parent", agent_id: "agent", role: "user", content: "same thread" })?
+        add_message(mut db, Message { id: "foreign", thread_id: "other", agent_id: "agent", role: "user", content: "private" })?
+        let .Ok(bad) = create_side_chat(mut db, "parent", "foreign", "", "Explain", 1)? else { assert false; return }
+        assert sc_reply_prompt(mut db, bad.side_chat, bad.messages[0u64].id)?.is_err()
+        let .Ok(side) = create_side_chat(mut db, "parent", "quoted", "", "Summarize", 2)? else { assert false; return }
+        let sid = side.side_chat.id.clone()
+        let mid = side.messages[0u64].id.clone()
+        assert sc_reply_prompt(mut db, side.side_chat, "wrong")?.is_err()
+        let .Ok(prompt) = sc_reply_prompt(mut db, side.side_chat, mid)? else { assert false; return }
+        assert prompt.contains("same thread") && prompt.contains("Summarize") && !prompt.contains("private")
+        create_thread(mut db, Thread { id: sid.clone(), agent_id: "agent", archived: true, title: "Side" })?
+        assert sc_active_reply(mut db, sid)?.is_empty()
+        let answer = Message { id: "answer", thread_id: sid.clone(), agent_id: "agent", role: "assistant", content: "Answer", created_ms: 3 }
+        rt_save_message(mut db, answer)
+        sc_save_reply(mut db, answer)?
+        let .Ok(msgs) = list_side_chat_messages(mut db, sid)? else { assert false; return }
+        assert msgs.len() == 2u64 && msgs[1u64].content == "Answer"
+        assert sc_reply_prompt(mut db, side.side_chat, mid)?.is_err()
+        assert sc_drop_reply_thread(mut db, sid)?
+        assert get_thread(mut db, sid)?.is_none()
+        assert list_messages(mut db, "parent")?.len() == 1u64
+    }
+}

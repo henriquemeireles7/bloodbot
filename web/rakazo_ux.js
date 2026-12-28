@@ -15,7 +15,7 @@ const RK = {
   scList: [],
   scActiveId: '',
   scMsgs: [],
-  scDraftTimer: null,
+  scEpoch: 0, scThread: '', scSaving: Promise.resolve(), scSending: false,
   pages: [],
   routines: [],
   curPage: null,
@@ -175,7 +175,21 @@ async function rkOpenSideChat(anchorMsgId, initialQuestion) {
   rkMountSideDrawer();
   const tid = typeof S !== 'undefined' ? S.curThread : '';
   if (!tid) { _rkToast('Open or start a chat thread first'); return; }
+  const epoch = ++RK.scEpoch;
+  RK.scStream?.close();
+  RK.scStream = null;
+  RK.scThread = tid;
   RK.scOpen = true;
+  RK.scActiveId = '';
+  RK.scList = [];
+  RK.scMsgs = [];
+  rkRenderSideDrawer();
+  const inp = _rkEl('rk-sc-in');
+  inp.value = '';
+  inp.disabled = true;
+  _rkEl('rk-sc-draft-hint').textContent = 'Loading…';
+  await RK.scSaving;
+  if (epoch !== RK.scEpoch) return;
   RK.scAnchor = String(anchorMsgId || '');
   _rkEl('rk-drawer-bg')?.classList.add('on');
   _rkEl('rk-sc-sub').textContent = RK.scAnchor ? 'Anchored to selected message' : 'Thread side chat (/btw)';
@@ -185,44 +199,29 @@ async function rkOpenSideChat(anchorMsgId, initialQuestion) {
     api(`/api/threads/${encodeURIComponent(tid)}/side-chats${q}`).catch(() => []),
     api(`/api/threads/${encodeURIComponent(tid)}/side-chat-draft${q}`).catch(() => ({ content: '' })),
   ]);
-  RK.scList = Array.isArray(list) ? list : [];
-
-  if (initialQuestion && initialQuestion.trim()) {
-    const r = await api(`/api/threads/${encodeURIComponent(tid)}/side-chats`, {
-      method: 'POST',
-      body: JSON.stringify({ anchor_message_id: RK.scAnchor, prompt: initialQuestion.trim() }),
-    });
-    if (r && r.ok && r.side_chat) {
-      RK.scList.unshift(r.side_chat);
-      RK.scActiveId = r.side_chat.id;
-      RK.scMsgs = Array.isArray(r.messages) ? r.messages : [];
-      rkRenderSideDrawer();
-      _rkEl('rk-sc-in')?.focus();
-      return;
-    }
-  }
-
-  RK.scActiveId = RK.scList[0]?.id || '';
-  if (RK.scActiveId) await rkLoadSideMessages(RK.scActiveId);
-  else { RK.scMsgs = []; rkRenderSideDrawer(); }
-
-  const inp = _rkEl('rk-sc-in');
-  if (inp && draft && draft.content) {
-    inp.value = draft.content;
-    _rkEl('rk-sc-draft-hint').textContent = 'Recovered unsent draft';
-  } else if (inp) {
-    inp.value = '';
-    _rkEl('rk-sc-draft-hint').textContent = '';
-  }
-  setTimeout(() => inp?.focus(), 20);
+  if (epoch !== RK.scEpoch) return;
+  RK.scList = (Array.isArray(list) ? list : []).filter(sc => sc.anchor_message_id === RK.scAnchor);
+  inp.disabled = false;
+  inp.value = initialQuestion || draft?.content || '';
+  _rkEl('rk-sc-draft-hint').textContent = !initialQuestion && inp.value ? 'Recovered unsent draft' : '';
+  inp.focus();
+  if (initialQuestion) return rkSendSideMessage();
+  if (RK.scList.length) await rkLoadSideMessages(RK.scList[0].id);
+  else rkRenderSideDrawer();
 }
 
 function rkCloseSideChat() {
+  ++RK.scEpoch;
+  RK.scStream?.close();
   RK.scOpen = false;
   _rkEl('rk-drawer-bg')?.classList.remove('on');
 }
 
 function rkStartNewSideChat() {
+  if (RK.scSending) return;
+  RK.scStream?.close();
+  _rkEl('rk-sc-in').disabled = false;
+  _rkEl('rk-sc-draft-hint').textContent = '';
   RK.scActiveId = '';
   RK.scMsgs = [];
   rkRenderSideDrawer();
@@ -230,10 +229,52 @@ function rkStartNewSideChat() {
 }
 
 async function rkLoadSideMessages(scId) {
+  if (RK.scSending || !RK.scList.some(sc => sc.id === scId)) return;
+  if (scId !== RK.scActiveId) RK.scMsgs = [];
+  RK.scStream?.close();
   RK.scActiveId = scId;
-  const msgs = await api(`/api/side-chats/${encodeURIComponent(scId)}/messages`).catch(() => []);
-  RK.scMsgs = Array.isArray(msgs) ? msgs : [];
   rkRenderSideDrawer();
+  const epoch = RK.scEpoch;
+  const base = `/api/side-chats/${encodeURIComponent(scId)}`;
+  const input = _rkEl('rk-sc-in');
+  input.disabled = true;
+  const run = await api(base + '/reply').catch(() => null);
+  const msgs = await api(base + '/messages').catch(() => null);
+  if (epoch !== RK.scEpoch || scId !== RK.scActiveId) return;
+  input.disabled = !!run?.id;
+  if (!run?.ok || !Array.isArray(msgs)) {
+    input.disabled = true;
+    _rkEl('rk-sc-draft-hint').textContent = 'Could not load messages. Reopen this chat to retry.';
+    return;
+  }
+  _rkEl('rk-sc-draft-hint').textContent = '';
+  RK.scMsgs = msgs;
+  rkRenderSideDrawer();
+  if (run.id) rkWatchSideReply(scId, run.id);
+  else input.focus();
+}
+
+function rkWatchSideReply(sid, runId) {
+  RK.scStream?.close();
+  _rkEl('rk-sc-in').disabled = true;
+  _rkEl('rk-sc-draft-hint').textContent = 'Waiting for the agent…';
+  if (typeof EventSource === 'undefined') {
+    const epoch = RK.scEpoch;
+    setTimeout(() => { if (epoch === RK.scEpoch && sid === RK.scActiveId) rkLoadSideMessages(sid); }, 1500);
+    return;
+  }
+  const stream = new EventSource(`/api/chat/runs/${encodeURIComponent(runId)}/sse`);
+  RK.scStream = stream;
+  const finish = () => {
+    stream.close();
+    if (stream !== RK.scStream || !RK.scOpen || sid !== RK.scActiveId) return;
+    RK.scStream = null;
+    _rkEl('rk-sc-draft-hint').textContent = '';
+    rkLoadSideMessages(sid);
+  };
+  stream.addEventListener('done', finish);
+  stream.addEventListener('cancelled', finish);
+  stream.onerror = () => { stream.close(); setTimeout(finish, 1500); };
 }
 
 function rkRenderSideDrawer() {
@@ -263,59 +304,59 @@ function rkRenderSideDrawer() {
 }
 
 function rkOnSideDraftInput() {
-  const tid = typeof S !== 'undefined' ? S.curThread : '';
-  const val = _rkEl('rk-sc-in')?.value || '';
-  if (!tid) return;
-  clearTimeout(RK.scDraftTimer);
-  _rkEl('rk-sc-draft-hint').textContent = val.trim() ? 'Saving draft…' : '';
-  RK.scDraftTimer = setTimeout(async () => {
-    await api(`/api/threads/${encodeURIComponent(tid)}/side-chat-draft`, {
-      method: 'PUT',
-      body: JSON.stringify({ anchor_message_id: RK.scAnchor, content: val }),
-    }).catch(() => {});
-    const hint = _rkEl('rk-sc-draft-hint');
-    if (hint) hint.textContent = val.trim() ? 'Draft saved' : '';
-  }, 260);
+  const { scThread: tid, scAnchor: anchor, scEpoch: epoch } = RK;
+  const val = _rkEl('rk-sc-in').value;
+  const hint = _rkEl('rk-sc-draft-hint');
+  hint.textContent = val.trim() ? 'Saving draft…' : '';
+  const token = RK.scDraftToken = {};
+  RK.scSaving = Promise.all([RK.scSaving, new Promise(resolve => setTimeout(resolve, 260))]).then(async () => {
+    if (token !== RK.scDraftToken) return;
+    const r = await api(`/api/threads/${encodeURIComponent(tid)}/side-chat-draft`, {
+      method: 'PUT', body: JSON.stringify({ anchor_message_id: anchor, content: val }),
+    }).catch(() => null);
+    if (epoch === RK.scEpoch && token === RK.scDraftToken) hint.textContent =
+      r?.content === val ? (val.trim() ? 'Draft saved' : '') : 'Draft not saved';
+  });
 }
 
 async function rkSendSideMessage() {
-  const tid = typeof S !== 'undefined' ? S.curThread : '';
-  const inp = _rkEl('rk-sc-in');
-  const txt = (inp?.value || '').trim();
-  if (!tid || !txt) return;
-  clearTimeout(RK.scDraftTimer);
-  inp.value = '';
-  _rkEl('rk-sc-draft-hint').textContent = '';
-
-  if (!RK.scActiveId) {
-    const r = await api(`/api/threads/${encodeURIComponent(tid)}/side-chats`, {
-      method: 'POST',
-      body: JSON.stringify({ anchor_message_id: RK.scAnchor, prompt: txt }),
+  const { scThread: tid, scAnchor: anchor, scActiveId: sid, scEpoch: epoch } = RK;
+  const inp = _rkEl('rk-sc-in'), txt = inp.value.trim();
+  if (!tid || !txt || inp.disabled || RK.scSending) return;
+  RK.scSending = inp.disabled = true;
+  RK.scDraftToken = null;
+  try {
+    await RK.scSaving;
+    const path = sid ? `/api/side-chats/${encodeURIComponent(sid)}/messages` : `/api/threads/${encodeURIComponent(tid)}/side-chats`;
+    const r = await api(path, { method: 'POST', body: JSON.stringify({ anchor_message_id: anchor, prompt: txt }) });
+    const m = sid ? r : r.messages?.[0];
+    if (!m?.id) throw new Error(r?.error || 'Could not save side question');
+    if (epoch === RK.scEpoch) {
+      inp.value = '';
+      if (!sid) RK.scList.unshift(r.side_chat);
+      RK.scActiveId = m.side_chat_id;
+      RK.scMsgs.push(m);
+      rkRenderSideDrawer();
+    }
+    const run = await api(`/api/side-chats/${encodeURIComponent(m.side_chat_id)}/reply`, {
+      method: 'POST', body: JSON.stringify({ message_id: m.id }),
     });
-    if (!r || r.ok === false || !r.side_chat) { inp.value = txt; _rkToast(r?.error || 'Could not start side chat'); return; }
-    RK.scList.unshift(r.side_chat);
-    RK.scActiveId = r.side_chat.id;
-    RK.scMsgs = Array.isArray(r.messages) ? r.messages : [];
-    rkRenderSideDrawer();
-    return;
-  }
-
-  const m = await api(`/api/side-chats/${encodeURIComponent(RK.scActiveId)}/messages`, {
-    method: 'POST',
-    body: JSON.stringify({ role: 'user', content: txt }),
-  });
-  if (!m || m.ok === false || !m.id) { inp.value = txt; _rkToast(m?.error || 'Could not send'); return; }
-  RK.scMsgs.push(m);
-  rkRenderSideDrawer();
+    if (!run?.id) throw new Error(run?.error || 'Could not start reply');
+    if (epoch === RK.scEpoch) rkWatchSideReply(m.side_chat_id, run.id);
+  } catch (e) {
+    if (epoch === RK.scEpoch) { inp.disabled = false; _rkEl('rk-sc-draft-hint').textContent = e.message; }
+  } finally { RK.scSending = false; }
 }
 
 async function rkDeleteActiveSideChat() {
-  if (!RK.scActiveId) return;
-  await api(`/api/side-chats/${encodeURIComponent(RK.scActiveId)}`, { method: 'DELETE' });
-  RK.scList = RK.scList.filter((x) => x.id !== RK.scActiveId);
-  RK.scActiveId = RK.scList[0]?.id || '';
-  if (RK.scActiveId) await rkLoadSideMessages(RK.scActiveId);
-  else { RK.scMsgs = []; rkRenderSideDrawer(); }
+  const sid = RK.scActiveId;
+  if (!sid || RK.scSending || !confirm('Delete this side chat and its reply thread?')) return;
+  const result = await api(`/api/side-chats/${encodeURIComponent(sid)}`, { method: 'DELETE' }).catch(() => null);
+  if (!result?.deleted) { _rkToast(result?.error || 'Could not delete side chat'); return; }
+  if (RK.scActiveId !== sid) return;
+  RK.scList = RK.scList.filter(x => x.id !== sid);
+  if (RK.scList.length) await rkLoadSideMessages(RK.scList[0].id);
+  else rkStartNewSideChat();
   _rkToast('Side chat deleted');
 }
 
@@ -664,6 +705,8 @@ function rkWireHooks() {
       const text = String(raw ?? _rkEl('c-in')?.value ?? '').trim();
       const m = /^\/btw(?:\s+([\s\S]*))?$/i.exec(text);
       if (m) {
+        if (RK.scSending) { _rkToast('Please wait for the previous question to send'); return true; }
+        if (!S.curThread) { _rkToast('Open a chat thread first'); return true; }
         const inp = _rkEl('c-in');
         if (inp) { inp.value = ''; inp.style.height = 'auto'; }
         rkOpenSideChat('', (m[1] || '').trim());
