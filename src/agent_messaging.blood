@@ -1,0 +1,687 @@
+namespace bloodbot
+
+// ---------------------------------------------------------------------------
+// Reactive Agent-to-Agent Messaging, Auto-Reply Routing, Section Teammates
+// Context & Delivery Audit Store (bb_message_deliveries)
+// ---------------------------------------------------------------------------
+
+pub const AM_MAX_RECIPIENTS: u64 = 10u64
+pub const AM_MAX_DEPTH: i64 = 4i64
+priv const AM_MAX_PATHS: u64 = 16u64
+priv const AM_MAX_ACTIVE_RUNS: u64 = 16u64
+priv const AM_DELIVERY_COLS: str = "id, message_id, from_agent, to_agent, thread_id, run_id, expects_reply, reply_to_id, status, error_msg, created_ms, updated_ms, reply_thread_id, depth"
+
+@derive(std.Json, Eq, Show)
+pub struct MessageDeliveryRecord {
+    pub id: str
+    pub message_id: str = ""
+    pub from_agent: str = ""
+    pub to_agent: str = ""
+    pub thread_id: str = ""
+    pub run_id: str = ""
+    pub expects_reply: bool = false
+    pub reply_to_id: str = ""
+    pub status: str = "queued"
+    pub error_msg: str = ""
+    pub created_ms: i64 = 0
+    pub updated_ms: i64 = 0
+    pub reply_thread_id: str = ""
+    pub depth: i64 = 0
+}
+
+@derive(Eq, Show)
+pub struct AgentMessageDelivery {
+    pub id: str
+    pub recipient_agent_id: str = ""
+    pub recipient_name: str = ""
+    pub thread_id: str = ""
+    pub run_id: str = ""
+    pub status: str = "queued"
+    pub error: str = ""
+}
+
+@derive(Eq, Show)
+pub struct AgentMessageSendResult {
+    pub message_id: str = ""
+    pub deliveries: Vec<AgentMessageDelivery> = []
+}
+
+pub struct AgentMessageRequest {
+    pub from_agent: str = ""
+    pub recipients: Vec<str> = []
+    pub body: str = ""
+    pub subject: str = ""
+    pub expects_reply: bool = false
+    pub reply_to_id: str = ""
+    pub new_thread_title: str = ""
+    pub reply_thread_id: str = ""
+    pub paths: Vec<str> = []
+    pub depth: i64 = 0
+}
+
+pub struct AgentMessageOpts {
+    pub dispatch_run: bool = true
+    pub stage_only: bool = false
+    pub self_bin: str = ""
+    pub load_1m: f64 = 0.0
+}
+
+priv struct AmDispatchCtx {
+    msg_id: str
+    from_id: str
+    prompt: str
+    subject: str
+    body: str
+    expects_reply: bool
+    reply_to_id: str
+    new_thread_title: str
+    reply_thread_id: str
+    depth: i64
+    ts: i64
+    db_path: str
+    opts: AgentMessageOpts
+}
+
+// ---------------------------------------------------------------------------
+// Schema & Delivery Store (bb_message_deliveries)
+// ---------------------------------------------------------------------------
+
+pub fn ensure_agent_msg_tables(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let ddl = """
+        CREATE TABLE IF NOT EXISTS bb_message_deliveries (
+            id TEXT PRIMARY KEY,
+            message_id TEXT NOT NULL DEFAULT '',
+            from_agent TEXT NOT NULL DEFAULT '',
+            to_agent TEXT NOT NULL DEFAULT '',
+            thread_id TEXT NOT NULL DEFAULT '',
+            run_id TEXT NOT NULL DEFAULT '',
+            expects_reply INTEGER NOT NULL DEFAULT 0,
+            reply_to_id TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'queued',
+            error_msg TEXT NOT NULL DEFAULT '',
+            created_ms INTEGER NOT NULL DEFAULT 0,
+            updated_ms INTEGER NOT NULL DEFAULT 0,
+            reply_thread_id TEXT NOT NULL DEFAULT '',
+            depth INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_bb_msg_deliv_to ON bb_message_deliveries(to_agent, created_ms DESC);
+        CREATE INDEX IF NOT EXISTS idx_bb_msg_deliv_reply ON bb_message_deliveries(reply_to_id);
+        CREATE INDEX IF NOT EXISTS idx_bb_msg_deliv_msg ON bb_message_deliveries(message_id);
+    """
+    let _ = db.exec(ddl)?
+}
+
+priv fn am_decode_delivery(row: bsqlite.OutRow) -> MessageDeliveryRecord {
+    MessageDeliveryRecord {
+        id: row_str(row, 0u64),
+        message_id: row_str(row, 1u64),
+        from_agent: row_str(row, 2u64),
+        to_agent: row_str(row, 3u64),
+        thread_id: row_str(row, 4u64),
+        run_id: row_str(row, 5u64),
+        expects_reply: row_bool(row, 6u64),
+        reply_to_id: row_str(row, 7u64),
+        status: row_str(row, 8u64),
+        error_msg: row_str(row, 9u64),
+        created_ms: row_i64(row, 10u64),
+        updated_ms: row_i64(row, 11u64),
+        reply_thread_id: row_str(row, 12u64),
+        depth: row_i64(row, 13u64),
+    }
+}
+
+pub fn record_message_delivery(mut db: bsqlite.Database, rec: MessageDeliveryRecord) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    ensure_agent_msg_tables(mut db)?
+    let sql = "INSERT OR REPLACE INTO bb_message_deliveries (${AM_DELIVERY_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(rec.id),
+        sql_text(rec.message_id),
+        sql_text(rec.from_agent),
+        sql_text(rec.to_agent),
+        sql_text(rec.thread_id),
+        sql_text(rec.run_id),
+        sql_bool(rec.expects_reply),
+        sql_text(rec.reply_to_id),
+        sql_text(rec.status),
+        sql_text(rec.error_msg),
+        sql_int(rec.created_ms),
+        sql_int(rec.updated_ms),
+        sql_text(rec.reply_thread_id),
+        sql_int(rec.depth),
+    ]
+    let _ = db_exec_params_retry(mut db, sql, params.view_of())?
+}
+
+pub fn list_message_deliveries(mut db: bsqlite.Database, agent_id: str, limit: i64) -> Vec<MessageDeliveryRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
+    ensure_agent_msg_tables(mut db)?
+    let lim = if limit <= 0i64 || limit > 200i64 { 50i64 } else { limit }
+    let aid = agent_id.trim()
+    let rs = if aid.is_empty() {
+        db.query_params("SELECT ${AM_DELIVERY_COLS} FROM bb_message_deliveries ORDER BY created_ms DESC, id DESC LIMIT ?", [sql_int(lim)])?
+    } else {
+        db.query_params("SELECT ${AM_DELIVERY_COLS} FROM bb_message_deliveries WHERE to_agent = ? ORDER BY created_ms DESC, id DESC LIMIT ?", [sql_text(aid), sql_int(lim)])?
+    }
+    let out: Vec<MessageDeliveryRecord> = []
+    for row in rs.rows { out.push(am_decode_delivery(row)) }
+    out
+}
+
+priv fn am_query_delivery_one(mut db: bsqlite.Database, sql: str, params: Vec<bsqlite.OwnedVal>) -> Option<MessageDeliveryRecord> needs { std.sys.Fs } {
+    match try db.query_params(sql, params) {
+        .Ok(rs) => if rs.rows.is_empty() { .None } else { .Some(am_decode_delivery(rs.rows[0u64])) }
+        .Err(_) => .None
+    }
+}
+
+priv fn am_lookup_origin_mailbox(mut db: bsqlite.Database, reply_to_id: str) -> Option<MessageDeliveryRecord> needs { std.sys.Fs } {
+    let p: Vec<bsqlite.OwnedVal> = [sql_text(reply_to_id)]
+    let .Ok(rs) = try db.query_params("SELECT id, from_agent, to_agent, expects_reply, reply_to_id, created_ms FROM bb_mailbox WHERE id = ? LIMIT 1", p) else { return .None }
+    if rs.rows.is_empty() { return .None }
+    let row = rs.rows[0u64]
+    let mid = row_str(row, 0u64)
+    let ts = row_i64(row, 5u64)
+    .Some(MessageDeliveryRecord {
+        id: mid.clone(),
+        message_id: mid,
+        from_agent: row_str(row, 1u64),
+        to_agent: row_str(row, 2u64),
+        expects_reply: row_bool(row, 3u64),
+        reply_to_id: row_str(row, 4u64),
+        created_ms: ts,
+        updated_ms: ts,
+    })
+}
+
+priv fn am_lookup_origin(mut db: bsqlite.Database, reply_to_id: str, sender_id: str) -> Option<MessageDeliveryRecord> needs { std.sys.Fs } {
+    let rid = reply_to_id.trim()
+    if rid.is_empty() { return .None }
+    if am_query_delivery_one(mut db, "SELECT ${AM_DELIVERY_COLS} FROM bb_message_deliveries WHERE id = ? LIMIT 1", [sql_text(rid)]) is .Some(d) {
+        return .Some(d)
+    }
+    if !sender_id.is_empty() {
+        if am_query_delivery_one(mut db, "SELECT ${AM_DELIVERY_COLS} FROM bb_message_deliveries WHERE message_id = ? AND to_agent = ? ORDER BY created_ms DESC LIMIT 1", [sql_text(rid), sql_text(sender_id)]) is .Some(d) {
+            return .Some(d)
+        }
+    }
+    if am_query_delivery_one(mut db, "SELECT ${AM_DELIVERY_COLS} FROM bb_message_deliveries WHERE message_id = ? ORDER BY created_ms DESC LIMIT 1", [sql_text(rid)]) is .Some(d) {
+        return .Some(d)
+    }
+    am_lookup_origin_mailbox(mut db, rid)
+}
+
+// ---------------------------------------------------------------------------
+// Path Validation, Request Parsing & Prompt Formatting
+// ---------------------------------------------------------------------------
+
+priv fn am_has_ctrl(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 0x20u8 || b == 0x7Fu8 { return true }
+    }
+    false
+}
+
+priv fn am_has_traversal(p: str) -> bool {
+    p == ".." || p.starts_with("../") || p.contains("/../") || p.ends_with("/..") || p.contains("\\")
+}
+
+priv fn am_resolve_quiet(p: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.resolve(p)?) } catch { std.sys.IoError { .. } => .None }
+}
+
+priv fn am_is_secret_path(p: str, data_dir: str) -> bool needs { std.sys.Fs } {
+    if att_secret_path(p, data_dir) { return true }
+    if !p.starts_with("/") && att_secret_path("/${p}", data_dir) { return true }
+    let .Some(real_p) = am_resolve_quiet(p) else { return false }
+    let real_data = am_resolve_quiet(data_dir) ?? data_dir.clone()
+    att_secret_path(real_p, real_data) || att_secret_path(real_p, data_dir)
+}
+
+pub fn am_validate_paths(raw_paths: [str], data_dir: str) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    if raw_paths.len() > AM_MAX_PATHS {
+        return .Err("too many paths (max ${AM_MAX_PATHS})")
+    }
+    let out: Vec<str> = []
+    for raw in raw_paths {
+        let p = raw.trim()
+        if p.is_empty() { continue }
+        if am_has_ctrl(p) { return .Err("invalid path: control characters not allowed") }
+        if am_has_traversal(p) { return .Err("invalid path: traversal not allowed (${p})") }
+        if am_is_secret_path(p, data_dir) { return .Err("blocked secret path: ${p}") }
+        cw_push_unique_exact(mut out, p)
+    }
+    .Ok(out)
+}
+
+priv fn am_push_unique_ci(mut out: Vec<str>, val: str, cap: u64) {
+    let t = val.trim()
+    if t.is_empty() || out.len() >= cap { return }
+    let low = std.text.ascii_lower_str(t)
+    for cur in out {
+        if std.text.ascii_lower_str(cur) == low { return }
+    }
+    out.push(t)
+}
+
+priv fn am_read_str_list(c: std.json.Cursor, key: str, cap: u64) -> (bool, Vec<str>) fails { std.json.Bad } {
+    let out: Vec<str> = []
+    let .Some(arr) = c.get_field(key)? else { return (false, out) }
+    if !(arr.kind()? is .Array) { return (false, out) }
+    let it = arr
+    while it.next_elem()? is .Some(el) {
+        if el.kind()? is .Str { am_push_unique_ci(mut out, el.as_str()?, cap) }
+    }
+    (true, out)
+}
+
+priv fn am_first_non_empty(c: std.json.Cursor, k1: str, k2: str) -> str fails { std.json.Bad } {
+    if c.opt_str(k1)? is .Some(v) {
+        if !v.trim().is_empty() { return v }
+    }
+    if c.opt_str(k2)? is .Some(v2) { return v2 }
+    ""
+}
+
+priv fn am_parse_expects_reply(c: std.json.Cursor, default_val: bool) -> bool fails { std.json.Bad } {
+    if c.opt_bool("expectsReply")? is .Some(b) { return b }
+    if c.opt_bool("expects_reply")? is .Some(b2) { return b2 }
+    default_val
+}
+
+priv fn am_resolve_caller_id(mut db: bsqlite.Database, explicit: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let t = explicit.trim()
+    if !t.is_empty() { return t }
+    let env_caller = (std.sys.Env.var("BLOODBOT_CALLER_AGENT_ID") ?? "").trim()
+    if !env_caller.is_empty() { return env_caller }
+    let fc = fleet_caller(mut db, .None).0.trim()
+    if !fc.is_empty() { return fc }
+    "agent"
+}
+
+priv fn am_parse_cursor(c: std.json.Cursor) -> Result<AgentMessageRequest, str> fails { std.json.Bad } {
+    if !(c.kind()? is .Object) { return .Err("arguments must be a JSON object") }
+    let (used_ob, rcpts) = am_read_str_list(c, "recipientAgentIds", AM_MAX_RECIPIENTS)?
+    let single_to = am_first_non_empty(c, "to_agent", "to")?
+    if !single_to.trim().is_empty() { am_push_unique_ci(mut rcpts, single_to, AM_MAX_RECIPIENTS) }
+    let (_, paths) = am_read_str_list(c, "paths", AM_MAX_PATHS + 1u64)?
+    let raw_depth = c.i64_or("depth", 0i64)?
+    .Ok(AgentMessageRequest {
+        from_agent: am_first_non_empty(c, "from_agent", "from")?,
+        recipients: rcpts,
+        body: am_first_non_empty(c, "text", "body")?,
+        subject: c.str_or("subject", "")?,
+        expects_reply: am_parse_expects_reply(c, used_ob)?,
+        reply_to_id: am_first_non_empty(c, "replyToMessageId", "reply_to_id")?,
+        new_thread_title: am_first_non_empty(c, "newThreadTitle", "new_thread_title")?,
+        reply_thread_id: am_first_non_empty(c, "replyThreadId", "reply_thread_id")?,
+        paths: paths,
+        depth: if raw_depth < 0i64 { 0i64 } else { raw_depth },
+    })
+}
+
+priv fn am_parse_request(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> Result<AgentMessageRequest, str> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(c) = args else { return .Err("missing required arguments") }
+    let parsed: Result<AgentMessageRequest, str> = try { am_parse_cursor(c)? } catch { std.json.Bad { .. } => .Err("arguments are not valid JSON") }
+    let req = match move parsed { .Ok(r) => r, .Err(e) => return .Err(e) }
+    req.from_agent = am_resolve_caller_id(mut db, req.from_agent)
+    if req.reply_thread_id.trim().is_empty() {
+        req.reply_thread_id = (std.sys.Env.var("BLOODBOT_THREAD_ID") ?? "").trim()
+    }
+    .Ok(req)
+}
+
+pub fn am_build_teammate_prompt(
+    from_name: str,
+    from_id: str,
+    msg_id: str,
+    expects_reply: bool,
+    reply_to_id: str,
+    subject: str,
+    body: str,
+    paths: [str],
+) -> str {
+    let b = std.text.Builder.new()
+    let fn_clean = rw_strip_crlf(from_name)
+    let fid_clean = rw_strip_crlf(from_id)
+    let mid_clean = rw_strip_crlf(msg_id)
+    b.push_str("Message from teammate ${fn_clean} (${fid_clean}). Message ID: ${mid_clean}. ")
+    if expects_reply {
+        b.push_str("Expects reply: yes. Reply with replyToMessageId \"${mid_clean}\".")
+    } else {
+        b.push_str("Expects reply: no.")
+    }
+    let rid = rw_strip_crlf(reply_to_id)
+    if !rid.is_empty() { b.push_str("\nIn reply to message: ${rid}") }
+    let subj = rw_strip_crlf(subject)
+    if !subj.is_empty() { b.push_str("\nSubject: ${subj}") }
+    if !paths.is_empty() {
+        b.push_str("\nContext files:")
+        for p in paths { b.push_str("\n- ${p}") }
+    }
+    b.push_str("\n\n")
+    b.push_str(body)
+    b.finish()
+}
+
+pub fn am_encode_send_result(res: AgentMessageSendResult) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("messageId", res.message_id)
+    w.key("deliveries")
+    w.begin_array()
+    for d in res.deliveries {
+        w.begin_object()
+        w.field_str("id", d.id)
+        w.field_str("recipientAgentId", d.recipient_agent_id)
+        w.field_str("recipientName", d.recipient_name)
+        w.field_str("threadId", d.thread_id)
+        w.field_str("runId", d.run_id)
+        w.field_str("status", d.status)
+        w.field_str("error", d.error)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+// ---------------------------------------------------------------------------
+// Delivery, Thread Selection, Load-Guarded Wake & Auto-Reply Routing
+// ---------------------------------------------------------------------------
+
+priv fn am_sender_identity(mut db: bsqlite.Database, from_raw: str) -> (str, str) needs { std.sys.Fs } {
+    let raw = if from_raw.trim().is_empty() { "agent" } else { from_raw.trim() }
+    let found: Option<Agent> = try { agt_resolve(mut db, raw)? } catch { _ => .None }
+    match found {
+        .Some(ag) => (ag.id.clone(), if ag.name.trim().is_empty() { ag.id.clone() } else { ag.name.clone() })
+        .None => (raw.clone(), raw)
+    }
+}
+
+priv fn am_select_or_create_thread(
+    mut db: bsqlite.Database,
+    agent_id: str,
+    new_title: str,
+    preferred_tid: str,
+    ts: i64,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let title = rw_strip_crlf(new_title)
+    if !title.is_empty() {
+        let tid = make_id("th")
+        create_thread(mut db, Thread { id: tid.clone(), agent_id: agent_id.clone(), title: title, status: "idle", created_ms: ts, updated_ms: ts })?
+        return tid
+    }
+    let pref = preferred_tid.trim()
+    if !pref.is_empty() {
+        if get_thread(mut db, pref)? is .Some(t) {
+            if t.agent_id == agent_id { return t.id }
+        }
+    }
+    for t in list_threads(mut db, agent_id)? {
+        if !t.archived { return t.id.clone() }
+    }
+    let tid = make_id("th")
+    create_thread(mut db, Thread { id: tid.clone(), agent_id: agent_id.clone(), title: "Messages", status: "idle", created_ms: ts, updated_ms: ts })?
+    tid
+}
+
+priv fn am_wake_recipient(
+    mut db: bsqlite.Database,
+    ctx: AmDispatchCtx,
+    ag: Agent,
+    tid: str,
+) -> (str, str, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if ctx.opts.load_1m >= WRK_LOAD_GUARD_LIMIT {
+        return ("queued_high_load", "", "host load above guard limit")
+    }
+    let active = try { list_active_runs(mut db, "running", "", 32)? } catch { _ => [] }
+    if active.len() >= AM_MAX_ACTIVE_RUNS {
+        return ("queued_high_load", "", "active run concurrency cap reached")
+    }
+    if ctx.opts.stage_only {
+        let run = ActiveRun { id: make_id("run"), thread_id: tid.clone(), agent_id: ag.id.clone(), role: "agent_message", prompt: ctx.prompt.clone(), status: "running", started_ms: ctx.ts, updated_ms: ctx.ts }
+        return match try create_active_run(mut db, run.clone()) {
+            .Ok(_) => ("woken", run.id, "")
+            .Err(e) => ("queued", "", "failed to stage run: ${e}")
+        }
+    }
+    if !ctx.opts.dispatch_run || rw_skip_spawn_env() || !rw_is_live_db(ctx.db_path) {
+        return ("queued", "", "")
+    }
+    let bin = if ctx.opts.self_bin.trim().is_empty() { resolve_self_bin() } else { ctx.opts.self_bin.clone() }
+    match start_async_run(mut db, bin, ctx.db_path, ag.id, tid, ctx.prompt, "", "agent_message") {
+        .Ok(run) => ("woken", run.id, "")
+        .Err(err_msg) => ("queued", "", err_msg)
+    }
+}
+
+priv fn am_record_and_build(mut db: bsqlite.Database, rec: MessageDeliveryRecord, rcpt_name: str) -> AgentMessageDelivery needs { std.sys.Fs, std.sys.Clock } {
+    let _saved = try record_message_delivery(mut db, rec.clone())
+    AgentMessageDelivery {
+        id: rec.id.clone(), recipient_agent_id: rec.to_agent.clone(), recipient_name: rcpt_name.clone(),
+        thread_id: rec.thread_id.clone(), run_id: rec.run_id.clone(), status: rec.status.clone(), error: rec.error_msg.clone(),
+    }
+}
+
+priv fn am_deliver_inactive(mut db: bsqlite.Database, ctx: AmDispatchCtx, to_id: str, to_name: str, status: str, err_msg: str) -> AgentMessageDelivery needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let rec = MessageDeliveryRecord {
+        id: make_id("del"), message_id: ctx.msg_id.clone(), from_agent: ctx.from_id.clone(), to_agent: to_id.clone(),
+        expects_reply: ctx.expects_reply, reply_to_id: ctx.reply_to_id.clone(), status: status.clone(), error_msg: err_msg.clone(),
+        created_ms: ctx.ts, updated_ms: ctx.ts, reply_thread_id: ctx.reply_thread_id.clone(), depth: ctx.depth,
+    }
+    am_record_and_build(mut db, rec, to_name)
+}
+
+priv fn am_deliver_active(mut db: bsqlite.Database, ctx: AmDispatchCtx, ag: Agent, mb_id: str, new_title: str, preferred_tid: str) -> AgentMessageDelivery needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let subj = if !ctx.subject.trim().is_empty() { ctx.subject.trim() } else { rw_strip_crlf(new_title) }
+    let mb = MailboxMessage {
+        id: mb_id.clone(), from_agent: ctx.from_id.clone(), to_agent: ag.id.clone(), subject: subj,
+        body: ctx.body.clone(), expects_reply: ctx.expects_reply, status: "unread", reply_to_id: ctx.reply_to_id.clone(), created_ms: ctx.ts,
+    }
+    let _mb_ok = try send_mailbox(mut db, mb)
+    let tid = try { am_select_or_create_thread(mut db, ag.id, new_title, preferred_tid, ctx.ts)? } catch { _ => "" }
+    let (status, run_id, err_msg) = if tid.is_empty() { ("queued", "", "failed to open target thread") } else { am_wake_recipient(mut db, ctx.clone(), ag.clone(), tid) }
+    let rec = MessageDeliveryRecord {
+        id: make_id("del"), message_id: ctx.msg_id.clone(), from_agent: ctx.from_id.clone(), to_agent: ag.id.clone(),
+        thread_id: tid, run_id: run_id, expects_reply: ctx.expects_reply, reply_to_id: ctx.reply_to_id.clone(),
+        status: status, error_msg: err_msg, created_ms: ctx.ts, updated_ms: ctx.ts, reply_thread_id: ctx.reply_thread_id.clone(), depth: ctx.depth,
+    }
+    am_record_and_build(mut db, rec, ag.name.clone())
+}
+
+priv fn am_resolve_auto_reply(
+    mut db: bsqlite.Database,
+    origin_opt: Option<MessageDeliveryRecord>,
+    from_id: str,
+) -> Option<(Agent, str)> needs { std.sys.Fs } {
+    let .Some(orig) = origin_opt else { return .None }
+    if !orig.expects_reply { return .None }
+    let target_key = orig.from_agent.trim()
+    if target_key.is_empty() { return .None }
+    let ag_opt: Option<Agent> = try { agt_resolve(mut db, target_key)? } catch { _ => .None }
+    let .Some(ag) = ag_opt else { return .None }
+    if ag.id == from_id { return .None }
+    .Some((ag, orig.reply_thread_id))
+}
+
+priv fn am_contains_str(list: [str], val: str) -> bool {
+    for cur in list { if cur == val { return true } }
+    false
+}
+
+priv fn am_deliver_one_target(
+    mut db: bsqlite.Database,
+    ctx: AmDispatchCtx,
+    raw_rcpt: str,
+    auto_id: str,
+    auto_tid: str,
+    mut seen_ids: Vec<str>,
+    mut out: Vec<AgentMessageDelivery>,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let ag_opt: Option<Agent> = try { agt_resolve(mut db, raw_rcpt)? } catch { _ => .None }
+    let .Some(ag) = ag_opt else {
+        out.push(am_deliver_inactive(mut db, ctx, raw_rcpt, "", "not_found", "agent not found: ${raw_rcpt}"))
+        return
+    }
+    if am_contains_str(seen_ids.view_of(), ag.id) { return }
+    seen_ids.push(ag.id.clone())
+    if ag.paused {
+        out.push(am_deliver_inactive(mut db, ctx, ag.id, ag.name, "paused", "agent is paused"))
+        return
+    }
+    let mb_id = if out.is_empty() { ctx.msg_id.clone() } else { "${ctx.msg_id}_${out.len()}" }
+    let pref_tid = if ag.id == auto_id && ctx.new_thread_title.trim().is_empty() { auto_tid } else { "" }
+    out.push(am_deliver_active(mut db, ctx.clone(), ag, mb_id, ctx.new_thread_title, pref_tid))
+}
+
+priv fn am_compute_depth(req_depth: i64, origin_opt: Option<MessageDeliveryRecord>) -> i64 {
+    let base = if req_depth < 0i64 { 0i64 } else { req_depth }
+    match origin_opt {
+        .Some(orig) => if orig.depth + 1i64 > base { orig.depth + 1i64 } else { base }
+        .None => base
+    }
+}
+
+priv fn am_deliver_auto_reply(
+    mut db: bsqlite.Database,
+    ctx: AmDispatchCtx,
+    auto_reply: Option<(Agent, str)>,
+    seen_ids: [str],
+    mut out: Vec<AgentMessageDelivery>,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let .Some((orig_ag, reply_tid)) = auto_reply else { return }
+    if am_contains_str(seen_ids, orig_ag.id) { return }
+    if orig_ag.paused {
+        out.push(am_deliver_inactive(mut db, ctx, orig_ag.id, orig_ag.name, "paused", "agent is paused"))
+        return
+    }
+    let mb_id = if out.is_empty() { ctx.msg_id.clone() } else { "${ctx.msg_id}_reply" }
+    out.push(am_deliver_active(mut db, ctx, orig_ag, mb_id, "", reply_tid))
+}
+
+pub fn am_send_message_opts(
+    mut db: bsqlite.Database, db_path: str, req: AgentMessageRequest, ts: i64, opts: AgentMessageOpts,
+) -> Result<AgentMessageSendResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let _tbl = try { ensure_agent_msg_tables(mut db)? } catch { e => return .Err("db error: ${e}") }
+    if req.body.trim().is_empty() { return .Err("missing required argument: text or body") }
+    let clean_paths = match am_validate_paths(req.paths.view_of(), default_data_dir()) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let (from_id, from_name) = am_sender_identity(mut db, req.from_agent)
+    let origin_opt = am_lookup_origin(mut db, req.reply_to_id, from_id)
+    let eff_depth = am_compute_depth(req.depth, origin_opt.clone())
+    if eff_depth >= AM_MAX_DEPTH { return .Err("anti-loop depth limit (${AM_MAX_DEPTH}) reached") }
+    let auto_reply = am_resolve_auto_reply(mut db, origin_opt, from_id)
+    if req.recipients.is_empty() && auto_reply.is_none() { return .Err("missing required argument: recipientAgentIds or to_agent") }
+    let msg_id = make_id("mb")
+    let prompt = am_build_teammate_prompt(from_name, from_id, msg_id, req.expects_reply, req.reply_to_id, req.subject, req.body, clean_paths.view_of())
+    let ctx = AmDispatchCtx {
+        msg_id: msg_id.clone(), from_id: from_id, prompt: prompt, subject: req.subject.clone(), body: req.body.clone(),
+        expects_reply: req.expects_reply, reply_to_id: req.reply_to_id.trim(), new_thread_title: req.new_thread_title.clone(),
+        reply_thread_id: req.reply_thread_id.trim(), depth: eff_depth, ts: ts, db_path: db_path.clone(), opts: opts.clone(),
+    }
+    let (auto_id, auto_tid) = match auto_reply.clone() { .Some((a, t)) => (a.id, t), .None => ("", "") }
+    let seen_ids: Vec<str> = []
+    let out: Vec<AgentMessageDelivery> = []
+    for raw_rcpt in req.recipients {
+        if out.len() >= AM_MAX_RECIPIENTS { break }
+        am_deliver_one_target(mut db, ctx.clone(), raw_rcpt, auto_id, auto_tid, mut seen_ids, mut out)
+    }
+    am_deliver_auto_reply(mut db, ctx, auto_reply, seen_ids.view_of(), mut out)
+    .Ok(AgentMessageSendResult { message_id: msg_id, deliveries: out })
+}
+
+pub fn am_send_message(
+    mut db: bsqlite.Database,
+    db_path: str,
+    req: AgentMessageRequest,
+    ts: i64,
+) -> Result<AgentMessageSendResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let live = rw_is_live_db(db_path)
+    am_send_message_opts(mut db, db_path, req, ts, AgentMessageOpts {
+        dispatch_run: live,
+        stage_only: false,
+        self_bin: if live { resolve_self_bin() } else { "" },
+        load_1m: if live { host_load_1m() } else { 0.0 },
+    })
+}
+
+pub fn am_call_send_message(
+    mut db: bsqlite.Database,
+    db_path: str,
+    args: Option<std.json.Cursor>,
+    ts: i64,
+) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let req = match am_parse_request(mut db, args) {
+        .Ok(r) => r
+        .Err(e) => return (false, e)
+    }
+    match move am_send_message(mut db, db_path, req, ts) {
+        .Ok(res) => (true, am_encode_send_result(res))
+        .Err(e) => (false, e)
+    }
+}
+
+pub fn am_send_message_schema() -> str {
+    r#"{"type":"object","properties":{"recipientAgentIds":{"type":"array","items":{"type":"string"}},"text":{"type":"string"},"expectsReply":{"type":"boolean"},"replyToMessageId":{"type":"string"},"newThreadTitle":{"type":"string"},"paths":{"type":"array","items":{"type":"string"}},"from_agent":{"type":"string"},"to_agent":{"type":"string"},"subject":{"type":"string"},"body":{"type":"string"},"expects_reply":{"type":"boolean"},"reply_to_id":{"type":"string"},"new_thread_title":{"type":"string"},"depth":{"type":"integer"}}}"#
+}
+
+// ---------------------------------------------------------------------------
+// Section Teammates Context Builder (<openbot_section_teammates>)
+// ---------------------------------------------------------------------------
+
+pub fn am_build_section_teammates_prompt(mut db: bsqlite.Database, agent_id: str) -> str needs { std.sys.Fs } {
+    let key = agent_id.trim()
+    if key.is_empty() { return "" }
+    let caller_opt: Option<Agent> = try { agt_resolve(mut db, key)? } catch { _ => .None }
+    let .Some(caller) = caller_opt else { return "" }
+    let sec = caller.section.trim()
+    if sec.is_empty() { return "" }
+    let sec_low = std.text.ascii_lower_str(sec)
+    let all_agents: Vec<Agent> = try { list_agents(mut db)? } catch { _ => [] }
+    let peers: Vec<Agent> = []
+    for ag in all_agents {
+        if ag.id == caller.id || ag.paused { continue }
+        if std.text.ascii_lower_str(ag.section.trim()) == sec_low { peers.push(ag.clone()) }
+    }
+    if peers.is_empty() { return "" }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("section", sec)
+    w.key("agents")
+    w.begin_array()
+    for p in peers {
+        w.begin_object()
+        w.field_str("id", p.id)
+        w.field_str("name", p.name)
+        w.field_str("title", p.title)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    "<openbot_section_teammates>\n${w.finish()}\n</openbot_section_teammates>"
+}
+
+// ---------------------------------------------------------------------------
+// HTTP Route Handler (Wired from src/server.blood)
+// ---------------------------------------------------------------------------
+
+pub fn handle_agent_messaging_route(
+    mut db: bsqlite.Database,
+    req: HttpRequest,
+    db_path: str,
+) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    if req.method == "POST" && req.path == "/api/messages/send" {
+        if req.body.trim().is_empty() {
+            return .Some(http_error(400u16, "JSON body is required"))
+        }
+        let raw: [u8] = req.body
+        let (ok, payload) = am_call_send_message(mut db, db_path, .Some(std.json.Cursor.new(raw)), now_ms())
+        if ok { return .Some(http_json(200u16, "OK", payload)) }
+        return .Some(http_error(400u16, payload))
+    }
+    if req.method == "GET" && req.path == "/api/messages/deliveries" {
+        let aid = query_param(req.query, "agent_id")
+        let lim = s04_parse_i64_or(query_param(req.query, "limit"), 50i64)
+        return .Some(s04_ok_json(list_message_deliveries(mut db, aid, lim)?))
+    }
+    .None
+}

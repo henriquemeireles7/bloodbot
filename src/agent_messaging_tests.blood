@@ -1,0 +1,346 @@
+namespace bloodbot
+
+// ---------------------------------------------------------------------------
+// Reactive Agent-to-Agent Messaging Tests:
+// OpenBot & Legacy Send Compatibility, Delivery Audit Table, Side Threads,
+// Paused/Unknown Handling, High-Load Guard, Path Security, Reply-to-Sender
+// Lineage + Anti-Loop Depth Cap, Section Teammates Block & HTTP Routes
+// ---------------------------------------------------------------------------
+
+priv fn amt_seed_agent(
+    mut db: bsqlite.Database,
+    id: str,
+    name: str,
+    title: str,
+    section: str,
+    paused: bool,
+) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    upsert_agent(mut db, Agent {
+        id: id.clone(),
+        name: name.clone(),
+        title: title.clone(),
+        provider: "mock",
+        model: "mock-v1",
+        workspace: ".",
+        instructions: "Reply briefly.",
+        section: section.clone(),
+        paused: paused,
+        browser_enabled: false,
+        created_ms: 1000i64,
+        updated_ms: 1000i64,
+    })?
+}
+
+priv fn amt_cursor(json: str) -> Option<std.json.Cursor> {
+    let raw: [u8] = json
+    .Some(std.json.Cursor.new(raw))
+}
+
+test "agent_messaging ensure_agent_msg_tables is idempotent and supports OpenBot send_message format" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+
+        ensure_agent_msg_tables(mut db)?
+        ensure_agent_msg_tables(mut db)?
+
+        amt_seed_agent(mut db, "ag_ceo", "CEO", "Founder CEO", "Core", false)?
+        amt_seed_agent(mut db, "ag_builder", "Builder", "App Engineer", "Core", false)?
+        amt_seed_agent(mut db, "ag_paused", "Sleepy", "Paused Bot", "Core", true)?
+
+        let payload = """
+            {
+                "from_agent": "ag_ceo",
+                "recipientAgentIds": ["ag_builder", "Builder", "ag_paused", "ghost_agent"],
+                "text": "Please implement the wake queue.",
+                "newThreadTitle": "Wake Queue Sprint",
+                "paths": ["/tmp/spec.md", "src/agent_messaging.blood"]
+            }
+        """
+        let (ok, resp) = am_call_send_message(mut db, ":memory:", amt_cursor(payload), 2000i64)
+        assert ok
+        assert resp.contains("\"messageId\":\"mb_")
+        assert resp.contains("\"recipientAgentId\":\"ag_builder\"")
+        assert resp.contains("\"recipientName\":\"Builder\"")
+        assert resp.contains("\"status\":\"queued\"")
+        assert resp.contains("\"recipientAgentId\":\"ag_paused\"")
+        assert resp.contains("\"status\":\"paused\"")
+        assert resp.contains("\"recipientAgentId\":\"ghost_agent\"")
+        assert resp.contains("\"status\":\"not_found\"")
+
+        // Verify Builder got a fresh side thread titled "Wake Queue Sprint" and deduped once.
+        let threads = list_threads(mut db, "ag_builder")?
+        assert threads.len() == 1u64
+        assert threads[0u64].title == "Wake Queue Sprint"
+
+        // Verify mailbox persisted with expectsReply defaulted to true for OpenBot recipientAgentIds.
+        let mb = list_mailbox(mut db, "ag_builder", true)?
+        assert mb.len() == 1u64
+        assert mb[0u64].from_agent == "ag_ceo"
+        assert mb[0u64].expects_reply
+        assert mb[0u64].body == "Please implement the wake queue."
+
+        // Verify delivery records stored for inspection.
+        let delivs = list_message_deliveries(mut db, "ag_builder", 10i64)?
+        assert delivs.len() == 1u64
+        assert delivs[0u64].expects_reply
+        assert delivs[0u64].thread_id == threads[0u64].id
+        assert delivs[0u64].status == "queued"
+    }
+}
+
+test "agent_messaging legacy to_agent and body format defaults expects_reply false and reuses active thread" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+
+        amt_seed_agent(mut db, "ag_ops", "Ops", "Operations", "Infra", false)?
+        create_thread(mut db, Thread {
+            id: "th_ops_main",
+            agent_id: "ag_ops",
+            title: "Ops Main",
+            status: "idle",
+            created_ms: 500i64,
+            updated_ms: 900i64,
+        })?
+
+        let payload = "{\"to_agent\":\"ops\",\"body\":\"Disk check passed.\"}"
+        let (ok, resp) = am_call_send_message(mut db, ":memory:", amt_cursor(payload), 3000i64)
+        assert ok
+        assert resp.contains("\"recipientAgentId\":\"ag_ops\"")
+        assert resp.contains("\"threadId\":\"th_ops_main\"")
+
+        let delivs = list_message_deliveries(mut db, "ag_ops", 10i64)?
+        assert delivs.len() == 1u64
+        assert !delivs[0u64].expects_reply
+        assert delivs[0u64].from_agent == "agent"
+        assert delivs[0u64].thread_id == "th_ops_main"
+
+        // Did not create an extra thread when newThreadTitle was absent.
+        let threads = list_threads(mut db, "ag_ops")?
+        assert threads.len() == 1u64
+    }
+}
+
+test "agent_messaging caps recipients at 10 validates paths and enforces high load guard" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+
+        // Path validation blocks traversal and secret paths.
+        assert am_validate_paths(["../secret.txt"], "/tmp/bb").is_err()
+        assert am_validate_paths(["/home/user/.ssh/id_rsa"], "/tmp/bb").is_err()
+        assert am_validate_paths(["/tmp/bb/.vault.key"], "/tmp/bb").is_err()
+        assert am_validate_paths([".env"], "/tmp/bb").is_err()
+        let ok_paths = am_validate_paths(["/tmp/notes.md", "src/main.blood", "/tmp/notes.md"], "/tmp/bb")
+        assert ok_paths.is_ok()
+        if ok_paths is .Ok(ps) { assert ps.len() == 2u64 }
+
+        // Seed 12 agents and send to all 12 via OpenBot array -> capped at 10.
+        let ids: Vec<str> = []
+        for i in 0i64..12i64 {
+            let aid = "ag_cap_${i}"
+            amt_seed_agent(mut db, aid, "Agent ${i}", "Worker", "Pool", false)?
+            ids.push(aid)
+        }
+        let req = AgentMessageRequest {
+            from_agent: "founder",
+            recipients: ids,
+            body: "Broadcast check",
+            expects_reply: false,
+        }
+        let res_high = am_send_message_opts(mut db, ":memory:", req, 4000i64, AgentMessageOpts {
+            dispatch_run: true,
+            stage_only: false,
+            load_1m: WRK_LOAD_GUARD_LIMIT + 1.5,
+        })
+        assert res_high.is_ok()
+        if res_high is .Ok(r) {
+            assert r.deliveries.len() == AM_MAX_RECIPIENTS
+            for d in r.deliveries {
+                assert d.status == "queued_high_load"
+                assert d.run_id.is_empty()
+            }
+        }
+    }
+}
+
+test "agent_messaging replyToMessageId routes reply to sender thread and enforces anti-loop depth cap" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+
+        amt_seed_agent(mut db, "ag_ceo", "CEO", "Lead", "Core", false)?
+        amt_seed_agent(mut db, "ag_dev", "Dev", "Engineer", "Core", false)?
+        amt_seed_agent(mut db, "ag_qa", "QA", "Tester", "Core", false)?
+        create_thread(mut db, Thread {
+            id: "th_ceo_origin",
+            agent_id: "ag_ceo",
+            title: "CEO Origin Thread",
+            status: "idle",
+            created_ms: 100i64,
+            updated_ms: 100i64,
+        })?
+
+        // Depth 0: CEO -> Dev (expects_reply: true, reply_thread_id: th_ceo_origin).
+        let r0 = am_send_message_opts(mut db, ":memory:", AgentMessageRequest {
+            from_agent: "ag_ceo",
+            recipients: ["ag_dev"],
+            body: "Build feature A",
+            expects_reply: true,
+            reply_thread_id: "th_ceo_origin",
+            depth: 0i64,
+        }, 5000i64, AgentMessageOpts { stage_only: true, load_1m: 1.0 })
+        assert r0.is_ok()
+        let msg0 = match r0 { .Ok(v) => v, .Err(_) => AgentMessageSendResult {} }
+        assert msg0.deliveries.len() == 1u64
+        assert msg0.deliveries[0u64].status == "woken"
+        assert !msg0.deliveries[0u64].run_id.is_empty()
+
+        // Depth 1: Dev replies with replyToMessageId to QA -> also auto-routes reply back to CEO's th_ceo_origin!
+        let r1 = am_send_message_opts(mut db, ":memory:", AgentMessageRequest {
+            from_agent: "ag_dev",
+            recipients: ["ag_qa"],
+            body: "Feature A ready for verification",
+            expects_reply: true,
+            reply_to_id: msg0.message_id.clone(),
+            depth: 0i64,
+        }, 5100i64, AgentMessageOpts { stage_only: true, load_1m: 1.0 })
+        assert r1.is_ok()
+        let msg1 = match r1 { .Ok(v) => v, .Err(_) => AgentMessageSendResult {} }
+        assert msg1.deliveries.len() == 2u64
+        assert msg1.deliveries[0u64].recipient_agent_id == "ag_qa"
+        assert msg1.deliveries[1u64].recipient_agent_id == "ag_ceo"
+        assert msg1.deliveries[1u64].thread_id == "th_ceo_origin"
+        assert msg1.deliveries[1u64].status == "woken"
+
+        let ceo_delivs = list_message_deliveries(mut db, "ag_ceo", 10i64)?
+        assert ceo_delivs.len() == 1u64
+        assert ceo_delivs[0u64].reply_to_id == msg0.message_id
+        assert ceo_delivs[0u64].depth == 1i64
+        assert ceo_delivs[0u64].thread_id == "th_ceo_origin"
+
+        // Explicit depth >= 4 is rejected by anti-loop guard.
+        let r_cap = am_send_message_opts(mut db, ":memory:", AgentMessageRequest {
+            from_agent: "ag_ceo",
+            recipients: ["ag_dev"],
+            body: "Looping ping",
+            depth: AM_MAX_DEPTH,
+        }, 5200i64, AgentMessageOpts { stage_only: true, load_1m: 1.0 })
+        assert r_cap.is_err()
+
+        // Chained reply depth 3 -> next hop reaches depth 4 and is blocked!
+        let r3 = am_send_message_opts(mut db, ":memory:", AgentMessageRequest {
+            from_agent: "ag_ceo",
+            recipients: ["ag_dev"],
+            body: "Hop 3",
+            expects_reply: true,
+            depth: 3i64,
+        }, 5300i64, AgentMessageOpts { stage_only: true, load_1m: 1.0 })
+        assert r3.is_ok()
+        let msg3 = match r3 { .Ok(v) => v, .Err(_) => AgentMessageSendResult {} }
+
+        let r4 = am_send_message_opts(mut db, ":memory:", AgentMessageRequest {
+            from_agent: "ag_dev",
+            recipients: ["ag_ceo"],
+            body: "Hop 4 must stop",
+            reply_to_id: msg3.message_id,
+            depth: 0i64,
+        }, 5400i64, AgentMessageOpts { stage_only: true, load_1m: 1.0 })
+        assert r4.is_err()
+    }
+}
+
+test "agent_messaging am_build_section_teammates_prompt renders OpenBot teammate block" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+
+        amt_seed_agent(mut db, "ag_ceo", "CEO", "Founder CEO", "Core", false)?
+        amt_seed_agent(mut db, "ag_cto", "CTO", "Tech Lead", "Core", false)?
+        amt_seed_agent(mut db, "ag_coo", "COO", "Ops Lead", "Core", false)?
+        amt_seed_agent(mut db, "ag_paused", "Retired", "Old Bot", "Core", true)?
+        amt_seed_agent(mut db, "ag_other", "Design", "Designer", "Apps", false)?
+        amt_seed_agent(mut db, "ag_nosec", "Solo", "Lone Wolf", "", false)?
+
+        let block = am_build_section_teammates_prompt(mut db, "ag_ceo")
+        assert block.starts_with("<openbot_section_teammates>\n")
+        assert block.ends_with("\n</openbot_section_teammates>")
+        assert block.contains("\"section\":\"Core\"")
+        assert block.contains("\"id\":\"ag_cto\"")
+        assert block.contains("\"name\":\"CTO\"")
+        assert block.contains("\"title\":\"Tech Lead\"")
+        assert block.contains("\"id\":\"ag_coo\"")
+        assert !block.contains("ag_ceo")
+        assert !block.contains("ag_paused")
+        assert !block.contains("ag_other")
+
+        // Empty section or lone agent in section returns empty string.
+        assert am_build_section_teammates_prompt(mut db, "ag_nosec").is_empty()
+        assert am_build_section_teammates_prompt(mut db, "ag_other").is_empty()
+        assert am_build_section_teammates_prompt(mut db, "nonexistent").is_empty()
+    }
+}
+
+test "agent_messaging HTTP routes handle POST send and GET deliveries" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+
+        amt_seed_agent(mut db, "ag_cto", "CTO", "Tech Lead", "Core", false)?
+        amt_seed_agent(mut db, "ag_dev", "Dev", "Builder", "Core", false)?
+
+        // Unmatched route returns .None.
+        let miss = handle_agent_messaging_route(mut db, HttpRequest { method: "GET", path: "/api/other", query: "" }, ":memory:")?
+        assert miss.is_none()
+
+        // Empty body -> 400.
+        let bad = handle_agent_messaging_route(mut db, HttpRequest { method: "POST", path: "/api/messages/send", query: "", body: "" }, ":memory:")?
+        assert bad is .Some(r) && r.status == 400u16
+
+        // Invalid path traversal -> 400.
+        let bad_path = handle_agent_messaging_route(mut db, HttpRequest {
+            method: "POST",
+            path: "/api/messages/send",
+            query: "",
+            body: "{\"recipientAgentIds\":[\"ag_dev\"],\"text\":\"hi\",\"paths\":[\"../../etc/passwd\"]}",
+        }, ":memory:")?
+        assert bad_path is .Some(r) && r.status == 400u16
+
+        // Valid POST /api/messages/send -> 200 with OpenBot response JSON.
+        let send_res = handle_agent_messaging_route(mut db, HttpRequest {
+            method: "POST",
+            path: "/api/messages/send",
+            query: "",
+            body: "{\"from_agent\":\"ag_cto\",\"recipientAgentIds\":[\"ag_dev\"],\"text\":\"Run benchmarks\",\"expectsReply\":true,\"newThreadTitle\":\"Benchmarks\"}",
+        }, ":memory:")?
+        assert send_res is .Some(r) && r.status == 200u16 && r.body.contains("\"messageId\":\"mb_") && r.body.contains("\"recipientAgentId\":\"ag_dev\"")
+
+        // GET /api/messages/deliveries?agent_id=ag_dev&limit=10 -> 200 with delivery list.
+        let list_res = handle_agent_messaging_route(mut db, HttpRequest {
+            method: "GET",
+            path: "/api/messages/deliveries",
+            query: "agent_id=ag_dev&limit=10",
+        }, ":memory:")?
+        assert list_res is .Some(r) && r.status == 200u16 && r.body.contains("\"to_agent\":\"ag_dev\"") && r.body.contains("\"from_agent\":\"ag_cto\"")
+
+        // Filtered to another agent returns empty array.
+        let empty_res = handle_agent_messaging_route(mut db, HttpRequest {
+            method: "GET",
+            path: "/api/messages/deliveries",
+            query: "agent_id=ag_cto&limit=10",
+        }, ":memory:")?
+        assert empty_res is .Some(r) && r.status == 200u16 && r.body == "[]"
+
+        // Prompt builder formatting smoke check.
+        let p_yes = am_build_teammate_prompt("CTO", "ag_cto", "mb_42", true, "mb_10", "Perf", "Check P99", ["/tmp/bench.json"])
+        assert p_yes.contains("Message from teammate CTO (ag_cto). Message ID: mb_42. Expects reply: yes. Reply with replyToMessageId \"mb_42\".")
+        assert p_yes.contains("In reply to message: mb_10")
+        assert p_yes.contains("Context files:\n- /tmp/bench.json")
+        assert p_yes.contains("Check P99")
+
+        // MCP tool schema exposes both OpenBot and legacy argument names.
+        let schema = am_send_message_schema()
+        assert schema.contains("\"recipientAgentIds\"") && schema.contains("\"expectsReply\"") && schema.contains("\"replyToMessageId\"") && schema.contains("\"newThreadTitle\"") && schema.contains("\"to_agent\"")
+    }
+}
