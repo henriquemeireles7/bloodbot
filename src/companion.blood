@@ -235,21 +235,23 @@ priv fn comp_read_capped(path: str, max_bytes: u64) -> Result<(str, bool), str> 
     .Ok((std.text.from_utf8_lossy(buf.view_of()), truncated))
 }
 
-priv fn comp_handle_run(body: str, workspace: str) -> CompHttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+/// Validates a /run body and builds its jailed, scrubbed shell command.
+/// Shared by the inline runner and the poll loop's async runner.
+priv fn comp_prepare_run(body: str, workspace: str) -> Result<(std.sys.Command, str), CompHttpResponse> needs { std.sys.Fs, std.sys.Env } {
     let cmd_str = comp_json_str(body, "cmd", "").trim()
     if cmd_str.is_empty() { cmd_str = comp_json_str(body, "command", "").trim() }
     if cmd_str.is_empty() {
-        return comp_resp_err(400u16, "cmd is required")
+        return .Err(comp_resp_err(400u16, "cmd is required"))
     }
     let cwd_raw = comp_json_str(body, "cwd", ".")
     let resolved_cwd = match comp_resolve_jailed_path(workspace, cwd_raw) {
         .Ok(p) => p
-        .Err(msg) => return comp_resp_err(403u16, msg)
+        .Err(msg) => return .Err(comp_resp_err(403u16, msg))
     }
 
     let risk = classify_command_risk(cmd_str)
     if risk == "high" {
-        return comp_resp_err(403u16, "blocked high-risk command")
+        return .Err(comp_resp_err(403u16, "blocked high-risk command"))
     }
 
     let cmd = std.sys.command("sh") // clot-ok: companion shell runner calls scrub_child_env with token auth and timeout
@@ -258,12 +260,11 @@ priv fn comp_handle_run(body: str, workspace: str) -> CompHttpResponse needs { s
     scrub_child_env(mut cmd)
     std.sys.in_dir(mut cmd, resolved_cwd)
     std.sys.timeout(mut cmd, COMP_CMD_TIMEOUT_NS)
+    .Ok((move cmd, risk))
+}
 
-    let out = try {
-        std.sys.Process.run_status(cmd)?
-    } catch {
-        std.sys.IoError { kind, path } => return comp_resp_err(500u16, "failed to execute command: ${kind} (${path})")
-    }
+/// The /run reply for a finished (or killed) command.
+priv fn comp_run_reply(move out: std.sys.Output, risk: str) -> CompHttpResponse {
     let code: i64 = match out.status {
         .Code { code } => code.to_i64()
         .Signal { number } => 0 - number.to_i64()
@@ -276,8 +277,21 @@ priv fn comp_handle_run(body: str, workspace: str) -> CompHttpResponse needs { s
         stderr: out.stderr,
         exit_code: code,
         timed_out: out.timed_out,
-        risk: risk,
+        risk: risk.clone(),
     }))
+}
+
+priv fn comp_handle_run(body: str, workspace: str) -> CompHttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let (cmd, risk) = match comp_prepare_run(body, workspace) {
+        .Ok(pair) => pair
+        .Err(res) => return res
+    }
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { kind, path } => return comp_resp_err(500u16, "failed to execute command: ${kind} (${path})")
+    }
+    comp_run_reply(out, risk)
 }
 
 priv fn comp_handle_read(body: str, workspace: str) -> CompHttpResponse needs { std.sys.Fs } {

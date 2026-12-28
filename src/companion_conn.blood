@@ -122,50 +122,114 @@ priv fn comp_respond(req: CompHttpRequest, cfg: CompServeCfg) -> CompHttpRespons
     if cfg.allow_cu { comp_handle_request_opts(req, cfg.token, cfg.workspace, true) } else { comp_handle_request(req, cfg.token, cfg.workspace) }
 }
 
-/// Drives reads and replies on `conn`. True: keep it parked in the poller.
-priv fn comp_drive_nb(conn: std.os.Fd, mut st: ConnReadBuf, cfg: CompServeCfg) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock } {
+priv enum CompDrive {
+    Keep
+    Close
+    Run(CompRunReq)
+}
+
+/// Drives reads and replies on `conn`: park it, close it, or start a /run.
+priv fn comp_drive_nb(conn: std.os.Fd, mut st: ConnReadBuf, cfg: CompServeCfg) -> CompDrive needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock } {
     let bursts = 0i64
     while bursts < 16i64 {
         match move comp_read_step(conn, mut st, now_ms()) {
-            .NeedMore => return true
-            .Closed => return false
+            .NeedMore => return .Keep
+            .Closed => return .Close
             .Error(res) => {
                 let _ = comp_send_reply(conn, res, false)
-                return false
+                return .Close
             }
             .Ready(req, ka) => {
+                if comp_run_route(req, cfg, ka) is .Some(run) { return .Run(move run) }
                 let res = comp_respond(req, cfg)
-                if !comp_send_reply(conn, res, ka) { return false }
+                if !comp_send_reply(conn, res, ka) { return .Close }
                 bursts += 1i64
                 if !st.buf.is_empty() { continue }
                 let more = try { std.sys.Net.readable(conn)? } catch { std.sys.IoError { .. } => 0u64 }
-                if more == 0u64 { return true }
+                if more == 0u64 { return .Keep }
             }
         }
     }
-    true
+    .Keep
 }
 
-priv fn comp_take_conn(mut p: std.sys.Poller, mut idle: Vec<IdleConn>, move conn: std.os.Fd, cfg: CompServeCfg) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll } {
+/// Parks, closes, or hands `conn` to a new /run job after a drive.
+priv fn comp_after_drive(
+    mut p: std.sys.Poller, mut idle: Vec<IdleConn>, mut jobs: Vec<CompRunJob>,
+    move conn: std.os.Fd, move rd: ConnReadBuf, move step: CompDrive,
+) needs { std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    match move step {
+        .Keep => park_conn_state(mut p, mut idle, move conn, move rd)
+        .Close => std.sys.Net.close_quiet(move conn)
+        .Run(run) => {
+            let CompRunReq { cmd, risk, ka } = move run
+            if jobs.len() >= COMP_MAX_RUN_JOBS {
+                let _ = comp_send_reply(conn, comp_resp_err(503u16, "companion busy: too many running commands"), false)
+                std.sys.Net.close_quiet(move conn)
+                return
+            }
+            match move comp_run_spawn(cmd) {
+                .Ok(child) => jobs.push(CompRunJob {
+                    raw: std.os.into_raw(move conn), rd: move rd, ka: ka, child: move child, risk: risk, started_ms: now_ms(),
+                })
+                .Err(res) => {
+                    if comp_send_reply(conn, res, ka) { park_conn_state(mut p, mut idle, move conn, move rd) } else { std.sys.Net.close_quiet(move conn) }
+                }
+            }
+        }
+    }
+}
+
+priv fn comp_take_conn(mut p: std.sys.Poller, mut idle: Vec<IdleConn>, mut jobs: Vec<CompRunJob>, move conn: std.os.Fd, cfg: CompServeCfg) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll } {
     let _nb = try std.sys.Net.set_nonblocking(conn, true)
     let rd = ConnReadBuf {}
-    if !comp_drive_nb(conn, mut rd, cfg) {
-        std.sys.Net.close_quiet(move conn)
-        return
-    }
-    park_conn_state(mut p, mut idle, move conn, move rd)
+    let step = comp_drive_nb(conn, mut rd, cfg)
+    comp_after_drive(mut p, mut idle, mut jobs, move conn, move rd, move step)
 }
 
-priv fn comp_serve_ready(mut p: std.sys.Poller, mut idle: Vec<IdleConn>, raw: i32, cfg: CompServeCfg) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll } {
+priv fn comp_serve_ready(mut p: std.sys.Poller, mut idle: Vec<IdleConn>, mut jobs: Vec<CompRunJob>, raw: i32, cfg: CompServeCfg) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll } {
     let .Some(idx) = idle_index(idle.view_of(), raw) else { return }
     let conn = std.os.from_raw(raw)
-    if !comp_drive_nb(conn, mut idle[idx].rd, cfg) {
-        drop_idle(mut p, mut idle, raw)
-        std.sys.Net.close_quiet(move conn)
+    let step = comp_drive_nb(conn, mut idle[idx].rd, cfg)
+    if step is .Keep {
+        let _keep_raw = std.os.into_raw(move conn)
+        idle[idx].since_ms = now_ms()
         return
     }
-    let _keep_raw = std.os.into_raw(move conn)
-    idle[idx].since_ms = now_ms()
+    try { std.sys.Poll.deregister(mut p, raw)? } catch { std.sys.IoError { .. } => () }
+    let gone: Option<IdleConn> = try { .Some(idle.remove(idx)?) } catch { std.NotFound { .. } => .None }
+    let rd = match move gone {
+        .Some(ic) => move ic.rd
+        .None => ConnReadBuf {}
+    }
+    comp_after_drive(mut p, mut idle, mut jobs, move conn, move rd, move step)
+}
+
+/// Pumps every running /run once and answers the finished ones.
+priv fn comp_pump_jobs(mut p: std.sys.Poller, mut idle: Vec<IdleConn>, mut jobs: Vec<CompRunJob>, cfg: CompServeCfg) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    let i = 0u64
+    while i < jobs.len() {
+        let state = comp_job_step(mut jobs[i], now_ms())
+        if state is .Running {
+            i = i + 1u64
+            continue
+        }
+        let taken: Option<CompRunJob> = try { .Some(jobs.remove(i)?) } catch { std.NotFound { .. } => .None }
+        let .Some(job) = move taken else { return }
+        let CompRunJob { raw, rd, ka, child, risk, started_ms, out, err, .. } = move job
+        let conn = std.os.from_raw(raw)
+        let .Some(res) = comp_job_reply(move child, state, out, err, risk, started_ms) else {
+            std.sys.Net.close_quiet(move conn)
+            continue
+        }
+        if !comp_send_reply(conn, res, ka) {
+            std.sys.Net.close_quiet(move conn)
+            continue
+        }
+        // Serve requests the client pipelined behind the /run, then park.
+        let step = comp_drive_nb(conn, mut rd, cfg)
+        comp_after_drive(mut p, mut idle, mut jobs, move conn, move rd, move step)
+    }
 }
 
 priv fn comp_expire_idle(mut p: std.sys.Poller, mut idle: Vec<IdleConn>, now: i64) needs { std.sys.Net, std.sys.Poll } {
@@ -181,25 +245,35 @@ priv fn comp_poll_loop(listener: std.os.Fd, cfg: CompServeCfg) -> bool needs { s
     let .Some(p) = open_listener_poller(listener) else { return false }
     defer { try { std.sys.Poll.close(mut p)? } catch { std.sys.IoError { .. } => () } }
     let idle = Vec.new<IdleConn>()
+    let jobs = Vec.new<CompRunJob>()
     let evs = Vec.with_capacity<std.sys.PollEvent>(64u64)
     loop {
         let now = now_ms()
         let budget = wait_budget_ns(idle.view_of(), now, now)
+        if !jobs.is_empty() { budget = std.num.min(budget, comp_job_tick_ns(jobs.view_of(), now)) }
         let _n = try { std.sys.Poll.wait(mut p, mut evs, .Some(budget))? } catch { std.sys.IoError { .. } => 0u64 }
         let i = 0u64
         while i < evs.len() {
             let ev = evs[i]
             i = i + 1u64
             if ev.token.raw != LISTEN_TOKEN {
-                comp_serve_ready(mut p, mut idle, (ev.token.raw - 1u64).to_i32(), cfg)
+                comp_serve_ready(mut p, mut idle, mut jobs, (ev.token.raw - 1u64).to_i32(), cfg)
                 continue
             }
             let got: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch {
-                std.sys.IoError { kind, .. } => { if kind is .Invalid { return true }; .None }
+                std.sys.IoError { kind, .. } => {
+                    if kind is .Invalid {
+                        comp_abort_jobs(move jobs)
+                        return true
+                    }
+                    .None
+                }
             }
-            match move got { .Some(conn) => comp_take_conn(mut p, mut idle, move conn, cfg), .None => {} }
+            match move got { .Some(conn) => comp_take_conn(mut p, mut idle, mut jobs, move conn, cfg), .None => {} }
         }
+        if !jobs.is_empty() { comp_pump_jobs(mut p, mut idle, mut jobs, cfg) }
         comp_expire_idle(mut p, mut idle, now_ms())
     }
+    comp_abort_jobs(move jobs)
     true
 }

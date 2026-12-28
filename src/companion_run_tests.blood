@@ -1,0 +1,164 @@
+namespace bloodbot
+
+// cl-3082: a long companion /run no longer blocks the poll loop. The shell
+// runs as a pumped child; other clients are served meanwhile; a keep-alive
+// client that hangs up cancels it; a half-closing Connection: close client
+// (bloodbot's own) still gets its answer; past the cap callers get 503.
+
+priv fn crt_post_run(token: str, body: str, close: bool) -> str {
+    let conn_hdr = if close { "Connection: close\r\n" } else { "" }
+    "POST /run HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer ${token}\r\n${conn_hdr}Content-Length: ${body.len()}\r\n\r\n${body}"
+}
+
+priv fn crt_run_req(cmd: str, close: bool) -> str {
+    crt_post_run("tok", "{\"cmd\":\"${cmd}\"}", close)
+}
+
+// Accepts one client that sent `wire` and hands it to the loop's take path.
+priv fn crt_take(lis: std.os.Fd, port: u16, wire: str, mut p: std.sys.Poller, mut idle: Vec<IdleConn>, mut jobs: Vec<CompRunJob>, cfg: CompServeCfg) -> Option<std.os.Fd> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    let .Some(cli) = cct_loopback(port) else { return .None }
+    let _sent = try std.sys.Net.send(cli, std.bytes.of_str(wire).view_of())
+    let srv: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(lis)?) } catch { _ => .None }
+    match move srv {
+        .Some(s) => comp_take_conn(mut p, mut idle, mut jobs, move s, cfg)
+        .None => {}
+    }
+    .Some(move cli)
+}
+
+priv fn crt_pump_until_idle(mut p: std.sys.Poller, mut idle: Vec<IdleConn>, mut jobs: Vec<CompRunJob>, cfg: CompServeCfg, max_ms: i64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    let t0 = now_ms()
+    while !jobs.is_empty() && now_ms() - t0 < max_ms {
+        comp_pump_jobs(mut p, mut idle, mut jobs, cfg)
+        std.time.sleep(std.time.millis(2i64))
+    }
+}
+
+priv fn crt_drop_idle_all(mut p: std.sys.Poller, mut idle: Vec<IdleConn>) needs { std.sys.Net, std.sys.Poll } {
+    while !idle.is_empty() {
+        let raw = idle[0u64].raw
+        drop_idle(mut p, mut idle, raw)
+        std.sys.Net.close_quiet(move std.os.from_raw(raw))
+    }
+}
+
+test "companion run: a 1 s /run does not block /health; half-closing client gets its output" {
+    provide { std.sys.Host } {
+        let lis = std.sys.Net.listen(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0u16 }, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move lis)
+        let port = std.sys.Net.local_port(lis)?
+        let cfg = CompServeCfg { token: "tok", workspace: ".", allow_cu: false }
+        let .Some(p) = open_listener_poller(lis) else { assert false; return }
+        defer { try { std.sys.Poll.close(mut p)? } catch { std.sys.IoError { .. } => () } }
+        let idle = Vec.new<IdleConn>()
+        let jobs = Vec.new<CompRunJob>()
+
+        let t0 = now_ms()
+        let .Some(cli_run) = crt_take(lis, port, crt_run_req("sleep 1; echo done; echo oops 1>&2", true), mut p, mut idle, mut jobs, cfg) else { assert false; comp_abort_jobs(move jobs); return }
+        defer std.sys.Net.close_quiet(move cli_run)
+        let _sh = try std.sys.Net.shutdown_write(cli_run)
+        // The take path returned at once and parked the command as a job.
+        assert now_ms() - t0 < 500i64
+        assert jobs.len() == 1u64
+
+        // A second client is answered while the command still runs.
+        let t1 = now_ms()
+        let .Some(cli_h) = crt_take(lis, port, "GET /health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", mut p, mut idle, mut jobs, cfg) else { assert false; comp_abort_jobs(move jobs); return }
+        defer std.sys.Net.close_quiet(move cli_h)
+        let resp_h = cct_read_all(cli_h)
+        assert resp_h.starts_with("HTTP/1.1 200 ") && resp_h.contains("\"role\":\"companion\"")
+        assert now_ms() - t1 < 500i64
+        assert jobs.len() == 1u64
+
+        // Its own EOF (half-close) is not a hang-up: the output still arrives.
+        crt_pump_until_idle(mut p, mut idle, mut jobs, cfg, 5_000i64)
+        assert jobs.is_empty()
+        let resp = cct_read_all(cli_run)
+        assert resp.starts_with("HTTP/1.1 200 ") && resp.contains("Connection: close")
+        assert resp.contains("\"stdout\":\"done\\n\"") && resp.contains("\"stderr\":\"oops\\n\"") && resp.contains("\"exit_code\":0")
+        crt_drop_idle_all(mut p, mut idle)
+        comp_abort_jobs(move jobs)
+    }
+}
+
+test "companion run: a keep-alive client that hangs up kills the command; keep-alive answers then serves pipelined" {
+    provide { std.sys.Host } {
+        let lis = std.sys.Net.listen(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0u16 }, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move lis)
+        let port = std.sys.Net.local_port(lis)?
+        let cfg = CompServeCfg { token: "tok", workspace: ".", allow_cu: false }
+        let .Some(p) = open_listener_poller(lis) else { assert false; return }
+        defer { try { std.sys.Poll.close(mut p)? } catch { std.sys.IoError { .. } => () } }
+        let idle = Vec.new<IdleConn>()
+        let jobs = Vec.new<CompRunJob>()
+
+        let .Some(cli) = crt_take(lis, port, crt_run_req("sleep 20", false), mut p, mut idle, mut jobs, cfg) else { assert false; comp_abort_jobs(move jobs); return }
+        assert jobs.len() == 1u64
+        std.sys.Net.close_quiet(move cli)
+        let t0 = now_ms()
+        crt_pump_until_idle(mut p, mut idle, mut jobs, cfg, 3_000i64)
+        assert jobs.is_empty()
+        assert now_ms() - t0 < 1_000i64
+
+        // Keep-alive: the /run reply comes first, then the pipelined /health.
+        let wire = "${crt_run_req("echo ka", false)}GET /health HTTP/1.1\r\nHost: x\r\n\r\n"
+        let .Some(cli2) = crt_take(lis, port, wire, mut p, mut idle, mut jobs, cfg) else { assert false; comp_abort_jobs(move jobs); return }
+        defer std.sys.Net.close_quiet(move cli2)
+        crt_pump_until_idle(mut p, mut idle, mut jobs, cfg, 3_000i64)
+        assert jobs.is_empty() && idle.len() == 1u64
+        crt_drop_idle_all(mut p, mut idle)
+        let got = cct_read_all(cli2)
+        let run_at: Option<u64> = try { .Some(got.find("\"stdout\":\"ka\\n\"")?) } catch { NotFound { .. } => .None }
+        let health_at: Option<u64> = try { .Some(got.find("\"role\":\"companion\"")?) } catch { NotFound { .. } => .None }
+        assert run_at.is_some() && health_at.is_some()
+        assert (run_at ?? 0u64) < (health_at ?? 0u64)
+        assert cct_count(got, "Connection: keep-alive\r\n") == 2u64
+        comp_abort_jobs(move jobs)
+    }
+}
+
+test "companion run: past the job cap callers get 503; bad and unauthorized /run stay inline" {
+    provide { std.sys.Host } {
+        let lis = std.sys.Net.listen(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0u16 }, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move lis)
+        let port = std.sys.Net.local_port(lis)?
+        let cfg = CompServeCfg { token: "tok", workspace: ".", allow_cu: false }
+        let .Some(p) = open_listener_poller(lis) else { assert false; return }
+        defer { try { std.sys.Poll.close(mut p)? } catch { std.sys.IoError { .. } => () } }
+        let idle = Vec.new<IdleConn>()
+        let jobs = Vec.new<CompRunJob>()
+        let clis = Vec.new<std.os.Fd>()
+        let n = 0u64
+        while n < COMP_MAX_RUN_JOBS {
+            match move crt_take(lis, port, crt_run_req("sleep 20", true), mut p, mut idle, mut jobs, cfg) {
+                .Some(c) => clis.push(move c)
+                .None => {}
+            }
+            n += 1u64
+        }
+        assert jobs.len() == COMP_MAX_RUN_JOBS
+        let .Some(over) = crt_take(lis, port, crt_run_req("echo hi", true), mut p, mut idle, mut jobs, cfg) else { assert false; comp_abort_jobs(move jobs); return }
+        defer std.sys.Net.close_quiet(move over)
+        assert cct_read_all(over).starts_with("HTTP/1.1 503 ")
+        assert jobs.len() == COMP_MAX_RUN_JOBS
+
+        // Inline answers, no job: wrong token (401), empty cmd (400), jail escape (403).
+        let bad: Vec<str> = [
+            crt_post_run("nope", "{\"cmd\":\"id\"}", true),
+            crt_run_req("", true),
+            crt_post_run("tok", "{\"cmd\":\"id\",\"cwd\":\"../..\"}", true),
+        ]
+        let want: Vec<str> = ["HTTP/1.1 401 ", "HTTP/1.1 400 ", "HTTP/1.1 403 "]
+        let k = 0u64
+        while k < bad.len() {
+            let .Some(c) = crt_take(lis, port, bad[k], mut p, mut idle, mut jobs, cfg) else { assert false; comp_abort_jobs(move jobs); return }
+            assert cct_read_all(c).starts_with(want[k])
+            std.sys.Net.close_quiet(move c)
+            k += 1u64
+        }
+        assert jobs.len() == COMP_MAX_RUN_JOBS
+        comp_abort_jobs(move jobs)
+        for c in move clis { std.sys.Net.close_quiet(move c) }
+        crt_drop_idle_all(mut p, mut idle)
+    }
+}

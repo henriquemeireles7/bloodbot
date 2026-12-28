@@ -1,0 +1,164 @@
+namespace bloodbot
+
+// Async companion /run (cl-3082). The poll loop is one thread, so a /run that
+// waited on its shell froze /health, /read and every other client until the
+// command ended (up to 30 s). Now /run spawns the shell with piped output and
+// returns to the loop at once; each loop pass pumps the pipes without
+// blocking, reaps the child when it exits, and only then answers the socket.
+// A keep-alive client that hangs up (or any reset) kills the command's
+// process group. A Connection: close client may half-close after sending
+// (bloodbot's own client does), so its EOF is not treated as a hang-up.
+
+// At most this many commands run at once; more get 503 instead of a fork bomb.
+priv const COMP_MAX_RUN_JOBS: u64 = 8u64
+priv const COMP_RUN_TIMEOUT_MS: i64 = 30_000i64
+// Fresh commands are pumped every 1 ms so short ones answer fast; older ones
+// every 10 ms so a long run costs ~100 wakeups/s on a slow machine.
+priv const COMP_RUN_FAST_MS: i64 = 100i64
+priv const COMP_RUN_PIPE_READS: i64 = 8i64
+// A new command gets this long inline: short ones (ls, cat, git status) end
+// in the same loop pass, and other clients wait at most this much.
+priv const COMP_RUN_INLINE_NS: u64 = 2_000_000u64
+
+priv struct CompRunReq {
+    cmd: std.sys.Command
+    risk: str
+    ka: bool
+}
+
+priv struct CompRunJob {
+    raw: i32
+    rd: ConnReadBuf
+    ka: bool
+    child: std.sys.IoChild
+    risk: str
+    started_ms: i64
+    out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(0u64)
+    err: std.bytes.Bytes = std.bytes.Bytes.with_capacity(0u64)
+    out_eof: bool = false
+    err_eof: bool = false
+    exited: bool = false
+    peer_eof: bool = false
+}
+
+priv enum CompJobState {
+    Running
+    Done
+    Expired
+    Cancel
+}
+
+/// The async plan for an authorized, valid POST /run; .None sends the
+/// request down the inline path (which also answers 401/400/403 as before).
+priv fn comp_run_route(req: CompHttpRequest, cfg: CompServeCfg, ka: bool) -> Option<CompRunReq> needs { std.sys.Fs, std.sys.Env } {
+    if req.method != "POST" || req.path != "/run" { return .None }
+    if !comp_check_bearer(req.auth_header, cfg.token) { return .None }
+    match comp_prepare_run(req.body, cfg.workspace) {
+        .Ok((cmd, risk)) => .Some(CompRunReq { cmd: move cmd, risk: risk, ka: ka })
+        .Err(_) => .None
+    }
+}
+
+priv fn comp_run_spawn(cmd: std.sys.Command) -> Result<std.sys.IoChild, CompHttpResponse> needs { std.sys.Process } {
+    // own_group: a timeout or hang-up kills the whole command tree.
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null, stdout: std.sys.Stream.Capture, stderr: std.sys.Stream.Capture,
+        own_group: true, reset_sigpipe: true, detached: false,
+    }
+    let child = try { std.sys.spawn_io(cmd, opts)? }
+        catch { std.sys.IoError { kind, path } => return .Err(comp_resp_err(500u16, "failed to execute command: ${kind} (${path})")) }
+    // Drains both pipes into the child's buffers; the pump reads them next.
+    let _exited: Option<std.sys.Exit> = try { child.wait_within(COMP_RUN_INLINE_NS)? } catch { std.sys.IoError { .. } => .None }
+    .Ok(move child)
+}
+
+/// Drains whatever one pipe has ready; true once it reached EOF.
+priv fn comp_pump_pipe(mut child: std.sys.IoChild, mut into: std.bytes.Bytes, stderr: bool) -> bool {
+    let reads = 0i64
+    while reads < COMP_RUN_PIPE_READS {
+        let got: Result<u64, std.sys.IoError> = try {
+            .Ok(if stderr { child.read_stderr_within(mut into, 0u64)? } else { child.read_stdout_within(mut into, 0u64)? })
+        } catch { e => .Err(e) }
+        match got {
+            .Ok(0u64) => return true
+            .Ok(_) => { reads += 1i64 }
+            .Err(std.sys.IoError { kind, .. }) => return !(kind is .TimedOut)
+        }
+    }
+    false
+}
+
+/// Non-blocking check of the waiting client: buffers pipelined bytes and
+/// reports a hang-up. False means the command should be cancelled.
+priv fn comp_peer_alive(mut j: CompRunJob) -> bool needs { std.sys.Net } {
+    if j.peer_eof { return true }
+    let max_total = COMP_MAX_HEADER_BYTES + COMP_MAX_BODY_BYTES
+    if j.rd.buf.len() >= max_total { return true }
+    let conn = std.os.from_raw(j.raw)
+    let got: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.recv_upto(conn, mut j.rd.buf, std.num.min(4_096u64, max_total - j.rd.buf.len()))?) } catch { e => .Err(e) }
+    let _keep_raw = std.os.into_raw(move conn)
+    match got {
+        .Ok(0u64) => { j.peer_eof = true; !j.ka }
+        .Ok(_) => true
+        .Err(std.sys.IoError { kind, .. }) => kind is .WouldBlock
+    }
+}
+
+priv fn comp_job_step(mut j: CompRunJob, now: i64) -> CompJobState needs { std.sys.Net } {
+    if !j.out_eof { j.out_eof = comp_pump_pipe(mut j.child, mut j.out, false) }
+    if !j.err_eof { j.err_eof = comp_pump_pipe(mut j.child, mut j.err, true) }
+    if !j.exited {
+        let st: Option<std.sys.Exit> = try { j.child.try_wait()? } catch { std.sys.IoError { .. } => .None }
+        j.exited = st.is_some()
+    }
+    if !comp_peer_alive(mut j) { return .Cancel }
+    if j.out_eof && j.err_eof && j.exited { return .Done }
+    if now - j.started_ms >= COMP_RUN_TIMEOUT_MS { return .Expired }
+    .Running
+}
+
+/// Ends the job's child and builds the reply; .None when the client is gone.
+priv fn comp_job_reply(move child: std.sys.IoChild, state: CompJobState, out: std.bytes.Bytes, err: std.bytes.Bytes, risk: str, started_ms: i64) -> Option<CompHttpResponse> needs { std.sys.Process, std.sys.Clock } {
+    let elapsed = (now_ms() - started_ms).to_u64()
+    let so = std.text.from_utf8_lossy(out.view_of())
+    let se = std.text.from_utf8_lossy(err.view_of())
+    match state {
+        .Done => {
+            let closed: Result<std.sys.Output, std.sys.IoError> = try { .Ok(std.sys.IoChild.close(move child)?) } catch { e => .Err(e) }
+            match closed {
+                .Ok(o) => .Some(comp_run_reply(std.sys.Output {
+                    status: o.status, stdout: "${so}${o.stdout}", stderr: "${se}${o.stderr}", timed_out: o.timed_out, elapsed_ms: elapsed,
+                }, risk))
+                .Err(std.sys.IoError { kind, .. }) => .Some(comp_resp_err(500u16, "failed to execute command: ${kind}"))
+            }
+        }
+        .Expired => {
+            std.sys.IoChild.abort(move child)
+            .Some(comp_run_reply(std.sys.Output {
+                status: std.sys.Exit.Signal { number: 9 }, stdout: so, stderr: se, timed_out: true, elapsed_ms: elapsed,
+            }, risk))
+        }
+        _ => {
+            std.sys.IoChild.abort(move child)
+            .None
+        }
+    }
+}
+
+/// Nanoseconds the loop may sleep while commands run.
+priv fn comp_job_tick_ns(jobs: [CompRunJob], now: i64) -> u64 {
+    let ms = 10i64
+    for j in jobs {
+        if now - j.started_ms < COMP_RUN_FAST_MS { ms = 1i64 }
+    }
+    ms.to_u64() * 1_000_000u64
+}
+
+/// Kills every running command (the listener closed).
+priv fn comp_abort_jobs(move jobs: Vec<CompRunJob>) needs { std.sys.Process, std.sys.Net } {
+    for j in move jobs {
+        let CompRunJob { raw, child, .. } = move j
+        std.sys.IoChild.abort(move child)
+        std.sys.Net.close_quiet(move std.os.from_raw(raw))
+    }
+}

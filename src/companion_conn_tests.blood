@@ -57,7 +57,7 @@ test "companion conn: slowloris parks, a second client is served, deadline answe
         let _nb = try std.sys.Net.set_nonblocking(srv_a, true)
         let rd_a = ConnReadBuf {}
         let t0 = now_ms()
-        assert comp_drive_nb(srv_a, mut rd_a, cfg)
+        assert comp_drive_nb(srv_a, mut rd_a, cfg) is .Keep
         assert now_ms() - t0 < 1_000i64
         assert rd_a.reading && rd_a.buf.len() == 1u64 && !rd_a.have_headers
 
@@ -68,17 +68,17 @@ test "companion conn: slowloris parks, a second client is served, deadline answe
         let srv_b = std.sys.Net.accept(lis)?
         let _nb = try std.sys.Net.set_nonblocking(srv_b, true)
         let rd_b = ConnReadBuf {}
-        assert !comp_drive_nb(srv_b, mut rd_b, cfg)
+        assert comp_drive_nb(srv_b, mut rd_b, cfg) is .Close
         std.sys.Net.close_quiet(move srv_b)
         let resp_b = cct_read_all(cli_b)
         assert resp_b.starts_with("HTTP/1.1 200 ") && resp_b.contains("Connection: close") && resp_b.contains("\"role\":\"companion\"")
 
         // A trickles more bytes (still incomplete), then its deadline passes.
         std.sys.Net.send(cli_a, std.bytes.of_str("ET /hea").view_of())?
-        assert comp_drive_nb(srv_a, mut rd_a, cfg)
+        assert comp_drive_nb(srv_a, mut rd_a, cfg) is .Keep
         assert rd_a.buf.len() == 8u64
         rd_a.deadline_ms = now_ms() - 1i64
-        assert !comp_drive_nb(srv_a, mut rd_a, cfg)
+        assert comp_drive_nb(srv_a, mut rd_a, cfg) is .Close
         let _ = try std.sys.Net.shutdown_write(srv_a)
         assert cct_read_all(cli_a).starts_with("HTTP/1.1 408 ")
     }
@@ -139,7 +139,7 @@ test "companion conn: keep-alive serves pipelined requests; Connection: close ke
         let srv = std.sys.Net.accept(lis)?
         let _nb = try std.sys.Net.set_nonblocking(srv, true)
         let rd = ConnReadBuf {}
-        assert comp_drive_nb(srv, mut rd, cfg)
+        assert comp_drive_nb(srv, mut rd, cfg) is .Keep
         assert rd.buf.is_empty() && !rd.reading
         std.sys.Net.close_quiet(move srv)
         let wire = cct_read_all(cli)
