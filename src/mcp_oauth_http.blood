@@ -16,6 +16,8 @@ priv struct OaHttpReply {
     content_type: str = ""
     body: str = ""
     error: str = ""
+    // Streamable-HTTP MCP servers hand out a session id on initialize.
+    session_id: str = ""
 }
 
 @derive(std.Json, Eq, Show)
@@ -59,7 +61,7 @@ try:
     ct = r.getheader("Content-Type") or ""
     raw = r.read(2097152).decode("utf-8", errors="replace")
     conn.close()
-    print(json.dumps({"status": r.status, "content_type": ct, "body": raw}), flush=True)
+    print(json.dumps({"status": r.status, "content_type": ct, "body": raw, "session_id": r.getheader("Mcp-Session-Id") or ""}), flush=True)
 except Exception as e:
     print(json.dumps({"error": str(e)}), flush=True)
 """
@@ -117,14 +119,16 @@ priv fn oa_parse_tcp_reply(raw: [u8]) -> OaHttpReply {
     let status = if lines.is_empty() { 0u16 } else { comp_parse_http_status(lines[0u64]) }
     let chunked = false
     let ct = ""
+    let sid = ""
     for i in 1u64..lines.len() {
         let low = std.text.ascii_lower_str(lines[i])
         if low.starts_with("transfer-encoding:") && low.contains("chunked") { chunked = true }
         if low.starts_with("content-type:") { ct = lines[i][13u64..lines[i].len()].trim() }
+        if low.starts_with("mcp-session-id:") { sid = lines[i][15u64..lines[i].len()].trim() }
     }
     let body_raw = std.text.from_utf8_lossy(raw[(sep + 4u64)..raw.len])
     let body = if chunked { oa_decode_chunked(body_raw) } else { body_raw }
-    OaHttpReply { status: status, content_type: ct, body: body }
+    OaHttpReply { status: status, content_type: ct, body: body, session_id: sid }
 }
 
 priv fn oa_http_tcp(u: OAuthParsedUrl, method: str, req_path: str, headers: [bloodkit.http.HttpHeader], body: str, timeout_ms: i64) -> OaHttpReply needs { std.sys.Net, std.sys.Clock } {
@@ -161,6 +165,7 @@ priv fn oa_parse_tls_out(raw: str) -> OaHttpReply {
             status: if st > 0i64 && st < 1000i64 { st.to_u16() } else { 0u16 },
             content_type: c.str_or("content_type", "")?,
             body: c.str_or("body", "")?,
+            session_id: c.str_or("session_id", "")?,
         }
     } catch { std.json.Bad { .. } => OaHttpReply { error: "malformed TLS transport JSON" } }
 }
@@ -391,24 +396,40 @@ pub fn oauth_extract_jsonrpc_body(content_type: str, body: str) -> Result<str, s
 /// Calls a remote HTTP MCP server with an auto-refreshed OAuth Bearer token,
 /// supporting both `application/json` and `text/event-stream` (SSE) responses.
 pub fn mcp_http_jsonrpc_call(mut db: bsqlite.Database, server_name: str, server_url: str, method: str, params_json: str, now: i64) -> Result<str, str> needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let token = oauth_refresh_token(mut db, server_name, now)?
+    let res = mcp_http_session_call(server_url, token, "", method, params_json, false)?
+    .Ok(res.0)
+}
+
+/// One JSON-RPC POST to a streamable-HTTP MCP server. `token` may be "" for
+/// public servers; `session_id` is echoed back as `Mcp-Session-Id`. A
+/// notification sends no id and accepts an empty 202. Returns
+/// (JSON-RPC body, session id the server handed out or the one passed in).
+pub fn mcp_http_session_call(server_url: str, token: str, session_id: str, method: str, params_json: str, notify: bool) -> Result<(str, str), str> needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let valid_url = oauth_validate_endpoint_url(server_url)?
     if method.trim().is_empty() { return .Err("MCP JSON-RPC method is required") }
-    let token = oauth_refresh_token(mut db, server_name, now)?
     let params = if params_json.trim().is_empty() { "{}" } else { params_json.trim() }
-    let req_body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":${json_quote(method.trim())},\"params\":${params}}"
+    let id_part = if notify { "" } else { "\"id\":1," }
+    let req_body = "{\"jsonrpc\":\"2.0\",${id_part}\"method\":${json_quote(method.trim())},\"params\":${params}}"
     let hdrs: Vec<bloodkit.http.HttpHeader> = [
-        bloodkit.http.HttpHeader { name: "Authorization", value: "Bearer ${token}" },
         bloodkit.http.HttpHeader { name: "Content-Type", value: "application/json" },
         bloodkit.http.HttpHeader { name: "Accept", value: "application/json, text/event-stream" },
     ]
+    if !token.is_empty() { hdrs.push(bloodkit.http.HttpHeader { name: "Authorization", value: "Bearer ${token}" }) }
+    if !session_id.is_empty() { hdrs.push(bloodkit.http.HttpHeader { name: "Mcp-Session-Id", value: session_id.clone() }) }
     let rep = match oa_send_http(valid_url, "POST", hdrs.view_of(), req_body) {
         .Ok(r) => r
         .Err(e) => return .Err(oauth_redact_err("MCP HTTP request failed: ${e}", token, ""))
     }
+    if rep.status == 401u16 || rep.status == 403u16 {
+        return .Err("MCP HTTP server needs sign-in (HTTP ${rep.status}): connect it under Settings > MCP > Sign in")
+    }
     if rep.status < 200u16 || rep.status >= 300u16 {
         return .Err(oauth_redact_err("MCP HTTP server returned HTTP ${rep.status}", token, ""))
     }
-    oauth_extract_jsonrpc_body(rep.content_type, rep.body)
+    let sid = if rep.session_id.is_empty() { session_id.clone() } else { rep.session_id.clone() }
+    if notify { return .Ok(("", sid)) }
+    .Ok((oauth_extract_jsonrpc_body(rep.content_type, rep.body)?, sid))
 }
 
 // ---------------------------------------------------------------------------

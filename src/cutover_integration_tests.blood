@@ -1,0 +1,97 @@
+namespace bloodbot
+
+// ---------------------------------------------------------------------------
+// OpenBot cutover integration tests: remote HTTP MCP proxy wiring, interval
+// routines, and the OpenBot-shaped bridge tool list.
+// ---------------------------------------------------------------------------
+
+priv fn cit_cursor(json: str) -> Option<std.json.Cursor> {
+    let raw: [u8] = json
+    .Some(std.json.Cursor.new(raw))
+}
+
+priv fn cit_has_tool(specs: [ToolSpec], name: str) -> bool {
+    for s in specs {
+        if s.name == name { return true }
+    }
+    false
+}
+
+test "remote MCP reply unwrap separates results, tool errors and JSON-RPC errors" {
+    let ok = mrp_unwrap_rpc("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"post\"}]}}")
+    assert ok.0 && ok.1.contains("\"post\"")
+    let tool_err = mrp_unwrap_rpc("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[],\"isError\":true}}")
+    assert !tool_err.0
+    let rpc_err = mrp_unwrap_rpc("{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32601,\"message\":\"nope\"}}")
+    assert !rpc_err.0 && rpc_err.1.contains("nope")
+    assert !mrp_unwrap_rpc("not json").0
+    assert !mrp_unwrap_rpc("{\"jsonrpc\":\"2.0\",\"id\":1}").0
+}
+
+test "HTTP MCP servers stay out of provider configs and show up in remote_mcp_servers" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        upsert_mcp_server(mut db, McpServerConfig { id: "m1", name: "postiz", command: "https://mcp.example.com/mcp", scope: "http", created_ms: 1i64 })?
+        upsert_mcp_server(mut db, McpServerConfig { id: "m2", name: "local-tool", command: "/usr/bin/true", args_json: "[\"mcp\"]", created_ms: 1i64 })?
+        let http_srv = McpServerConfig { id: "x", name: "x", command: "http://127.0.0.1:9/mcp" }
+        assert mrp_is_http_server(http_srv)
+        assert !mrp_is_http_server(McpServerConfig { id: "y", name: "y", command: "npx", args_json: "[\"mcp-remote\",\"https://a.example\"]" })
+
+        let base = "/tmp/bloodbot_cit_${make_id("d")}"
+        std.sys.Fs.make_dir_all(base)?
+        defer atest_rm_tree(base)
+        let path = write_mcp_config_with_db(mut db, base, "bloodbot", "/tmp/x.db", false)
+        let body = std.sys.Fs.read_text(path)?
+        assert body.contains("local-tool")
+        assert !body.contains("postiz") && !body.contains("mcp.example.com")
+
+        let listed = call_mcp_tool(mut db, ":memory:", "remote_mcp_servers", cit_cursor("{}"))
+        assert listed.0 && listed.1.contains("\"postiz\"") && listed.1.contains("\"signed_in\":false")
+        assert !listed.1.contains("local-tool")
+
+        let missing = call_mcp_tool(mut db, ":memory:", "remote_mcp_tools", cit_cursor("{\"server\":\"nope\"}"))
+        assert !missing.0 && missing.1.contains("No HTTP MCP server")
+        let no_tool = call_mcp_tool(mut db, ":memory:", "remote_mcp_call", cit_cursor("{\"server\":\"postiz\"}"))
+        assert !no_tool.0 && no_tool.1.contains("tool")
+    }
+}
+
+test "interval routines count from the last run and validate like OpenBot" {
+    let r = Routine { id: "r1", agent_id: "a", name: "n", schedule: "every 5m", prompt: "p", last_run_ms: 0i64 }
+    assert routine_due(r, 1000i64, 60_000i64)
+    let ran = Routine { id: "r1", agent_id: "a", name: "n", schedule: "every 5m", prompt: "p", last_run_ms: 60_000i64 * 10i64 }
+    assert !routine_due(ran, 12i64, 12i64 * 60i64)
+    assert routine_due(ran, 15i64, 15i64 * 60i64 + 1i64)
+    assert !routine_due(Routine { id: "r2", agent_id: "a", name: "n", schedule: "every 5m", prompt: "p", enabled: false }, 1000i64, 60_000i64)
+    assert rw_clean_schedule("Every 2h").is_ok()
+    assert rw_clean_schedule("interval:10m").is_ok()
+    assert rw_clean_schedule("every banana").is_err()
+    assert rw_clean_schedule("*/5 * * * *").is_ok()
+}
+
+test "bridge tool list carries OpenBot messaging, tables, channels and remote MCP tools" {
+    let specs = mcp_collect_tool_specs()
+    for name in ["send_message", "query_data", "execute_data", "archive_threads", "remote_mcp_servers", "remote_mcp_tools", "remote_mcp_call"] {
+        assert cit_has_tool(specs.view_of(), name)
+    }
+    let seen: Vec<str> = []
+    for s in specs {
+        for p in seen {
+            assert p != s.name
+        }
+        seen.push(s.name.clone())
+    }
+}
+
+test "cutover UI is baked, wired in index.html and offline-cached" {
+    let index = embedded_web_asset("web/index.html")
+    assert index.contains("href=\"/cutover_ui.css\"") && index.contains("<script src=\"/cutover_ui.js\"></script>")
+    let js = embedded_web_asset("web/cutover_ui.js")
+    for needle in ["/api/threads/archive", "/api/fleet/export", "/api/fleet/import", "/api/fleet/checklist", "/oauth/start", "/lead", "/api/messages/deliveries"] {
+        assert js.contains(needle)
+    }
+    assert embedded_web_asset("web/cutover_ui.css").contains(".cu-tree")
+    let sw = embedded_web_asset("web/sw.js")
+    assert sw.contains("'/cutover_ui.js'") && sw.contains("'/rakazo_ux.js'")
+}

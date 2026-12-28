@@ -20,6 +20,19 @@ priv fn end_write_batch(mut db: bsqlite.Database, began: bool, keep: bool) needs
     let _ = db_end_tx_retry(mut db, keep)
 }
 
+// On an OpenBot folder layout, Shared/AGENTS.md and the agent's own AGENTS.md
+// are read live each turn, so one file edit reaches every agent; the agent's
+// own file replaces its stored copy. Elsewhere the stored instructions apply.
+priv fn rt_live_instructions(agent: Agent) -> str needs { std.sys.Fs, std.sys.Env } {
+    let root = ob_resolve_layout_root(agent.workspace)
+    if root.is_empty() { return agent.instructions.clone() }
+    let live = ob_load_live_agents_md(root, agent.workspace)
+    if live.is_empty() { return agent.instructions.clone() }
+    let stored = agent.instructions.trim()
+    if live.contains("# Agent Rules (AGENTS.md)") || stored.is_empty() { return live }
+    "${live}\n\n${stored}"
+}
+
 priv fn build_effective_system_prompt(
     instructions: str,
     memories: Vec<Memory>,
@@ -317,7 +330,9 @@ pub fn run_agent_turn_live(
     } catch {
         _ => []
     }
-    let base_prompt = build_effective_system_prompt(agent.instructions, memories, extra_system_prompt)
+    let teammates = am_build_section_teammates_prompt(mut db, agent.id)
+    let extra_all = if teammates.is_empty() { extra_system_prompt.clone() } else { "${extra_system_prompt.trim()}\n\n${teammates}" }
+    let base_prompt = build_effective_system_prompt(rt_live_instructions(agent), memories, extra_all)
     let co = try { commit_co_author(mut db)? } catch { _ => "" }
     let sys_prompt = if co.is_empty() { base_prompt } else if base_prompt.is_empty() { co_author_prompt(co) } else { "${base_prompt}\n\n${co_author_prompt(co)}" }
 

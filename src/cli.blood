@@ -231,6 +231,7 @@ COMMANDS:
   mcp-bridge                            Run stdio JSON-RPC 2.0 MCP server
   migrate-openbot [--openbot-dir D] [--openbot-config C] [--apply]
   hooks install                         Install opt-in git commit-msg Task trailer hook
+  fleet export|import|checklist         Clone this OpenBot structure to another server (import dry-runs unless --apply)
 
 REMOTE ACCESS ENV (Tailscale Serve / Caddy / Self-Hosted VPS):
   BLOODBOT_PASSWORD_HASH    Salted SHA-256 hash from `bloodbot auth-hash` (recommended)
@@ -683,6 +684,7 @@ priv fn run_cli_command(cmd: str, opts: CliOpts) -> Option<u8> needs { std.sys.F
         "mcp-bridge" => .Some(run_mcp_bridge(opts.db_path))
         "migrate-openbot" => .Some(cmd_migrate_openbot(opts))
         "hooks" => .Some(cmd_hooks(opts))
+        "fleet" => .Some(cmd_fleet(opts))
         _ => .None
     }
 }

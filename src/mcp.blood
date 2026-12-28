@@ -112,17 +112,19 @@ priv fn mcp_collect_tool_specs() -> Vec<ToolSpec> {
     push_tool_spec(mut w, "board_pulse", "Return the live BloodBot board and fleet pulse summary", r#"{"type":"object","properties":{}}"#)
     push_tool_spec(mut w, "board_search", "Search board tasks by keyword", r#"{"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"integer"}},"required":["query"]}"#)
     push_tool_spec(mut w, "list_agents", "List configured BloodBot agents with live status (working/idle/paused), active run, turn timing, queued messages, last activity, and open waits", r#"{"type":"object","properties":{"section":{"type":"string"},"status":{"type":"string","enum":["working","idle","paused"]},"include_paused":{"type":"boolean"}}}"#)
-    push_tool_spec(mut w, "send_message", "Send an inter-agent mailbox message", r#"{"type":"object","properties":{"from_agent":{"type":"string"},"to_agent":{"type":"string"},"subject":{"type":"string"},"body":{"type":"string"},"expects_reply":{"type":"boolean"},"reply_to_id":{"type":"string"}},"required":["to_agent","body"]}"#)
+    push_tool_spec(mut w, "send_message", "Send a message to one or more teammate agents and wake them; expectsReply routes their answer back to your thread", am_send_message_schema())
     push_tool_spec(mut w, "remember", "Store a persistent memory entry", r#"{"type":"object","properties":{"agent_id":{"type":"string"},"content":{"type":"string"},"label":{"type":"string"},"scope":{"type":"string"},"inclusion":{"type":"string"}},"required":["content"]}"#)
     push_tool_spec(mut w, "search_memories", "Search persistent memories", r#"{"type":"object","properties":{"agent_id":{"type":"string"},"query":{"type":"string"},"limit":{"type":"integer"}}}"#)
-    push_tool_spec(mut w, "list_tables", "List SQLite user data tables", r#"{"type":"object","properties":{"include_system":{"type":"boolean"}}}"#)
-    push_tool_spec(mut w, "query_data", "Run a read-only SQL SELECT query on user data tables", r#"{"type":"object","properties":{"sql":{"type":"string"}},"required":["sql"]}"#)
-    push_tool_spec(mut w, "execute_data", "Execute a SQL DDL/DML statement on user data tables", r#"{"type":"object","properties":{"sql":{"type":"string"}},"required":["sql"]}"#)
+    push_tool_spec(mut w, "list_tables", "List SQLite user data tables with ownerAgentId, rowCount and schema", r#"{"type":"object","properties":{"include_system":{"type":"boolean"}}}"#)
+    push_tool_spec(mut w, "query_data", "Run a read-only SQL SELECT query on user data tables; bind ? placeholders with params", r#"{"type":"object","properties":{"sql":{"type":"string"},"params":{"type":"array"}},"required":["sql"]}"#)
+    push_tool_spec(mut w, "execute_data", "Execute a SQL DDL/DML statement on user data tables; bind ? placeholders with params", r#"{"type":"object","properties":{"sql":{"type":"string"},"params":{"type":"array"}},"required":["sql"]}"#)
     push_tool_spec(mut w, "delete_table", "Drop a user data table by name", r#"{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}"#)
     push_tool_spec(mut w, "ask_approval", "Create a pending approval request for human review", r#"{"type":"object","properties":{"agent_id":{"type":"string"},"title":{"type":"string"},"detail":{"type":"string"},"kind":{"type":"string"},"risk":{"type":"string"},"thread_id":{"type":"string"},"task_id":{"type":"string"}},"required":["title"]}"#)
     push_tool_spec(mut w, "usage_summary", "Return aggregated token and turn usage across providers and agents", r#"{"type":"object","properties":{}}"#)
     push_tool_spec(mut w, "list_traces", "List recent execution trace spans", r#"{"type":"object","properties":{"trace_id":{"type":"string"},"agent_id":{"type":"string"},"limit":{"type":"integer"}}}"#)
     mcp04_push_tools(mut w)
+    obt_push_tool_specs(mut w)
+    mrp_push_tool_specs(mut w)
     w
 }
 
@@ -263,32 +265,6 @@ priv fn call_mcp_tool_list_agents(mut db: bsqlite.Database, args: Option<std.jso
     }
 }
 
-priv fn call_mcp_tool_send_message(mut db: bsqlite.Database, args: Option<std.json.Cursor>, ts: i64) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
-    let to_agent = arg_str(args, "to_agent", "")
-    let body = arg_str(args, "body", "")
-    if to_agent.is_empty() || body.is_empty() {
-        return (false, "missing required arguments: to_agent and body")
-    }
-    let m = MailboxMessage {
-        id: make_id("mb"),
-        from_agent: arg_str(args, "from_agent", "agent"),
-        to_agent: to_agent,
-        subject: arg_str(args, "subject", ""),
-        body: body,
-        expects_reply: arg_bool(args, "expects_reply", false),
-        status: "unread",
-        reply_to_id: arg_str(args, "reply_to_id", ""),
-        created_ms: ts,
-    }
-    let encoded = std.json.encode(m)
-    return try {
-        send_mailbox(mut db, m)?
-        (true, encoded)
-    } catch {
-        e => (false, "db error: ${e}")
-    }
-}
-
 priv fn call_mcp_tool_remember(mut db: bsqlite.Database, args: Option<std.json.Cursor>, ts: i64) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let content = arg_str(args, "content", "")
     if content.trim().is_empty() {
@@ -346,14 +322,6 @@ priv fn call_mcp_tool_query_data(mut db: bsqlite.Database, args: Option<std.json
     (res.ok, std.json.encode(res))
 }
 
-priv fn call_mcp_tool_execute_data(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
-    let sql = arg_str(args, "sql", "")
-    if sql.trim().is_empty() {
-        return (false, "missing required argument: sql")
-    }
-    let res = execute_table_sql(mut db, sql)
-    (res.ok, std.json.encode(res))
-}
 
 priv fn call_mcp_tool_delete_table(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let name = arg_str(args, "name", "")
@@ -435,17 +403,16 @@ priv fn call_mcp_tool(
 
     if tool_name == "list_agents" { return call_mcp_tool_list_agents(mut db, args) }
 
-    if tool_name == "send_message" { return call_mcp_tool_send_message(mut db, args, ts) }
+    if tool_name == "send_message" { return am_call_send_message(mut db, db_path, args, ts) }
 
     if tool_name == "remember" { return call_mcp_tool_remember(mut db, args, ts) }
 
     if tool_name == "search_memories" { return call_mcp_tool_search_memories(mut db, args) }
 
-    if tool_name == "list_tables" { return call_mcp_tool_list_tables(mut db, args) }
-
-    if tool_name == "query_data" { return call_mcp_tool_query_data(mut db, args) }
-
-    if tool_name == "execute_data" { return call_mcp_tool_execute_data(mut db, args) }
+    // OpenBot-compatible shared tables: ? placeholders bound from params.
+    if tool_name == "list_tables" || tool_name == "query_data" || tool_name == "execute_data" {
+        if obt_call_compat_tool(mut db, db_path, tool_name, args, ts) is .Some(r) { return r }
+    }
 
     if tool_name == "delete_table" { return call_mcp_tool_delete_table(mut db, args) }
 
@@ -458,6 +425,12 @@ priv fn call_mcp_tool(
     if mcp04_call_tool(mut db, db_path, tool_name, args, ts) is .Some(v04_res) {
         return v04_res
     }
+
+    // Founder To-Do channel tools, archive_threads and OpenBot alias names.
+    if obt_call_compat_tool(mut db, db_path, tool_name, args, ts) is .Some(r) { return r }
+
+    // Remote HTTP MCP servers (OpenBot integrations) proxied with Vault OAuth.
+    if mrp_call_tool(mut db, tool_name, args, ts) is .Some(r) { return r }
 
     (false, "unknown tool: ${tool_name}")
 }

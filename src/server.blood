@@ -628,6 +628,8 @@ priv fn route_api_inner(
         return ok_json(list_traces(mut db, query_param(req.query, "trace_id"), query_param(req.query, "agent_id"), srv_parse_i64_or(query_param(req.query, "limit"), 200))?)
     }
     match move handle_providers_with_db(mut db, req) { .Some(r) => return r, .None => {} }
+    // Exact paths only (tables query/exec with params, threads/archive, channel lead): before generic thread routes.
+    match move handle_openbot_tools_route(mut db, req, db_path)? { .Some(r) => return r, .None => {} }
     match move handle_chat_actions_route(mut db, req)? { .Some(r) => return r, .None => {} }
     match move handle_agents_chat_route(mut db, req, db_path, repo_dir)? { .Some(r) => return r, .None => {} }
     match move handle_board_route(mut db, req)? { .Some(r) => return r, .None => {} }

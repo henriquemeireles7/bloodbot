@@ -112,6 +112,11 @@ priv fn rw_clean_schedule(raw: str) -> Result<str, str> {
     let s = raw.trim()
     if s.is_empty() { return .Err("schedule is required") }
     if ascii_lower_str(s) == "webhook" { return .Ok("webhook") }
+    let lo = ascii_lower_str(s)
+    if lo.starts_with("every ") || lo.starts_with("interval:") {
+        if fb_parse_interval_ms(lo) is .None { return .Err("invalid interval schedule: ${s} (use every 5m, every 2h or interval:10m)") }
+        return .Ok(lo)
+    }
     if !cron_is_valid(s) { return .Err("invalid cron schedule: ${s}") }
     .Ok(s)
 }

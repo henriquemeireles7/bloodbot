@@ -169,14 +169,19 @@ priv fn mig_import_one_agent(
         report.notes.push("found agent: ${display_name} (${entry_name}) [section=${section}, provider=${eff_provider}]")
         return true
     }
+    // Keep each agent's own model and effort (e.g. `gpt-5.5-high` -> model + high).
+    let (map_prov, map_model, map_effort) = ob_map_provider_model(db_prov, db_model, "", eff_provider)
+    let keep_model = map_prov == eff_provider && !map_model.is_empty()
     let agent = Agent {
         id: entry_name.clone(),
         name: display_name.clone(),
         title: display_title,
         description: eff_desc,
         provider: eff_provider.clone(),
-        model: db_model,
-        workspace: ws_path,
+        model: if keep_model { map_model } else { db_model },
+        reasoning_effort: map_effort,
+        folders: ob_default_agent_folders("", ws_path, []),
+        workspace: ws_path.clone(),
         instructions: truncate_preview(content, 65536u64),
         section: section.clone(),
         paused: false,
@@ -651,5 +656,7 @@ pub fn migrate_from_openbot_as(mut db: bsqlite.Database, openbot_dir: str, openb
     let active_dirs = mig_agents(mut db, openbot_dir, real_ob_dir, meta, dry_run, ts, import_provider(provider), mut report)
     mig_skills(real_ob_dir, openbot_config, real_ob_cfg, active_dirs.view_of(), dry_run, mut report)
     mig_legacy_db(mut db, openbot_dir, real_ob_dir, dry_run, mut report)
+    // v2: channels with their lead, redacted thread messages, non-secret MCP servers.
+    ob_migrate_v2_extras(mut db, openbot_dir, openbot_config, dry_run, ts, mut report)
     report
 }

@@ -288,13 +288,15 @@ priv fn am_parse_expects_reply(c: std.json.Cursor, default_val: bool) -> bool fa
     default_val
 }
 
+// The live run/thread context names the sender; an explicit from_agent only
+// counts on a bare bridge with no run, so agents cannot speak as a teammate.
 priv fn am_resolve_caller_id(mut db: bsqlite.Database, explicit: str) -> str needs { std.sys.Fs, std.sys.Env } {
-    let t = explicit.trim()
-    if !t.is_empty() { return t }
-    let env_caller = (std.sys.Env.var("BLOODBOT_CALLER_AGENT_ID") ?? "").trim()
-    if !env_caller.is_empty() { return env_caller }
     let fc = fleet_caller(mut db, .None).0.trim()
     if !fc.is_empty() { return fc }
+    let env_caller = (std.sys.Env.var("BLOODBOT_CALLER_AGENT_ID") ?? "").trim()
+    if !env_caller.is_empty() { return env_caller }
+    let t = explicit.trim()
+    if !t.is_empty() { return t }
     "agent"
 }
 

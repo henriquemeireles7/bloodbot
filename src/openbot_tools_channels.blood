@@ -175,6 +175,14 @@ priv fn obt_t_send_to_channel(
     obt_ch_resp(msg, final_out)
 }
 
+priv fn obt_ch_agent_for(mut db: bsqlite.Database, target: str) -> Result<Agent, (bool, str)> needs { std.sys.Fs } {
+    match try obt_ch_resolve_active_agent(mut db, target) {
+        .Ok(.Ok(a)) => .Ok(a)
+        .Ok(.Err(m)) => .Err((false, m))
+        .Err(e) => .Err(mcp04_db_res(e))
+    }
+}
+
 priv fn obt_ch_post_and_wake(
     mut db: bsqlite.Database, db_path: str, cid: str, author: str, body: str,
     ag: Agent, action_note: str, ts: i64, base_opts: ChannelWakeOpts,
@@ -199,11 +207,7 @@ priv fn obt_t_channel_assign(
     if cid.is_empty() || target.is_empty() || task.is_empty() {
         return (false, "missing required arguments: channelId, agentId, and text")
     }
-    let ag = match try obt_ch_resolve_active_agent(mut db, target) {
-        .Ok(.Ok(a)) => a
-        .Ok(.Err(m)) => return (false, m)
-        .Err(e) => return mcp04_db_res(e)
-    }
+    let ag = match obt_ch_agent_for(mut db, target) { .Ok(a) => a, .Err(r) => return r }
     let author = obt_ch_default_author(mut db, args, "lead")
     obt_ch_post_and_wake(mut db, db_path, cid, author, "[Assigned to ${ag.name}] ${task}", ag, "Assigned task: ${task}", ts, base_opts)
 }
@@ -237,11 +241,7 @@ priv fn obt_t_channel_transfer(
     if cid.is_empty() || target.is_empty() {
         return (false, "missing required arguments: channelId and toAgentId")
     }
-    let ag = match try obt_ch_resolve_active_agent(mut db, target) {
-        .Ok(.Ok(a)) => a
-        .Ok(.Err(m)) => return (false, m)
-        .Err(e) => return mcp04_db_res(e)
-    }
+    let ag = match obt_ch_agent_for(mut db, target) { .Ok(a) => a, .Err(r) => return r }
     let reason = obt_ch_arg3(args, "text", "reason", "body")
     let body = if reason.is_empty() { "[Transferred to ${ag.name}]" } else { "[Transferred to ${ag.name}] ${reason}" }
     let author = obt_ch_default_author(mut db, args, "agent")

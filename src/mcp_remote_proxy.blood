@@ -1,0 +1,119 @@
+namespace bloodbot
+
+// ---------------------------------------------------------------------------
+// Remote HTTP MCP proxy: OpenBot-imported or UI-added HTTP MCP servers (the
+// stored command is the server URL) are not stdio programs, so provider CLIs
+// cannot launch them. BloodBot's own bridge proxies them instead:
+//   remote_mcp_servers  -> HTTP servers + sign-in status
+//   remote_mcp_tools    -> tools/list on one server
+//   remote_mcp_call     -> tools/call on one server
+// OAuth tokens stay inside BloodBot (encrypted Vault, auto-refresh) and never
+// reach a provider config file, argv, or log line.
+// ---------------------------------------------------------------------------
+
+priv const MRP_PROTOCOL_VERSION: str = "2025-06-18"
+
+/// True when a stored MCP server is a direct HTTP endpoint, not a program.
+pub fn mrp_is_http_server(srv: McpServerConfig) -> bool {
+    let cmd = srv.command.trim()
+    srv.scope == "http" || cmd.starts_with("https://") || cmd.starts_with("http://")
+}
+
+priv fn mrp_http_servers(mut db: bsqlite.Database) -> Vec<McpServerConfig> needs { std.sys.Fs } {
+    let all: Vec<McpServerConfig> = try { list_mcp_servers(mut db, true)? } catch { _ => [] }
+    let out: Vec<McpServerConfig> = []
+    for s in all {
+        if mrp_is_http_server(s) && !oauth_extract_mcp_http_url(s).is_empty() { out.push(s.clone()) }
+    }
+    out
+}
+
+priv fn mrp_find(mut db: bsqlite.Database, key: str) -> Option<McpServerConfig> needs { std.sys.Fs } {
+    let k = key.trim()
+    for s in mrp_http_servers(mut db) {
+        if s.name == k || s.id == k { return .Some(s.clone()) }
+    }
+    .None
+}
+
+// A server with no stored OAuth bundle is treated as public (no token).
+priv fn mrp_token(mut db: bsqlite.Database, name: str, now: i64) -> Result<str, str> needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if oauth_load_token_bundle_internal(mut db, name) is .None { return .Ok("") }
+    oauth_refresh_token(mut db, name, now)
+}
+
+/// Splits a JSON-RPC reply into (ok, payload): `result` (ok unless a tool
+/// result says isError) or `error`.
+pub fn mrp_unwrap_rpc(body: str) -> (bool, str) {
+    try {
+        let c = std.json.Cursor.new(body.trim())
+        if c.get_field("error")? is .Some(e) { return (false, std.text.from_utf8_lossy(e.raw()?)) }
+        match c.get_field("result")? {
+            .Some(r) => {
+                let is_err = if r.kind()? == std.json.Kind.Object { r.bool_or("isError", false)? } else { false }
+                (!is_err, std.text.from_utf8_lossy(r.raw()?))
+            }
+            .None => (false, "MCP reply had no result")
+        }
+    } catch { std.json.Bad { .. } => (false, "malformed MCP JSON-RPC reply") }
+}
+
+// initialize -> notifications/initialized -> method, sharing one session id.
+priv fn mrp_rpc(mut db: bsqlite.Database, key: str, method: str, params: str, now: i64) -> (bool, str) needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let .Some(srv) = mrp_find(mut db, key) else { return (false, "No HTTP MCP server named ${key}; see remote_mcp_servers") }
+    let url = oauth_extract_mcp_http_url(srv)
+    let token = match mrp_token(mut db, srv.name, now) { .Ok(t) => t, .Err(e) => return (false, e) }
+    let init = "{\"protocolVersion\":\"${MRP_PROTOCOL_VERSION}\",\"capabilities\":{},\"clientInfo\":{\"name\":\"bloodbot\",\"version\":\"0.5\"}}"
+    let sid = match mcp_http_session_call(url, token, "", "initialize", init, false) {
+        .Ok(r) => r.1
+        .Err(e) => return (false, e)
+    }
+    let _note = mcp_http_session_call(url, token, sid, "notifications/initialized", "{}", true)
+    match mcp_http_session_call(url, token, sid, method, params, false) {
+        .Ok(r) => mrp_unwrap_rpc(r.0)
+        .Err(e) => (false, e)
+    }
+}
+
+priv fn mrp_t_servers(mut db: bsqlite.Database, now: i64) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for s in mrp_http_servers(mut db) {
+        let st = oauth_server_status(mut db, s.name, now)
+        w.begin_object()
+        w.field_str("name", s.name)
+        w.field_str("url", oauth_extract_mcp_http_url(s))
+        w.field_bool("signed_in", st.connected)
+        w.end_object()
+    }
+    w.end_array()
+    (true, w.finish())
+}
+
+priv fn mrp_arguments_raw(args: Option<std.json.Cursor>) -> str {
+    let .Some(c) = args else { return "{}" }
+    try {
+        match c.get_field("arguments")? {
+            .Some(f) => if f.kind()? == std.json.Kind.Object { std.text.from_utf8_lossy(f.raw()?) } else { "{}" }
+            .None => "{}"
+        }
+    } catch { std.json.Bad { .. } => "{}" }
+}
+
+pub fn mrp_push_tool_specs(mut w: Vec<ToolSpec>) {
+    push_tool_spec(mut w, "remote_mcp_servers", "List connected remote HTTP MCP servers (OpenBot integrations) and whether each is signed in", r#"{"type":"object","properties":{}}"#)
+    push_tool_spec(mut w, "remote_mcp_tools", "List the tools one remote HTTP MCP server offers", r#"{"type":"object","properties":{"server":{"type":"string"}},"required":["server"]}"#)
+    push_tool_spec(mut w, "remote_mcp_call", "Call one tool on a remote HTTP MCP server; get names and input schemas from remote_mcp_tools first", r#"{"type":"object","properties":{"server":{"type":"string"},"tool":{"type":"string"},"arguments":{"type":"object"}},"required":["server","tool"]}"#)
+}
+
+pub fn mrp_call_tool(mut db: bsqlite.Database, tool_name: str, args: Option<std.json.Cursor>, ts: i64) -> Option<(bool, str)> needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if tool_name == "remote_mcp_servers" { return .Some(mrp_t_servers(mut db, ts)) }
+    if tool_name != "remote_mcp_tools" && tool_name != "remote_mcp_call" { return .None }
+    let server = arg_str(args, "server", "")
+    if server.trim().is_empty() { return .Some((false, "missing required argument: server")) }
+    if tool_name == "remote_mcp_tools" { return .Some(mrp_rpc(mut db, server, "tools/list", "{}", ts)) }
+    let tool = arg_str(args, "tool", "")
+    if tool.trim().is_empty() { return .Some((false, "missing required argument: tool")) }
+    let params = "{\"name\":${std.json.encode(tool.trim())},\"arguments\":${mrp_arguments_raw(args)}}"
+    .Some(mrp_rpc(mut db, server, "tools/call", params, ts))
+}

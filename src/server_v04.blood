@@ -706,5 +706,8 @@ pub fn handle_v04_route(
     match move handle_crm_bridge_route(mut db, req, db_path)? { .Some(r) => return .Some(r), .None => {} }
     match move s04_handle_attachments_webhooks(mut db, req, db_path)? { .Some(r) => return .Some(r), .None => {} }
     match move handle_channel_wake_route(mut db, req, db_path)? { .Some(r) => return .Some(r), .None => {} }
+    match move handle_agent_messaging_route(mut db, req, db_path)? { .Some(r) => return .Some(r), .None => {} }
+    match move handle_fleet_bundle_route(mut db, req) { .Some(r) => return .Some(r), .None => {} }
+    match move handle_mcp_oauth_route(mut db, req) { .Some(r) => return .Some(r), .None => {} }
     s04_handle_ops(mut db, req)?
 }

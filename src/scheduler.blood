@@ -306,6 +306,12 @@ priv fn routine_mark(mut db: bsqlite.Database, id: str, status: str, now: i64) n
 priv fn routine_due(r: Routine, cur_minute: i64, now_secs: i64) -> bool {
     if !r.enabled { return false }
     if r.last_run_ms > 0 && (r.last_run_ms / 60_000) >= cur_minute { return false }
+    // OpenBot interval routines (`every 5m`, `interval:2h`) count from the last run;
+    // 5-field cron (including `*/5`) stays wall-clock aligned.
+    let lo = std.text.ascii_lower_str(r.schedule.trim())
+    if lo.starts_with("every ") || lo.starts_with("interval:") {
+        return fb_interval_routine_due(lo, r.last_run_ms, now_secs * 1000i64) ?? false
+    }
     cron_matches(r.schedule, now_secs)
 }
 

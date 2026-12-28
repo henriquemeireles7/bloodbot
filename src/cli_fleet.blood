@@ -1,0 +1,65 @@
+namespace bloodbot
+
+// ---------------------------------------------------------------------------
+// `bloodbot fleet export|import|checklist`: clone one OpenBot-layout fleet onto
+// another server or Mac with a zero-secret, SHA-256 verified bundle.
+// Import is dry-run unless --apply is passed.
+// ---------------------------------------------------------------------------
+
+priv fn fleet_print_report(rep: FleetBundleReport, json: bool, verb: str) needs { std.sys.Stdio } {
+    if json {
+        write_stdout("${std.json.encode(rep)}\n")
+        return
+    }
+    let mode = if rep.dry_run { "DRY-RUN (pass --apply to write)" } else { verb }
+    write_stdout("Fleet bundle [${mode}]\n")
+    write_stdout("  bundle:   ${rep.bundle_path}\n")
+    write_stdout("  sha256:   ${rep.sha256}\n")
+    write_stdout("  agents:   ${std.text.show(rep.agents)}  sections: ${std.text.show(rep.sections)}  channels: ${std.text.show(rep.channels)}\n")
+    write_stdout("  routines: ${std.text.show(rep.routines)}  mcp: ${std.text.show(rep.mcp_servers)}  tables: ${std.text.show(rep.tables)}  files: ${std.text.show(rep.files)}\n")
+    write_stdout("  skipped sensitive: ${std.text.show(rep.skipped_sensitive)}\n")
+    for note in rep.notes {
+        write_stdout("  note: ${note}\n")
+    }
+}
+
+priv fn fleet_finish(res: Result<FleetBundleReport, str>, json: bool, verb: str) -> u8 needs { std.sys.Stdio } {
+    match res {
+        .Ok(rep) => {
+            fleet_print_report(rep, json, verb)
+            0u8
+        }
+        .Err(e) => {
+            write_stderr("fleet ${verb}: ${e}")
+            1u8
+        }
+    }
+}
+
+// The post-clone sign-in checklist is printed as JSON in both modes.
+priv fn cmd_fleet_checklist(mut db: bsqlite.Database) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
+    write_stdout("${std.json.encode(build_fleet_signin_checklist(mut db))}\n")
+    0u8
+}
+
+pub fn cmd_fleet(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let sub = if opts.rest.len() > 1u64 { opts.rest[1u64].clone() } else { "" }
+    let home = default_home_dir()
+    let root = flag_str(opts.rest, "--openbot-root", "${home}/OpenBot")
+    let db = try { open_ready_db(opts.db_path)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+    defer bsqlite.Database.close(move db)
+    if sub == "export" {
+        let out = flag_str(opts.rest, "--out", "")
+        if out.trim().is_empty() { write_stderr("usage: bloodbot fleet export --out FILE [--openbot-root DIR]"); return 2u8 }
+        return fleet_finish(export_fleet_bundle(mut db, root, out, now_ms()), opts.json, "EXPORTED")
+    }
+    if sub == "import" {
+        let bundle = flag_str(opts.rest, "--bundle", "")
+        if bundle.trim().is_empty() { write_stderr("usage: bloodbot fleet import --bundle FILE [--openbot-root DIR] [--apply]"); return 2u8 }
+        let apply = flag_bool(opts.rest, "--apply") && !opts.dry_run
+        return fleet_finish(import_fleet_bundle(mut db, bundle, root, !apply, now_ms()), opts.json, "IMPORTED")
+    }
+    if sub == "checklist" { return cmd_fleet_checklist(mut db) }
+    write_stderr("usage: bloodbot fleet export|import|checklist (see `bloodbot help`)")
+    2u8
+}
