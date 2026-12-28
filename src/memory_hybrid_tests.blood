@@ -11,25 +11,170 @@ priv fn mh_open_db() -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock, std.
     db
 }
 
-test "memory_hybrid: protected-prefix guard blocks system/ and policy/ mutations" {
+test "memory_hybrid: protected-prefix guard blocks system/ and policy/ mutations across docs and vectors" {
     provide { std.sys.Host } {
         let db = mh_open_db()?
         defer bsqlite.Database.close(move db)
 
         assert is_protected_memory_id("system/guardrails")
         assert is_protected_memory_id("policy/spend-cap")
+        assert is_protected_memory_id("SYSTEM\\guardrails")
+        assert is_protected_memory_id("notes/../policy/spend-cap")
         assert !is_protected_memory_id("notes/runbook")
 
         assert seed_system_memory(mut db, "ceo", "notes/not-sys", "Bad", "Should fail", "{}", 10i64) is .Err(_)
-        assert seed_system_memory(mut db, "ceo", "system/guardrails", "Guardrails", "Never spend without founder approval", "{}", 10i64) is .Ok(_)
+        assert seed_system_memory(mut db, "ceo", "system/", "Bad", "Empty leaf", "{}", 10i64) is .Err(_)
+        assert seed_system_memory(mut db, "ceo", "system/.", "Bad", "Dot leaf", "{}", 10i64) is .Err(_)
+        assert seed_system_memory(mut db, "ceo", "system/../notes/escape", "Bad", "Traversal", "{}", 10i64) is .Err(_)
+        assert seed_system_memory(mut db, "ceo", "system\\guardrails", "Bad", "Backslash", "{}", 10i64) is .Err(_)
 
+        let .Ok(sys_h) = seed_system_memory(mut db, "ceo", "system/guardrails", "Guardrails", "Never spend without founder approval", "{}", 10i64) else {
+            assert false; return
+        }
+
+        let v = mh_vec4(1.0, 0.0, 0.0, 0.0)
+        // Normal upsert, delete, and vector write MUST all block protected prefixes and bypass attempts.
         assert upsert_hybrid_memory(mut db, "ceo", "system/guardrails", "Hijack", "Overwritten", "{}", 20i64) is .Err(_)
         assert upsert_hybrid_memory(mut db, "ceo", "policy/spend-cap", "Hijack", "Overwritten", "{}", 21i64) is .Err(_)
-        assert delete_hybrid_memory(mut db, "system/guardrails") is .Err(_)
+        assert upsert_hybrid_memory(mut db, "ceo", "notes/../system/guardrails", "Hijack", "Traversal", "{}", 22i64) is .Err(_)
+        assert delete_hybrid_memory(mut db, "ceo", "system/guardrails") is .Err(_)
+        assert delete_hybrid_memory(mut db, "ceo", "SYSTEM\\guardrails") is .Err(_)
+        assert delete_hybrid_memory(mut db, "ceo", "policy/spend-cap") is .Err(_)
+        assert upsert_hybrid_memory_vector(mut db, "ceo", "system/guardrails", v.view_of(), 4u64, sys_h, 23i64) is .Err(_)
+        assert upsert_hybrid_memory_vector(mut db, "ceo", "SYSTEM\\guardrails", v.view_of(), 4u64, sys_h, 24i64) is .Err(_)
+        assert upsert_hybrid_memory_vector(mut db, "ceo", "notes/../policy/spend-cap", v.view_of(), 4u64, sys_h, 25i64) is .Err(_)
+
+        // Privileged system vector seed works only for existing system/ docs in the owning namespace.
+        assert seed_system_memory_vector(mut db, "other", "system/guardrails", v.view_of(), 4u64, sys_h, 26i64) is .Err(_)
+        assert seed_system_memory_vector(mut db, "ceo", "system/guardrails", v.view_of(), 4u64, sys_h, 27i64) is .Ok(true)
+
+        // Attachment ingest also rejects protected IDs before storing.
+        let html = b"<html><body><p>bad</p></body></html>"
+        assert ingest_attachment_to_memory(mut db, "ceo", "policy/hijack", html, "p.html", "text/html", 0u64, 28i64) is .Err(_)
 
         assert upsert_hybrid_memory(mut db, "ceo", "notes/runbook", "Runbook", "Restart worker safely", "{}", 30i64) is .Ok(_)
-        assert delete_hybrid_memory(mut db, "notes/runbook") is .Ok(true)
-        assert delete_hybrid_memory(mut db, "notes/runbook") is .Ok(false)
+        assert delete_hybrid_memory(mut db, "ceo", "notes/runbook") is .Ok(true)
+        assert delete_hybrid_memory(mut db, "ceo", "notes/runbook") is .Ok(false)
+    }
+}
+
+test "memory_hybrid: same local ID in two namespaces stays isolated across update, vector, search, stale, eval, and delete" {
+    provide { std.sys.Host } {
+        let db = mh_open_db()?
+        defer bsqlite.Database.close(move db)
+
+        let .Ok(a_h1) = upsert_hybrid_memory(mut db, "agent-a", "mem/shared", "Alpha WAL Guide", "Alpha configures SQLite WAL checkpoint busy timeout", "{}", 100i64) else {
+            assert false; return
+        }
+        let .Ok(b_h1) = upsert_hybrid_memory(mut db, "agent-b", "mem/shared", "Beta Rocket Launch", "Beta schedules orbital telemetry rocket ignition", "{}", 101i64) else {
+            assert false; return
+        }
+        assert a_h1 != b_h1
+
+        // Both namespaces independently report their own local "mem/shared" as stale.
+        let .Ok(stale_a0) = list_stale_memory_embeddings(mut db, "agent-a") else { assert false; return }
+        let .Ok(stale_b0) = list_stale_memory_embeddings(mut db, "agent-b") else { assert false; return }
+        assert stale_a0.len() == 1u64 && stale_a0[0u64] == "mem/shared"
+        assert stale_b0.len() == 1u64 && stale_b0[0u64] == "mem/shared"
+
+        // Cross-namespace vector write to a non-existent doc in agent-c fails closed.
+        let v_a = mh_vec4(1.0, 0.0, 0.0, 0.0)
+        let v_b = mh_vec4(0.0, 1.0, 0.0, 0.0)
+        assert upsert_hybrid_memory_vector(mut db, "agent-c", "mem/shared", v_a.view_of(), 4u64, a_h1, 105i64) is .Err(_)
+
+        // Embed only agent-a; agent-b must remain stale.
+        assert upsert_hybrid_memory_vector(mut db, "agent-a", "mem/shared", v_a.view_of(), 4u64, a_h1, 110i64) is .Ok(true)
+        let .Ok(stale_a1) = list_stale_memory_embeddings(mut db, "agent-a") else { assert false; return }
+        let .Ok(stale_b1) = list_stale_memory_embeddings(mut db, "agent-b") else { assert false; return }
+        assert stale_a1.is_empty()
+        assert stale_b1.len() == 1u64 && stale_b1[0u64] == "mem/shared"
+
+        // Embed agent-b with an orthogonal vector; both become clean and search stays strictly isolated.
+        assert upsert_hybrid_memory_vector(mut db, "agent-b", "mem/shared", v_b.view_of(), 4u64, b_h1, 112i64) is .Ok(true)
+        let .Ok(hits_a) = search_hybrid_memories(mut db, "agent-a", "SQLite WAL", v_a.view_of(), 5u64) else { assert false; return }
+        let .Ok(hits_b) = search_hybrid_memories(mut db, "agent-b", "orbital telemetry", v_b.view_of(), 5u64) else { assert false; return }
+        assert hits_a.len() == 1u64 && hits_a[0u64].id == "mem/shared" && hits_a[0u64].title == "Alpha WAL Guide"
+        assert hits_b.len() == 1u64 && hits_b[0u64].id == "mem/shared" && hits_b[0u64].title == "Beta Rocket Launch"
+
+        // Agent-a cannot find agent-b's lexical content, and vice versa.
+        let empty_vec: Vec<u8> = []
+        let .Ok(cross_ab) = search_hybrid_memories(mut db, "agent-a", "orbital telemetry", empty_vec.view_of(), 5u64) else { assert false; return }
+        let .Ok(cross_ba) = search_hybrid_memories(mut db, "agent-b", "SQLite WAL", empty_vec.view_of(), 5u64) else { assert false; return }
+        assert cross_ab.is_empty()
+        assert cross_ba.is_empty()
+
+        // Eval works per namespace using local relevant_ids ("mem/shared") for both agents.
+        let rel_a: Vec<str> = ["mem/shared"]
+        let rel_b: Vec<str> = ["mem/shared"]
+        let cases_a: Vec<bloodkit.search.SearchEvalCase> = [
+            bloodkit.search.SearchEvalCase { id: "ea", query: "SQLite WAL", query_vec_le: v_a.clone(), relevant_ids: rel_a, k: 2u64 },
+        ]
+        let cases_b: Vec<bloodkit.search.SearchEvalCase> = [
+            bloodkit.search.SearchEvalCase { id: "eb", query: "orbital telemetry", query_vec_le: v_b.clone(), relevant_ids: rel_b, k: 2u64 },
+        ]
+        let .Ok(ma) = eval_memory_retrieval(mut db, "agent-a", cases_a.view_of()) else { assert false; return }
+        let .Ok(mb) = eval_memory_retrieval(mut db, "agent-b", cases_b.view_of()) else { assert false; return }
+        assert ma.recall >= 0.99 && ma.mrr >= 0.99 && ma.ndcg >= 0.99
+        assert mb.recall >= 0.99 && mb.mrr >= 0.99 && mb.ndcg >= 0.99
+
+        // Updating agent-b's "mem/shared" marks ONLY agent-b stale and preserves agent-a's content/vector.
+        let .Ok(b_h2) = upsert_hybrid_memory(mut db, "agent-b", "mem/shared", "Beta Rocket Launch v2", "Beta updated orbital guidance", "{}", 120i64) else {
+            assert false; return
+        }
+        assert b_h2 != b_h1
+        let .Ok(stale_a2) = list_stale_memory_embeddings(mut db, "agent-a") else { assert false; return }
+        let .Ok(stale_b2) = list_stale_memory_embeddings(mut db, "agent-b") else { assert false; return }
+        assert stale_a2.is_empty()
+        assert stale_b2.len() == 1u64 && stale_b2[0u64] == "mem/shared"
+
+        // Deleting agent-b's "mem/shared" leaves agent-a's doc, FTS5 row, and vector completely intact.
+        assert delete_hybrid_memory(mut db, "agent-b", "mem/shared") is .Ok(true)
+        assert delete_hybrid_memory(mut db, "agent-b", "mem/shared") is .Ok(false)
+        let .Ok(after_del_b) = search_hybrid_memories(mut db, "agent-b", "orbital guidance", v_b.view_of(), 5u64) else { assert false; return }
+        let .Ok(after_del_a) = search_hybrid_memories(mut db, "agent-a", "SQLite WAL", v_a.view_of(), 5u64) else { assert false; return }
+        assert after_del_b.is_empty()
+        assert after_del_a.len() == 1u64
+        assert after_del_a[0u64].id == "mem/shared"
+        assert after_del_a[0u64].title == "Alpha WAL Guide"
+        assert after_del_a[0u64].lexical_rank == 1u64
+        assert after_del_a[0u64].semantic_rank == 1u64
+    }
+}
+
+test "memory_hybrid: delimiter-collision and storage-id forgery attempts stay injective and fail closed" {
+    provide { std.sys.Host } {
+        let db = mh_open_db()?
+        defer bsqlite.Database.close(move db)
+
+        // Length-prefixed framing prevents delimiter ambiguity: ("a~b", "c") != ("a", "b~c").
+        let .Ok(s1) = scope_memory_doc_id("a~b", "c") else { assert false; return }
+        let .Ok(s2) = scope_memory_doc_id("a", "b~c") else { assert false; return }
+        assert s1 != s2
+        assert unscope_memory_doc_id("a~b", s1) is .Ok(.Some("c"))
+        assert unscope_memory_doc_id("a", s1) is .Ok(.None)
+        assert unscope_memory_doc_id("a", s2) is .Ok(.Some("b~c"))
+        assert unscope_memory_doc_id("a~b", s2) is .Ok(.None)
+
+        // Forging another namespace's scoped storage ID as a local doc_id cannot collide or overwrite.
+        let .Ok(victim_sid) = scope_memory_doc_id("victim", "secret") else { assert false; return }
+        let .Ok(attacker_sid) = scope_memory_doc_id("attacker", victim_sid) else { assert false; return }
+        assert attacker_sid != victim_sid
+
+        let _ = upsert_hybrid_memory(mut db, "victim", "secret", "Victim Secret", "Confidential alpha token", "{}", 10i64)
+        let _ = upsert_hybrid_memory(mut db, "attacker", victim_sid, "Forged", "Attacker payload", "{}", 11i64)
+        assert delete_hybrid_memory(mut db, "attacker", victim_sid) is .Ok(true)
+
+        let empty_vec: Vec<u8> = []
+        let .Ok(v_hits) = search_hybrid_memories(mut db, "victim", "Confidential alpha", empty_vec.view_of(), 5u64) else { assert false; return }
+        assert v_hits.len() == 1u64 && v_hits[0u64].id == "secret" && v_hits[0u64].title == "Victim Secret"
+
+        // Control/NUL bytes in namespace or doc_id are rejected across all paths.
+        assert upsert_hybrid_memory(mut db, "bad\nns", "doc", "T", "C", "{}", 12i64) is .Err(_)
+        assert delete_hybrid_memory(mut db, "bad\x00ns", "doc") is .Err(_)
+        assert list_stale_memory_embeddings(mut db, "bad\rns") is .Err(_)
+        assert search_hybrid_memories(mut db, "bad\tns", "q", empty_vec.view_of(), 5u64) is .Err(_)
+        let no_cases: Vec<bloodkit.search.SearchEvalCase> = []
+        assert eval_memory_retrieval(mut db, "bad\nns", no_cases.view_of()) is .Err(_)
     }
 }
 
@@ -51,8 +196,8 @@ test "memory_hybrid: hybrid FTS5 + SIMD vector search, stale-embedding detector,
 
         let v_wal = mh_vec4(0.98, 0.12, 0.0, 0.0)
         let v_dep = mh_vec4(0.05, 0.99, 0.0, 0.0)
-        assert upsert_hybrid_memory_vector(mut db, "mem/wal", v_wal.view_of(), 4u64, h1, 110i64) is .Ok(true)
-        assert upsert_hybrid_memory_vector(mut db, "mem/deploy", v_dep.view_of(), 4u64, h2, 111i64) is .Ok(true)
+        assert upsert_hybrid_memory_vector(mut db, "ops", "mem/wal", v_wal.view_of(), 4u64, h1, 110i64) is .Ok(true)
+        assert upsert_hybrid_memory_vector(mut db, "ops", "mem/deploy", v_dep.view_of(), 4u64, h2, 111i64) is .Ok(true)
 
         let .Ok(stale_clean) = list_stale_memory_embeddings(mut db, "ops") else { assert false; return }
         assert stale_clean.is_empty()
@@ -144,5 +289,77 @@ test "memory_hybrid: bloodkit.extract parses HTML, CSV, XML attachments and inde
         assert found.len() == 1u64
         assert found[0u64].id == "att/pricing"
         assert found[0u64].title == "Pricing Notes"
+    }
+}
+
+test "memory_hybrid: semantic-only, unicode/system namespaces, system lifecycle, and legacy raw rows fail closed" {
+    provide { std.sys.Host } {
+        let db = mh_open_db()?
+        defer bsqlite.Database.close(move db)
+
+        // 1. Semantic-only cross-namespace isolation with identical local ID and orthogonal vectors.
+        let .Ok(ha) = upsert_hybrid_memory(mut db, "agent-łódź", "doc/1", "Lodz Note", "Polish engineering log", "{}", 10i64) else { assert false; return }
+        let .Ok(hb) = upsert_hybrid_memory(mut db, "agent-kraków", "doc/1", "Krakow Note", "Separate tenant log", "{}", 11i64) else { assert false; return }
+        let va = mh_vec4(1.0, 0.0, 0.0, 0.0)
+        let vb = mh_vec4(0.0, 1.0, 0.0, 0.0)
+        assert upsert_hybrid_memory_vector(mut db, "agent-łódź", "doc/1", va.view_of(), 4u64, ha, 12i64) is .Ok(true)
+        assert upsert_hybrid_memory_vector(mut db, "agent-kraków", "doc/1", vb.view_of(), 4u64, hb, 13i64) is .Ok(true)
+
+        let .Ok(sem_a) = search_hybrid_memories(mut db, "agent-łódź", "", vb.view_of(), 5u64) else { assert false; return }
+        assert sem_a.len() == 1u64 && sem_a[0u64].id == "doc/1" && sem_a[0u64].title == "Lodz Note"
+        let .Ok(sem_b) = search_hybrid_memories(mut db, "agent-kraków", "", vb.view_of(), 5u64) else { assert false; return }
+        assert sem_b.len() == 1u64 && sem_b[0u64].id == "doc/1" && sem_b[0u64].title == "Krakow Note"
+
+        // 2. Agents named "system" and "policy" can manage mutable notes while still blocking protected local IDs.
+        let .Ok(hs) = upsert_hybrid_memory(mut db, "system", "notes/ops", "System Agent Note", "Owned by agent named system", "{}", 20i64) else { assert false; return }
+        let .Ok(hp) = upsert_hybrid_memory(mut db, "policy", "notes/ops", "Policy Agent Note", "Owned by agent named policy", "{}", 21i64) else { assert false; return }
+        assert upsert_hybrid_memory(mut db, "system", "system/guard", "Bad", "Blocked", "{}", 22i64) is .Err(_)
+        assert upsert_hybrid_memory_vector(mut db, "system", "notes/ops", va.view_of(), 4u64, hs, 23i64) is .Ok(true)
+        assert upsert_hybrid_memory_vector(mut db, "policy", "notes/ops", vb.view_of(), 4u64, hp, 24i64) is .Ok(true)
+        assert delete_hybrid_memory(mut db, "policy", "notes/ops") is .Ok(true)
+        let .Ok(sys_still) = search_hybrid_memories(mut db, "system", "agent named system", va.view_of(), 5u64) else { assert false; return }
+        assert sys_still.len() == 1u64 && sys_still[0u64].id == "notes/ops"
+
+        // 3. Privileged system/ update + stale + seed_system_memory_vector isolation across two namespaces.
+        let .Ok(sa1) = seed_system_memory(mut db, "team-a", "system/guardrails", "Team A Rules", "Rule A v1", "{}", 30i64) else { assert false; return }
+        let .Ok(sb1) = seed_system_memory(mut db, "team-b", "system/guardrails", "Team B Rules", "Rule B v1", "{}", 31i64) else { assert false; return }
+        assert seed_system_memory_vector(mut db, "team-a", "system/guardrails", va.view_of(), 4u64, sa1, 32i64) is .Ok(true)
+        assert seed_system_memory_vector(mut db, "team-b", "system/guardrails", vb.view_of(), 4u64, sb1, 33i64) is .Ok(true)
+        let .Ok(sa2) = seed_system_memory(mut db, "team-a", "system/guardrails", "Team A Rules v2", "Rule A v2", "{}", 34i64) else { assert false; return }
+        let .Ok(stale_ta) = list_stale_memory_embeddings(mut db, "team-a") else { assert false; return }
+        let .Ok(stale_tb) = list_stale_memory_embeddings(mut db, "team-b") else { assert false; return }
+        assert stale_ta.len() == 1u64 && stale_ta[0u64] == "system/guardrails"
+        assert stale_tb.is_empty()
+        assert upsert_hybrid_memory_vector(mut db, "team-a", "system/guardrails", va.view_of(), 4u64, sa2, 35i64) is .Err(_)
+        assert seed_system_memory_vector(mut db, "team-a", "system/guardrails", va.view_of(), 4u64, sa2, 36i64) is .Ok(true)
+        let .Ok(stale_ta_clean) = list_stale_memory_embeddings(mut db, "team-a") else { assert false; return }
+        assert stale_ta_clean.is_empty()
+
+        // 4. Empty/whitespace default namespace maps consistently to MEMORY_DEFAULT_NS and rejects invalid vector args.
+        let .Ok(hd) = upsert_hybrid_memory(mut db, "", "shared/default", "Default Mem", "Default namespace content", "{}", 40i64) else { assert false; return }
+        let empty_vec: Vec<u8> = []
+        assert upsert_hybrid_memory_vector(mut db, "   ", "shared/default", empty_vec.view_of(), 4u64, hd, 41i64) is .Err(_)
+        assert upsert_hybrid_memory_vector(mut db, "   ", "shared/default", va.view_of(), 8u64, hd, 41i64) is .Err(_)
+        assert upsert_hybrid_memory_vector(mut db, "   ", "shared/default", va.view_of(), 4u64, "", 41i64) is .Err(_)
+        assert upsert_hybrid_memory_vector(mut db, MEMORY_DEFAULT_NS, "shared/default", va.view_of(), 4u64, hd, 42i64) is .Ok(true)
+
+        // 5. Legacy unscoped raw row in bloodkit.search fails closed in stale/search/eval.
+        let no_guard: Vec<str> = []
+        assert bloodkit.search.upsert_doc(mut db, "team-a", "legacy/raw", "Raw Legacy", "Unscoped legacy row", "{}", 50i64, no_guard.view_of()) is .Ok(_)
+        let .Ok(stale_after_raw) = list_stale_memory_embeddings(mut db, "team-a") else { assert false; return }
+        assert stale_after_raw.is_empty()
+        let .Ok(search_after_raw) = search_hybrid_memories(mut db, "team-a", "Unscoped legacy", empty_vec.view_of(), 5u64) else { assert false; return }
+        assert search_after_raw.is_empty()
+
+        // 6. Eval edge cases: k=0 and empty suite.
+        let empty_cases: Vec<bloodkit.search.SearchEvalCase> = []
+        let .Ok(m0) = eval_memory_retrieval(mut db, "agent-łódź", empty_cases.view_of()) else { assert false; return }
+        assert m0.recall == 0.0 && m0.mrr == 0.0 && m0.ndcg == 0.0
+        let rel_zero: Vec<str> = ["doc/1"]
+        let zero_k_cases: Vec<bloodkit.search.SearchEvalCase> = [
+            bloodkit.search.SearchEvalCase { id: "z", query: "Polish", query_vec_le: va, relevant_ids: rel_zero, k: 0u64 },
+        ]
+        let .Ok(mz) = eval_memory_retrieval(mut db, "agent-łódź", zero_k_cases.view_of()) else { assert false; return }
+        assert mz.recall == 0.0
     }
 }

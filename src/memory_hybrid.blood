@@ -3,10 +3,17 @@ namespace bloodbot
 // ---------------------------------------------------------------------------
 // Hybrid Agent Memory, 3-Way Metadata Merge & Attachment Extraction Bridge
 // Backed by bloodkit.search, bloodkit.extract, and clot.lib.structured.
+//
+// Multi-agent isolation: bloodkit.search keys search_docs/search_vectors by
+// global `id`. Every API here derives an injective length-prefixed storage ID
+// (`~<ns_bytes>~<ns>~<local_id>`) per agent namespace, validates protected IDs
+// across doc AND vector writes, and unscopes returned IDs back to local IDs.
 // ---------------------------------------------------------------------------
 
 pub const MEMORY_DEFAULT_NS: str = "agent_memory"
 pub const MEMORY_DEFAULT_EXTRACT_MAX_BYTES: u64 = 4_194_304u64
+const SCOPED_ID_DELIM: u8 = 126u8 // '~'
+const SYSTEM_PREFIX_LEN: u64 = 7u64 // "system/"
 
 @derive(Eq, Show)
 pub struct IngestedAttachment {
@@ -23,9 +30,177 @@ priv fn memory_protected_prefixes() -> Vec<str> {
     ["system/", "policy/"]
 }
 
-priv fn norm_memory_ns(ns: str) -> str {
+priv fn has_ctrl_or_nul(s: str) -> bool {
+    let bs: [u8] = s
+    for b in bs {
+        if b < 32u8 || b == 127u8 { return true }
+    }
+    false
+}
+
+priv fn norm_memory_ns_checked(ns: str) -> Result<str, str> {
+    if has_ctrl_or_nul(ns) {
+        return .Err("agent namespace must not contain control/NUL bytes")
+    }
     let t = ns.trim()
-    if t.is_empty() { MEMORY_DEFAULT_NS } else { t }
+    if t.is_empty() { .Ok(MEMORY_DEFAULT_NS) } else { .Ok(t.clone()) }
+}
+
+priv fn norm_local_doc_id(doc_id: str) -> Result<str, str> {
+    if has_ctrl_or_nul(doc_id) {
+        return .Err("doc_id must not contain control/NUL bytes")
+    }
+    let t = doc_id.trim()
+    if t.is_empty() {
+        return .Err("doc_id must be non-empty")
+    }
+    .Ok(t.clone())
+}
+
+priv fn has_dot_or_empty_path_seg(rest: str) -> bool {
+    let bs: [u8] = rest
+    let n = bs.len()
+    if n == 0u64 { return true }
+    let i: u64 = 0u64
+    while i <= n {
+        let start = i
+        while i < n && bs[i] != 47u8 { i += 1u64 }
+        let seg_len = i - start
+        if seg_len == 0u64 { return true }
+        let seg = rest[start..i]
+        if seg == "." || seg == ".." { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn validate_system_seed_id(doc_id: str) -> Result<str, str> {
+    let local_id = norm_local_doc_id(doc_id)?
+    let bs: [u8] = local_id
+    if !local_id.starts_with("system/") || bs.len() <= SYSTEM_PREFIX_LEN {
+        return .Err("seed_system_memory requires a non-empty system/ doc_id")
+    }
+    if local_id.contains("\\") {
+        return .Err("seed_system_memory rejects backslashes in doc_id")
+    }
+    let rest = local_id[SYSTEM_PREFIX_LEN..bs.len()]
+    if has_dot_or_empty_path_seg(rest) {
+        return .Err("seed_system_memory rejects empty or dot path segments")
+    }
+    let sys_only: Vec<str> = ["system/"]
+    if !bloodkit.search.is_protected_doc_id(local_id, sys_only.view_of()) {
+        return .Err("seed_system_memory requires a canonical system/ doc_id")
+    }
+    .Ok(local_id)
+}
+
+priv fn validate_vector_write_args(
+    vec_f32_le: [u8],
+    expected_dims: u64,
+    content_hash: str,
+) -> Result<bool, str> {
+    if content_hash.trim().is_empty() || has_ctrl_or_nul(content_hash) {
+        return .Err("content_hash must be non-empty without control/NUL bytes")
+    }
+    let n = vec_f32_le.len()
+    if n == 0u64 || (n & 3u64) != 0u64 {
+        return .Err("invalid f32 little-endian vector alignment or empty")
+    }
+    if expected_dims > 0u64 && (n >> 2u64) != expected_dims {
+        return .Err("vector dimension mismatch")
+    }
+    .Ok(true)
+}
+
+priv fn memory_ns_prefix(norm_ns: str) -> str {
+    let nb: [u8] = norm_ns
+    let len_str = std.text.show(nb.len().to_i64())
+    let lb: [u8] = len_str
+    let buf = std.bytes.Bytes.with_capacity(lb.len() + nb.len() + 3u64)
+    buf.push_byte(SCOPED_ID_DELIM)
+    buf.push_bytes(lb)
+    buf.push_byte(SCOPED_ID_DELIM)
+    buf.push_bytes(nb)
+    buf.push_byte(SCOPED_ID_DELIM)
+    std.bytes.Bytes.into_str_lossy(move buf)
+}
+
+priv fn build_scoped_id(norm_ns: str, local_id: str) -> str {
+    let nb: [u8] = norm_ns
+    let ib: [u8] = local_id
+    let len_str = std.text.show(nb.len().to_i64())
+    let lb: [u8] = len_str
+    let buf = std.bytes.Bytes.with_capacity(lb.len() + nb.len() + ib.len() + 3u64)
+    buf.push_byte(SCOPED_ID_DELIM)
+    buf.push_bytes(lb)
+    buf.push_byte(SCOPED_ID_DELIM)
+    buf.push_bytes(nb)
+    buf.push_byte(SCOPED_ID_DELIM)
+    buf.push_bytes(ib)
+    std.bytes.Bytes.into_str_lossy(move buf)
+}
+
+priv fn strip_ns_prefix(prefix: str, storage_id: str) -> Option<str> {
+    if !storage_id.starts_with(prefix) { return .None }
+    let pb: [u8] = prefix
+    let sb: [u8] = storage_id
+    if sb.len() <= pb.len() { return .None }
+    .Some(storage_id[pb.len()..sb.len()].clone())
+}
+
+priv fn scoped_doc_exists(
+    mut db: bsqlite.Database,
+    norm_ns: str,
+    storage_id: str,
+) -> Result<bool, str> needs { std.sys.Fs } {
+    let st_res = try db.prepare("SELECT 1 FROM search_docs WHERE id = ?1 AND namespace = ?2")
+    let .Ok(st) = move st_res else { return .Err("failed preparing scoped doc lookup") }
+    let run: Result<bool, bsqlite.Error> = try {
+        st.bind(1u32, bloodkit.sqlite.sql_text(storage_id))?
+        st.bind(2u32, bloodkit.sqlite.sql_text(norm_ns))?
+        st.step(mut db)? is .Row
+    }
+    bloodkit.sqlite.finish_statement_quiet(move st, mut db)
+    match run {
+        .Ok(found) => .Ok(found)
+        .Err(e) => .Err(bsqlite.error_text(e))
+    }
+}
+
+priv fn upsert_scoped_doc_validated(
+    mut db: bsqlite.Database,
+    ns: str,
+    local_id: str,
+    title: str,
+    content: str,
+    metadata_json: str,
+    now_ms: i64,
+) -> Result<str, str> needs { std.sys.Fs } {
+    let storage_id = build_scoped_id(ns, local_id)
+    let no_guard: Vec<str> = []
+    bloodkit.search.upsert_doc(
+        mut db,
+        ns,
+        storage_id,
+        title,
+        content,
+        metadata_json,
+        now_ms,
+        no_guard.view_of(),
+    )
+}
+
+/// Derives the injective per-agent storage ID (`~<ns_bytes>~<ns>~<local_id>`) for `bloodkit.search`.
+pub fn scope_memory_doc_id(agent_ns: str, doc_id: str) -> Result<str, str> {
+    let ns = norm_memory_ns_checked(agent_ns)?
+    let local_id = norm_local_doc_id(doc_id)?
+    .Ok(build_scoped_id(ns, local_id))
+}
+
+/// Strips the per-agent namespace prefix from a storage ID, returning `.None` for foreign/unscoped IDs.
+pub fn unscope_memory_doc_id(agent_ns: str, storage_id: str) -> Result<Option<str>, str> {
+    let ns = norm_memory_ns_checked(agent_ns)?
+    .Ok(strip_ns_prefix(memory_ns_prefix(ns), storage_id))
 }
 
 /// Returns true when a memory document ID resides under a protected prefix (`system/`, `policy/`).
@@ -39,7 +214,7 @@ pub fn init_hybrid_memory_store(mut db: bsqlite.Database) -> Result<bool, str> n
     bloodkit.search.init_search_store(mut db)
 }
 
-/// Upserts an agent memory document with protected-prefix enforcement (`system/`, `policy/`).
+/// Upserts an agent-scoped memory document with protected-prefix enforcement (`system/`, `policy/`).
 pub fn upsert_hybrid_memory(
     mut db: bsqlite.Database,
     agent_ns: str,
@@ -49,20 +224,15 @@ pub fn upsert_hybrid_memory(
     metadata_json: str,
     now_ms: i64,
 ) -> Result<str, str> needs { std.sys.Fs } {
-    let prefixes = memory_protected_prefixes()
-    bloodkit.search.upsert_doc(
-        mut db,
-        norm_memory_ns(agent_ns),
-        doc_id,
-        title,
-        content,
-        metadata_json,
-        now_ms,
-        prefixes.view_of(),
-    )
+    let ns = norm_memory_ns_checked(agent_ns)?
+    let local_id = norm_local_doc_id(doc_id)?
+    if is_protected_memory_id(local_id) {
+        return .Err("protected memory doc id cannot be overwritten")
+    }
+    upsert_scoped_doc_validated(mut db, ns, local_id, title, content, metadata_json, now_ms)
 }
 
-/// Privileged seed path for immutable `system/` documents (rejects non-`system/` IDs).
+/// Privileged seed path for immutable agent-scoped `system/` documents (rejects non-`system/` IDs).
 pub fn seed_system_memory(
     mut db: bsqlite.Database,
     agent_ns: str,
@@ -72,52 +242,90 @@ pub fn seed_system_memory(
     metadata_json: str,
     now_ms: i64,
 ) -> Result<str, str> needs { std.sys.Fs } {
-    if !doc_id.starts_with("system/") {
-        return .Err("seed_system_memory requires a system/ doc_id")
-    }
-    let no_guard: Vec<str> = []
-    bloodkit.search.upsert_doc(
-        mut db,
-        norm_memory_ns(agent_ns),
-        doc_id,
-        title,
-        content,
-        metadata_json,
-        now_ms,
-        no_guard.view_of(),
-    )
+    let ns = norm_memory_ns_checked(agent_ns)?
+    let local_id = validate_system_seed_id(doc_id)?
+    upsert_scoped_doc_validated(mut db, ns, local_id, title, content, metadata_json, now_ms)
 }
 
-/// Deletes a mutable agent memory document, blocking protected `system/` and `policy/` IDs.
-pub fn delete_hybrid_memory(
+/// Privileged seed path to attach an embedding vector to an existing `system/` memory document.
+pub fn seed_system_memory_vector(
     mut db: bsqlite.Database,
-    doc_id: str,
-) -> Result<bool, str> needs { std.sys.Fs } {
-    let prefixes = memory_protected_prefixes()
-    bloodkit.search.delete_doc(mut db, doc_id, prefixes.view_of())
-}
-
-/// Stores a validated little-endian `f32` embedding tied to `content_hash`.
-pub fn upsert_hybrid_memory_vector(
-    mut db: bsqlite.Database,
+    agent_ns: str,
     doc_id: str,
     vec_f32_le: [u8],
     expected_dims: u64,
     content_hash: str,
     now_ms: i64,
 ) -> Result<bool, str> needs { std.sys.Fs } {
-    bloodkit.search.upsert_vector(mut db, doc_id, vec_f32_le, expected_dims, content_hash, now_ms)
+    let ns = norm_memory_ns_checked(agent_ns)?
+    let local_id = validate_system_seed_id(doc_id)?
+    let _ = validate_vector_write_args(vec_f32_le, expected_dims, content_hash)?
+    let storage_id = build_scoped_id(ns, local_id)
+    if !scoped_doc_exists(mut db, ns, storage_id)? {
+        return .Err("system memory doc not found in agent namespace")
+    }
+    bloodkit.search.upsert_vector(mut db, storage_id, vec_f32_le, expected_dims, content_hash, now_ms)
 }
 
-/// Lists doc IDs in `agent_ns` missing an embedding or whose `content_hash` has drifted.
+/// Deletes a mutable agent-scoped memory document, blocking protected `system/` and `policy/` IDs.
+pub fn delete_hybrid_memory(
+    mut db: bsqlite.Database,
+    agent_ns: str,
+    doc_id: str,
+) -> Result<bool, str> needs { std.sys.Fs } {
+    let ns = norm_memory_ns_checked(agent_ns)?
+    let local_id = norm_local_doc_id(doc_id)?
+    if is_protected_memory_id(local_id) {
+        return .Err("protected memory doc id cannot be deleted")
+    }
+    let storage_id = build_scoped_id(ns, local_id)
+    let no_guard: Vec<str> = []
+    bloodkit.search.delete_doc(mut db, storage_id, no_guard.view_of())
+}
+
+/// Stores a validated little-endian `f32` embedding tied to `content_hash` for an existing mutable
+/// doc in `agent_ns`, blocking protected `system/` and `policy/` IDs.
+pub fn upsert_hybrid_memory_vector(
+    mut db: bsqlite.Database,
+    agent_ns: str,
+    doc_id: str,
+    vec_f32_le: [u8],
+    expected_dims: u64,
+    content_hash: str,
+    now_ms: i64,
+) -> Result<bool, str> needs { std.sys.Fs } {
+    let ns = norm_memory_ns_checked(agent_ns)?
+    let local_id = norm_local_doc_id(doc_id)?
+    if is_protected_memory_id(local_id) {
+        return .Err("protected memory doc id vector cannot be mutated")
+    }
+    let _ = validate_vector_write_args(vec_f32_le, expected_dims, content_hash)?
+    let storage_id = build_scoped_id(ns, local_id)
+    if !scoped_doc_exists(mut db, ns, storage_id)? {
+        return .Err("memory doc not found in agent namespace")
+    }
+    bloodkit.search.upsert_vector(mut db, storage_id, vec_f32_le, expected_dims, content_hash, now_ms)
+}
+
+/// Lists local doc IDs in `agent_ns` missing an embedding or whose `content_hash` has drifted.
 pub fn list_stale_memory_embeddings(
     mut db: bsqlite.Database,
     agent_ns: str,
 ) -> Result<Vec<str>, str> needs { std.sys.Fs } {
-    bloodkit.search.list_stale_embeddings(mut db, norm_memory_ns(agent_ns))
+    let ns = norm_memory_ns_checked(agent_ns)?
+    let prefix = memory_ns_prefix(ns)
+    let raw = bloodkit.search.list_stale_embeddings(mut db, ns)?
+    let out: Vec<str> = Vec.with_capacity(raw.len())
+    for sid in raw {
+        if strip_ns_prefix(prefix, sid) is .Some(local_id) {
+            out.push(local_id)
+        }
+    }
+    .Ok(out)
 }
 
-/// Runs hybrid FTS5/BM25 + exact SIMD `f32x4` cosine search fused via RRF (`k = 60`).
+/// Runs hybrid FTS5/BM25 + exact SIMD `f32x4` cosine search fused via RRF (`k = 60`), returning
+/// local document IDs strictly scoped to `agent_ns`.
 pub fn search_hybrid_memories(
     mut db: bsqlite.Database,
     agent_ns: str,
@@ -125,16 +333,72 @@ pub fn search_hybrid_memories(
     query_vec_le: [u8],
     limit: u64,
 ) -> Result<Vec<bloodkit.search.HybridHit>, str> needs { std.sys.Fs } {
-    bloodkit.search.search_hybrid(mut db, norm_memory_ns(agent_ns), query, query_vec_le, limit)
+    let ns = norm_memory_ns_checked(agent_ns)?
+    let prefix = memory_ns_prefix(ns)
+    let raw = bloodkit.search.search_hybrid(mut db, ns, query, query_vec_le, limit)?
+    let out: Vec<bloodkit.search.HybridHit> = Vec.with_capacity(raw.len())
+    for h in raw {
+        if strip_ns_prefix(prefix, h.id) is .Some(local_id) {
+            out.push(bloodkit.search.HybridHit {
+                id: local_id,
+                title: h.title,
+                score: h.score,
+                lexical_rank: h.lexical_rank,
+                semantic_rank: h.semantic_rank,
+                snippet: h.snippet,
+            })
+        }
+    }
+    .Ok(out)
 }
 
-/// Runs retrieval regression evaluation (`Recall@K`, `MRR@K`, `NDCG@K`) over hybrid memory search.
+priv fn eval_case_hit_ids(
+    mut db: bsqlite.Database,
+    norm_ns: str,
+    prefix: str,
+    c: bloodkit.search.SearchEvalCase,
+) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    let lim = if c.k > bloodkit.search.MAX_SEARCH_LIMIT { bloodkit.search.MAX_SEARCH_LIMIT } else { c.k }
+    if lim == 0u64 { return .Ok([]) }
+    let raw_pool = if lim < 50u64 { lim * 3u64 } else { lim + 50u64 }
+    let pool = if raw_pool > bloodkit.search.MAX_SEARCH_LIMIT { bloodkit.search.MAX_SEARCH_LIMIT } else { raw_pool }
+    let lex: Vec<clot.lib.search.RankedHit> = if c.query.trim().is_empty() {
+        []
+    } else {
+        bloodkit.search.search_lexical(mut db, norm_ns, c.query, pool)?
+    }
+    let sem: Vec<clot.lib.search.RankedHit> = if c.query_vec_le.is_empty() {
+        []
+    } else {
+        bloodkit.search.search_semantic(mut db, norm_ns, c.query_vec_le.view_of(), pool)?
+    }
+    let fused = clot.lib.search.rrf_fuse(lex.view_of(), sem.view_of(), bloodkit.search.DEFAULT_RRF_K, lim)
+    let hit_ids: Vec<str> = Vec.with_capacity(fused.len())
+    for f in fused {
+        if strip_ns_prefix(prefix, f.id) is .Some(local_id) {
+            hit_ids.push(local_id)
+        }
+    }
+    .Ok(hit_ids)
+}
+
+/// Runs retrieval regression evaluation (`Recall@K`, `MRR@K`, `NDCG@K`) over agent-scoped hybrid search.
 pub fn eval_memory_retrieval(
     mut db: bsqlite.Database,
     agent_ns: str,
     cases: [bloodkit.search.SearchEvalCase],
 ) -> Result<clot.lib.search.EvalMetrics, str> needs { std.sys.Fs } {
-    bloodkit.search.run_eval_suite(mut db, norm_memory_ns(agent_ns), cases)
+    let ns = norm_memory_ns_checked(agent_ns)?
+    if cases.is_empty() {
+        return .Ok(clot.lib.search.EvalMetrics { recall: 0.0, mrr: 0.0, ndcg: 0.0 })
+    }
+    let prefix = memory_ns_prefix(ns)
+    let metrics: Vec<clot.lib.search.EvalMetrics> = Vec.with_capacity(cases.len())
+    for c in cases {
+        let hit_ids = eval_case_hit_ids(mut db, ns, prefix, c)?
+        metrics.push(clot.lib.search.eval_retrieval(hit_ids.view_of(), c.relevant_ids.view_of(), c.k))
+    }
+    .Ok(clot.lib.search.eval_suite_avg(metrics.view_of()))
 }
 
 /// Safely merges concurrent edits to agent settings or memory metadata JSON (3-way shallow merge).
@@ -177,20 +441,24 @@ pub fn ingest_attachment_to_memory(
     max_bytes: u64,
     now_ms: i64,
 ) -> Result<IngestedAttachment, str> needs { std.sys.Fs } {
+    let ns = norm_memory_ns_checked(agent_ns)?
+    let local_id = norm_local_doc_id(doc_id)?
+    if is_protected_memory_id(local_id) {
+        return .Err("protected memory doc id cannot be overwritten")
+    }
     let extracted = extract_attachment_markdown(bytes, filename, mime_hint, max_bytes)?
-    let ns = norm_memory_ns(agent_ns)
     let title = if extracted.title.is_empty() { filename.clone() } else { extracted.title.clone() }
-    let hash = upsert_hybrid_memory(
+    let hash = upsert_scoped_doc_validated(
         mut db,
         ns,
-        doc_id,
+        local_id,
         title,
         extracted.markdown,
         extracted.metadata_json,
         now_ms,
     )?
     .Ok(IngestedAttachment {
-        doc_id: doc_id.clone(),
+        doc_id: local_id,
         ns,
         kind: extracted.kind,
         title,
@@ -200,23 +468,38 @@ pub fn ingest_attachment_to_memory(
     })
 }
 
+priv fn self_check_scoped_isolation(mut db: bsqlite.Database, vec: [u8]) -> bool needs { std.sys.Fs } {
+    let .Ok(sid) = scope_memory_doc_id("doctor", "att/1") else { return false }
+    let .Ok(.Some(uid)) = unscope_memory_doc_id("doctor", sid) else { return false }
+    if uid != "att/1" { return false }
+    if !(unscope_memory_doc_id("doctor-b", sid) is .Ok(.None)) { return false }
+    let .Ok(bh) = upsert_hybrid_memory(mut db, "doctor-b", "att/1", "Other", "Isolated tenant doc", "{}", 4i64) else { return false }
+    if !(upsert_hybrid_memory_vector(mut db, "doctor-b", "att/1", vec, 4u64, bh, 5i64) is .Ok(true)) { return false }
+    if !(delete_hybrid_memory(mut db, "doctor-b", "att/1") is .Ok(true)) { return false }
+    let .Ok(hits_a) = search_hybrid_memories(mut db, "doctor", "Hybrid memory", vec, 2u64) else { return false }
+    !hits_a.is_empty() && hits_a[0u64].id == "att/1"
+}
+
 priv fn self_check_hybrid_search(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } {
     if !is_protected_memory_id("system/guard") { return false }
-    if !(seed_system_memory(mut db, "doctor", "system/guard", "Guard", "Protected rule", "{}", 1i64) is .Ok(_)) { return false }
-    let html = b"<!DOCTYPE html><html><head><title>Doc</title></head><body><p>Hybrid memory ok</p></body></html>"
-    let .Ok(ing) = ingest_attachment_to_memory(mut db, "doctor", "att/1", html, "doc.html", "text/html", 0u64, 2i64) else { return false }
+    let .Ok(sys_h) = seed_system_memory(mut db, "doctor", "system/guard", "Guard", "Protected rule", "{}", 1i64) else { return false }
     let vals: Vec<f64> = [1.0, 0.0, 0.0, 0.0]
     let vec = clot.lib.search.pack_f32_le(vals.view_of())
-    if !(upsert_hybrid_memory_vector(mut db, ing.doc_id, vec.view_of(), 4u64, ing.content_hash, 3i64) is .Ok(true)) { return false }
+    if !(upsert_hybrid_memory_vector(mut db, "doctor", "system/guard", vec.view_of(), 4u64, sys_h, 2i64) is .Err(_)) { return false }
+    if !(seed_system_memory_vector(mut db, "doctor", "system/guard", vec.view_of(), 4u64, sys_h, 2i64) is .Ok(true)) { return false }
+    let html = b"<!DOCTYPE html><html><head><title>Doc</title></head><body><p>Hybrid memory ok</p></body></html>"
+    let .Ok(ing) = ingest_attachment_to_memory(mut db, "doctor", "att/1", html, "doc.html", "text/html", 0u64, 2i64) else { return false }
+    if !(upsert_hybrid_memory_vector(mut db, "doctor", ing.doc_id, vec.view_of(), 4u64, ing.content_hash, 3i64) is .Ok(true)) { return false }
     let .Ok(stale) = list_stale_memory_embeddings(mut db, "doctor") else { return false }
-    let .Ok(hits) = search_hybrid_memories(mut db, "doctor", "Hybrid memory", vec.view_of(), 2u64) else { return false }
+    if !stale.is_empty() { return false }
+    if !self_check_scoped_isolation(mut db, vec.view_of()) { return false }
     let rel: Vec<str> = ["att/1"]
     let cases: Vec<bloodkit.search.SearchEvalCase> = [
         bloodkit.search.SearchEvalCase { id: "d", query: "Hybrid memory", query_vec_le: vec, relevant_ids: rel, k: 2u64 },
     ]
     let eval_ok = eval_memory_retrieval(mut db, "doctor", cases.view_of()) is .Ok(_)
-    let del_ok = delete_hybrid_memory(mut db, "att/1") is .Ok(true)
-    !stale.is_empty() && !hits.is_empty() && eval_ok && del_ok
+    let del_ok = delete_hybrid_memory(mut db, "doctor", "att/1") is .Ok(true)
+    eval_ok && del_ok
 }
 
 /// Live doctor self-check exercising bloodkit.search, bloodkit.extract, and clot.lib.structured.
