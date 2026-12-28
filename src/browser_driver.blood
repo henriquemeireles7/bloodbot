@@ -1,0 +1,19 @@
+namespace bloodbot
+
+// The MCP/URL CLI and a profile driver can share the same executable name.
+// Discover an incompatible CLI before dispatch, never by retrying an action
+// that might already have run. The probe has no request, profile or secrets.
+priv fn br_is_command_cli(bin: str) -> bool needs { std.sys.Env, std.sys.Process } {
+    let cmd = std.sys.command(bin)
+    scrub_child_env(mut cmd)
+    std.sys.arg(mut cmd, "--help")
+    let child = try { std.sys.spawn_io(cmd, probe_capture_spawn_opts())? } catch { std.sys.IoError { .. } => return false }
+    defer std.sys.IoChild.abort(move child)
+    let out = std.bytes.Bytes.with_capacity(8192u64)
+    let _ = try child.read_stdout_within(mut out, 2_000_000_000u64)
+    br_is_command_help(std.text.from_utf8_lossy(out.view_of()))
+}
+
+priv fn br_is_command_help(help: str) -> bool {
+    help.starts_with("blood-browser COMMAND [OPTIONS] URL") && !help.contains("--profile-dir")
+}

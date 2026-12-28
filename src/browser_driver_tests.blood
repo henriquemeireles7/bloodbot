@@ -1,0 +1,9 @@
+namespace bloodbot
+
+test "profile dispatch distinguishes URL-only blood-browser CLI from stdin driver" {
+    let cli = "blood-browser COMMAND [OPTIONS] URL ...\nrender: multiple outputs as JSON"
+    assert br_is_command_help(cli)
+    assert !br_is_command_help("${cli}\n  --profile-dir PATH")
+    assert !br_is_command_help("profile stdin adapter")
+    assert !br_is_command_help("")
+}

@@ -576,7 +576,7 @@ priv fn br_exec_playwright(py_bin: str, chrome_bin: str, profile: str, profile_d
 pub fn br_dispatch(profile: str, profile_dir: str, req: BrDriverReq, ts: i64) -> BrowserActionResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     if req.action == "list_tabs" { return br_list_tabs_result(profile, profile_dir) }
     let bb = detect_blood_browser()
-    if bb.0 && !bb.1.is_empty() { return br_exec_blood_browser(bb.1, profile, profile_dir, req) }
+    if bb.0 && !bb.1.is_empty() && !br_is_command_cli(bb.1) { return br_exec_blood_browser(bb.1, profile, profile_dir, req) }
     let pw = detect_playwright_chromium()
     if pw.0 { return br_exec_playwright(pw.1, pw.2, profile, profile_dir, req) }
     br_http_exec(profile, profile_dir, req, ts)
