@@ -11,7 +11,8 @@ namespace bloodbot
 pub struct AgentLiveStatus {
     pub agent: Agent, pub status: str = "idle", pub active_run_id: str = "",
     pub queued_messages: i64 = 0, pub queued_why: str = "",
-    pub turn_started_at: i64 = 0, pub last_activity_at: i64 = 0, pub open_waits: i64 = 0,
+    pub turn_started_at: i64 = 0, pub turn_elapsed_ms: i64 = 0,
+    pub last_activity_at: i64 = 0, pub open_waits: i64 = 0,
 }
 
 @derive(std.Json, Eq, Show)
@@ -84,6 +85,7 @@ pub fn fs_encode_live_status_one(s: AgentLiveStatus) -> str {
     w.field_i64("queued_messages", s.queued_messages)
     w.field_str("queued_why", s.queued_why)
     w.field_i64("turn_started_at", s.turn_started_at)
+    w.field_i64("turn_elapsed_ms", s.turn_elapsed_ms)
     w.field_i64("last_activity_at", s.last_activity_at)
     w.field_i64("open_waits", s.open_waits)
     w.end_object()
@@ -123,29 +125,26 @@ priv struct FleetAgg {
     queued_runs: std.Map<str, i64>
     unread_mail: std.Map<str, i64>
     pending_steers: std.Map<str, i64>
+    pending_approvals: std.Map<str, i64>
     last_act: std.Map<str, i64>
+    last_act_ci: std.Map<str, i64>
     open_waits: std.Map<str, i64>
 }
 
-priv fn fs_max_i64(a: i64, b: i64) -> i64 {
-    if a >= b { a } else { b }
-}
+priv fn fs_max_i64(a: i64, b: i64) -> i64 { if a >= b { a } else { b } }
 
 priv fn fs_bump_map(mut m: std.Map<str, i64>, key: str, delta: i64) {
     if key.is_empty() || delta <= 0i64 { return }
-    let cur = m.get_cloned_str(key).unwrap_or(0i64)
-    m.insert(key.clone(), cur + delta)
+    m.insert(key.clone(), m.get_cloned_str(key).unwrap_or(0i64) + delta)
 }
 
 priv fn fs_bump_max(mut m: std.Map<str, i64>, key: str, ts: i64) {
     if key.is_empty() || ts <= 0i64 { return }
-    let cur = m.get_cloned_str(key).unwrap_or(0i64)
-    if ts > cur { m.insert(key.clone(), ts) }
+    if ts > m.get_cloned_str(key).unwrap_or(0i64) { m.insert(key.clone(), ts) }
 }
 
 priv fn fs_load_runs_agg(mut db: bsqlite.Database, mut agg: FleetAgg) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let has_runs = db.query("SELECT 1 FROM bb_active_runs LIMIT 1")?
-    if has_runs.rows.is_empty() { return }
+    if db.query("SELECT 1 FROM bb_active_runs LIMIT 1")?.rows.is_empty() { return }
     let live = db.query("SELECT agent_id, id, status, started_ms FROM bb_active_runs WHERE status IN ('running', 'queued') ORDER BY started_ms DESC, rowid DESC")?
     for row in live.rows {
         let aid = row_str(row, 0u64)
@@ -168,22 +167,30 @@ priv fn fs_load_runs_agg(mut db: bsqlite.Database, mut agg: FleetAgg) needs { st
 }
 
 priv fn fs_load_msg_activity(mut db: bsqlite.Database, mut agg: FleetAgg) needs { std.sys.Fs } fails { bsqlite.Error } {
-    // Single covering-index GROUP BY over idx_bb_messages_agent_created(agent_id,
-    // created_ms DESC) avoids N per-agent query parses and prepares.
+    // Covering-index GROUP BY over idx_bb_messages_agent_created avoids N per-agent prepares.
     let msgs = db.query("SELECT agent_id, COALESCE(MAX(created_ms), 0) FROM bb_messages GROUP BY agent_id")?
-    for row in msgs.rows {
-        fs_bump_max(mut agg.last_act, row_str(row, 0u64), row_i64(row, 1u64))
+    for row in msgs.rows { fs_bump_max(mut agg.last_act, row_str(row, 0u64), row_i64(row, 1u64)) }
+    if db.query("SELECT 1 FROM bb_board_tasks LIMIT 1")?.rows.is_empty() { return }
+    let tasks = db.query("SELECT lower(owner), COALESCE(MAX(updated_ms), 0), COALESCE(MAX(closed_ms), 0), COALESCE(MAX(created_ms), 0) FROM bb_board_tasks WHERE owner != '' GROUP BY lower(owner)")?
+    for row in tasks.rows {
+        let best = fs_max_i64(fs_max_i64(row_i64(row, 1u64), row_i64(row, 2u64)), row_i64(row, 3u64))
+        fs_bump_max(mut agg.last_act_ci, row_str(row, 0u64), best)
     }
 }
 
 priv fn fs_load_queues_agg(mut db: bsqlite.Database, mut agg: FleetAgg) needs { std.sys.Fs } fails { bsqlite.Error } {
     fs_load_msg_activity(mut db, mut agg)?
-    let mail = db.query("SELECT lower(to_agent), COUNT(*) FROM bb_mailbox WHERE status = 'unread' GROUP BY lower(to_agent)")?
-    for row in mail.rows {
-        fs_bump_map(mut agg.unread_mail, row_str(row, 0u64), row_i64(row, 1u64))
+    if !db.query("SELECT 1 FROM bb_mailbox LIMIT 1")?.rows.is_empty() {
+        let mail_to = db.query("SELECT lower(to_agent), COALESCE(SUM(CASE WHEN status = 'unread' THEN 1 ELSE 0 END), 0), COALESCE(MAX(created_ms), 0) FROM bb_mailbox GROUP BY lower(to_agent)")?
+        for row in mail_to.rows {
+            let key = row_str(row, 0u64)
+            fs_bump_map(mut agg.unread_mail, key, row_i64(row, 1u64))
+            fs_bump_max(mut agg.last_act_ci, key, row_i64(row, 2u64))
+        }
+        let mail_from = db.query("SELECT lower(from_agent), COALESCE(MAX(created_ms), 0) FROM bb_mailbox WHERE from_agent != '' GROUP BY lower(from_agent)")?
+        for row in mail_from.rows { fs_bump_max(mut agg.last_act_ci, row_str(row, 0u64), row_i64(row, 1u64)) }
     }
-    let has_steer = db.query("SELECT 1 FROM bb_steer_queue WHERE delivered = 0 LIMIT 1")?
-    if has_steer.rows.is_empty() { return }
+    if db.query("SELECT 1 FROM bb_steer_queue WHERE delivered = 0 LIMIT 1")?.rows.is_empty() { return }
     let steers = db.query("""
         SELECT CASE WHEN r.agent_id IS NOT NULL AND r.agent_id != '' THEN r.agent_id ELSE COALESCE(t.agent_id, '') END AS aid, COUNT(*)
         FROM bb_steer_queue s
@@ -192,88 +199,94 @@ priv fn fs_load_queues_agg(mut db: bsqlite.Database, mut agg: FleetAgg) needs { 
         WHERE s.delivered = 0
         GROUP BY aid
     """)?
-    for row in steers.rows {
-        fs_bump_map(mut agg.pending_steers, row_str(row, 0u64), row_i64(row, 1u64))
-    }
+    for row in steers.rows { fs_bump_map(mut agg.pending_steers, row_str(row, 0u64), row_i64(row, 1u64)) }
 }
 
-priv fn fs_load_waits_agg(mut db: bsqlite.Database, mut agg: FleetAgg) needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn fs_load_waits_agg(mut db: bsqlite.Database, mut agg: FleetAgg, now: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
     let aprs = db.query("SELECT agent_id, COUNT(*) FROM bb_approvals WHERE status = 'pending' GROUP BY agent_id")?
     for row in aprs.rows {
-        fs_bump_map(mut agg.open_waits, row_str(row, 0u64), row_i64(row, 1u64))
+        let aid = row_str(row, 0u64)
+        let cnt = row_i64(row, 1u64)
+        fs_bump_map(mut agg.pending_approvals, aid, cnt)
+        fs_bump_map(mut agg.open_waits, aid, cnt)
     }
-    let w_res = try db.query("SELECT agent_id, COUNT(*) FROM bb_waits WHERE status IN ('open', 'waiting', 'pending') GROUP BY agent_id")
+    let w_res = try db.query_params("SELECT agent_id, COUNT(*) FROM bb_waits WHERE status IN ('open', 'waiting', 'pending') AND (COALESCE(expires_ms, 0) = 0 OR expires_ms > ?) GROUP BY agent_id", [sql_int(now)])
     if w_res is .Ok(rs) {
-        for row in rs.rows {
-            fs_bump_map(mut agg.open_waits, row_str(row, 0u64), row_i64(row, 1u64))
-        }
+        for row in rs.rows { fs_bump_map(mut agg.open_waits, row_str(row, 0u64), row_i64(row, 1u64)) }
+    }
+    let ew_res = try db.query_params("SELECT agent_id, COUNT(*) FROM bb_event_waits WHERE status IN ('open', 'waiting', 'pending') AND (COALESCE(expires_ms, 0) = 0 OR expires_ms > ?) GROUP BY agent_id", [sql_int(now)])
+    if ew_res is .Ok(rs) {
+        for row in rs.rows { fs_bump_map(mut agg.open_waits, row_str(row, 0u64), row_i64(row, 1u64)) }
     }
 }
 
-pub fn fs_format_queued_why(unread_mail: i64, queued_runs: i64, pending_steers: i64) -> str {
-    if unread_mail <= 0i64 && queued_runs <= 0i64 && pending_steers <= 0i64 { return "" }
+priv fn fs_push_count(mut parts: Vec<str>, n: i64, singular: str, plural: str) {
+    if n <= 0i64 { return }
+    let lbl = if n == 1i64 { singular } else { plural }
+    parts.push("${n} ${lbl}")
+}
+
+pub fn fs_format_queued_why(unread_mail: i64, queued_runs: i64, pending_steers: i64, pending_approvals: i64) -> str {
+    if unread_mail <= 0i64 && queued_runs <= 0i64 && pending_steers <= 0i64 && pending_approvals <= 0i64 { return "" }
     let parts: Vec<str> = []
-    if unread_mail > 0i64 { parts.push("${unread_mail} unread mailbox") }
-    if queued_runs > 0i64 {
-        let lbl = if queued_runs == 1i64 { "queued run" } else { "queued runs" }
-        parts.push("${queued_runs} ${lbl}")
-    }
-    if pending_steers > 0i64 {
-        let lbl = if pending_steers == 1i64 { "pending steer" } else { "pending steers" }
-        parts.push("${pending_steers} ${lbl}")
-    }
-    let b = std.text.Builder.new()
-    for i in 0u64..parts.len() {
-        if i > 0u64 { b.push_str(", ") }
-        b.push_str(parts[i])
-    }
-    b.finish()
+    fs_push_count(mut parts, unread_mail, "unread message", "unread messages")
+    fs_push_count(mut parts, queued_runs, "queued run", "queued runs")
+    fs_push_count(mut parts, pending_steers, "pending steer", "pending steers")
+    fs_push_count(mut parts, pending_approvals, "pending approval", "pending approvals")
+    std.text.join(parts, ", ")
 }
 
-priv fn fs_build_agent_status(move a: Agent, agg: FleetAgg) -> AgentLiveStatus {
+priv fn fs_ci_lookup(m: std.Map<str, i64>, lid: str, lname: str, sum: bool) -> i64 {
+    if m.is_empty() { return 0i64 }
+    let a = m.get_cloned_str(lid).unwrap_or(0i64)
+    if lname.is_empty() || lname == lid { return a }
+    let b = m.get_cloned_str(lname).unwrap_or(0i64)
+    if sum { a + b } else { fs_max_i64(a, b) }
+}
+
+priv fn fs_build_agent_status(move a: Agent, agg: FleetAgg, now: i64) -> AgentLiveStatus {
     let aid = a.id.clone()
-    let mail_n = 0i64
-    if !agg.unread_mail.is_empty() {
-        let lid = std.text.ascii_lower_str(aid)
-        let lname = std.text.ascii_lower_str(a.name)
-        mail_n = agg.unread_mail.get_cloned_str(lid).unwrap_or(0i64)
-        if !lname.is_empty() && lname != lid {
-            mail_n += agg.unread_mail.get_cloned_str(lname).unwrap_or(0i64)
-        }
-    }
+    let lid = std.text.ascii_lower_str(aid)
+    let lname = std.text.ascii_lower_str(a.name)
+    let mail_n = fs_ci_lookup(agg.unread_mail, lid, lname, true)
     let q_runs = if agg.queued_runs.is_empty() { 0i64 } else { agg.queued_runs.get_cloned_str(aid).unwrap_or(0i64) }
     let q_steers = if agg.pending_steers.is_empty() { 0i64 } else { agg.pending_steers.get_cloned_str(aid).unwrap_or(0i64) }
+    let pend_aprs = if agg.pending_approvals.is_empty() { 0i64 } else { agg.pending_approvals.get_cloned_str(aid).unwrap_or(0i64) }
     let is_working = !agg.working.is_empty() && agg.working.contains_str(aid)
     let st = if is_working { "working" } else if a.paused { "paused" } else { "idle" }
-    let upd_ms = a.updated_ms
+    let started = if is_working { agg.turn_started.get_cloned_str(aid).unwrap_or(0i64) } else { 0i64 }
+    let elapsed = if is_working && started > 0i64 && now > started { now - started } else { 0i64 }
+    let act = fs_max_i64(a.updated_ms, agg.last_act.get_cloned_str(aid).unwrap_or(0i64))
+    act = fs_max_i64(act, fs_ci_lookup(agg.last_act_ci, lid, lname, false))
     AgentLiveStatus {
-        agent: move a,
-        status: st,
+        agent: move a, status: st,
         active_run_id: if is_working { agg.active_run.get_cloned_str(aid).unwrap_or("") } else { "" },
         queued_messages: mail_n + q_runs + q_steers,
-        queued_why: fs_format_queued_why(mail_n, q_runs, q_steers),
-        turn_started_at: if is_working { agg.turn_started.get_cloned_str(aid).unwrap_or(0i64) } else { 0i64 },
-        last_activity_at: fs_max_i64(upd_ms, agg.last_act.get_cloned_str(aid).unwrap_or(0i64)),
+        queued_why: fs_format_queued_why(mail_n, q_runs, q_steers, pend_aprs),
+        turn_started_at: started, turn_elapsed_ms: elapsed, last_activity_at: act,
         open_waits: if agg.open_waits.is_empty() { 0i64 } else { agg.open_waits.get_cloned_str(aid).unwrap_or(0i64) },
     }
 }
 
-pub fn list_agents_live_status(mut db: bsqlite.Database) -> Vec<AgentLiveStatus> needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn list_agents_live_status_at(mut db: bsqlite.Database, now: i64) -> Vec<AgentLiveStatus> needs { std.sys.Fs } fails { bsqlite.Error } {
     let agents = list_agents(mut db)?
     if agents.is_empty() { return [] }
     let agg = FleetAgg {
         working: std.Map.new(), active_run: std.Map.new(), turn_started: std.Map.new(),
         queued_runs: std.Map.new(), unread_mail: std.Map.new(), pending_steers: std.Map.new(),
-        last_act: std.Map.new(), open_waits: std.Map.new(),
+        pending_approvals: std.Map.new(), last_act: std.Map.new(), last_act_ci: std.Map.new(),
+        open_waits: std.Map.new(),
     }
     fs_load_runs_agg(mut db, mut agg)?
     fs_load_queues_agg(mut db, mut agg)?
-    fs_load_waits_agg(mut db, mut agg)?
+    fs_load_waits_agg(mut db, mut agg, now)?
     let out: Vec<AgentLiveStatus> = []
-    for a in move agents {
-        out.push(fs_build_agent_status(move a, agg))
-    }
+    for a in move agents { out.push(fs_build_agent_status(move a, agg, now)) }
     out
+}
+
+pub fn list_agents_live_status(mut db: bsqlite.Database) -> Vec<AgentLiveStatus> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    list_agents_live_status_at(mut db, now_ms())?
 }
 
 // ---------------------------------------------------------------------------
@@ -509,11 +522,7 @@ priv fn fs_csv_set(csv: str) -> (bool, Set<str>) {
     (allow_all, set)
 }
 
-pub fn list_agent_skills_view(
-    mut db: bsqlite.Database,
-    agent: Agent,
-    repo_dir: str,
-) -> Vec<AgentSkillEntry> needs { std.sys.Fs, std.sys.Env } fails { bsqlite.Error } {
+pub fn list_agent_skills_view(mut db: bsqlite.Database, agent: Agent, repo_dir: str) -> Vec<AgentSkillEntry> needs { std.sys.Fs, std.sys.Env } fails { bsqlite.Error } {
     let stored = fs_load_agent_skill_rows(mut db, agent.id)?
     let by_id: std.Map<str, StoredAgentSkill> = std.Map.new()
     for s in stored { by_id.insert(s.skill_id.clone(), s.clone()) }
@@ -553,28 +562,12 @@ pub fn list_agent_skills_view(
     out
 }
 
-priv fn fs_upsert_agent_skill_row(
-    mut db: bsqlite.Database,
-    agent_id: str,
-    skill_id: str,
-    enabled: bool,
-    version: str,
-    ts: i64,
-) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let params: Vec<bsqlite.OwnedVal> = [
-        sql_text(agent_id), sql_text(skill_id), sql_bool(enabled), sql_text(version), sql_int(ts),
-    ]
+priv fn fs_upsert_agent_skill_row(mut db: bsqlite.Database, agent_id: str, skill_id: str, enabled: bool, version: str, ts: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(agent_id), sql_text(skill_id), sql_bool(enabled), sql_text(version), sql_int(ts)]
     let _ = db.exec_params("INSERT OR REPLACE INTO bb_agent_skills (agent_id, skill_id, enabled, version, installed_ms) VALUES (?, ?, ?, ?, ?)", params)?
 }
 
-pub fn install_agent_skill(
-    mut db: bsqlite.Database,
-    agent_key: str,
-    raw_skill_id: str,
-    enabled: bool,
-    repo_dir: str,
-    ts: i64,
-) -> Result<AgentSkillOpResult, str> needs { std.sys.Fs, std.sys.Env } fails { bsqlite.Error } {
+pub fn install_agent_skill(mut db: bsqlite.Database, agent_key: str, raw_skill_id: str, enabled: bool, repo_dir: str, ts: i64) -> Result<AgentSkillOpResult, str> needs { std.sys.Fs, std.sys.Env } fails { bsqlite.Error } {
     if agent_key.trim().is_empty() { return .Err("missing argument: agent_id") }
     let .Some(agent) = agt_resolve(mut db, agent_key.trim())? else { return .Err("No agent ${agent_key}") }
     let sid = match clean_skill_name(raw_skill_id) { .Err(m) => return .Err(m), .Ok(n) => n }
@@ -589,14 +582,7 @@ pub fn install_agent_skill(
     .Ok(AgentSkillOpResult { ok: true, agent_id: agent.id, skill: entry, skills_csv: csv })
 }
 
-pub fn set_agent_skill(
-    mut db: bsqlite.Database,
-    agent_key: str,
-    raw_skill_id: str,
-    enabled: bool,
-    repo_dir: str,
-    ts: i64,
-) -> Result<AgentSkillOpResult, str> needs { std.sys.Fs, std.sys.Env } fails { bsqlite.Error } {
+pub fn set_agent_skill(mut db: bsqlite.Database, agent_key: str, raw_skill_id: str, enabled: bool, repo_dir: str, ts: i64) -> Result<AgentSkillOpResult, str> needs { std.sys.Fs, std.sys.Env } fails { bsqlite.Error } {
     if agent_key.trim().is_empty() { return .Err("missing argument: agent_id") }
     let .Some(agent) = agt_resolve(mut db, agent_key.trim())? else { return .Err("No agent ${agent_key}") }
     let sid = match clean_skill_name(raw_skill_id) { .Err(m) => return .Err(m), .Ok(n) => n }
@@ -622,12 +608,7 @@ pub fn set_agent_skill(
     .Ok(AgentSkillOpResult { ok: true, agent_id: agent.id, skill: entry, skills_csv: csv })
 }
 
-pub fn uninstall_agent_skill(
-    mut db: bsqlite.Database,
-    agent_key: str,
-    raw_skill_id: str,
-    ts: i64,
-) -> Result<AgentSkillDeleteResult, str> needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn uninstall_agent_skill(mut db: bsqlite.Database, agent_key: str, raw_skill_id: str, ts: i64) -> Result<AgentSkillDeleteResult, str> needs { std.sys.Fs } fails { bsqlite.Error } {
     if agent_key.trim().is_empty() { return .Err("missing argument: agent_id") }
     let .Some(agent) = agt_resolve(mut db, agent_key.trim())? else { return .Err("No agent ${agent_key}") }
     let sid = match clean_skill_name(raw_skill_id) { .Err(m) => return .Err(m), .Ok(n) => n }
@@ -690,12 +671,7 @@ priv fn fs_t_skill(mut db: bsqlite.Database, tool: str, args: Option<std.json.Cu
     st_res(move r)
 }
 
-pub fn fs_call_tool(
-    mut db: bsqlite.Database,
-    tool_name: str,
-    args: Option<std.json.Cursor>,
-    ts: i64,
-) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+pub fn fs_call_tool(mut db: bsqlite.Database, tool_name: str, args: Option<std.json.Cursor>, ts: i64) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
     if tool_name == "start_new_chat" { return .Some(fs_t_new_chat(mut db, args, ts)) }
     if tool_name == "add_agent_folders" { return .Some(fs_t_add_folders(mut db, args, ts)) }
     if tool_name == "install_agent_skill" || tool_name == "set_agent_skill" || tool_name == "uninstall_agent_skill" {
@@ -717,11 +693,32 @@ priv fn fs_split_agent_skill_del(path: str) -> Option<(str, str)> {
     .Some((aid, sid))
 }
 
-priv fn fs_http_get(mut db: bsqlite.Database, req: HttpRequest, repo_dir: str) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env } fails { bsqlite.Error } {
-    if req.path == "/api/agents/status" || (req.path == "/api/agents" && query_param(req.query, "status") == "1") {
-        let rows = list_agents_live_status(mut db)?
-        return .Some(http_json(200u16, "OK", encode_agent_live_status_list(rows.view_of())))
+priv fn fs_http_status_get(mut db: bsqlite.Database, req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let is_stream = req.path == "/api/agents/status/stream"
+    let is_status = req.path == "/api/agents/status" || (req.path == "/api/agents" && query_param(req.query, "status") == "1")
+    if !is_stream && !is_status { return .None }
+    let rows = list_agents_live_status(mut db)?
+    let filtered = if req.path != "/api/agents" {
+        let inc_raw = std.text.ascii_lower_str(query_param(req.query, "include_paused").trim())
+        let inc_paused = inc_raw != "0" && inc_raw != "false"
+        filter_agents_live_status(move rows, query_param(req.query, "section"), query_param(req.query, "status"), inc_paused)
+    } else {
+        move rows
     }
+    if is_stream {
+        return .Some(fleet_status_sse_response(filtered.view_of(), req.if_none_match, query_param(req.query, "since")))
+    }
+    let tag = fleet_status_digest(filtered.view_of())
+    if etag_matches(req.if_none_match, tag) {
+        return .Some(HttpResponse { status: 304u16, status_text: "Not Modified", content_type: "application/json; charset=utf-8", body: "", etag: tag, is_sse: false })
+    }
+    let res = http_json(200u16, "OK", encode_agent_live_status_list(filtered.view_of()))
+    res.etag = tag
+    .Some(res)
+}
+
+priv fn fs_http_get(mut db: bsqlite.Database, req: HttpRequest, repo_dir: str) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { bsqlite.Error } {
+    if fs_http_status_get(mut db, req)? is .Some(st_res) { return .Some(st_res) }
     if seg_between(req.path, "/api/agents/", "/folders") is .Some(id) {
         return .Some(match agt_resolve(mut db, id)? {
             .Some(a) => http_json(200u16, "OK", std.json.encode(AgentFoldersPayload { agent_id: a.id, folders: a.folders }))
@@ -764,11 +761,7 @@ priv fn fs_http_post(mut db: bsqlite.Database, req: HttpRequest, repo_dir: str) 
     .None
 }
 
-pub fn handle_fleet_status_route(
-    mut db: bsqlite.Database,
-    req: HttpRequest,
-    repo_dir: str,
-) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+pub fn handle_fleet_status_route(mut db: bsqlite.Database, req: HttpRequest, repo_dir: str) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
     if req.method == "GET" { return fs_http_get(mut db, req, repo_dir)? }
     if req.method == "POST" { return fs_http_post(mut db, req, repo_dir)? }
     if req.method == "DELETE" {

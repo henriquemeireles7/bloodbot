@@ -9,14 +9,18 @@ priv fn fstest_req(method: str, path: str, query: str, body: str) -> HttpRequest
     HttpRequest { method: method.clone(), path: path.clone(), query: query.clone(), content_length: body.len(), body: body.clone() }
 }
 
+priv fn fstest_req_inm(path: str, query: str, inm: str) -> HttpRequest {
+    HttpRequest { method: "GET", path: path.clone(), query: query.clone(), if_none_match: inm.clone() }
+}
+
 test "live fleet status aggregates working, paused, idle, queues, activity, and waits" {
     provide { std.sys.Host } {
         let db = open_memory_store()?
         defer bsqlite.Database.close(move db)
 
-        upsert_agent(mut db, Agent { id: "ag_work", name: "Builder", provider: "mock", updated_ms: 1000 })?
-        upsert_agent(mut db, Agent { id: "ag_pause", name: "Snoozer", provider: "mock", paused: true, updated_ms: 2000 })?
-        upsert_agent(mut db, Agent { id: "ag_idle", name: "Scout", provider: "mock", updated_ms: 3000 })?
+        upsert_agent(mut db, Agent { id: "ag_work", name: "Builder", title: "Core Builder", provider: "mock", model: "mock-v1", section: "infra", workspace: "/srv/work", browser_profile: "work", updated_ms: 1000 })?
+        upsert_agent(mut db, Agent { id: "ag_pause", name: "Snoozer", title: "Paused Ops", provider: "mock", section: "ops", paused: true, updated_ms: 2000 })?
+        upsert_agent(mut db, Agent { id: "ag_idle", name: "Scout", title: "Scout Bot", provider: "mock", section: "ops", updated_ms: 3000 })?
 
         create_thread(mut db, Thread { id: "th_w1", agent_id: "ag_work", title: "Work", created_ms: 4000, updated_ms: 4000 })?
         create_active_run(mut db, ActiveRun { id: "run_1", thread_id: "th_w1", agent_id: "ag_work", status: "running", started_ms: 5000, updated_ms: 5500 })?
@@ -31,8 +35,9 @@ test "live fleet status aggregates working, paused, idle, queues, activity, and 
         enqueue_steer(mut db, SteerMessage { id: "st_2", run_id: "run_1", thread_id: "th_w1", content: "done", delivered: true, created_ms: 5400 })?
         create_approval(mut db, ApprovalItem { id: "apr_1", agent_id: "ag_work", title: "Approve?", status: "pending", created_ms: 5700 })?
         create_approval(mut db, ApprovalItem { id: "apr_2", agent_id: "ag_work", title: "Old", status: "approved", created_ms: 5000 })?
+        let _bt = board_open(mut db, BoardTask { id: "t_idle_1", title: "Check metrics", owner: "Scout", status: "open", created_ms: 5400, updated_ms: 5900 })?
 
-        let rows = list_agents_live_status(mut db)?
+        let rows = list_agents_live_status_at(mut db, 8500i64)?
         assert rows.len() == 3u64
         let found_work = false
         let found_pause = false
@@ -43,8 +48,9 @@ test "live fleet status aggregates working, paused, idle, queues, activity, and 
                 assert r.status == "working"
                 assert r.active_run_id == "run_1"
                 assert r.turn_started_at == 5000i64
+                assert r.turn_elapsed_ms == 3500i64
                 assert r.queued_messages == 4i64
-                assert r.queued_why == "2 unread mailbox, 1 queued run, 1 pending steer"
+                assert r.queued_why == "2 unread messages, 1 queued run, 1 pending steer, 1 pending approval"
                 assert r.last_activity_at == 6000i64
                 assert r.open_waits == 1i64
             } else if r.agent.id == "ag_pause" {
@@ -52,6 +58,7 @@ test "live fleet status aggregates working, paused, idle, queues, activity, and 
                 assert r.status == "paused"
                 assert r.active_run_id == ""
                 assert r.turn_started_at == 0i64
+                assert r.turn_elapsed_ms == 0i64
                 assert r.queued_messages == 0i64
                 assert r.queued_why == ""
                 assert r.last_activity_at == 4500i64
@@ -59,26 +66,97 @@ test "live fleet status aggregates working, paused, idle, queues, activity, and 
             } else if r.agent.id == "ag_idle" {
                 found_idle = true
                 assert r.status == "idle"
-                assert r.last_activity_at == 3000i64
+                assert r.turn_started_at == 0i64
+                assert r.turn_elapsed_ms == 0i64
+                assert r.last_activity_at == 5900i64
                 assert r.open_waits == 0i64
             }
         }
         assert found_work && found_pause && found_idle
 
-        // Works seamlessly with Track 2's bb_waits table too.
-        let _ = db.exec("INSERT INTO bb_waits (id, agent_id, event_kind, status) VALUES ('w1', 'ag_work', 'approval', 'open'), ('w2', 'ag_work', 'approval', 'woken')")?
-        let rows2 = list_agents_live_status(mut db)?
+        // Non-expired bb_waits count, while expired/woken waits are excluded.
+        let _ = db.exec("INSERT INTO bb_waits (id, agent_id, event_kind, status, expires_ms) VALUES ('w1', 'ag_work', 'approval', 'open', 0), ('w2', 'ag_work', 'approval', 'woken', 0), ('w_exp', 'ag_work', 'timer', 'open', 8000), ('w_fut', 'ag_work', 'timer', 'open', 9000)")?
+        let rows2 = list_agents_live_status_at(mut db, 8500i64)?
         for r in rows2 {
-            if r.agent.id == "ag_work" { assert r.open_waits == 2i64 }
+            if r.agent.id == "ag_work" { assert r.open_waits == 3i64 }
         }
 
         // MCP list_agents + HTTP /api/agents/status + HTTP /api/agents?status=1
         let mcp_res = fstest_call(mut db, "list_agents", "{}")
         assert mcp_res.0 && mcp_res.1.contains("\"status\":\"working\"") && mcp_res.1.contains("\"open_waits\":2")
+        assert mcp_res.1.contains("\"turn_elapsed_ms\":") && mcp_res.1.contains("\"browser_profile\":\"work\"")
         let http1 = route_api(mut db, fstest_req("GET", "/api/agents/status", "", ""), ":memory:", ".")
-        assert http1.status == 200u16 && http1.body.contains("\"active_run_id\":\"run_1\"")
+        assert http1.status == 200u16 && http1.body.contains("\"active_run_id\":\"run_1\"") && !http1.etag.is_empty()
         let http2 = route_api(mut db, fstest_req("GET", "/api/agents", "status=1", ""), ":memory:", ".")
-        assert http2.status == 200u16 && http2.body.contains("\"queued_why\":\"2 unread mailbox, 1 queued run, 1 pending steer\"")
+        assert http2.status == 200u16 && http2.body.contains("\"queued_why\":\"2 unread messages, 1 queued run, 1 pending steer, 1 pending approval\"")
+    }
+}
+
+test "MCP list_agents parity, expired wait exclusion, filters, ETag 304, and SSE status stream" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        let now = now_ms()
+        let past = now - 10_000i64
+        let future = now + 60_000i64
+
+        upsert_agent(mut db, Agent { id: "ag_w", name: "Worker", title: "Build Lead", provider: "claude", model: "opus", section: "core", workspace: "/srv/core", browser_profile: "isolated", updated_ms: past })?
+        upsert_agent(mut db, Agent { id: "ag_i", name: "Idler", title: "Ready Agent", provider: "codex", model: "o3", section: "growth", workspace: "/srv/growth", browser_profile: "shared", updated_ms: past - 500i64 })?
+        upsert_agent(mut db, Agent { id: "ag_e", name: "Expirer", title: "Expired Wait Agent", provider: "gemini", model: "pro", section: "core", workspace: "/srv/exp", browser_profile: "shared", updated_ms: past })?
+        upsert_agent(mut db, Agent { id: "ag_p", name: "Pauser", title: "Paused Agent", provider: "mock", model: "m1", section: "ops", paused: true, workspace: "/srv/ops", browser_profile: "shared", updated_ms: past })?
+
+        create_thread(mut db, Thread { id: "th_w", agent_id: "ag_w", title: "Live", created_ms: past, updated_ms: past })?
+        create_active_run(mut db, ActiveRun { id: "run_live", thread_id: "th_w", agent_id: "ag_w", status: "running", started_ms: now - 2_500i64, updated_ms: now - 500i64 })?
+        enqueue_steer(mut db, SteerMessage { id: "str_live", run_id: "run_live", thread_id: "th_w", content: "focus", delivered: false, created_ms: now - 400i64 })?
+        send_mailbox(mut db, MailboxMessage { id: "mb_live", from_agent: "ag_i", to_agent: "ag_w", body: "check", status: "unread", created_ms: now - 300i64 })?
+        let _ = db.exec_params("INSERT INTO bb_waits (id, agent_id, event_kind, status, expires_ms) VALUES ('w_ok', 'ag_w', 'ci', 'open', ?), ('w_dead', 'ag_e', 'ci', 'open', ?)", [sql_int(future), sql_int(past)])?
+        // Also verify optional bb_event_waits table excludes expired waits and counts active ones.
+        let _ = db.exec("CREATE TABLE IF NOT EXISTS bb_event_waits (id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'open', expires_ms INTEGER NOT NULL DEFAULT 0)")?
+        let _ = db.exec_params("INSERT INTO bb_event_waits (id, agent_id, status, expires_ms) VALUES ('ew_ok', 'ag_w', 'open', ?), ('ew_dead', 'ag_e', 'open', ?)", [sql_int(future), sql_int(past)])?
+
+        // 1. End-to-end MCP list_agents returns every live field across all 4 agents
+        let all_mcp = fstest_call(mut db, "list_agents", "{}")
+        assert all_mcp.0
+        for needle in ["\"id\":\"ag_w\"", "\"name\":\"Worker\"", "\"title\":\"Build Lead\"", "\"provider\":\"claude\"", "\"model\":\"opus\"", "\"section\":\"core\"", "\"paused\":false", "\"workspace\":\"/srv/core\"", "\"browser_profile\":\"isolated\"", "\"status\":\"working\"", "\"active_run_id\":\"run_live\"", "\"queued_messages\":2", "\"queued_why\":\"1 unread message, 1 pending steer\"", "\"turn_started_at\":", "\"turn_elapsed_ms\":", "\"last_activity_at\":", "\"open_waits\":2"] {
+            assert all_mcp.1.contains(needle)
+        }
+        // Expired-only agent must report 0 open waits
+        let only_exp = fstest_call(mut db, "list_agents", r#"{"section":"core","status":"idle"}"#)
+        assert only_exp.0 && only_exp.1.contains("\"id\":\"ag_e\"") && only_exp.1.contains("\"open_waits\":0") && !only_exp.1.contains("\"id\":\"ag_w\"")
+
+        // 2. MCP filters: status, section, include_paused, and invalid status rejection
+        let f_work = fstest_call(mut db, "list_agents", r#"{"status":"working"}"#)
+        assert f_work.0 && f_work.1.contains("\"id\":\"ag_w\"") && !f_work.1.contains("\"id\":\"ag_i\"")
+        let f_nopause = fstest_call(mut db, "list_agents", r#"{"include_paused":false}"#)
+        assert f_nopause.0 && !f_nopause.1.contains("\"id\":\"ag_p\"") && f_nopause.1.contains("\"id\":\"ag_i\"")
+        let f_pause = fstest_call(mut db, "list_agents", r#"{"status":"paused"}"#)
+        assert f_pause.0 && f_pause.1.contains("\"id\":\"ag_p\"") && !f_pause.1.contains("\"id\":\"ag_i\"")
+        assert !fstest_call(mut db, "list_agents", r#"{"status":"bogus"}"#).0
+
+        // 3. HTTP GET /api/agents/status parity + ETag stability across turn_elapsed_ms + 304 Not Modified
+        let snap1 = list_agents_live_status_at(mut db, now)?
+        let snap2 = list_agents_live_status_at(mut db, now + 5_000i64)?
+        let d1 = fleet_status_digest(snap1.view_of())
+        let d2 = fleet_status_digest(snap2.view_of())
+        assert d1 == d2
+
+        let h_ok = route_api(mut db, fstest_req("GET", "/api/agents/status", "", ""), ":memory:", ".")
+        assert h_ok.status == 200u16 && h_ok.etag == d1 && h_ok.body.contains("\"id\":\"ag_w\"") && h_ok.body.contains("\"open_waits\":2")
+        let h_304 = route_api(mut db, fstest_req_inm("/api/agents/status", "", h_ok.etag), ":memory:", ".")
+        assert h_304.status == 304u16 && h_304.body.is_empty() && h_304.etag == h_ok.etag
+
+        // 4. SSE live stream emits fleet_status event, then compact unchanged heartbeat when digest matches
+        let sse1 = route_api(mut db, fstest_req("GET", "/api/agents/status/stream", "", ""), ":memory:", ".")
+        assert sse1.status == 200u16 && sse1.is_sse && sse1.body.contains("retry: 2000\n") && sse1.body.contains("event: fleet_status\n") && sse1.body.contains("\"id\":\"ag_w\"")
+        let sse_same = route_api(mut db, fstest_req_inm("/api/agents/status/stream", "", sse1.etag), ":memory:", ".")
+        assert sse_same.status == 200u16 && sse_same.is_sse && sse_same.body.contains(": unchanged ") && !sse_same.body.contains("event: fleet_status")
+
+        // 5. Digest changes immediately when queue/waits/status mutate
+        create_approval(mut db, ApprovalItem { id: "apr_new", agent_id: "ag_i", title: "Need ok", status: "pending", created_ms: now })?
+        let snap3 = list_agents_live_status_at(mut db, now + 100i64)?
+        assert fleet_status_digest(snap3.view_of()) != d1
+        let h_changed = route_api(mut db, fstest_req_inm("/api/agents/status", "", h_ok.etag), ":memory:", ".")
+        assert h_changed.status == 200u16 && h_changed.etag != h_ok.etag && h_changed.body.contains("\"queued_why\":\"1 pending approval\"")
     }
 }
 

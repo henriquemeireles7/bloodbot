@@ -343,3 +343,99 @@ pub fn run_cli_live(cmd: std.sys.Command, provider: str, mut sink: LiveSink) -> 
         })
     }
 }
+
+// ---------------------------------------------------------------------------
+// Live Fleet Status Filtering, Digest (ETag), and SSE Stream Helpers
+// ---------------------------------------------------------------------------
+
+pub fn filter_agents_live_status(
+    move rows: Vec<AgentLiveStatus>,
+    section: str,
+    status_filter: str,
+    include_paused: bool,
+) -> Vec<AgentLiveStatus> {
+    let sec = std.text.ascii_lower_str(section.trim())
+    let st = std.text.ascii_lower_str(status_filter.trim())
+    if sec.is_empty() && st.is_empty() && include_paused { return rows }
+    let out: Vec<AgentLiveStatus> = []
+    for r in move rows {
+        if !include_paused && (r.agent.paused || r.status == "paused") { continue }
+        if !sec.is_empty() && std.text.ascii_lower_str(r.agent.section) != sec { continue }
+        if !st.is_empty() && r.status != st { continue }
+        out.push(move r)
+    }
+    out
+}
+
+priv fn fs_digest_push_row(mut b: std.bytes.Bytes, r: AgentLiveStatus) {
+    b.push_byte(30u8)
+    b.push_str(r.agent.id)
+    b.push_byte(31u8)
+    b.push_str(r.agent.name)
+    b.push_byte(31u8)
+    b.push_str(r.agent.section)
+    b.push_byte(31u8)
+    b.push_str(r.agent.provider)
+    b.push_byte(31u8)
+    b.push_str(r.agent.model)
+    b.push_byte(31u8)
+    b.push_byte(if r.agent.paused { '1' } else { '0' })
+    b.push_byte(31u8)
+    b.push_str(r.status)
+    b.push_byte(31u8)
+    b.push_str(r.active_run_id)
+    b.push_byte(31u8)
+    b.push_str(std.text.show(r.queued_messages))
+    b.push_byte(31u8)
+    b.push_str(r.queued_why)
+    b.push_byte(31u8)
+    b.push_str(std.text.show(r.turn_started_at))
+    b.push_byte(31u8)
+    b.push_str(std.text.show(r.last_activity_at))
+    b.push_byte(31u8)
+    b.push_str(std.text.show(r.open_waits))
+}
+
+/// Stable strong ETag digest for live fleet status rows.
+/// Deliberately excludes `turn_elapsed_ms` so active turns do not bust ETag
+/// every millisecond while no underlying run, queue, wait, or agent state changed.
+pub fn fleet_status_digest(rows: [AgentLiveStatus]) -> str {
+    let b = std.bytes.Bytes.with_capacity(rows.len() * 72u64 + 16u64)
+    b.push_u64(rows.len())
+    for r in rows {
+        fs_digest_push_row(mut b, r)
+    }
+    let h = std.hash.xxh64(b.view_of(), 0u64)
+    "\"fs-${u64_to_hex(h)}\""
+}
+
+priv fn fs_unquote_etag(tag: str) -> str {
+    if tag.len() >= 2u64 && tag.starts_with("\"") && tag.ends_with("\"") {
+        return tag[1u64..(tag.len() - 1u64)].clone()
+    }
+    tag.clone()
+}
+
+/// Builds an SSE response for `GET /api/agents/status/stream`.
+/// When `if_none_match` or `since` matches the current digest, emits a tiny
+/// comment heartbeat instead of re-serializing every agent row.
+pub fn fleet_status_sse_response(rows: [AgentLiveStatus], if_none_match: str, since: str) -> HttpResponse {
+    let tag = fleet_status_digest(rows)
+    let raw_id = fs_unquote_etag(tag)
+    let s = since.trim()
+    let unchanged = etag_matches(if_none_match, tag) || (!s.is_empty() && (s == raw_id || etag_matches(s, tag)))
+    let body = if unchanged {
+        "retry: 2000\n: unchanged ${raw_id}\n\n"
+    } else {
+        let payload = "{\"digest\":${tag},\"agents\":${encode_agent_live_status_list(rows)}}"
+        "retry: 2000\n${bloodkit.http.encode_sse_event("fleet_status", payload, raw_id)}"
+    }
+    HttpResponse {
+        status: 200u16,
+        status_text: "OK",
+        content_type: "text/event-stream; charset=utf-8",
+        body: body,
+        etag: tag,
+        is_sse: true,
+    }
+}
