@@ -1,0 +1,410 @@
+namespace bloodbot
+
+// Remote OAuth 2.0 + PKCE (S256) primitives for HTTP MCP servers:
+// - Cryptographic PKCE verifier/challenge and OAuth state generation
+// - Strict SSRF URL guard for remote HTTPS & local mock loopback endpoints
+// - Persistent single-use pending-state store (`bb_mcp_oauth_states`, 10m TTL)
+// - Encrypted Vault token bundle storage (`bb_vault_items`, kind="mcp_oauth")
+
+pub const OAUTH_STATE_TTL_MS: i64 = 600_000i64
+pub const OAUTH_REFRESH_MARGIN_MS: i64 = 60_000i64
+pub const OAUTH_VAULT_KIND: str = "mcp_oauth"
+pub const OAUTH_VAULT_PREFIX: str = "mcp_oauth:"
+priv const OAUTH_MAX_URL_LEN: u64 = 2048u64
+priv const OAUTH_MAX_SERVER_NAME_LEN: u64 = 64u64
+
+@derive(std.Json, Eq, Show)
+pub struct OAuthServerMeta {
+    pub issuer: str = ""
+    pub authorization_endpoint: str = ""
+    pub token_endpoint: str = ""
+    pub registration_endpoint: str = ""
+    pub resource: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct OAuthTokenBundle {
+    pub access_token: str = ""
+    pub refresh_token: str = ""
+    pub token_endpoint: str = ""
+    pub client_id: str = ""
+    pub expires_at_ms: i64 = 0
+    pub scope: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct OAuthPendingState {
+    pub state: str = ""
+    pub server_name: str = ""
+    pub server_url: str = ""
+    pub token_endpoint: str = ""
+    pub client_id: str = ""
+    pub code_verifier: str = ""
+    pub redirect_uri: str = ""
+    pub created_ms: i64 = 0
+    pub expires_ms: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct OAuthServerStatus {
+    pub server: str = ""
+    pub connected: bool = false
+    pub has_refresh: bool = false
+    pub expires_at_ms: i64 = 0
+    pub needs_signin: bool = true
+}
+
+@derive(std.Json, Eq, Show)
+pub struct OAuthStartResult {
+    pub ok: bool = true
+    pub server: str = ""
+    pub authorize_url: str = ""
+    pub state: str = ""
+    pub redirect_uri: str = ""
+}
+
+@derive(Eq, Show)
+pub struct OAuthParsedUrl {
+    pub scheme: str = "https"
+    pub host: str = ""
+    pub port: u16 = 443u16
+    pub path: str = ""
+    pub query: str = ""
+    pub origin: str = ""
+    pub host_header: str = ""
+    pub is_ipv6: bool = false
+}
+
+// ---------------------------------------------------------------------------
+// Base64url (No-Pad), PKCE S256 & Cryptographic Random Tokens
+// ---------------------------------------------------------------------------
+
+pub fn oauth_base64url_nopad(data: [u8]) -> str {
+    let std_b64 = std.enc.base64_str(data, std.enc.Base64.Standard)
+    let out = std.bytes.Bytes.with_capacity(std_b64.len())
+    for i in 0u64..std_b64.len() {
+        let b = std_b64.byte(i)
+        if b == '=' { continue }
+        if b == '+' { out.push_byte('-'); continue }
+        if b == '/' { out.push_byte('_'); continue }
+        out.push_byte(b)
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn oauth_pkce_challenge(code_verifier: str) -> str {
+    let bs: [u8] = code_verifier
+    oauth_base64url_nopad(std.crypto.sha256(bs))
+}
+
+/// Generates a 32-byte random base64url no-pad PKCE `code_verifier` (43 chars)
+/// and its S256 `code_challenge = base64url(sha256(code_verifier))`.
+pub fn oauth_generate_pkce() -> (str, str) needs { std.sys.Random } {
+    let rnd: Vec<u8> = try { std.sys.Random.bytes(32u64)? } catch { std.os.Errno { .. } => return ("", "") }
+    let verifier = oauth_base64url_nopad(rnd.view_of())
+    let challenge = oauth_pkce_challenge(verifier)
+    (verifier, challenge)
+}
+
+pub fn oauth_random_state() -> str needs { std.sys.Random } {
+    let rnd: Vec<u8> = try { std.sys.Random.bytes(32u64)? } catch { std.os.Errno { .. } => return "" }
+    oauth_base64url_nopad(rnd.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// URL Encoding, HTML Escaping & Error Redaction Helpers
+// ---------------------------------------------------------------------------
+
+priv fn oa_is_unreserved(b: u8) -> bool {
+    let alpha = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+    let digit = b >= '0' && b <= '9'
+    alpha || digit || b == '-' || b == '_' || b == '.' || b == '~'
+}
+
+pub fn oauth_url_encode(s: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.with_capacity(s.len() + 16u64)
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if oa_is_unreserved(b) {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex.byte((b >> 4u8).to_u64()))
+            out.push_byte(hex.byte((b & 15u8).to_u64()))
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn oauth_html_escape(s: str) -> str {
+    let out = std.text.Builder.new()
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == '&' { out.push_str("&amp;") }
+        else if b == '<' { out.push_str("&lt;") }
+        else if b == '>' { out.push_str("&gt;") }
+        else if b == '"' { out.push_str("&quot;") }
+        else if b == '\'' { out.push_str("&#39;") }
+        else { out.push_str(s[i..(i + 1u64)].clone()) }
+    }
+    out.finish()
+}
+
+pub fn oauth_redact_err(msg: str, secret1: str, secret2: str) -> str {
+    let s1 = scrub_secret_text(msg, secret1)
+    let s2 = scrub_secret_text(s1, secret2)
+    clot.lib.redact.redact(s2)
+}
+
+pub fn oauth_clean_server_name(raw: str) -> Result<str, str> {
+    let n = raw.trim()
+    if n.is_empty() || n.len() > OAUTH_MAX_SERVER_NAME_LEN {
+        return .Err("MCP server name must be 1..64 characters")
+    }
+    for i in 0u64..n.len() {
+        let b = n.byte(i)
+        let ok = oa_is_unreserved(b) && b != '~'
+        if !ok { return .Err("MCP server name may only contain letters, digits, -, _, and .") }
+    }
+    .Ok(n)
+}
+
+// ---------------------------------------------------------------------------
+// Strict SSRF Endpoint URL Guard & Authority Parser
+// ---------------------------------------------------------------------------
+
+priv fn oa_has_ctrl_or_ws(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b <= 32u8 || b == 127u8 { return true }
+    }
+    false
+}
+
+priv fn oa_strip_trailing_dots(host: str) -> str {
+    let h = host.clone()
+    while h.ends_with(".") && h.len() > 1u64 {
+        h = h[0u64..(h.len() - 1u64)].clone()
+    }
+    h
+}
+
+priv fn oa_is_loopback_host(host: str) -> bool {
+    let h = oa_strip_trailing_dots(host)
+    h == "127.0.0.1" || h == "localhost" || h == "::1"
+}
+
+priv fn oa_is_blocked_metadata_name(h: str) -> bool {
+    h == "metadata.google.internal" || h == "metadata.goog" || h == "metadata" || h == "instance-data"
+}
+
+priv fn oa_is_blocked_host(host: str) -> bool {
+    let h = oa_strip_trailing_dots(host)
+    if h.is_empty() { return true }
+    if h == "169.254.169.254" || h.starts_with("169.254.") || h == "100.100.100.200" { return true }
+    if oa_is_blocked_metadata_name(h) { return true }
+    if h == "0.0.0.0" || h.starts_with("0.") { return true }
+    if h.contains(":") { return h != "::1" && br_is_blocked_ipv6(h) }
+    br_is_nonstandard_ip(h)
+}
+
+priv fn oa_split_path_query(rest: str) -> (str, str) {
+    if rest.is_empty() { return ("", "") }
+    let qpos: Option<u64> = try { .Some(rest.find("?")?) } catch { NotFound { .. } => .None }
+    let .Some(qi) = qpos else { return (rest.clone(), "") }
+    (rest[0u64..qi].clone(), rest[(qi + 1u64)..rest.len()].clone())
+}
+
+pub fn oauth_parse_url(raw: str) -> Result<OAuthParsedUrl, str> {
+    let u = raw.trim()
+    if u.is_empty() || u.len() > OAUTH_MAX_URL_LEN { return .Err("OAuth endpoint URL must be 1..2048 bytes") }
+    if oa_has_ctrl_or_ws(u) { return .Err("OAuth endpoint URL must not contain whitespace or control chars") }
+    if u.contains("#") { return .Err("OAuth endpoint URL must not contain a fragment") }
+    let start = br_scheme_len(u)
+    if start == 0u64 { return .Err("OAuth endpoint URL must use https:// (or http:// loopback for tests)") }
+    let is_https = start == 8u64
+    let scheme = if is_https { "https" } else { "http" }
+    let def_port: u16 = if is_https { 443u16 } else { 80u16 }
+    let auth_end = br_raw_auth_end(u, start)
+    let (host, port, is_v6) = da_split_host_port(u[start..auth_end].clone(), def_port)?
+    if oa_is_blocked_host(host) { return .Err("blocked OAuth endpoint host: ${host}") }
+    if !is_https && !oa_is_loopback_host(host) {
+        return .Err("remote OAuth endpoints must use https://")
+    }
+    let rest = if auth_end < u.len() { u[auth_end..u.len()].clone() } else { "" }
+    let (path, query) = oa_split_path_query(rest)
+    let hdr = da_format_host_header(host, port, def_port, is_v6)
+    .Ok(OAuthParsedUrl {
+        scheme: scheme.clone(),
+        host: host,
+        port: port,
+        path: path,
+        query: query,
+        origin: "${scheme}://${hdr}",
+        host_header: hdr,
+        is_ipv6: is_v6,
+    })
+}
+
+/// Validates and normalizes an OAuth / HTTP MCP endpoint URL against SSRF.
+/// Requires `https://` for remote hosts; permits `http://` only for loopback
+/// (`127.0.0.1`, `localhost`, `[::1]`) local mock servers.
+pub fn oauth_validate_endpoint_url(url: str) -> Result<str, str> {
+    let p = oauth_parse_url(url)?
+    let base = "${p.origin}${p.path}"
+    if p.query.is_empty() { .Ok(base) } else { .Ok("${base}?${p.query}") }
+}
+
+// ---------------------------------------------------------------------------
+// Persistent Pending-State Table (`bb_mcp_oauth_states`, 10-Minute TTL)
+// ---------------------------------------------------------------------------
+
+pub fn ensure_mcp_oauth_table(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let ddl = "CREATE TABLE IF NOT EXISTS bb_mcp_oauth_states (state TEXT PRIMARY KEY, server_name TEXT NOT NULL DEFAULT '', server_url TEXT NOT NULL DEFAULT '', token_endpoint TEXT NOT NULL DEFAULT '', client_id TEXT NOT NULL DEFAULT '', code_verifier TEXT NOT NULL DEFAULT '', redirect_uri TEXT NOT NULL DEFAULT '', created_ms INTEGER NOT NULL DEFAULT 0, expires_ms INTEGER NOT NULL DEFAULT 0)"
+    let _ = db.exec(ddl)?
+}
+
+priv fn oa_decode_state(row: bsqlite.OutRow) -> OAuthPendingState {
+    OAuthPendingState {
+        state: row_str(row, 0u64),
+        server_name: row_str(row, 1u64),
+        server_url: row_str(row, 2u64),
+        token_endpoint: row_str(row, 3u64),
+        client_id: row_str(row, 4u64),
+        code_verifier: row_str(row, 5u64),
+        redirect_uri: row_str(row, 6u64),
+        created_ms: row_i64(row, 7u64),
+        expires_ms: row_i64(row, 8u64),
+    }
+}
+
+pub fn oauth_save_pending_state(mut db: bsqlite.Database, st: OAuthPendingState) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    ensure_mcp_oauth_table(mut db)?
+    let prune_p: Vec<bsqlite.OwnedVal> = [sql_int(st.created_ms)]
+    let _ = db_exec_params_retry(mut db, "DELETE FROM bb_mcp_oauth_states WHERE expires_ms <= ?", prune_p.view_of())?
+    let sql = "INSERT OR REPLACE INTO bb_mcp_oauth_states (state, server_name, server_url, token_endpoint, client_id, code_verifier, redirect_uri, created_ms, expires_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(st.state),
+        sql_text(st.server_name),
+        sql_text(st.server_url),
+        sql_text(st.token_endpoint),
+        sql_text(st.client_id),
+        sql_text(st.code_verifier),
+        sql_text(st.redirect_uri),
+        sql_int(st.created_ms),
+        sql_int(st.expires_ms),
+    ]
+    let _ = db_exec_params_retry(mut db, sql, params.view_of())?
+}
+
+/// Constant-time validates `state` against active `bb_mcp_oauth_states` rows
+/// and deletes the matched row immediately (strict single-use).
+pub fn oauth_consume_pending_state(mut db: bsqlite.Database, state: str, now: i64) -> Option<OAuthPendingState> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let want = state.trim()
+    if want.is_empty() { return .None }
+    ensure_mcp_oauth_table(mut db)?
+    let prune_p: Vec<bsqlite.OwnedVal> = [sql_int(now)]
+    let _ = db_exec_params_retry(mut db, "DELETE FROM bb_mcp_oauth_states WHERE expires_ms <= ?", prune_p.view_of())?
+    let rs = db.query("SELECT state, server_name, server_url, token_endpoint, client_id, code_verifier, redirect_uri, created_ms, expires_ms FROM bb_mcp_oauth_states ORDER BY created_ms DESC LIMIT 64")?
+    let matched: Option<OAuthPendingState> = .None
+    for row in rs.rows {
+        let cand = oa_decode_state(row)
+        if bloodkit.http.constant_time_eq(cand.state, want) && cand.expires_ms > now {
+            matched = .Some(cand)
+        }
+    }
+    let .Some(found) = matched else { return .None }
+    let del_p: Vec<bsqlite.OwnedVal> = [sql_text(found.state)]
+    let _ = db_exec_params_retry(mut db, "DELETE FROM bb_mcp_oauth_states WHERE state = ?", del_p.view_of())?
+    .Some(found)
+}
+
+// ---------------------------------------------------------------------------
+// Encrypted Vault Token Persistence (`bb_vault_items`, kind = "mcp_oauth")
+// ---------------------------------------------------------------------------
+
+pub fn oauth_vault_key_name(server_name: str) -> str {
+    "${OAUTH_VAULT_PREFIX}${server_name.trim()}"
+}
+
+priv fn oa_find_vault_meta(mut db: bsqlite.Database, server_name: str) -> Option<VaultItemMeta> needs { std.sys.Fs } {
+    let want = oauth_vault_key_name(server_name)
+    let metas: Vec<VaultItemMeta> = try { list_vault_meta(mut db, OAUTH_VAULT_KIND)? } catch { _ => return .None }
+    for m in metas {
+        if m.name == want { return .Some(m.clone()) }
+    }
+    .None
+}
+
+/// Encrypts and persists an OAuth token bundle in `bb_vault_items` (AES-256-GCM
+/// via BloodBot's Vault). Uses a non-secret hint `"oauth"` so zero token bytes
+/// appear in metadata, hints, logs, or `bb_mcp_servers`.
+pub fn oauth_save_token_bundle(mut db: bsqlite.Database, server_name: str, bundle: OAuthTokenBundle, now: i64) -> Result<VaultItemMeta, str> needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock } {
+    let clean = oauth_clean_server_name(server_name)?
+    let key_name = oauth_vault_key_name(clean)
+    let id = match oa_find_vault_meta(mut db, clean) {
+        .Some(m) => m.id
+        .None => make_id("vlt")
+    }
+    let payload = std.json.encode(bundle)
+    try {
+        .Ok(v04_save_vault_secret_masked(mut db, id, key_name, OAUTH_VAULT_KIND, "global", "oauth", payload, now)?)
+    } catch {
+        e => .Err("failed to save encrypted OAuth token bundle: ${e}")
+    }
+}
+
+/// Internal-only decryption of an MCP server's OAuth token bundle.
+/// NEVER return this struct or its fields in any HTTP or MCP response.
+pub fn oauth_load_token_bundle_internal(mut db: bsqlite.Database, server_name: str) -> Option<OAuthTokenBundle> needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
+    let .Some(meta) = oa_find_vault_meta(mut db, server_name) else { return .None }
+    let plain_opt = try { v04_read_vault_plaintext_internal(mut db, meta.id)? } catch { _ => return .None }
+    let .Some(raw) = plain_opt else { return .None }
+    match move try std.json.decode<OAuthTokenBundle>(raw) {
+        .Ok(b) => .Some(b)
+        .Err(_) => .None
+    }
+}
+
+pub fn oauth_delete_token_bundle(mut db: bsqlite.Database, server_name: str) -> Result<bool, str> needs { std.sys.Fs } {
+    let clean = oauth_clean_server_name(server_name)?
+    let want = oauth_vault_key_name(clean)
+    let metas: Vec<VaultItemMeta> = try { list_vault_meta(mut db, OAUTH_VAULT_KIND)? } catch { e => return .Err("vault error: ${e}") }
+    let removed = false
+    for m in metas {
+        if m.name == want {
+            let ok = try { delete_vault_secret(mut db, m.id)? } catch { e => return .Err("vault delete error: ${e}") }
+            if ok { removed = true }
+        }
+    }
+    .Ok(removed)
+}
+
+pub fn oauth_server_status(mut db: bsqlite.Database, server_name: str, now: i64) -> OAuthServerStatus needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
+    let name = server_name.trim()
+    let .Some(b) = oauth_load_token_bundle_internal(mut db, name) else {
+        return OAuthServerStatus { server: name, connected: false, has_refresh: false, expires_at_ms: 0i64, needs_signin: true }
+    }
+    let has_tok = !b.access_token.is_empty()
+    let has_ref = !b.refresh_token.is_empty()
+    let not_exp = b.expires_at_ms <= 0i64 || b.expires_at_ms > now + OAUTH_REFRESH_MARGIN_MS
+    let connected = has_tok && (not_exp || has_ref)
+    OAuthServerStatus {
+        server: name,
+        connected: connected,
+        has_refresh: has_ref,
+        expires_at_ms: b.expires_at_ms,
+        needs_signin: !connected,
+    }
+}
+
+pub fn oauth_extract_mcp_http_url(srv: McpServerConfig) -> str {
+    let cmd = srv.command.trim()
+    if cmd.starts_with("https://") || cmd.starts_with("http://") { return cmd }
+    for a in mcp04_parse_str_array(srv.args_json) {
+        let t = a.trim()
+        if t.starts_with("https://") || t.starts_with("http://") { return t }
+    }
+    ""
+}

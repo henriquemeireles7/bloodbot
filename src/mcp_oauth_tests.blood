@@ -1,0 +1,379 @@
+namespace bloodbot
+
+// Comprehensive tests for Remote OAuth 2.0 + PKCE (S256) HTTP MCP client:
+// - PKCE S256 RFC 7636 test vector, determinism & cryptographic length
+// - Strict SSRF endpoint URL guard (metadata IPs, plaintext remote, schemes)
+// - Encrypted Vault save/load/redaction & single-use state replay rejection
+// - Malicious discovery metadata SSRF blocking
+// - Live local TCP mock OAuth + HTTP MCP end-to-end flow (RFC 9728 + RFC 8414
+//   -> RFC 7591 dynamic registration -> /oauth/start -> /oauth/callback ->
+//   plain JSON + chunked SSE mcp_http_jsonrpc_call -> token refresh -> disconnect)
+
+priv fn oat_req(method: str, path: str, query: str, body: str) -> HttpRequest {
+    HttpRequest {
+        method: method.clone(),
+        path: path.clone(),
+        query: query.clone(),
+        host_header: "127.0.0.1:7777",
+        content_length: body.len(),
+        body: body.clone(),
+    }
+}
+
+priv const OAT_MOCK_OAUTH_MCP_PY: str = r#"
+import base64, hashlib, http.server, json, sys, urllib.parse
+limit = int(sys.argv[1])
+served = 0
+last_challenge = ""
+class H(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *a): pass
+    def _json(self, code, obj):
+        raw = json.dumps(obj).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(raw)
+    def _chunk(self, text):
+        b = text.encode("utf-8")
+        self.wfile.write(f"{len(b):x}\r\n".encode("ascii") + b + b"\r\n")
+        self.wfile.flush()
+    def do_GET(self):
+        global served; served += 1
+        base = f"http://127.0.0.1:{self.server.server_address[1]}"
+        if self.path == "/.well-known/oauth-protected-resource":
+            return self._json(200, {"resource": f"{base}/mcp", "authorization_servers": [base]})
+        if self.path == "/.well-known/oauth-authorization-server":
+            return self._json(200, {
+                "issuer": base,
+                "authorization_endpoint": f"{base}/oauth/authorize",
+                "token_endpoint": f"{base}/oauth/token",
+                "registration_endpoint": f"{base}/oauth/register",
+            })
+        self._json(404, {"error": "not found"})
+    def do_POST(self):
+        global served, last_challenge; served += 1
+        n = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(n).decode("utf-8")
+        if self.path == "/set-challenge":
+            last_challenge = json.loads(raw).get("challenge", "")
+            return self._json(200, {"ok": True})
+        if self.path == "/oauth/register":
+            d = json.loads(raw or "{}")
+            if d.get("token_endpoint_auth_method") != "none" or not d.get("redirect_uris"):
+                return self._json(400, {"error": "bad registration"})
+            return self._json(201, {"client_id": "dyn_client_postiz_01"})
+        if self.path == "/oauth/token":
+            if "application/x-www-form-urlencoded" not in (self.headers.get("Content-Type") or ""):
+                return self._json(400, {"error": "bad content type"})
+            f = urllib.parse.parse_qs(raw)
+            gt = (f.get("grant_type") or [""])[0]
+            cid = (f.get("client_id") or [""])[0]
+            if gt == "authorization_code":
+                code = (f.get("code") or [""])[0]
+                ver = (f.get("code_verifier") or [""])[0]
+                calc = base64.urlsafe_b64encode(hashlib.sha256(ver.encode("ascii")).digest()).decode("ascii").rstrip("=")
+                if cid != "dyn_client_postiz_01" or code != "auth_code_55" or (last_challenge and calc != last_challenge):
+                    return self._json(400, {"error": "pkce_mismatch"})
+                return self._json(200, {
+                    "access_token": "oa_acc_initial_9911",
+                    "refresh_token": "oa_ref_initial_8822",
+                    "expires_in": 3600,
+                    "scope": "mcp:tools",
+                })
+            if gt == "refresh_token":
+                rt = (f.get("refresh_token") or [""])[0]
+                if cid != "dyn_client_postiz_01" or rt != "oa_ref_initial_8822":
+                    return self._json(401, {"error": "invalid_refresh"})
+                return self._json(200, {
+                    "access_token": "oa_acc_refreshed_7733",
+                    "refresh_token": "oa_ref_rotated_6644",
+                    "expires_in": 3600,
+                    "scope": "mcp:tools",
+                })
+            return self._json(400, {"error": "unsupported_grant"})
+        if self.path == "/mcp":
+            auth = self.headers.get("Authorization", "")
+            req_j = json.loads(raw or "{}")
+            if auth == "Bearer oa_acc_initial_9911":
+                return self._json(200, {"jsonrpc": "2.0", "id": req_j.get("id", 1), "result": {"tools": [{"name": "postiz_publish"}]}})
+            if auth == "Bearer oa_acc_refreshed_7733":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self._chunk("event: message\n")
+                self._chunk('data: {"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"postiz_publish"},{"name":"postiz_schedule"}]}}\n\n')
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+                return
+            return self._json(401, {"error": "unauthorized " + auth})
+        self._json(404, {"error": "unknown"})
+srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+print(srv.server_address[1], flush=True)
+while served < limit: srv.handle_request()
+srv.server_close()
+"#
+
+priv const OAT_MOCK_EVIL_META_PY: str = r#"
+import http.server, json, sys
+limit = int(sys.argv[1])
+served = 0
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def _json(self, code, obj):
+        raw = json.dumps(obj).encode("utf-8")
+        self.send_response(code); self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw))); self.end_headers(); self.wfile.write(raw)
+    def do_GET(self):
+        global served; served += 1
+        if self.path == "/.well-known/oauth-protected-resource":
+            return self._json(404, {})
+        if self.path == "/.well-known/oauth-authorization-server":
+            return self._json(200, {
+                "issuer": "https://evil.example",
+                "authorization_endpoint": "https://169.254.169.254/latest/meta-data",
+                "token_endpoint": "https://example.com/token",
+            })
+        self._json(404, {})
+srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+print(srv.server_address[1], flush=True)
+while served < limit: srv.handle_request()
+srv.server_close()
+"#
+
+test "mcp_oauth PKCE S256 RFC 7636 test vector, determinism, and cryptographic length" {
+    provide { std.sys.Host } {
+        // RFC 7636 Appendix B exact S256 test vector
+        let vec_verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+        let vec_expected = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        assert oauth_pkce_challenge(vec_verifier) == vec_expected
+        assert oauth_pkce_challenge(vec_verifier) == vec_expected
+
+        let (v1, c1) = oauth_generate_pkce()
+        let (v2, c2) = oauth_generate_pkce()
+        assert v1.len() == 43u64 && c1.len() == 43u64
+        assert v2.len() == 43u64 && c2.len() == 43u64
+        assert v1 != v2 && c1 != c2
+        assert oauth_pkce_challenge(v1) == c1
+        assert !v1.contains("=") && !v1.contains("+") && !v1.contains("/")
+        assert !c1.contains("=") && !c1.contains("+") && !c1.contains("/")
+    }
+}
+
+test "mcp_oauth_validate_endpoint_url enforces strict SSRF and HTTPS rules" {
+    // Allowed remote HTTPS and local mock loopback HTTP endpoints
+    assert oauth_validate_endpoint_url("https://mcp.postiz.com/mcp") == .Ok("https://mcp.postiz.com/mcp")
+    assert oauth_validate_endpoint_url("https://auth.example.com/authorize?tenant=1") == .Ok("https://auth.example.com/authorize?tenant=1")
+    assert oauth_validate_endpoint_url("http://127.0.0.1:8787/oauth/token") == .Ok("http://127.0.0.1:8787/oauth/token")
+    assert oauth_validate_endpoint_url("http://localhost:9000/mcp") == .Ok("http://localhost:9000/mcp")
+    assert oauth_validate_endpoint_url("http://[::1]:8080/mcp") == .Ok("http://[::1]:8080/mcp")
+
+    // Blocked metadata IPs, private/bad hosts, nonstandard IPs, blocked IPv6
+    for bad in [
+        "https://169.254.169.254/latest/meta-data",
+        "http://169.254.169.254/oauth/token",
+        "https://169.254.10.20/token",
+        "https://100.100.100.200/latest",
+        "https://metadata.google.internal/computeMetadata/v1",
+        "https://metadata.google.internal./v1",
+        "https://metadata.goog/v1",
+        "https://0.0.0.0/oauth",
+        "http://0.0.0.0:8080/oauth",
+        "https://0x7f000001/oauth",
+        "https://2130706433/oauth",
+        "https://0177.0.0.1/oauth",
+        "https://[::ffff:169.254.169.254]/oauth",
+        "https://[fe80::1]/oauth",
+        "https://[::]/oauth",
+    ] {
+        assert oauth_validate_endpoint_url(bad).is_err()
+    }
+
+    // Blocked remote plaintext http, non-http(s) schemes, credentials, control chars, fragments
+    for bad in [
+        "http://mcp.postiz.com/mcp",
+        "http://10.0.0.5:8080/mcp",
+        "file:///etc/passwd",
+        "ftp://example.com/oauth",
+        "gopher://127.0.0.1:70/",
+        "javascript:alert(1)",
+        "https://user:pass@mcp.postiz.com/mcp",
+        "http://user@127.0.0.1:8080/mcp",
+        "https://mcp.postiz.com/mcp\nX-Evil: 1",
+        "https://mcp.postiz.com/mcp#frag",
+        "http://127.0.0.1:0/mcp",
+        "",
+    ] {
+        assert oauth_validate_endpoint_url(bad).is_err()
+    }
+}
+
+test "mcp_oauth Vault encryption, status redaction, and single-use state replay rejection" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/bloodbot_mcp_oauth_vlt_${make_id("d")}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer wtest_cleanup_tree(dir)
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        provide { AcpTestHomeEnv(dir) } {
+            let now = 1_700_000_000_000i64
+            let acc_sec = "oa_vault_access_secret_4411"
+            let ref_sec = "oa_vault_refresh_secret_5522"
+            let bundle = OAuthTokenBundle {
+                access_token: acc_sec.clone(),
+                refresh_token: ref_sec.clone(),
+                token_endpoint: "https://auth.example.com/token",
+                client_id: "cid_123",
+                expires_at_ms: now + 3_600_000i64,
+                scope: "mcp:read",
+            }
+            let meta_res = oauth_save_token_bundle(mut db, "postiz", bundle.clone(), now)
+            assert meta_res is .Ok(m) && m.kind == "mcp_oauth" && m.name == "mcp_oauth:postiz" && m.hint == "oauth"
+
+            // Raw SQLite ciphertext must be AES-GCM v2 and NEVER contain plaintext tokens
+            let rs = db.query("SELECT ciphertext, hint FROM bb_vault_items WHERE kind = 'mcp_oauth'")?
+            assert rs.rows.len() == 1u64
+            let ct = row_str(rs.rows[0u64], 0u64)
+            assert ct.starts_with("v2:") && !ct.contains(acc_sec) && !ct.contains(ref_sec)
+
+            // Round-trip decrypt works internally
+            let loaded = oauth_load_token_bundle_internal(mut db, "postiz")
+            assert loaded == .Some(bundle)
+
+            // Status JSON must NEVER leak access_token or refresh_token
+            let st = oauth_server_status(mut db, "postiz", now)
+            let st_json = std.json.encode(st)
+            assert st.connected && st.has_refresh && !st.needs_signin && st.expires_at_ms == now + 3_600_000i64
+            assert !st_json.contains(acc_sec) && !st_json.contains(ref_sec)
+
+            // Expired token without refresh_token marks needs_signin = true
+            let exp_bundle = OAuthTokenBundle { access_token: "oa_expired_tok", expires_at_ms: now - 1_000i64 }
+            assert oauth_save_token_bundle(mut db, "no_refresh_srv", exp_bundle, now).is_ok()
+            let st_exp = oauth_server_status(mut db, "no_refresh_srv", now)
+            assert !st_exp.connected && !st_exp.has_refresh && st_exp.needs_signin
+
+            // Single-use pending state: first consume succeeds, immediate replay & expired fail
+            let st_row = OAuthPendingState {
+                state: "st_single_use_token_9988",
+                server_name: "postiz",
+                server_url: "https://mcp.postiz.com/mcp",
+                token_endpoint: "https://mcp.postiz.com/token",
+                client_id: "cid_123",
+                code_verifier: "ver_xyz",
+                redirect_uri: "http://127.0.0.1:7777/api/mcp/oauth/callback",
+                created_ms: now,
+                expires_ms: now + OAUTH_STATE_TTL_MS,
+            }
+            oauth_save_pending_state(mut db, st_row)?
+            assert oauth_consume_pending_state(mut db, "wrong_state_value", now)?.is_none()
+            let c1 = oauth_consume_pending_state(mut db, "st_single_use_token_9988", now)?
+            assert c1 is .Some(found) && found.server_name == "postiz" && found.code_verifier == "ver_xyz"
+            // Replay MUST fail immediately
+            assert oauth_consume_pending_state(mut db, "st_single_use_token_9988", now)?.is_none()
+
+            // Expired state MUST fail
+            let exp_st = OAuthPendingState {
+                state: "st_expired_11", server_name: "postiz", created_ms: now - 700_000i64, expires_ms: now - 1000i64,
+            }
+            oauth_save_pending_state(mut db, exp_st)?
+            assert oauth_consume_pending_state(mut db, "st_expired_11", now)?.is_none()
+        }
+    }
+}
+
+test "mcp_oauth_discover_metadata blocks malicious SSRF endpoints in discovery JSON" {
+    provide { std.sys.Host } {
+        let (srv, port) = dat_spawn_mock_server(OAT_MOCK_EVIL_META_PY, 2i64)?
+        defer std.sys.IoChild.abort(move srv)
+        assert port > 0u16
+        let res = oauth_discover_metadata("http://127.0.0.1:${port}/mcp")
+        assert res.is_err()
+    }
+}
+
+test "mcp_oauth live TCP mock OAuth + HTTP MCP e2e: discovery, dynamic reg, callback, SSE JSON-RPC, refresh, disconnect" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/bloodbot_mcp_oauth_e2e_${make_id("d")}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer wtest_cleanup_tree(dir)
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        let (srv, port) = dat_spawn_mock_server(OAT_MOCK_OAUTH_MCP_PY, 8i64)?
+        defer std.sys.IoChild.abort(move srv)
+        assert port > 0u16
+
+        provide { AcpTestHomeEnv(dir) } {
+            let mcp_url = "http://127.0.0.1:${port}/mcp"
+            let mcp_args: Vec<str> = ["-y", "mcp-remote", mcp_url.clone()]
+            upsert_mcp_server(mut db, McpServerConfig {
+                id: "mcp_postiz",
+                name: "postiz",
+                command: "npx",
+                args_json: std.json.encode(mcp_args),
+                enabled: true,
+                created_ms: now_ms(),
+            })?
+
+            // 1. Initial statuses map reports postiz needs sign-in
+            let s0 = handle_mcp_oauth_route(mut db, oat_req("GET", "/api/mcp/oauth/statuses", "", ""))
+            assert s0 is .Some(r0) && r0.status == 200u16 && r0.body.contains("\"postiz\"") && r0.body.contains("\"needs_signin\":true")
+
+            // 2. Start OAuth flow: auto-resolves URL from bb_mcp_servers, discovers RFC 9728+8414, registers dynamically (RFC 7591)
+            let st_resp = handle_mcp_oauth_route(mut db, oat_req("POST", "/api/mcp/postiz/oauth/start", "", "{}"))
+            let .Some(rs1) = st_resp else { assert false; return }
+            assert rs1.status == 200u16 && rs1.cache == "no-store"
+            let start_out = std.json.decode<OAuthStartResult>(rs1.body)?
+            assert start_out.ok && start_out.server == "postiz" && !start_out.state.is_empty()
+            assert start_out.authorize_url.contains("client_id=dyn_client_postiz_01")
+            assert start_out.authorize_url.contains("code_challenge_method=S256")
+
+            // Register expected PKCE challenge on mock server so token endpoint enforces real S256 verification
+            let qpos = start_out.authorize_url.find("?")?
+            let auth_q = start_out.authorize_url[(qpos + 1u64)..start_out.authorize_url.len()].clone()
+            let challenge = query_param(auth_q, "code_challenge")
+            assert challenge.len() == 43u64
+            let hdrs: Vec<bloodkit.http.HttpHeader> = [bloodkit.http.HttpHeader { name: "Content-Type", value: "application/json" }]
+            assert oa_send_http("http://127.0.0.1:${port}/set-challenge", "POST", hdrs.view_of(), "{\"challenge\":${json_quote(challenge)}}").is_ok()
+
+            // 3. Callback exchanges code with verified PKCE code_verifier & stores encrypted bundle in Vault
+            let cb_q = "code=auth_code_55&state=${oauth_url_encode(start_out.state)}"
+            let cb1 = handle_mcp_oauth_route(mut db, oat_req("GET", "/api/mcp/oauth/callback", cb_q, ""))
+            let .Some(rc1) = cb1 else { assert false; return }
+            assert rc1.status == 200u16 && rc1.content_type.contains("text/html")
+            assert rc1.body.contains("postiz") && !rc1.body.contains("oa_acc_initial_9911") && !rc1.body.contains("oa_ref_initial_8822")
+
+            // 4. Replay of same callback state MUST be rejected (single-use)
+            let cb_replay = handle_mcp_oauth_route(mut db, oat_req("GET", "/api/mcp/oauth/callback", cb_q, ""))
+            assert cb_replay is .Some(rc2) && rc2.status == 400u16
+
+            // 5. Status route shows connected & NEVER exposes secrets
+            let st1 = handle_mcp_oauth_route(mut db, oat_req("GET", "/api/mcp/postiz/oauth/status", "", ""))
+            let .Some(rst1) = st1 else { assert false; return }
+            assert rst1.status == 200u16 && rst1.body.contains("\"connected\":true") && rst1.body.contains("\"has_refresh\":true")
+            assert !rst1.body.contains("oa_acc_initial_9911") && !rst1.body.contains("oa_ref_initial_8822")
+
+            // 6. Plain JSON HTTP MCP JSON-RPC call succeeds with initial Bearer token
+            let now = now_ms()
+            let rpc1 = mcp_http_jsonrpc_call(mut db, "postiz", mcp_url, "tools/list", "{}", now)
+            assert rpc1 is .Ok(j1) && j1.contains("postiz_publish")
+
+            // 7. Advance clock into <60s refresh window -> triggers refresh_token rotation & parses chunked SSE MCP response
+            let future = now + 3_570_000i64
+            let rpc2 = mcp_http_jsonrpc_call(mut db, "postiz", mcp_url, "tools/list", "{}", future)
+            assert rpc2 is .Ok(j2) && j2.contains("postiz_schedule")
+            let rotated = oauth_load_token_bundle_internal(mut db, "postiz")
+            assert rotated is .Some(rb) && rb.access_token == "oa_acc_refreshed_7733" && rb.refresh_token == "oa_ref_rotated_6644"
+
+            // 8. Disconnect removes Vault entry & flips status back to needs_signin
+            let disc = handle_mcp_oauth_route(mut db, oat_req("POST", "/api/mcp/postiz/oauth/disconnect", "", ""))
+            assert disc is .Some(rd) && rd.status == 200u16 && rd.body.contains("\"disconnected\":true")
+            let st2 = handle_mcp_oauth_route(mut db, oat_req("GET", "/api/mcp/postiz/oauth/status", "", ""))
+            assert st2 is .Some(rst2) && rst2.body.contains("\"connected\":false") && rst2.body.contains("\"needs_signin\":true")
+            assert oauth_load_token_bundle_internal(mut db, "postiz").is_none()
+        }
+    }
+}

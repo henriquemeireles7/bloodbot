@@ -1,0 +1,580 @@
+namespace bloodbot
+
+// Remote OAuth 2.0 + PKCE HTTP client & routes for HTTP MCP servers:
+// - Pure-Blood HTTP/1.1 loopback TCP + DNS-pinned stdin-piped HTTPS TLS client
+// - RFC 9728 / RFC 8414 metadata discovery with SSRF re-validation
+// - RFC 7591 dynamic client registration
+// - Authorization code exchange, encrypted Vault refresh, HTTP MCP JSON-RPC
+// - HTTP routes: /api/mcp/<name>/oauth/{start,status,disconnect}, /api/mcp/oauth/{callback,statuses}
+
+priv const OA_CONNECT_TIMEOUT_S: i64 = 10i64
+priv const OA_HTTP_TIMEOUT_MS: i64 = 30_000i64
+priv const OA_MAX_BODY_BYTES: u64 = 2_097_152u64
+
+priv struct OaHttpReply {
+    status: u16 = 0u16
+    content_type: str = ""
+    body: str = ""
+    error: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+priv struct OaTlsReq {
+    host: str = ""
+    port: i64 = 443
+    path: str = "/"
+    method: str = "GET"
+    headers: Vec<Vec<str>> = []
+    body: str = ""
+    timeout_s: i64 = 30
+}
+
+priv const OA_TLS_PY: str = """
+import http.client, ipaddress, json, socket, ssl, sys
+req = json.loads(sys.stdin.read())
+host = req["host"]; port = int(req["port"]); allow_lo = host in ("127.0.0.1", "localhost", "::1")
+def bad_ip(s):
+    try:
+        ip = ipaddress.ip_address(s)
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None: ip = ip.ipv4_mapped
+        if allow_lo and ip.is_loopback: return False
+        return ip.is_link_local or ip.is_unspecified or ip.is_multicast or str(ip) == "100.100.100.200"
+    except Exception: return True
+try:
+    infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    if not infos or any(bad_ip(i[4][0]) for i in infos):
+        print(json.dumps({"error": "blocked resolved target IP"}), flush=True); sys.exit(0)
+    pinned = infos[0][4][0]
+    class PinnedHTTPS(http.client.HTTPSConnection):
+        def connect(self):
+            raw = socket.create_connection((pinned, self.port), self.timeout)
+            self.sock = ssl.create_default_context().wrap_socket(raw, server_hostname=host)
+    conn = PinnedHTTPS(host, port, timeout=int(req.get("timeout_s") or 30))
+    hdrs = {"User-Agent": "bloodbot/0.5", "Connection": "close"}
+    for pair in req.get("headers") or []:
+        if len(pair) == 2: hdrs[pair[0]] = pair[1]
+    body = (req.get("body") or "").encode("utf-8")
+    conn.request(req.get("method") or "GET", req.get("path") or "/", body=body if body else None, headers=hdrs)
+    r = conn.getresponse()
+    ct = r.getheader("Content-Type") or ""
+    raw = r.read(2097152).decode("utf-8", errors="replace")
+    conn.close()
+    print(json.dumps({"status": r.status, "content_type": ct, "body": raw}), flush=True)
+except Exception as e:
+    print(json.dumps({"error": str(e)}), flush=True)
+"""
+
+// ---------------------------------------------------------------------------
+// Pure-Blood Loopback HTTP/1.1 TCP + DNS-Pinned HTTPS TLS Client
+// ---------------------------------------------------------------------------
+
+priv fn oa_loopback_addr(u: OAuthParsedUrl) -> Result<std.sys.SocketAddr, str> {
+    da_loopback_addr(DirectApiParsedUrl { host: u.host.clone(), port: u.port, is_ipv6: u.is_ipv6 })
+}
+
+priv fn oa_build_wire(method: str, req_path: str, host_hdr: str, headers: [bloodkit.http.HttpHeader], body: str) -> Result<str, str> {
+    let b = std.bytes.Bytes.with_capacity(body.len() + 384u64)
+    b.push_str("${method} ${req_path} HTTP/1.1\r\nHost: ${host_hdr}\r\nUser-Agent: bloodbot/0.5\r\nConnection: close\r\n")
+    for h in headers {
+        if !bloodkit.http.is_valid_header_name(h.name) || !bloodkit.http.is_valid_header_value(h.value) {
+            return .Err("invalid HTTP header")
+        }
+        b.push_str("${h.name}: ${h.value}\r\n")
+    }
+    if method == "POST" {
+        b.push_str("Content-Length: ")
+        b.push_u64(body.len())
+        b.push_str("\r\n")
+    }
+    b.push_str("\r\n")
+    if !body.is_empty() { b.push_str(body) }
+    .Ok(std.bytes.Bytes.into_str_lossy(move b))
+}
+
+priv fn oa_decode_chunked(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let bs: [u8] = raw
+    let pos = 0u64
+    while pos < bs.len {
+        let crlf = hdr_find_byte(bs, pos, bs.len, '\n')
+        if crlf >= bs.len { break }
+        let sz = da_parse_hex_size(raw[pos..crlf].trim())
+        pos = crlf + 1u64
+        if sz <= 0i64 { break }
+        let n = std.num.min(sz.to_u64(), bs.len - pos)
+        out.push_bytes(bs[pos..(pos + n)])
+        pos += n
+        if pos < bs.len && bs[pos] == '\r' { pos += 1u64 }
+        if pos < bs.len && bs[pos] == '\n' { pos += 1u64 }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn oa_parse_tcp_reply(raw: [u8]) -> OaHttpReply {
+    let .Some(sep) = da_find_head_end(raw) else { return OaHttpReply { error: "malformed HTTP response" } }
+    let head = std.text.from_utf8_lossy(raw[0u64..sep])
+    let lines = head.lines()
+    let status = if lines.is_empty() { 0u16 } else { comp_parse_http_status(lines[0u64]) }
+    let chunked = false
+    let ct = ""
+    for i in 1u64..lines.len() {
+        let low = std.text.ascii_lower_str(lines[i])
+        if low.starts_with("transfer-encoding:") && low.contains("chunked") { chunked = true }
+        if low.starts_with("content-type:") { ct = lines[i][13u64..lines[i].len()].trim() }
+    }
+    let body_raw = std.text.from_utf8_lossy(raw[(sep + 4u64)..raw.len])
+    let body = if chunked { oa_decode_chunked(body_raw) } else { body_raw }
+    OaHttpReply { status: status, content_type: ct, body: body }
+}
+
+priv fn oa_http_tcp(u: OAuthParsedUrl, method: str, req_path: str, headers: [bloodkit.http.HttpHeader], body: str, timeout_ms: i64) -> OaHttpReply needs { std.sys.Net, std.sys.Clock } {
+    let addr = match oa_loopback_addr(u) { .Ok(a) => a, .Err(e) => return OaHttpReply { error: e } }
+    let wire = match oa_build_wire(method, req_path, u.host_header, headers, body) { .Ok(w) => w, .Err(e) => return OaHttpReply { error: e } }
+    let fd = try { std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: OA_CONNECT_TIMEOUT_S, nsec: 0 }))? }
+        catch { std.sys.IoError { kind, .. } => return OaHttpReply { error: "connect failed (${kind})" } }
+    defer std.sys.Net.close_quiet(move fd)
+    let sent = try { std.sys.Net.send(fd, std.bytes.of_str(wire).view_of())?; true } catch { std.sys.IoError { .. } => false }
+    if !sent { return OaHttpReply { error: "send failed" } }
+    let _nb = try std.sys.Net.set_nonblocking(fd, true)
+    let acc = std.bytes.Bytes.with_capacity(4096u64)
+    let chunk = std.bytes.Bytes.with_capacity(8192u64)
+    let deadline = now_ms() + timeout_ms
+    loop {
+        chunk.clear()
+        let n = comp_recv_chunk_deadline(fd, mut chunk, 8192u64, deadline)
+        if n < 0i64 { return OaHttpReply { error: "HTTP read timed out" } }
+        if n == 0i64 { break }
+        if acc.len() + chunk.len() <= OA_MAX_BODY_BYTES { acc.push_bytes(chunk.view_of()) }
+    }
+    oa_parse_tcp_reply(acc.view_of())
+}
+
+priv fn oa_parse_tls_out(raw: str) -> OaHttpReply {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return OaHttpReply { error: "empty TLS transport response" } }
+    try {
+        let c = std.json.Cursor.new(trimmed)
+        let err = c.str_or("error", "")?
+        if !err.is_empty() { return OaHttpReply { error: err } }
+        let st = c.i64_or("status", 0i64)?
+        OaHttpReply {
+            status: if st > 0i64 && st < 1000i64 { st.to_u16() } else { 0u16 },
+            content_type: c.str_or("content_type", "")?,
+            body: c.str_or("body", "")?,
+        }
+    } catch { std.json.Bad { .. } => OaHttpReply { error: "malformed TLS transport JSON" } }
+}
+
+priv fn oa_https_tls(u: OAuthParsedUrl, method: str, req_path: str, headers: [bloodkit.http.HttpHeader], body: str, timeout_ms: i64) -> OaHttpReply needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let hpairs: Vec<Vec<str>> = []
+    for h in headers { hpairs.push([h.name.clone(), h.value.clone()]) }
+    let wreq = OaTlsReq { host: u.host.clone(), port: u.port.to_i64(), path: req_path.clone(), method: method.clone(), headers: hpairs, body: body.clone(), timeout_s: timeout_ms / 1000i64 }
+    let cmd = std.sys.command("python3")
+    scrub_child_env(mut cmd)
+    arg2(mut cmd, "-c", OA_TLS_PY)
+    let opts = std.sys.SpawnOptions { stdin: std.sys.StdinMode.Pipe, stdout: std.sys.Stream.Capture, stderr: std.sys.Stream.Capture, own_group: true, reset_sigpipe: true }
+    let child = try { std.sys.spawn_io(cmd, opts)? } catch { std.sys.IoError { .. } => return OaHttpReply { error: "failed to start TLS transport" } }
+    let _w = try child.write_all(std.bytes.of_str(std.json.encode(wreq)).view_of())
+    child.close_stdin()
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    let deadline = now_ms() + timeout_ms
+    while now_ms() < deadline && out.len() < OA_MAX_BODY_BYTES {
+        let n: u64 = try { child.read_stdout_within(mut out, 200_000_000u64)? }
+            catch { std.sys.IoError { kind, .. } => if kind is .TimedOut { continue } else { break } }
+        if n == 0u64 { break }
+    }
+    std.sys.IoChild.abort(move child)
+    oa_parse_tls_out(std.text.from_utf8_lossy(out.view_of()))
+}
+
+priv fn oa_send_http(url: str, method: str, headers: [bloodkit.http.HttpHeader], body: str) -> Result<OaHttpReply, str> needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let parsed = oauth_parse_url(url)?
+    let base_path = if parsed.path.is_empty() { "/" } else { parsed.path.clone() }
+    let req_path = if parsed.query.is_empty() { base_path } else { "${base_path}?${parsed.query}" }
+    let rep = if parsed.scheme == "http" {
+        oa_http_tcp(parsed, method, req_path, headers, body, OA_HTTP_TIMEOUT_MS)
+    } else {
+        oa_https_tls(parsed, method, req_path, headers, body, OA_HTTP_TIMEOUT_MS)
+    }
+    if !rep.error.is_empty() { return .Err(rep.error) }
+    .Ok(rep)
+}
+
+// ---------------------------------------------------------------------------
+// RFC 9728 / RFC 8414 Metadata Discovery + RFC 7591 Dynamic Client Registration
+// ---------------------------------------------------------------------------
+
+priv fn oa_first_auth_server(body: str) -> (str, str) {
+    try {
+        let c = std.json.Cursor.new(body.trim())
+        let res = c.str_or("resource", "")?
+        let .Some(arr) = c.get_field("authorization_servers")? else { return ("", res) }
+        let it = arr
+        while it.next_elem()? is .Some(el) {
+            let s = el.as_str()?
+            if !s.trim().is_empty() { return (s.trim(), res) }
+        }
+        ("", res)
+    } catch { std.json.Bad { .. } => ("", "") }
+}
+
+priv fn oa_parse_as_meta(body: str, resource: str) -> Result<OAuthServerMeta, str> {
+    let meta = try {
+        let c = std.json.Cursor.new(body.trim())
+        OAuthServerMeta {
+            issuer: c.str_or("issuer", "")?,
+            authorization_endpoint: c.str_or("authorization_endpoint", "")?,
+            token_endpoint: c.str_or("token_endpoint", "")?,
+            registration_endpoint: c.str_or("registration_endpoint", "")?,
+            resource: resource.clone(),
+        }
+    } catch { std.json.Bad { .. } => return .Err("invalid OAuth authorization-server metadata JSON") }
+    if meta.authorization_endpoint.is_empty() || meta.token_endpoint.is_empty() {
+        return .Err("OAuth metadata missing authorization_endpoint or token_endpoint")
+    }
+    let auth_ep = oauth_validate_endpoint_url(meta.authorization_endpoint)?
+    let tok_ep = oauth_validate_endpoint_url(meta.token_endpoint)?
+    let reg_ep = if meta.registration_endpoint.is_empty() { "" } else { oauth_validate_endpoint_url(meta.registration_endpoint)? }
+    .Ok(OAuthServerMeta {
+        issuer: meta.issuer,
+        authorization_endpoint: auth_ep,
+        token_endpoint: tok_ep,
+        registration_endpoint: reg_ep,
+        resource: meta.resource,
+    })
+}
+
+/// Discovers OAuth 2.0 metadata via RFC 9728 (`/.well-known/oauth-protected-resource`)
+/// and RFC 8414 (`/.well-known/oauth-authorization-server`). Every discovered URL
+/// is re-validated through `oauth_validate_endpoint_url` to prevent SSRF.
+pub fn oauth_discover_metadata(server_url: str) -> Result<OAuthServerMeta, str> needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let parsed = oauth_parse_url(server_url)?
+    let hdrs: Vec<bloodkit.http.HttpHeader> = [bloodkit.http.HttpHeader { name: "Accept", value: "application/json" }]
+    let auth_origin = parsed.origin.clone()
+    let resource = "${parsed.origin}${parsed.path}"
+    let pr_url = "${parsed.origin}/.well-known/oauth-protected-resource"
+    if oa_send_http(pr_url, "GET", hdrs.view_of(), "") is .Ok(rep) {
+        if rep.status >= 200u16 && rep.status < 300u16 {
+            let (as_url, res_val) = oa_first_auth_server(rep.body)
+            if !res_val.is_empty() { resource = res_val }
+            if !as_url.is_empty() {
+                let valid_as = oauth_parse_url(as_url)?
+                auth_origin = valid_as.origin
+            }
+        }
+    }
+    let as_meta_url = "${auth_origin}/.well-known/oauth-authorization-server"
+    let rep2 = oa_send_http(as_meta_url, "GET", hdrs.view_of(), "")?
+    if rep2.status < 200u16 || rep2.status >= 300u16 {
+        return .Err("OAuth metadata discovery failed (HTTP ${rep2.status})")
+    }
+    oa_parse_as_meta(rep2.body, resource)
+}
+
+/// Performs RFC 7591 Dynamic Client Registration for a public PKCE client
+/// (`token_endpoint_auth_method: "none"`) and returns the assigned `client_id`.
+pub fn oauth_register_client(reg_endpoint: str, redirect_uri: str) -> Result<str, str> needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let valid_reg = oauth_validate_endpoint_url(reg_endpoint)?
+    let valid_red = oauth_validate_endpoint_url(redirect_uri)?
+    let body = "{\"client_name\":\"BloodBot\",\"redirect_uris\":[${json_quote(valid_red)}],\"grant_types\":[\"authorization_code\",\"refresh_token\"],\"response_types\":[\"code\"],\"token_endpoint_auth_method\":\"none\"}"
+    let hdrs: Vec<bloodkit.http.HttpHeader> = [
+        bloodkit.http.HttpHeader { name: "Content-Type", value: "application/json" },
+        bloodkit.http.HttpHeader { name: "Accept", value: "application/json" },
+    ]
+    let rep = oa_send_http(valid_reg, "POST", hdrs.view_of(), body)?
+    if rep.status < 200u16 || rep.status >= 300u16 {
+        return .Err(oauth_redact_err("OAuth dynamic registration failed (HTTP ${rep.status})", "", ""))
+    }
+    let cid = try { std.json.Cursor.new(rep.body.trim()).str_or("client_id", "")? } catch { std.json.Bad { .. } => "" }
+    if cid.trim().is_empty() { return .Err("OAuth dynamic registration response missing client_id") }
+    .Ok(cid.trim())
+}
+
+// ---------------------------------------------------------------------------
+// Token Exchange, Encrypted Vault Refresh & Remote HTTP MCP JSON-RPC Client
+// ---------------------------------------------------------------------------
+
+priv fn oa_parse_token_bundle(body: str, token_endpoint: str, client_id: str, prev_refresh: str, prev_scope: str, now: i64) -> Result<OAuthTokenBundle, str> {
+    try {
+        let c = std.json.Cursor.new(body.trim())
+        let access = c.str_or("access_token", "")?
+        if access.trim().is_empty() { return .Err("OAuth token response missing access_token") }
+        let ref_raw = c.str_or("refresh_token", "")?
+        let ref_tok = if !ref_raw.is_empty() { ref_raw } else { prev_refresh.clone() }
+        let exp_s = c.i64_or("expires_in", 0i64)?
+        let exp_ms = if exp_s > 0i64 { now + exp_s * 1_000i64 } else { 0i64 }
+        let sc_raw = c.str_or("scope", "")?
+        let scope = if !sc_raw.is_empty() { sc_raw } else { prev_scope.clone() }
+        .Ok(OAuthTokenBundle {
+            access_token: access,
+            refresh_token: ref_tok,
+            token_endpoint: token_endpoint.clone(),
+            client_id: client_id.clone(),
+            expires_at_ms: exp_ms,
+            scope: scope,
+        })
+    } catch { std.json.Bad { .. } => .Err("invalid OAuth token response JSON") }
+}
+
+/// Exchanges an OAuth 2.0 authorization code with PKCE `code_verifier`.
+pub fn oauth_exchange_code(token_endpoint: str, client_id: str, code: str, code_verifier: str, redirect_uri: str) -> Result<OAuthTokenBundle, str> needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let valid_ep = oauth_validate_endpoint_url(token_endpoint)?
+    if client_id.trim().is_empty() || code.trim().is_empty() || code_verifier.trim().is_empty() || redirect_uri.trim().is_empty() {
+        return .Err("missing required OAuth token exchange parameters")
+    }
+    let form = "grant_type=authorization_code&code=${oauth_url_encode(code)}&code_verifier=${oauth_url_encode(code_verifier)}&redirect_uri=${oauth_url_encode(redirect_uri)}&client_id=${oauth_url_encode(client_id)}"
+    let hdrs: Vec<bloodkit.http.HttpHeader> = [
+        bloodkit.http.HttpHeader { name: "Content-Type", value: "application/x-www-form-urlencoded" },
+        bloodkit.http.HttpHeader { name: "Accept", value: "application/json" },
+    ]
+    let rep = match oa_send_http(valid_ep, "POST", hdrs.view_of(), form) {
+        .Ok(r) => r
+        .Err(e) => return .Err(oauth_redact_err("OAuth token exchange error: ${e}", code, code_verifier))
+    }
+    if rep.status < 200u16 || rep.status >= 300u16 {
+        return .Err(oauth_redact_err("OAuth token exchange failed (HTTP ${rep.status})", code, code_verifier))
+    }
+    oa_parse_token_bundle(rep.body, valid_ep, client_id, "", "", now_ms())
+}
+
+/// Returns a valid OAuth `access_token` from BloodBot's encrypted Vault,
+/// automatically refreshing via `refresh_token` if within 60 s of expiry.
+pub fn oauth_refresh_token(mut db: bsqlite.Database, server_name: str, now: i64) -> Result<str, str> needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let .Some(b) = oauth_load_token_bundle_internal(mut db, server_name) else {
+        return .Err("OAuth not connected for MCP server: ${server_name}")
+    }
+    if !b.access_token.is_empty() && (b.expires_at_ms <= 0i64 || b.expires_at_ms > now + OAUTH_REFRESH_MARGIN_MS) {
+        return .Ok(b.access_token)
+    }
+    if b.refresh_token.is_empty() || b.token_endpoint.is_empty() {
+        return .Err("OAuth token expired and cannot be refreshed for MCP server: ${server_name}")
+    }
+    let valid_ep = oauth_validate_endpoint_url(b.token_endpoint)?
+    let form = "grant_type=refresh_token&refresh_token=${oauth_url_encode(b.refresh_token)}&client_id=${oauth_url_encode(b.client_id)}"
+    let hdrs: Vec<bloodkit.http.HttpHeader> = [
+        bloodkit.http.HttpHeader { name: "Content-Type", value: "application/x-www-form-urlencoded" },
+        bloodkit.http.HttpHeader { name: "Accept", value: "application/json" },
+    ]
+    let rep = match oa_send_http(valid_ep, "POST", hdrs.view_of(), form) {
+        .Ok(r) => r
+        .Err(e) => return .Err(oauth_redact_err("OAuth token refresh error: ${e}", b.refresh_token, b.access_token))
+    }
+    if rep.status < 200u16 || rep.status >= 300u16 {
+        return .Err(oauth_redact_err("OAuth token refresh failed (HTTP ${rep.status})", b.refresh_token, b.access_token))
+    }
+    let updated = oa_parse_token_bundle(rep.body, valid_ep, b.client_id, b.refresh_token, b.scope, now)?
+    let _ = oauth_save_token_bundle(mut db, server_name, updated.clone(), now)?
+    .Ok(updated.access_token)
+}
+
+/// Extracts the JSON-RPC payload from either plain JSON or an SSE-wrapped
+/// (`text/event-stream`) HTTP MCP response body.
+pub fn oauth_extract_jsonrpc_body(content_type: str, body: str) -> Result<str, str> {
+    let ct_lo = std.text.ascii_lower_str(content_type)
+    let trimmed = body.trim()
+    let is_sse = ct_lo.contains("text/event-stream") || trimmed.starts_with("event:") || trimmed.starts_with("data:")
+    if !is_sse {
+        if trimmed.is_empty() { return .Err("empty MCP HTTP response") }
+        return .Ok(trimmed)
+    }
+    let last_json = ""
+    for line in body.lines() {
+        let t = line.trim()
+        if !t.starts_with("data:") { continue }
+        let payload = t[5u64..t.len()].trim()
+        if payload.starts_with("{") { last_json = payload }
+    }
+    if last_json.is_empty() { return .Err("no JSON-RPC data event in SSE stream") }
+    .Ok(last_json)
+}
+
+/// Calls a remote HTTP MCP server with an auto-refreshed OAuth Bearer token,
+/// supporting both `application/json` and `text/event-stream` (SSE) responses.
+pub fn mcp_http_jsonrpc_call(mut db: bsqlite.Database, server_name: str, server_url: str, method: str, params_json: str, now: i64) -> Result<str, str> needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let valid_url = oauth_validate_endpoint_url(server_url)?
+    if method.trim().is_empty() { return .Err("MCP JSON-RPC method is required") }
+    let token = oauth_refresh_token(mut db, server_name, now)?
+    let params = if params_json.trim().is_empty() { "{}" } else { params_json.trim() }
+    let req_body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":${json_quote(method.trim())},\"params\":${params}}"
+    let hdrs: Vec<bloodkit.http.HttpHeader> = [
+        bloodkit.http.HttpHeader { name: "Authorization", value: "Bearer ${token}" },
+        bloodkit.http.HttpHeader { name: "Content-Type", value: "application/json" },
+        bloodkit.http.HttpHeader { name: "Accept", value: "application/json, text/event-stream" },
+    ]
+    let rep = match oa_send_http(valid_url, "POST", hdrs.view_of(), req_body) {
+        .Ok(r) => r
+        .Err(e) => return .Err(oauth_redact_err("MCP HTTP request failed: ${e}", token, ""))
+    }
+    if rep.status < 200u16 || rep.status >= 300u16 {
+        return .Err(oauth_redact_err("MCP HTTP server returned HTTP ${rep.status}", token, ""))
+    }
+    oauth_extract_jsonrpc_body(rep.content_type, rep.body)
+}
+
+// ---------------------------------------------------------------------------
+// HTTP Route Handler (`/api/mcp/<name>/oauth/*` & `/api/mcp/oauth/*`)
+// ---------------------------------------------------------------------------
+
+priv fn oa_no_store_json(status: u16, body: str) -> HttpResponse {
+    HttpResponse {
+        status: status,
+        status_text: bloodkit.http.status_reason(status),
+        content_type: "application/json; charset=utf-8",
+        body: body.clone(),
+        cache: "no-store",
+        is_sse: false,
+    }
+}
+
+priv fn oa_html_page(status: u16, title: str, detail: str) -> HttpResponse {
+    let t = oauth_html_escape(title)
+    let d = oauth_html_escape(detail)
+    let html = "<!doctype html><html><head><meta charset=\"utf-8\"><title>${t}</title><style>body{font-family:system-ui,sans-serif;max-width:520px;margin:64px auto;padding:0 20px;color:#111}h1{font-size:20px}p{color:#444;line-height:1.5}</style></head><body><h1>${t}</h1><p>${d}</p></body></html>"
+    HttpResponse {
+        status: status,
+        status_text: bloodkit.http.status_reason(status),
+        content_type: "text/html; charset=utf-8",
+        body: html,
+        cache: "no-store",
+        is_sse: false,
+    }
+}
+
+priv fn oa_default_redirect_uri(req: HttpRequest) -> str {
+    let host = req.host_header.trim()
+    let eff_host = if host.is_empty() { "127.0.0.1:${DEFAULT_PORT}" } else { host }
+    let proto = if req.forwarded_proto == "https" { "https" } else { "http" }
+    "${proto}://${eff_host}/api/mcp/oauth/callback"
+}
+
+priv fn oa_resolve_server_url(mut db: bsqlite.Database, server_name: str, body_url: str) -> Result<str, str> needs { std.sys.Fs } {
+    if !body_url.trim().is_empty() { return oauth_validate_endpoint_url(body_url) }
+    let found = try { find_mcp_server(mut db, server_name)? } catch { _ => .None }
+    let .Some(srv) = found else { return .Err("server_url is required for MCP server: ${server_name}") }
+    let extracted = oauth_extract_mcp_http_url(srv)
+    if extracted.is_empty() { return .Err("MCP server ${server_name} has no HTTP URL; pass server_url") }
+    oauth_validate_endpoint_url(extracted)
+}
+
+priv fn oa_build_authorize_url(auth_ep: str, client_id: str, redirect_uri: str, state: str, challenge: str, scope: str) -> str {
+    let join = if auth_ep.contains("?") { "&" } else { "?" }
+    let base = "${auth_ep}${join}response_type=code&client_id=${oauth_url_encode(client_id)}&redirect_uri=${oauth_url_encode(redirect_uri)}&state=${oauth_url_encode(state)}&code_challenge=${oauth_url_encode(challenge)}&code_challenge_method=S256"
+    if scope.trim().is_empty() { base } else { "${base}&scope=${oauth_url_encode(scope.trim())}" }
+}
+
+priv fn oa_handle_start(mut db: bsqlite.Database, raw_name: str, req: HttpRequest) -> HttpResponse needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let name = match oauth_clean_server_name(url_decode(raw_name)) { .Ok(n) => n, .Err(e) => return http_error(400u16, e) }
+    let body = if req.body.trim().is_empty() { "{}" } else { req.body }
+    let body_url = json_str(body, "server_url", "")
+    let raw_red = json_str(body, "redirect_uri", "")
+    let cid = json_str(body, "client_id", "").trim()
+    let scope = json_str(body, "scope", "").trim()
+    let server_url = match oa_resolve_server_url(mut db, name, body_url) { .Ok(u) => u, .Err(e) => return http_error(400u16, e) }
+    let red_uri = match oauth_validate_endpoint_url(if raw_red.trim().is_empty() { oa_default_redirect_uri(req) } else { raw_red }) {
+        .Ok(u) => u
+        .Err(e) => return http_error(400u16, e)
+    }
+    let meta = match oauth_discover_metadata(server_url) { .Ok(m) => m, .Err(e) => return http_error(502u16, e) }
+    if cid.is_empty() {
+        if meta.registration_endpoint.is_empty() { return http_error(400u16, "client_id required (no registration_endpoint advertised)") }
+        cid = match oauth_register_client(meta.registration_endpoint, red_uri) { .Ok(c) => c, .Err(e) => return http_error(502u16, e) }
+    }
+    let (verifier, challenge) = oauth_generate_pkce()
+    let state = oauth_random_state()
+    if verifier.is_empty() || state.is_empty() { return http_error(500u16, "failed to generate cryptographic PKCE/state") }
+    let now = now_ms()
+    let pending = OAuthPendingState {
+        state: state.clone(), server_name: name.clone(), server_url: server_url,
+        token_endpoint: meta.token_endpoint, client_id: cid.clone(), code_verifier: verifier,
+        redirect_uri: red_uri.clone(), created_ms: now, expires_ms: now + OAUTH_STATE_TTL_MS,
+    }
+    let saved = try { oauth_save_pending_state(mut db, pending)?; true } catch { _ => false }
+    if !saved { return http_error(500u16, "failed to persist OAuth pending state") }
+    let auth_url = oa_build_authorize_url(meta.authorization_endpoint, cid, red_uri, state, challenge, scope)
+    let res = OAuthStartResult { ok: true, server: name, authorize_url: auth_url, state: state, redirect_uri: red_uri }
+    oa_no_store_json(200u16, std.json.encode(res))
+}
+
+priv fn oa_handle_callback(mut db: bsqlite.Database, req: HttpRequest) -> HttpResponse needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let err_q = query_param(req.query, "error").trim()
+    if !err_q.is_empty() {
+        let desc = query_param(req.query, "error_description").trim()
+        let msg = if desc.is_empty() { "Authorization denied: ${err_q}" } else { "Authorization denied: ${err_q} (${desc})" }
+        return oa_html_page(400u16, "MCP Sign-In Failed", msg)
+    }
+    let code = query_param(req.query, "code").trim()
+    let state = query_param(req.query, "state").trim()
+    if code.is_empty() || state.is_empty() {
+        return oa_html_page(400u16, "MCP Sign-In Failed", "Missing required code or state query parameter.")
+    }
+    let now = now_ms()
+    let pending_opt = try { oauth_consume_pending_state(mut db, state, now)? } catch { _ => .None }
+    let .Some(p) = pending_opt else {
+        return oa_html_page(400u16, "MCP Sign-In Failed", "Invalid, expired, or already-used OAuth state. Please restart sign-in.")
+    }
+    let bundle = match oauth_exchange_code(p.token_endpoint, p.client_id, code, p.code_verifier, p.redirect_uri) {
+        .Ok(b) => b
+        .Err(e) => return oa_html_page(502u16, "MCP Sign-In Failed", e)
+    }
+    match oauth_save_token_bundle(mut db, p.server_name, bundle, now) {
+        .Ok(_) => oa_html_page(200u16, "MCP Server Connected", "Connected ${p.server_name} securely to BloodBot Vault. You may close this tab.")
+        .Err(e) => oa_html_page(500u16, "MCP Sign-In Failed", e)
+    }
+}
+
+priv fn oa_push_unique_name(mut names: Vec<str>, name: str) {
+    let n = name.trim()
+    if n.is_empty() { return }
+    for prev in names {
+        if prev == n { return }
+    }
+    names.push(n)
+}
+
+priv fn oa_handle_statuses(mut db: bsqlite.Database) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock } {
+    let names: Vec<str> = []
+    let srvs: Vec<McpServerConfig> = try { list_mcp_servers(mut db, false)? } catch { _ => [] }
+    for s in srvs {
+        if !oauth_extract_mcp_http_url(s).is_empty() { oa_push_unique_name(mut names, s.name) }
+    }
+    let metas: Vec<VaultItemMeta> = try { list_vault_meta(mut db, OAUTH_VAULT_KIND)? } catch { _ => [] }
+    for m in metas {
+        if m.name.starts_with(OAUTH_VAULT_PREFIX) {
+            oa_push_unique_name(mut names, m.name[OAUTH_VAULT_PREFIX.len()..m.name.len()].clone())
+        }
+    }
+    let now = now_ms()
+    let entries: Vec<str> = []
+    for n in names {
+        let st = oauth_server_status(mut db, n, now)
+        entries.push("${json_quote(n)}:${std.json.encode(st)}")
+    }
+    oa_no_store_json(200u16, "{\"ok\":true,\"statuses\":{${std.text.join(entries, ",")}}}")
+}
+
+/// HTTP route handler for remote MCP OAuth 2.0 + PKCE endpoints.
+/// Wire with a 2-line hook in `src/server.blood` / `src/settings_routes.blood`.
+pub fn handle_mcp_oauth_route(mut db: bsqlite.Database, req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if !req.path.starts_with("/api/mcp/") { return .None }
+    if req.method == "GET" && req.path == "/api/mcp/oauth/callback" {
+        return .Some(oa_handle_callback(mut db, req))
+    }
+    if req.method == "GET" && req.path == "/api/mcp/oauth/statuses" {
+        return .Some(oa_handle_statuses(mut db))
+    }
+    if req.method == "POST" && s04_seg_between(req.path, "/api/mcp/", "/oauth/start") is .Some(name) {
+        return .Some(oa_handle_start(mut db, name, req))
+    }
+    if req.method == "GET" && s04_seg_between(req.path, "/api/mcp/", "/oauth/status") is .Some(name) {
+        let clean = match oauth_clean_server_name(url_decode(name)) { .Ok(n) => n, .Err(e) => return .Some(http_error(400u16, e)) }
+        return .Some(oa_no_store_json(200u16, std.json.encode(oauth_server_status(mut db, clean, now_ms()))))
+    }
+    if req.method == "POST" && s04_seg_between(req.path, "/api/mcp/", "/oauth/disconnect") is .Some(name) {
+        let clean = match oauth_clean_server_name(url_decode(name)) { .Ok(n) => n, .Err(e) => return .Some(http_error(400u16, e)) }
+        return match oauth_delete_token_bundle(mut db, clean) {
+            .Ok(_) => .Some(oa_no_store_json(200u16, "{\"ok\":true,\"disconnected\":true}"))
+            .Err(e) => .Some(http_error(500u16, e))
+        }
+    }
+    .None
+}
