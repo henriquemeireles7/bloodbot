@@ -98,6 +98,43 @@ pub fn ensure_outputs_tables(mut db: bsqlite.Database) needs { std.sys.Fs } fail
 }
 
 // ---------------------------------------------------------------------------
+// HTML & URL Sanitization (clot.lib.sanitize)
+// ---------------------------------------------------------------------------
+
+pub fn sanitize_html_fragment(raw: str) -> str {
+    clot.lib.sanitize.clean(raw)
+}
+
+pub fn sanitize_safe_url(raw: str) -> Option<str> {
+    clot.lib.sanitize.safe_url(raw)
+}
+
+const OUT_UNSAFE_HTML_TOKENS: [str; 14] = [
+    "<script", "<iframe", "<object", "<embed", "<style", "<svg", "<form",
+    "<meta", "javascript:", "javascript&#", "vbscript:", "onerror=", "onload=", "onclick=",
+]
+
+priv fn out_has_unsafe_html(s: str) -> bool {
+    if !s.contains("<") && !s.contains(":") { return false }
+    let low = std.text.ascii_lower_str(s)
+    for tok in OUT_UNSAFE_HTML_TOKENS {
+        if low.contains(tok) { return true }
+    }
+    false
+}
+
+priv fn out_sanitize_dashboard_body(raw: str) -> str {
+    if !out_has_unsafe_html(raw) { return raw.clone() }
+    sanitize_html_fragment(raw)
+}
+
+priv fn out_sanitize_meta_text(raw: str) -> str {
+    let t = raw.trim()
+    if !t.contains("<") { return t }
+    clot.lib.sanitize.clean_with(t, clot.lib.sanitize.Policy.text_only()).trim()
+}
+
+// ---------------------------------------------------------------------------
 // Validation & Shared Helpers
 // ---------------------------------------------------------------------------
 
@@ -301,7 +338,7 @@ pub fn upsert_dashboard(mut db: bsqlite.Database, card: DashboardCard, existing_
     let (gen_id, slug, created) = match out_resolve_dash_identity(mut db, existing, card.id.trim(), raw_slug, title, now)? { .Ok(v) => v, .Err(e) => return .Err(e) }
     let saved = DashboardCard {
         id: gen_id, slug: slug, title: title, subtitle: card.subtitle.clone(), kind: kind,
-        value_text: card.value_text.clone(), delta_text: card.delta_text.clone(), body_md: card.body_md.clone(),
+        value_text: card.value_text.clone(), delta_text: card.delta_text.clone(), body_md: out_sanitize_dashboard_body(card.body_md),
         chart_json: chart, agent_id: card.agent_id.trim(), pinned: card.pinned, sort_order: card.sort_order,
         created_ms: created, updated_ms: now,
     }
@@ -380,11 +417,11 @@ priv fn out_upsert_dash_cursor(mut db: bsqlite.Database, args: Option<std.json.C
 // ---------------------------------------------------------------------------
 
 pub fn out_specs(mut w: std.json.Writer) {
-    push_tool_spec(mut w, "dashboard", "Create or update a persistent dashboard card by slug or id (kinds: metric, chart, table, markdown, status)", r#"{"type":"object","properties":{"id":{"type":"string"},"slug":{"type":"string"},"title":{"type":"string"},"subtitle":{"type":"string"},"kind":{"type":"string","enum":["metric","chart","table","markdown","status"]},"value_text":{"type":"string"},"delta_text":{"type":"string"},"body_md":{"type":"string"},"chart_json":{"type":"string"},"agent_id":{"type":"string"},"pinned":{"type":"boolean"},"sort_order":{"type":"integer"}},"required":["title"]}"#)
+    push_tool_spec(mut w, "dashboard", "Create or update a persistent dashboard card by slug or id (kinds: metric, chart, table, markdown, status)", r#"{"type":"object","properties":{"id":{"type":"string"},"slug":{"type":"string"},"title":{"type":"string"},"subtitle":{"type":"string"},"kind":{"type":"string","enum":["metric","chart","table","markdown","status"]},"value_text":{"type":"string"},"delta_text":{"type":"string"},"body_md":{"type":"string"},"chart_json":{"description":"JSON string or object for chart data"},"agent_id":{"type":"string"},"pinned":{"type":"boolean"},"sort_order":{"type":"integer"}},"required":["title"]}"#)
     push_tool_spec(mut w, "list_dashboards", "List saved dashboard cards sorted by pinned, sort_order, and updated_ms", r#"{"type":"object","properties":{"agent_id":{"type":"string"},"kind":{"type":"string"}}}"#)
     push_tool_spec(mut w, "delete_dashboard", "Delete a dashboard card by id or slug", r#"{"type":"object","properties":{"id":{"type":"string"},"slug":{"type":"string"}}}"#)
-    push_tool_spec(mut w, "publish_site", "Publish a new static site hosted at /sites/<slug>/ from html, files (object map or [{path,content}]), or workspace source_dir", r#"{"type":"object","properties":{"slug":{"type":"string"},"title":{"type":"string"},"description":{"type":"string"},"html":{"type":"string"},"files":{"description":"JSON object map of path->content or array of {path,content}"},"source_dir":{"type":"string"},"agent_id":{"type":"string"}},"required":["slug"]}"#)
-    push_tool_spec(mut w, "replace_site", "Atomically replace an existing static site's files, incrementing version and removing stale files", r#"{"type":"object","properties":{"slug":{"type":"string"},"title":{"type":"string"},"description":{"type":"string"},"html":{"type":"string"},"files":{"description":"JSON object map of path->content or array of {path,content}"},"source_dir":{"type":"string"},"agent_id":{"type":"string"}},"required":["slug"]}"#)
+    push_tool_spec(mut w, "publish_site", "Publish a new static site hosted at /sites/<slug>/ from html, files (object map or [{path,content}]), or workspace source_dir", r#"{"type":"object","properties":{"slug":{"type":"string"},"title":{"type":"string"},"description":{"type":"string"},"html":{"type":"string"},"files":{"description":"JSON object map of path->content or array of {path,content}"},"source_dir":{"type":"string"},"agent_id":{"type":"string"},"sanitize":{"type":"boolean","description":"When true, sanitize .html/.htm files with clot.lib.sanitize"}},"required":["slug"]}"#)
+    push_tool_spec(mut w, "replace_site", "Atomically replace an existing static site's files, incrementing version and removing stale files", r#"{"type":"object","properties":{"slug":{"type":"string"},"title":{"type":"string"},"description":{"type":"string"},"html":{"type":"string"},"files":{"description":"JSON object map of path->content or array of {path,content}"},"source_dir":{"type":"string"},"agent_id":{"type":"string"},"sanitize":{"type":"boolean","description":"When true, sanitize .html/.htm files with clot.lib.sanitize"}},"required":["slug"]}"#)
     push_tool_spec(mut w, "list_sites", "List all published static sites with URL, version, file count, and byte size", r#"{"type":"object","properties":{}}"#)
     push_tool_spec(mut w, "delete_site", "Delete a published static site from disk and metadata store", r#"{"type":"object","properties":{"slug":{"type":"string"}},"required":["slug"]}"#)
 }
@@ -401,7 +438,8 @@ priv fn out_res_json<T: std.Json>(move r: Result<T, str>) -> (bool, str) {
 priv fn out_t_publish_site(mut db: bsqlite.Database, data_dir: str, args: Option<std.json.Cursor>, caller: str, ts: i64) -> (bool, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let slug = arg_str(args, "slug", "").trim()
     let agent = arg_str(args, "agent_id", caller).trim()
-    let entries_res: Result<Vec<SiteEntry>, str> = try { out_parse_site_entries(mut db, args, agent, data_dir)? } catch { e => return mcp04_db_res(e) }
+    let sanitize = arg_bool(args, "sanitize", false)
+    let entries_res: Result<Vec<SiteEntry>, str> = try { out_parse_site_entries(mut db, args, agent, data_dir, sanitize)? } catch { e => return mcp04_db_res(e) }
     let entries = match move entries_res { .Ok(v) => v, .Err(e) => return (false, e) }
     try { out_res_json(publish_site_in(mut db, data_dir, slug, arg_str(args, "title", ""), arg_str(args, "description", ""), agent, entries.view_of(), ts)?) } catch { e => mcp04_db_res(e) }
 }
@@ -409,7 +447,8 @@ priv fn out_t_publish_site(mut db: bsqlite.Database, data_dir: str, args: Option
 priv fn out_t_replace_site(mut db: bsqlite.Database, data_dir: str, slug_override: str, args: Option<std.json.Cursor>, caller: str, ts: i64) -> (bool, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let slug = if !slug_override.is_empty() { slug_override.trim() } else { arg_str(args, "slug", "").trim() }
     let agent = arg_str(args, "agent_id", caller).trim()
-    let entries_res: Result<Vec<SiteEntry>, str> = try { out_parse_site_entries(mut db, args, agent, data_dir)? } catch { e => return mcp04_db_res(e) }
+    let sanitize = arg_bool(args, "sanitize", false)
+    let entries_res: Result<Vec<SiteEntry>, str> = try { out_parse_site_entries(mut db, args, agent, data_dir, sanitize)? } catch { e => return mcp04_db_res(e) }
     let entries = match move entries_res { .Ok(v) => v, .Err(e) => return (false, e) }
     try {
         out_res_json(replace_site_in(mut db, data_dir, slug, out_opt_str_field(args, "title"), out_opt_str_field(args, "description"), out_opt_str_field(args, "agent_id"), entries.view_of(), ts)?)
@@ -499,9 +538,10 @@ priv fn out_handle_sites_serve(mut db: bsqlite.Database, req: HttpRequest, data_
         .None => {
             if !is_valid_site_slug(rest) { return .Some(http_error(400u16, "Invalid site slug")) }
             if out_site_serve_meta(mut db, rest)?.is_none() { return .Some(http_error(404u16, "Site not found: ${rest}")) }
+            let loc = sanitize_safe_url("/sites/${rest}/") ?? "/sites/"
             .Some(HttpResponse {
                 status: 301u16, status_text: "Moved Permanently", content_type: "text/plain; charset=utf-8",
-                body: "", extra_headers: "Location: /sites/${rest}/\r\nX-Content-Type-Options: nosniff\r\n",
+                body: "", extra_headers: "Location: ${loc}\r\nX-Content-Type-Options: nosniff\r\n",
             })
         }
         .Some(pos) => .Some(serve_site_asset_in(mut db, data_dir, rest[0u64..pos].clone(), rest[(pos + 1u64)..rest.len()].clone(), req.if_none_match)?)

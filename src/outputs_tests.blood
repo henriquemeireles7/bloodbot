@@ -307,3 +307,63 @@ test "outputs: security blocks path traversal, symlink escapes, bad slugs, and o
         assert publish_site_in(mut db, base, "too-big", "T", "", "", big.view_of(), 108)? is .Err(_)
     }
 }
+
+test "outputs: clot.lib.sanitize strips unsafe HTML, enforces safe URLs, and sanitizes sites when requested" {
+    // 1. sanitize_html_fragment strips script, iframe, event handlers, and javascript: links
+    let dirty = r#"<p>Hello <strong>world</strong></p><script>alert(1)</script><iframe src="https://evil.example">x</iframe><img src="https://example.com/a.png" onerror="alert(2)"><a href="https://bloodbot.dev">Docs</a><a href="javascript:alert(3)">Bad</a>"#
+    let clean = sanitize_html_fragment(dirty)
+    assert clean.contains("<p>Hello <strong>world</strong></p>")
+    assert !clean.contains("<script") && !clean.contains("alert(1)")
+    assert !clean.contains("<iframe") && !clean.contains("evil.example")
+    assert !clean.contains("onerror") && !clean.contains("alert(2)")
+    assert clean.contains("<img src=\"https://example.com/a.png\">")
+    assert clean.contains("<a href=\"https://bloodbot.dev\" rel=\"noopener noreferrer\">Docs</a>")
+    assert clean.contains("<a>Bad</a>") && !clean.contains("javascript:")
+
+    // 2. sanitize_safe_url allows http/https/mailto and blocks javascript:/data:
+    assert sanitize_safe_url("https://example.com/path?a=1") is .Some("https://example.com/path?a=1")
+    assert sanitize_safe_url("http://example.com") is .Some("http://example.com")
+    assert sanitize_safe_url("mailto:ops@example.com") is .Some("mailto:ops@example.com")
+    assert sanitize_safe_url("javascript:alert(1)") is .None
+    assert sanitize_safe_url("JaVaScRiPt:alert(1)") is .None
+    assert sanitize_safe_url("data:text/html,<script>alert(1)</script>") is .None
+
+    // 3. Dashboard body_md sanitizes dangerous HTML while leaving plain markdown intact
+    provide { std.sys.Host } {
+        let base = "/tmp/bloodbot_out_san_${make_id("d")}"
+        std.sys.Fs.make_dir_all(base)?
+        defer otest_rm_tree(base)
+        let db_path = "${base}/test.db"
+        let db = open_store(db_path)?
+        defer bsqlite.Database.close(move db)
+
+        let md_plain = "# Status\n\n> Quoted\n\n`a < b & c`"
+        let c_md = upsert_dashboard(mut db, DashboardCard { id: "", slug: "plain-md", title: "Plain", kind: "markdown", body_md: md_plain.clone() }, .None, 10)?
+        assert c_md is .Ok(saved_md) && saved_md.body_md == md_plain
+
+        let c_xss = upsert_dashboard(mut db, DashboardCard { id: "", slug: "xss-md", title: "XSS", kind: "markdown", body_md: "<p>Safe</p><script>alert(1)</script><img src=\"https://example.com/x.png\" onerror=\"boom()\">" }, .None, 20)?
+        assert c_xss is .Ok(saved_xss)
+            && saved_xss.body_md.contains("<p>Safe</p>")
+            && !saved_xss.body_md.contains("<script")
+            && !saved_xss.body_md.contains("onerror")
+
+        // 4. publish_site with sanitize: true strips <script> from .html files and keeps safe HTML
+        let pub_san = otest_call_mcp(mut db, db_path, "publish_site", r#"{"slug":"clean-site","title":"<b>Clean</b><script>x</script>","description":"<i>Desc</i>","sanitize":true,"files":{"index.html":"<h1>Welcome</h1><script>steal()</script><a href=\"https://example.com\">Go</a>","style.css":"body{color:green}"}}"#, 30)
+        assert pub_san.0 && pub_san.1.contains("\"title\":\"Clean\"") && pub_san.1.contains("\"description\":\"Desc\"")
+        let served = route_api(mut db, HttpRequest { method: "GET", path: "/sites/clean-site/", query: "" }, db_path, ".")
+        let body = std.text.from_utf8_lossy(served.body_bytes.view_of())
+        assert served.status == 200u16
+        assert body.contains("<h1>Welcome</h1>")
+        assert body.contains("rel=\"noopener noreferrer\"")
+        assert !body.contains("<script") && !body.contains("steal()")
+        let css = route_api(mut db, HttpRequest { method: "GET", path: "/sites/clean-site/style.css", query: "" }, db_path, ".")
+        assert css.status == 200u16 && std.text.from_utf8_lossy(css.body_bytes.view_of()) == "body{color:green}"
+
+        // 5. replace_site with sanitize: true also sanitizes updated HTML
+        let rep_san = otest_call_mcp(mut db, db_path, "replace_site", r#"{"slug":"clean-site","sanitize":true,"html":"<h2>V2</h2><iframe src=\"https://evil.example\"></iframe>"}"#, 40)
+        assert rep_san.0
+        let served2 = route_api(mut db, HttpRequest { method: "GET", path: "/sites/clean-site/", query: "" }, db_path, ".")
+        let body2 = std.text.from_utf8_lossy(served2.body_bytes.view_of())
+        assert body2.contains("<h2>V2</h2>") && !body2.contains("<iframe")
+    }
+}

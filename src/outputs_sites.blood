@@ -119,7 +119,42 @@ priv fn out_collect_source_dir(mut db: bsqlite.Database, source_dir: str, agent_
     }
 }
 
-priv fn out_parse_site_entries(mut db: bsqlite.Database, args: Option<std.json.Cursor>, agent_id: str, data_dir: str) -> Result<Vec<SiteEntry>, str> needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn out_is_html_path(path: str) -> bool {
+    let ext = out_ext_lower(path)
+    ext == "html" || ext == "htm"
+}
+
+priv fn out_sanitize_site_entry(e: SiteEntry) -> Result<SiteEntry, str> needs { std.sys.Fs } {
+    if !out_is_html_path(e.path) {
+        return .Ok(SiteEntry { path: e.path.clone(), content: e.content.clone(), src_path: e.src_path.clone(), size: e.size })
+    }
+    let raw = if e.src_path.is_empty() {
+        e.content.clone()
+    } else {
+        let bytes = try { std.sys.Fs.read(e.src_path)? } catch { std.sys.IoError { .. } => return .Err("Failed to read HTML file for sanitization: ${e.path}") }
+        std.text.from_utf8_lossy(bytes.view_of())
+    }
+    let cleaned = sanitize_html_fragment(raw)
+    if cleaned.len() > OUT_SITE_MAX_FILE_BYTES {
+        return .Err("Sanitized file '${e.path}' exceeds 2 MB limit")
+    }
+    let sz = cleaned.len()
+    .Ok(SiteEntry { path: e.path.clone(), content: cleaned, src_path: "", size: sz })
+}
+
+priv fn out_sanitize_site_entries(entries: Vec<SiteEntry>) -> Result<Vec<SiteEntry>, str> needs { std.sys.Fs } {
+    let out: Vec<SiteEntry> = Vec.with_capacity(entries.len())
+    let total: u64 = 0u64
+    for e in entries {
+        let next = match out_sanitize_site_entry(e) { .Ok(v) => v, .Err(err) => return .Err(err) }
+        total += next.size
+        if total > OUT_SITE_MAX_TOTAL_BYTES { return .Err("Site exceeds 10 MB total limit") }
+        out.push(next)
+    }
+    .Ok(out)
+}
+
+priv fn out_parse_site_entries_raw(mut db: bsqlite.Database, args: Option<std.json.Cursor>, agent_id: str, data_dir: str) -> Result<Vec<SiteEntry>, str> needs { std.sys.Fs } fails { bsqlite.Error } {
     let .Some(c) = args else { return .Err("Provide html, files, or source_dir") }
     let entries: Vec<SiteEntry> = []
     let seen: std.Map<str, bool> = std.Map.new()
@@ -139,6 +174,15 @@ priv fn out_parse_site_entries(mut db: bsqlite.Database, args: Option<std.json.C
         return match out_add_text_entry(mut entries, mut seen, 0u64, "index.html", html) { .Ok(_) => .Ok(entries), .Err(e) => .Err(e) }
     }
     .Err("Provide html, files, or source_dir")
+}
+
+priv fn out_parse_site_entries(mut db: bsqlite.Database, args: Option<std.json.Cursor>, agent_id: str, data_dir: str, sanitize: bool) -> Result<Vec<SiteEntry>, str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let parsed = out_parse_site_entries_raw(mut db, args, agent_id, data_dir)?
+    if !sanitize { return parsed }
+    match move parsed {
+        .Ok(entries) => out_sanitize_site_entries(entries)
+        .Err(e) => .Err(e)
+    }
 }
 
 priv fn out_write_file_excl(dest: str, content: str) -> Result<bool, str> needs { std.sys.Fs } {
@@ -217,9 +261,10 @@ pub fn publish_site_in(
     if file_exists_quiet(live_dir) { let _rm_orphan = try std.sys.Fs.remove_tree(live_dir) }
     let moved: Result<bool, str> = try { std.sys.Fs.rename(stage_dir, live_dir)?; .Ok(true) } catch { std.sys.IoError { .. } => .Err("Failed to activate site directory") }
     if moved is .Err(e) { let _ = try std.sys.Fs.remove_tree(stage_dir); return .Err(e) }
+    let clean_title = out_sanitize_meta_text(title)
     let meta = SiteMeta {
-        slug: sl.clone(), title: if title.trim().is_empty() { sl.clone() } else { title.trim() },
-        description: description.trim(), agent_id: agent_id.trim(), entry_file: entry_file,
+        slug: sl.clone(), title: if clean_title.is_empty() { sl.clone() } else { clean_title },
+        description: out_sanitize_meta_text(description), agent_id: agent_id.trim(), entry_file: entry_file,
         url: "/sites/${sl}/", file_count: fcount, total_bytes: tbytes, version: 1,
         created_ms: now, updated_ms: now,
     }
@@ -253,8 +298,14 @@ pub fn replace_site_in(
     let live_dir = std.path.join(sites_root, sl)
     let backup_dir = std.path.join(sites_root, ".old-${sl}-${make_id("bk")}")
     let had_live = match out_swap_site_dirs(live_dir, stage_dir, backup_dir) { .Ok(h) => h, .Err(e) => return .Err(e) }
-    let next_title = match title_opt { .Some(v) => if v.trim().is_empty() { old.title.clone() } else { v.trim() }, .None => old.title.clone() }
-    let next_desc = match desc_opt { .Some(v) => v.trim(), .None => old.description.clone() }
+    let next_title = match title_opt {
+        .Some(v) => {
+            let ct = out_sanitize_meta_text(v)
+            if ct.is_empty() { old.title.clone() } else { ct }
+        }
+        .None => old.title.clone()
+    }
+    let next_desc = match desc_opt { .Some(v) => out_sanitize_meta_text(v), .None => old.description.clone() }
     let next_agent = match agent_opt { .Some(v) => v.trim(), .None => old.agent_id.clone() }
     let meta = SiteMeta {
         slug: sl.clone(), title: next_title, description: next_desc, agent_id: next_agent,

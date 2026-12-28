@@ -42,3 +42,38 @@ test "the MCP bridge answers only after initialize and refuses unknown tools" {
         assert m.contains("\"structuredContent\":{\"items\":[]}")
     }
 }
+
+test "McpBridge validates tool arguments against pre-parsed JSON schemas via clot.lib.schema" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        init_schema(mut db)?
+        let br = mcp_bridge_new(default_db_path())?
+        let _ = handle_mcp_request(mut br, mut db, r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#)
+        let _ = handle_mcp_request(mut br, mut db, r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+
+        // Direct validator checks: valid, missing required, wrong type, empty default, unknown pass-through
+        assert mcp_validate_tool_args(br.schemas, "board_open", r#"{"title":"Ship v1","priority":10}"#) is .Ok(_)
+        assert mcp_validate_tool_args(br.schemas, "list_agents", "") is .Ok(_)
+        assert mcp_validate_tool_args(br.schemas, "unknown_tool_xyz", r#"{"anything":1}"#) is .Ok(_)
+        assert mcp_validate_tool_args(br.schemas, "board_open", r#"{"project":"bloodbot"}"#) is .Err(e1) && e1.contains("required") && e1.contains("title")
+        assert mcp_validate_tool_args(br.schemas, "board_open", r#"{"title":123}"#) is .Err(e2) && e2.contains("type") && e2.contains("/title")
+        assert mcp_validate_tool_args(br.schemas, "board_search", r#"{"query":"hi","limit":"ten"}"#) is .Err(e3) && e3.contains("type") && e3.contains("/limit")
+        assert mcp_validate_tool_args(br.schemas, "board_open", "{bad json") is .Err(e4) && e4.contains("json")
+
+        // End-to-end bridge rejects missing required field before calling the tool
+        let .Some(miss) = handle_mcp_request(mut br, mut db, r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"board_claim","arguments":{"task_id":"t_1"}}}"#) else { assert false; return }
+        assert miss.contains("\"isError\":true") && miss.contains("invalid arguments for board_claim") && miss.contains("owner")
+
+        // End-to-end bridge rejects wrong argument types (int for string, string for int)
+        let .Some(bad_str) = handle_mcp_request(mut br, mut db, r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"board_open","arguments":{"title":42}}}"#) else { assert false; return }
+        assert bad_str.contains("\"isError\":true") && bad_str.contains("invalid arguments for board_open") && bad_str.contains("/title")
+
+        let .Some(bad_int) = handle_mcp_request(mut br, mut db, r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"board_search","arguments":{"query":"x","limit":"not-an-int"}}}"#) else { assert false; return }
+        assert bad_int.contains("\"isError\":true") && bad_int.contains("invalid arguments for board_search") && bad_int.contains("/limit")
+
+        // Valid call passes validation and executes cleanly
+        let .Some(ok) = handle_mcp_request(mut br, mut db, r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"board_open","arguments":{"title":"Validated task","priority":25}}}"#) else { assert false; return }
+        assert !ok.contains("\"isError\":true") && ok.contains("Validated task")
+    }
+}
