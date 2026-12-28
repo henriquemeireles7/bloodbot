@@ -732,7 +732,6 @@ pub fn trigger_webhook_routine_checked(
     if !remote_webhook_secret_ok(expected_secret, payload, hdr_secret, hdr_sig, remote_auth_on) {
         return .Err("unauthorized: invalid or missing webhook secret/signature")
     }
-    if host_load_1m() >= WRK_LOAD_GUARD_LIMIT { return .Err("host load too high; routine deferred") }
     let routines: Vec<Routine> = try { list_routines(mut db)? } catch { _ => return .Err("database error loading routines") }
     let key = routine_id.trim()
     let matched: Option<Routine> = .None
@@ -742,6 +741,10 @@ pub fn trigger_webhook_routine_checked(
     let .Some(routine) = matched else { return .Err("routine not found: ${routine_id}") }
     if routine.schedule != "webhook" { return .Err("routine is not a webhook routine: ${routine.id}") }
     if !routine.enabled { return .Err("routine is disabled: ${routine.id}") }
+    if wrk_find_agent(mut db, routine.agent_id) is .Ok(.Some(ag)) && ag.paused {
+        return .Err("agent is paused: ${ag.id}")
+    }
+    if host_load_1m() >= WRK_LOAD_GUARD_LIMIT { return .Err("host load too high; routine deferred") }
     let active = try { list_active_runs(mut db, "running", "", 32)? } catch { _ => [] }
     if active.len() >= 16u64 { return .Err("active run concurrency cap reached; webhook deferred") }
     let bounded_pay = sanitize_webhook_payload(payload.trim())
