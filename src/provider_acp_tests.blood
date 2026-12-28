@@ -79,3 +79,42 @@ test "run_acp_turn returns clean error for missing binary and streams real-time 
         assert !ag_miss.ok && ag_miss.provider == "gemini" && ag_miss.model == "gem-m1"
     }
 }
+
+test "acp framer: chunked line framing, CRLF, interleaved permission, and capture" {
+    provide { std.sys.Host } {
+        let framer = clot.lib.acp.Framer.new(.Lines)
+        let client = clot.lib.acp.Client.new()
+        let servers: Vec<str> = ["bloodbot"]
+        let replies: Vec<str> = []
+        let captured = std.bytes.Bytes.new()
+        let off = live_off()
+        let upd = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hi"}}}}"#
+        let ask = r#"{"jsonrpc":"2.0","id":3,"method":"session/request_permission","params":{"sessionId":"s1","options":[{"optionId":"ok_1","kind":"allow_once"}],"toolCall":{"toolCallId":"mcp_bloodbot_ping_1"}}}"#
+        let done = r#"{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}"#
+
+        assert clot.lib.acp.frame(.Lines, done) == "${done}\n"
+        framer.push(std.bytes.of_str("${upd}\r\n\n").view_of())
+        assert acp_drain_for_id(mut framer, mut client, 3, servers.view_of(), mut replies, mut captured, mut off) is .None
+        assert replies.is_empty()
+
+        // Split permission request and reply across two chunks; permission has id:3 but is a request, not a reply.
+        framer.push(std.bytes.of_str("${ask}\n${done[0u64..18u64]}").view_of())
+        assert acp_drain_for_id(mut framer, mut client, 3, servers.view_of(), mut replies, mut captured, mut off) is .None
+        assert replies.len() == 1u64
+        assert replies[0u64] == clot.lib.acp.permission_reply(jsonrpc.Id.Int { value: 3 }, .Some("ok_1"))
+
+        framer.push(std.bytes.of_str("${done[18u64..done.len()]}\n").view_of())
+        let matched = acp_drain_for_id(mut framer, mut client, 3, servers.view_of(), mut replies, mut captured, mut off)
+        assert matched == .Some(done)
+        let parsed = parse_acp_lines(std.text.from_utf8_lossy(captured.view_of()))
+        assert parsed.reply == "hi"
+        assert parsed.session_id == "s1"
+    }
+}
+
+test "acp session id extraction via clot.lib.acp.session_id_of" {
+    assert acp_extract_session_id(r#"{"jsonrpc":"2.0","id":4,"result":{"sessionId":"sess_42"}}"#) == "sess_42"
+    assert acp_extract_session_id(r#"{"jsonrpc":"2.0","id":4,"result":{}}"#) == ""
+    assert acp_extract_session_id(r#"{"jsonrpc":"2.0","id":4,"error":{"code":-32603,"message":"boom"}}"#) == ""
+    assert acp_extract_session_id("not json") == ""
+}

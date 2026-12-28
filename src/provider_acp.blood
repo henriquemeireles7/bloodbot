@@ -1,9 +1,10 @@
 namespace bloodbot
 
-// General ACP (Agent Client Protocol) client over JSON-RPC stdio lines:
-// initialize, session/load (or session/new with BloodBot's MCP servers),
-// session/prompt with live streaming into LiveSink, and automatic permission
-// handling for BloodBot's own MCP tools (see acp_permission_reply).
+// General ACP (Agent Client Protocol) client over JSON-RPC stdio lines via
+// `clot.lib.acp.Framer` and `clot.lib.acp.Client`: initialize, session/load
+// (or session/new with BloodBot's MCP servers), session/prompt with live
+// streaming into LiveSink, and automatic permission handling for BloodBot's
+// own MCP tools (see acp_permission_reply).
 
 const ACP_INIT_TIMEOUT_MS: i64 = 15_000
 const ACP_PROMPT_TIMEOUT_MS: i64 = 300_000
@@ -16,14 +17,11 @@ pub struct AcpLaunchSpec {
     pub model: str = ""
 }
 
-priv fn line_matches_rpc_id(line_bytes: [u8], target_id: i64) -> bool {
-    if line_bytes.len() == 0u64 { return false }
-    try {
-        let c = std.json.Cursor.new(line_bytes)
-        if c.opt_field("method")? is .Some(_) { false }
-        else if c.opt_i64("id")? is .Some(rid) { rid == target_id }
-        else { false }
-    } catch { std.json.Bad { .. } => false }
+priv struct AcpStream {
+    framer: clot.lib.acp.Framer
+    client: clot.lib.acp.Client
+    chunk: std.bytes.Bytes
+    captured: std.bytes.Bytes
 }
 
 priv fn acp_is_text_update(kind: str) -> bool {
@@ -92,31 +90,41 @@ pub fn acp_live_line(mut sink: LiveSink, line_bytes: [u8]) needs { std.sys.Fs, s
     } catch { std.json.Bad { .. } => false }
 }
 
-// Scans complete lines for target_id, streaming session/update lines into sink
-// (active only during session/prompt) and collecting permission replies.
-priv fn scan_buffered_for_id(buf: std.bytes.Bytes, mut pos: u64, target_id: i64, servers: [str], mut replies: Vec<str>, mut sink: LiveSink) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
-    let view = buf.view_of()
-    let line_start = pos
-    let i = pos
-    while i < view.len() {
-        if view[i] == '\n' {
-            let slice = view[line_start..i]
-            pos = i + 1u64
-            if line_matches_rpc_id(slice, target_id) { return .Some(std.text.from_utf8_lossy(slice)) }
-            acp_live_line(mut sink, slice)
-            let answer = acp_permission_reply(slice, servers)
-            if !answer.is_empty() { replies.push(answer) }
-            line_start = i + 1u64
+priv fn acp_next_frame(mut framer: clot.lib.acp.Framer) -> Option<str> {
+    loop {
+        let step: Result<Option<str>, bool> = try { .Ok(framer.next()?) }
+            catch { clot.lib.acp.FrameError.TooLong => .Err(true), clot.lib.acp.FrameError.BadHeader => .Err(true) }
+        match step {
+            .Ok(item) => return item
+            .Err(_) => continue
         }
-        i += 1u64
+    }
+}
+
+// Drains framed lines from `framer` until a JSON-RPC reply matching `target_id`,
+// streaming session/update lines into `sink` (active only during session/prompt),
+// appending framed lines to `captured`, and collecting permission replies.
+pub fn acp_drain_for_id(mut framer: clot.lib.acp.Framer, mut client: clot.lib.acp.Client, target_id: i64, servers: [str], mut replies: Vec<str>, mut captured: std.bytes.Bytes, mut sink: LiveSink) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    while acp_next_frame(mut framer) is .Some(line) {
+        captured.push_str(clot.lib.acp.frame(.Lines, line))
+        match client.receive(line) {
+            .Reply { id, .. } => if id == target_id { return .Some(line) }
+            .Update { .. } => acp_live_line(mut sink, std.bytes.of_str(line).view_of())
+            .Permission { .. } => {
+                let answer = acp_permission_reply(std.bytes.of_str(line).view_of(), servers)
+                if !answer.is_empty() { replies.push(answer) }
+            }
+            _ => ()
+        }
     }
     .None
 }
 
 priv fn acp_send_replies(mut child: std.sys.IoChild, replies: Vec<str>) -> bool {
     for r in replies {
+        let framed = clot.lib.acp.frame(.Lines, r)
         let sent = try {
-            child.write_all(std.bytes.of_str("${r}\n"))?
+            child.write_all(std.bytes.of_str(framed))?
             true
         } catch { std.sys.IoError { .. } => false }
         if !sent { return false }
@@ -124,45 +132,49 @@ priv fn acp_send_replies(mut child: std.sys.IoChild, replies: Vec<str>) -> bool 
     true
 }
 
-// The child closed stdout: the last line may lack its newline.
-priv fn acp_tail_match(buf: std.bytes.Bytes, pos: u64, target_id: i64) -> Result<str, str> {
-    let view = buf.view_of()
-    if pos < view.len() && line_matches_rpc_id(view[pos..view.len()], target_id) {
-        return .Ok(std.text.from_utf8_lossy(view[pos..view.len()]))
+// The child closed stdout: push a terminating newline into the framer so any
+// final unterminated JSON-RPC frame is drained cleanly.
+priv fn acp_drain_eof(mut stream: AcpStream, target_id: i64, servers: [str], mut sink: LiveSink) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+    stream.framer.push(std.bytes.of_str("\n").view_of())
+    let replies: Vec<str> = []
+    if acp_drain_for_id(mut stream.framer, mut stream.client, target_id, servers, mut replies, mut stream.captured, mut sink) is .Some(matched) {
+        return .Ok(matched)
     }
     .Err("acp process ended before response id ${target_id}")
 }
 
-priv fn read_acp_until_id(mut child: std.sys.IoChild, mut buf: std.bytes.Bytes, mut pos: u64, target_id: i64, deadline_ms: i64, servers: [str], mut sink: LiveSink) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+priv fn read_acp_until_id(mut child: std.sys.IoChild, mut stream: AcpStream, target_id: i64, deadline_ms: i64, servers: [str], mut sink: LiveSink) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
     loop {
         let replies: Vec<str> = []
-        let found = scan_buffered_for_id(buf, mut pos, target_id, servers, mut replies, mut sink)
+        let found = acp_drain_for_id(mut stream.framer, mut stream.client, target_id, servers, mut replies, mut stream.captured, mut sink)
         if !acp_send_replies(mut child, replies) { return .Err("failed answering an acp permission request") }
         if found is .Some(matched) { return .Ok(matched) }
         let now = now_ms()
         if now >= deadline_ms { return .Err("acp timed out waiting for response id ${target_id}") }
         let rem = deadline_ms - now
         let step_ns = ((if rem > 2_000 { 2_000 } else { rem }) * 1_000_000).to_u64()
-        let step_res: Result<u64, str> = try { .Ok(child.read_stdout_within(mut buf, step_ns)?) }
+        stream.chunk.clear()
+        let step_res: Result<u64, str> = try { .Ok(child.read_stdout_within(mut stream.chunk, step_ns)?) }
             catch { std.sys.IoError { kind, .. } => if kind is std.sys.IoKind.TimedOut { .Ok(1u64) } else { .Err("acp stdout io error") } }
         match step_res {
             .Ok(n) => {
-                if n == 0u64 { return acp_tail_match(buf, pos, target_id) }
+                if n == 0u64 { return acp_drain_eof(mut stream, target_id, servers, mut sink) }
+                if !stream.chunk.is_empty() { stream.framer.push(stream.chunk.view_of()) }
             }
             .Err(msg) => return .Err(msg)
         }
     }
 }
 
-priv fn acp_send_and_wait(mut child: std.sys.IoChild, mut buf: std.bytes.Bytes, mut pos: u64, payload: str, id: i64, timeout_ms: i64, servers: [str], mut sink: LiveSink) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
-    let raw = std.bytes.of_str("${payload}\n")
+priv fn acp_send_and_wait(mut child: std.sys.IoChild, mut stream: AcpStream, payload: str, id: i64, timeout_ms: i64, servers: [str], mut sink: LiveSink) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+    let raw = std.bytes.of_str(clot.lib.acp.frame(.Lines, payload))
     let wrote: Result<bool, str> = try {
         child.write_all(raw)?
         .Ok(true)
     } catch { std.sys.IoError { .. } => .Err("failed writing acp json-rpc request id ${id}") }
     match wrote {
         .Err(e) => .Err(e)
-        .Ok(_) => read_acp_until_id(mut child, mut buf, mut pos, id, now_ms() + timeout_ms, servers, mut sink)
+        .Ok(_) => read_acp_until_id(mut child, mut stream, id, now_ms() + timeout_ms, servers, mut sink)
     }
 }
 
@@ -178,16 +190,20 @@ pub fn acp_can_load(init_resp: str) -> bool {
 
 // A response with a result (null counts) and no error.
 pub fn acp_rpc_ok(resp: str) -> bool {
-    try {
-        let c = std.json.Cursor.new(resp)
-        let has_result = false
-        let has_error = false
-        while c.next_field()? is .Some(f) {
-            let k = std.text.from_utf8_lossy(f.key_raw)
-            if k == "result" { has_result = true } else if k == "error" { has_error = true }
-        }
-        has_result && !has_error
-    } catch { std.json.Bad { .. } => false }
+    let client = clot.lib.acp.Client.new()
+    match client.receive(resp) {
+        .Reply { result, error, .. } => !result.is_empty() && error.is_empty()
+        _ => false
+    }
+}
+
+// Extracts sessionId from a session/new JSON-RPC reply via `clot.lib.acp.session_id_of`.
+pub fn acp_extract_session_id(resp: str) -> str {
+    let client = clot.lib.acp.Client.new()
+    match client.receive(resp) {
+        .Reply { result, error, .. } => if error.is_empty() { clot.lib.acp.session_id_of(result) } else { "" }
+        _ => ""
+    }
 }
 
 // session/new (sid "") or session/load (sid set) with BloodBot's MCP servers.
@@ -204,11 +220,11 @@ pub fn acp_session_req(id: i64, method: str, sid: str, cwd: str, mcp_servers: st
 // Loads the old session when the agent can (it replays the old chat as
 // session/update lines, all before the load answer; sink is off so replay
 // is never streamed), else starts a new one.
-priv fn acp_open_session(mut child: std.sys.IoChild, mut buf: std.bytes.Bytes, mut pos: u64, mut loaded: bool, init_resp: str, cwd: str, existing_sid: str, mcp_servers: str, servers: [str]) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+priv fn acp_open_session(mut child: std.sys.IoChild, mut stream: AcpStream, mut loaded: bool, init_resp: str, cwd: str, existing_sid: str, mcp_servers: str, servers: [str]) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
     let off = live_off()
     if !existing_sid.is_empty() && acp_can_load(init_resp) {
         let load = acp_session_req(2, "session/load", existing_sid, cwd, mcp_servers)
-        match acp_send_and_wait(mut child, mut buf, mut pos, load, 2, ACP_INIT_TIMEOUT_MS, servers, mut off) {
+        match acp_send_and_wait(mut child, mut stream, load, 2, ACP_INIT_TIMEOUT_MS, servers, mut off) {
             .Err(e) => return .Err(e)
             .Ok(resp) => if acp_rpc_ok(resp) {
                 loaded = true
@@ -217,30 +233,26 @@ priv fn acp_open_session(mut child: std.sys.IoChild, mut buf: std.bytes.Bytes, m
         }
     }
     let req = acp_session_req(4, "session/new", "", cwd, mcp_servers)
-    match acp_send_and_wait(mut child, mut buf, mut pos, req, 4, ACP_INIT_TIMEOUT_MS, servers, mut off) {
+    match acp_send_and_wait(mut child, mut stream, req, 4, ACP_INIT_TIMEOUT_MS, servers, mut off) {
         .Err(e) => .Err(e)
         .Ok(resp) => {
-            let new_sid = try {
-                let c = std.json.Cursor.new(resp)
-                if c.opt_field("result")? is .Some(r) { r.str_or("sessionId", "")? } else { "" }
-            } catch { std.json.Bad { .. } => "" }
+            let new_sid = acp_extract_session_id(resp)
             .Ok(if new_sid.is_empty() { existing_sid.clone() } else { new_sid })
         }
     }
 }
 
-// Returns the session id; `start` is where the prompt's own lines begin.
+// Returns the session id; `stream.captured` holds only the prompt's own framed lines.
 // A loaded session already holds the agent's instructions: only the prompt goes.
-priv fn run_acp_exchange(mut child: std.sys.IoChild, mut buf: std.bytes.Bytes, mut start: u64, system_prompt: str, prompt: str, cwd: str, existing_sid: str, mcp_servers: str, mut sink: LiveSink) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
-    let pos: u64 = 0u64
+priv fn run_acp_exchange(mut child: std.sys.IoChild, mut stream: AcpStream, system_prompt: str, prompt: str, cwd: str, existing_sid: str, mcp_servers: str, mut sink: LiveSink) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
     let names = acp_server_names(mcp_servers)
     let servers = names.view_of()
     let off = live_off()
-    let init_req = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientInfo":{"name":"bloodbot","version":"0.1.0"}}}"#
-    let init_resp = match acp_send_and_wait(mut child, mut buf, mut pos, init_req, 1, ACP_INIT_TIMEOUT_MS, servers, mut off) { .Err(e) => return .Err(e), .Ok(r) => r }
+    let init_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":${clot.lib.acp.PROTOCOL_VERSION},\"clientInfo\":{\"name\":\"bloodbot\",\"version\":\"0.1.0\"}}}"
+    let init_resp = match acp_send_and_wait(mut child, mut stream, init_req, 1, ACP_INIT_TIMEOUT_MS, servers, mut off) { .Err(e) => return .Err(e), .Ok(r) => r }
     let loaded = false
-    let sid = match acp_open_session(mut child, mut buf, mut pos, mut loaded, init_resp, cwd, existing_sid, mcp_servers, servers) { .Err(e) => return .Err(e), .Ok(s) => s }
-    start = pos
+    let sid = match acp_open_session(mut child, mut stream, mut loaded, init_resp, cwd, existing_sid, mcp_servers, servers) { .Err(e) => return .Err(e), .Ok(s) => s }
+    stream.captured.clear()
     let text = if loaded { prompt.clone() } else { combine_system_and_prompt(system_prompt, prompt) }
 
     let b3 = std.bytes.Bytes.with_capacity(text.len() + 160u64)
@@ -249,7 +261,7 @@ priv fn run_acp_exchange(mut child: std.sys.IoChild, mut buf: std.bytes.Bytes, m
     b3.push_str(r#","prompt":[{"type":"text","text":"#)
     b3.push_str(json_quote(text))
     b3.push_str(r#"}]}}"#)
-    match acp_send_and_wait(mut child, mut buf, mut pos, std.text.from_utf8_lossy(b3.view_of()), 3, ACP_PROMPT_TIMEOUT_MS, servers, mut sink) { .Err(e) => return .Err(e), .Ok(_) => () }
+    match acp_send_and_wait(mut child, mut stream, std.text.from_utf8_lossy(b3.view_of()), 3, ACP_PROMPT_TIMEOUT_MS, servers, mut sink) { .Err(e) => return .Err(e), .Ok(_) => () }
     live_flush(mut sink)
     .Ok(sid)
 }
@@ -263,14 +275,17 @@ priv fn run_acp_turn_io(spec: AcpLaunchSpec, prompt: str, system_prompt: str, cw
     std.sys.timeout(mut cmd, DEFAULT_TURN_TIMEOUT_NS)
 
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
-    let buf = std.bytes.Bytes.with_capacity(4096u64)
-    let start: u64 = 0u64
-    let ex = run_acp_exchange(mut child, mut buf, mut start, system_prompt, prompt, eff_cwd, session_id, acp_mcp_from_file(mcp_config_path), mut sink)
+    let stream = AcpStream {
+        framer: clot.lib.acp.Framer.new(.Lines),
+        client: clot.lib.acp.Client.new(),
+        chunk: std.bytes.Bytes.with_capacity(4096u64),
+        captured: std.bytes.Bytes.with_capacity(4096u64),
+    }
+    let ex = run_acp_exchange(mut child, mut stream, system_prompt, prompt, eff_cwd, session_id, acp_mcp_from_file(mcp_config_path), mut sink)
     child.close_stdin()
     std.sys.IoChild.abort(move child)
 
-    let view = buf.view_of()
-    let res = parse_acp_lines(std.text.from_utf8_lossy(view[start..view.len()]))
+    let res = parse_acp_lines(std.text.from_utf8_lossy(stream.captured.view_of()))
     if ex is .Ok(sid) && res.session_id.is_empty() { res.session_id = sid.clone() }
     res.provider = spec.provider_id.clone()
     if res.model.is_empty() && !spec.model.is_empty() { res.model = spec.model.clone() }

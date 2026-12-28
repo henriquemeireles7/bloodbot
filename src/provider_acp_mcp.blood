@@ -57,25 +57,29 @@ pub fn acp_server_names(servers_json: str) -> Vec<str> {
     out
 }
 
-priv fn acp_option_id(params: std.json.Cursor, kind: str) -> str fails { std.json.Bad } {
-    let .Some(found) = params.opt_field("options")? else { return "" }
-    let o = found
-    while o.next_elem()? is .Some(x) {
-        if x.str_or("kind", "")? == kind { return x.str_or("optionId", "")? }
+priv fn acp_option_id(options: Vec<clot.lib.acp.PermissionOption>, kind: str) -> str {
+    for opt in options {
+        if opt.kind == kind { return opt.id.clone() }
     }
     ""
 }
 
-priv fn acp_is_our_tool(call: std.json.Cursor, servers: [str]) -> bool fails { std.json.Bad } {
-    let id = call.str_or("toolCallId", "")?
-    let server = if call.opt_field("_meta")? is .Some(m) {
-        if m.opt_field("gemini-cli")? is .Some(g) {
-            if g.opt_field("mcp")? is .Some(x) { x.str_or("server_name", "")? } else { "" }
-        } else { "" }
-    } else { "" }
+priv fn acp_meta_server(line: [u8]) -> str {
+    try {
+        let c = std.json.Cursor.new(line)
+        let .Some(p) = c.opt_field("params")? else { return "" }
+        let .Some(call) = p.opt_field("toolCall")? else { return "" }
+        let .Some(m) = call.opt_field("_meta")? else { return "" }
+        let .Some(g) = m.opt_field("gemini-cli")? else { return "" }
+        let .Some(x) = g.opt_field("mcp")? else { return "" }
+        x.str_or("server_name", "")?
+    } catch { std.json.Bad { .. } => "" }
+}
+
+priv fn acp_is_our_tool(tool_call_id: str, server: str, servers: [str]) -> bool {
     for n in servers {
         if n.is_empty() { continue }
-        if server == n || id.starts_with("mcp_${n}_") || id.starts_with("mcp__${n}__") { return true }
+        if server == n || tool_call_id.starts_with("mcp_${n}_") || tool_call_id.starts_with("mcp__${n}__") { return true }
     }
     false
 }
@@ -86,18 +90,17 @@ priv fn acp_is_our_tool(call: std.json.Cursor, servers: [str]) -> bool fails { s
 /// is rejected, like the other providers' non-interactive modes. Before this,
 /// an unanswered request held the turn until its 5-minute timeout.
 pub fn acp_permission_reply(line: [u8], servers: [str]) -> str {
-    try {
-        let c = std.json.Cursor.new(line)
-        if c.str_or("method", "")? != "session/request_permission" { return "" }
-        let .Some(idc) = c.opt_field("id")? else { return "" }
-        let id = std.text.from_utf8_lossy(idc.raw()?)
-        let .Some(params) = c.opt_field("params")? else { return "" }
-        let ours = if params.opt_field("toolCall")? is .Some(call) { acp_is_our_tool(call, servers)? } else { false }
-        let first = acp_option_id(params, if ours { "allow_once" } else { "reject_once" })?
-        let opt = if first.is_empty() && !ours { acp_option_id(params, "reject_always")? } else { first }
-        let outcome = if opt.is_empty() { r#"{"outcome":"cancelled"}"# } else { "{\"outcome\":\"selected\",\"optionId\":${json_quote(opt)}}" }
-        "{\"jsonrpc\":\"2.0\",\"id\":${id},\"result\":{\"outcome\":${outcome}}}"
-    } catch { std.json.Bad { .. } => "" }
+    let client = clot.lib.acp.Client.new()
+    match client.receive(std.text.from_utf8_lossy(line)) {
+        .Permission { id, tool_call_id, options, .. } => {
+            let ours = acp_is_our_tool(tool_call_id, acp_meta_server(line), servers)
+            let first = acp_option_id(options, if ours { "allow_once" } else { "reject_once" })
+            let opt = if first.is_empty() && !ours { acp_option_id(options, "reject_always") } else { first }
+            let choice: Option<str> = if opt.is_empty() { .None } else { .Some(opt) }
+            clot.lib.acp.permission_reply(id, choice)
+        }
+        _ => ""
+    }
 }
 
 // Writes each string of server.args into the open JSON array (shared with OpenCode).
