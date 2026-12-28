@@ -9,7 +9,7 @@ namespace bloodbot
 const COMP_MAX_HEADER_BYTES: u64 = 32_768u64
 const COMP_MAX_BODY_BYTES: u64 = 524_288u64
 const COMP_MAX_READ_BYTES: u64 = 262_144u64
-const COMP_MAX_RESP_BYTES: u64 = 1_048_576u64
+const COMP_MAX_RESP_BYTES: u64 = 1_572_864u64
 const COMP_CMD_TIMEOUT_NS: u64 = 30_000_000_000u64
 
 pub struct CompHttpRequest {
@@ -32,6 +32,8 @@ pub struct CompHealthPayload {
     pub role: str
     pub version: str
     pub workspace: str
+    pub os: str = ""
+    pub computer_use_enabled: bool = false
 }
 
 @derive(std.Json, Eq, Show)
@@ -89,23 +91,32 @@ pub fn comp_check_bearer(auth_header: str, expected_token: str) -> bool {
     comp_tokens_equal(provided, expected_token)
 }
 
-pub fn comp_resolve_jailed_path(workspace: str, target: str) -> Result<str, str> needs { std.sys.Fs } {
+pub fn comp_normalize_workspace_target(workspace: str, target: str) -> Result<(str, str, str), str> needs { std.sys.Fs } {
     let ws = workspace.trim()
-    if ws.is_empty() { return .Err("workspace is empty") }
-    let tg = if target.trim().is_empty() { "." } else { target.trim() }
-    if !is_path_within_workspace(ws, tg) {
-        return .Err("path outside workspace")
-    }
+    let tg = target.trim()
+    if ws.is_empty() || tg.is_empty() { return .Err("workspace and path are required") }
+    if !is_path_within_workspace(ws, tg) { return .Err("path outside workspace") }
     let ws_norm = std.path.normalize(ws)
     let resolved = if std.path.is_abs(tg) {
         std.path.normalize(tg)
     } else {
         std.path.normalize(std.path.join(ws_norm, tg))
     }
+    let real_ws = try { std.sys.Fs.resolve(ws_norm)? } catch {
+        std.sys.IoError { .. } => return .Err("workspace cannot be resolved")
+    }
+    .Ok((ws_norm, resolved, real_ws))
+}
+
+pub fn comp_resolve_jailed_path(workspace: str, target: str) -> Result<str, str> needs { std.sys.Fs } {
+    let tg = if target.trim().is_empty() { "." } else { target.trim() }
+    let (_, resolved, real_ws) = match comp_normalize_workspace_target(workspace, tg) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
 
     // Fail closed on symlink canonicalization and non-existent target, and
     // return the resolved real path to eliminate TOCTOU symlink swaps.
-    let real_ws = try { std.sys.Fs.resolve(ws_norm)? } catch { std.sys.IoError { .. } => return .Err("workspace cannot be resolved") }
     let real_tg = try { std.sys.Fs.resolve(resolved)? } catch { std.sys.IoError { .. } => return .Err("target path cannot be resolved") }
     let tg_ok = try { std.sys.Fs.exists(real_tg)? } catch { std.sys.IoError { .. } => false }
     if !tg_ok { return .Err("target path does not exist") }
@@ -226,6 +237,7 @@ priv fn comp_read_capped(path: str, max_bytes: u64) -> Result<(str, bool), str> 
 
 priv fn comp_handle_run(body: str, workspace: str) -> CompHttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let cmd_str = comp_json_str(body, "cmd", "").trim()
+    if cmd_str.is_empty() { cmd_str = comp_json_str(body, "command", "").trim() }
     if cmd_str.is_empty() {
         return comp_resp_err(400u16, "cmd is required")
     }
@@ -319,10 +331,11 @@ priv fn comp_handle_list(body: str, workspace: str) -> CompHttpResponse needs { 
     }))
 }
 
-pub fn comp_handle_request(
+pub fn comp_handle_request_opts(
     req: CompHttpRequest,
     token: str,
     workspace: str,
+    allow_computer_use: bool,
 ) -> CompHttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     if req.method == "GET" && req.path == "/health" {
         return comp_resp_json(200u16, "OK", std.json.encode(CompHealthPayload {
@@ -330,6 +343,8 @@ pub fn comp_handle_request(
             role: "companion",
             version: VERSION,
             workspace: "",
+            os: comp_current_os(),
+            computer_use_enabled: allow_computer_use,
         }))
     }
 
@@ -346,17 +361,42 @@ pub fn comp_handle_request(
     if req.method == "POST" && req.path == "/list" {
         return comp_handle_list(req.body, workspace)
     }
+    if req.method == "POST" && req.path == "/write" {
+        return comp_handle_write(req.body, workspace)
+    }
+    if req.method == "POST" && req.path == "/screenshot" {
+        return comp_handle_screenshot()
+    }
+    if req.method == "POST" && req.path == "/open" {
+        return comp_handle_open(req.body, workspace)
+    }
+    if req.method == "POST" && req.path == "/computer_use" {
+        return comp_handle_computer_use(req.body, allow_computer_use)
+    }
     comp_resp_err(404u16, "not found: ${req.method} ${req.path}")
 }
 
-priv fn comp_serve_conn(
+pub fn comp_handle_request(
+    req: CompHttpRequest,
+    token: str,
+    workspace: str,
+) -> CompHttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    comp_handle_request_opts(req, token, workspace, false)
+}
+
+pub fn comp_serve_conn_opts(
     move conn: std.os.Fd,
     token: str,
     workspace: str,
+    allow_computer_use: bool,
 ) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock } {
     defer std.sys.Net.close_quiet(move conn)
     let res = match comp_read_http_request(conn) {
-        .Some(req) => comp_handle_request(req, token, workspace)
+        .Some(req) => if allow_computer_use {
+            comp_handle_request_opts(req, token, workspace, true)
+        } else {
+            comp_handle_request(req, token, workspace)
+        }
         .None => comp_resp_err(400u16, "malformed HTTP request")
     }
     let wire = std.bytes.of_str(comp_format_response(res))
@@ -372,11 +412,12 @@ priv fn comp_serve_conn(
 // Companion Daemon Entrypoint
 // ---------------------------------------------------------------------------
 
-pub fn start_companion_server(
+pub fn start_companion_server_opts(
     host: str,
     port: u16,
     token: str,
     workspace: str,
+    allow_computer_use: bool,
 ) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Clock } {
     let clean_token = token.trim()
     if clean_token.is_empty() {
@@ -398,7 +439,8 @@ pub fn start_companion_server(
     defer std.sys.Net.close_quiet(move listener)
 
     let display_host = if host.trim().is_empty() { "127.0.0.1" } else { host.trim() }
-    write_stdout("BloodBot Companion v${VERSION} listening on http://${display_host}:${port} (workspace: ${eff_ws})\n")
+    let cu_note = if allow_computer_use { ", computer_use: enabled" } else { "" }
+    write_stdout("BloodBot Companion v${VERSION} listening on http://${display_host}:${port} (workspace: ${eff_ws}${cu_note})\n")
 
     let running = true
     while running {
@@ -411,7 +453,7 @@ pub fn start_companion_server(
             }
         }
         match move accepted {
-            .Some(conn) => comp_serve_conn(move conn, clean_token, eff_ws)
+            .Some(conn) => comp_serve_conn_opts(move conn, clean_token, eff_ws, allow_computer_use)
             .None => {}
         }
     }
@@ -444,8 +486,11 @@ pub fn parse_ipv4_strict(host: str) -> Result<std.sys.Ipv4Addr, str> {
     let .Some(ip) = bloodkit.http.parse_ipv4_strict(h) else {
         return .Err("companion host must be a valid IPv4 address: ${h}")
     }
-    // Block cloud metadata / link-local 169.254.0.0/16 and 0.0.0.0/8.
-    if (ip.addr & 0xffff_0000u32) == 0xa9fe_0000u32 || (ip.addr & 0xff00_0000u32) == 0u32 {
+    // Block cloud metadata / link-local 169.254.0.0/16, 0.0.0.0/8, and Alibaba metadata 100.100.100.200.
+    // Tailscale CGNAT 100.64.0.0/10 (other than 100.100.100.200) is explicitly permitted.
+    if (ip.addr & 0xffff_0000u32) == 0xa9fe_0000u32
+        || (ip.addr & 0xff00_0000u32) == 0u32
+        || ip.addr == 0x6464_64c8u32 {
         return .Err("companion host address is blocked: ${h}")
     }
     .Ok(ip)
@@ -488,8 +533,15 @@ pub fn comp_read_remote_resp_timeout(fd: std.os.Fd, timeout_ms: i64) -> (bool, s
     (status >= 200u16 && status < 300u16, resp_body)
 }
 
-priv fn comp_read_remote_resp(fd: std.os.Fd) -> (bool, str) needs { std.sys.Net, std.sys.Clock } {
-    comp_read_remote_resp_timeout(fd, COMP_READ_TIMEOUT_MS)
+priv fn comp_action_allowed(action: str) -> bool {
+    action == "health" || action == "run" || action == "read" || action == "write"
+        || action == "list" || action == "screenshot" || action == "open" || action == "computer_use"
+}
+
+priv fn comp_action_timeout_ms(action: str) -> i64 {
+    if action == "run" { return 35_000i64 }
+    if action == "screenshot" || action == "computer_use" { return 15_000i64 }
+    COMP_READ_TIMEOUT_MS
 }
 
 pub fn companion_exec_remote(
@@ -503,7 +555,8 @@ pub fn companion_exec_remote(
     if clean_action.starts_with("/") {
         clean_action = clean_action[1u64..clean_action.len()].clone()
     }
-    if clean_action != "health" && clean_action != "run" && clean_action != "read" && clean_action != "list" {
+    if clean_action == "exec" { clean_action = "run" }
+    if !comp_action_allowed(clean_action) {
         return (false, "unsupported companion action: ${clean_action}")
     }
     if comp_has_ctl(token) { return (false, "invalid companion bearer token") }
@@ -515,7 +568,7 @@ pub fn companion_exec_remote(
     let addr = std.sys.SocketAddr.V4 { ip: ip, port: port }
     let timeout: Option<std.os.Timespec> = .Some(std.os.Timespec { sec: 15, nsec: 0 })
     let fd = try { std.sys.Net.connect(addr, timeout)? } catch {
-        std.sys.IoError { kind, path } => return (false, "companion connect failed: ${kind} (${path})")
+        std.sys.IoError { kind, path } => return (false, scrub_secret_text("companion connect failed: ${kind} (${path})", token))
     }
     defer std.sys.Net.close_quiet(move fd)
 
@@ -530,6 +583,7 @@ pub fn companion_exec_remote(
         std.sys.Net.shutdown_write(fd)?
         .Ok(true)
     } catch { std.sys.IoError { kind, .. } => .Err("companion send failed: ${kind}") }
-    if send_ok is .Err(msg) { return (false, msg) }
-    comp_read_remote_resp(fd)
+    if send_ok is .Err(msg) { return (false, scrub_secret_text(msg, token)) }
+    let res = comp_read_remote_resp_timeout(fd, comp_action_timeout_ms(clean_action))
+    (res.0, scrub_secret_text(res.1, token))
 }

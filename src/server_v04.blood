@@ -560,17 +560,6 @@ priv fn s04_companion_post(mut db: bsqlite.Database, body: str) -> HttpResponse 
     s04_ok_json(node)
 }
 
-priv fn s04_companion_run(mut db: bsqlite.Database, cid: str, body: str) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Random } fails { bsqlite.Error } {
-    let .Some(pair) = get_companion_secret(mut db, cid)? else { return http_error(404u16, "Companion not found: ${cid}") }
-    let node = pair.0
-    let action = s04_json_str(body, "action", "exec")
-    let payload = s04_json_str(body, "payload", "")
-    let final_payload = if payload.is_empty() { body.clone() } else { payload }
-    let port_u16 = if node.port > 0 && node.port <= 65535 { node.port.to_u16() } else { 7778u16 }
-    let res = companion_exec_remote(node.host, port_u16, pair.1, action, final_payload)
-    s04_ok_json(CompanionRunPayload { ok: res.0, companion_id: cid.clone(), action: action, output: res.1 })
-}
-
 priv fn s04_ops_delete(mut db: bsqlite.Database, path: str) -> Option<HttpResponse> needs { std.sys.Fs } fails { bsqlite.Error } {
     if s04_seg_after(path, "/api/companions/") is .Some(cid) { return .Some(s04_ok_json(DeletePayload { ok: true, deleted: delete_companion(mut db, cid)? })) }
     if s04_seg_after(path, "/api/vault/") is .Some(vid) { return .Some(s04_ok_json(DeletePayload { ok: true, deleted: delete_vault_secret(mut db, vid)? })) }
@@ -644,8 +633,9 @@ priv fn s04_ops_get(mut db: bsqlite.Database, req: HttpRequest) -> Option<HttpRe
     .Some(s04_ok_json(list_channel_messages(mut db, cid, lim)?))
 }
 
-priv fn s04_ops_post_sub(mut db: bsqlite.Database, req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Random } fails { bsqlite.Error } {
-    if s04_seg_between(req.path, "/api/companions/", "/run") is .Some(cid) { return .Some(s04_companion_run(mut db, cid, req.body)?) }
+priv fn s04_ops_post_sub(mut db: bsqlite.Database, req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } fails { bsqlite.Error } {
+    if s04_seg_between(req.path, "/api/companions/", "/exec") is .Some(cid) { return .Some(comp_http_exec(mut db, cid, req.body)?) }
+    if s04_seg_between(req.path, "/api/companions/", "/run") is .Some(cid) { return .Some(comp_http_exec(mut db, cid, req.body)?) }
     if s04_seg_between(req.path, "/api/mcp/", "/toggle") is .Some(mid) {
         let ok = toggle_mcp_server(mut db, mid, s04_json_bool(req.body, "enabled", true))?
         return .Some(s04_ok_json(OkPayload { ok: ok, id: mid }))
@@ -654,7 +644,7 @@ priv fn s04_ops_post_sub(mut db: bsqlite.Database, req: HttpRequest) -> Option<H
     .Some(s04_channel_msg_post(mut db, cid, req.body)?)
 }
 
-priv fn s04_ops_post(mut db: bsqlite.Database, req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Random } fails { bsqlite.Error } {
+priv fn s04_ops_post(mut db: bsqlite.Database, req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } fails { bsqlite.Error } {
     if req.path == "/api/companions" { return .Some(s04_companion_post(mut db, req.body)?) }
     if req.path == "/api/vault" { return .Some(s04_vault_post(mut db, req.body)?) }
     if req.path == "/api/mcp" { return .Some(s04_mcp_post(mut db, req.body)?) }
@@ -665,7 +655,7 @@ priv fn s04_ops_post(mut db: bsqlite.Database, req: HttpRequest) -> Option<HttpR
 
 priv fn s04_handle_ops(
     mut db: bsqlite.Database, req: HttpRequest,
-) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Random } fails { bsqlite.Error } {
+) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } fails { bsqlite.Error } {
     if req.method == "GET" { return s04_ops_get(mut db, req)? }
     if req.method == "POST" { return s04_ops_post(mut db, req)? }
     if req.method == "DELETE" { return s04_ops_delete(mut db, req.path)? }

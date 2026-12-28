@@ -1,0 +1,504 @@
+namespace bloodbot
+
+// ---------------------------------------------------------------------------
+// Comprehensive Tests for Companion Daemon Ops, Security Gates, Jail Escapes,
+// Live Loopback Server + MCP `user_computer` + HTTP `/api/companions/:id/exec`
+// + macOS LaunchAgent Plist XML Escaping
+// ---------------------------------------------------------------------------
+
+priv fn cmp_test_rm_tree(dir: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove_tree(dir)
+}
+
+priv fn cmp_test_mcp(
+    mut db: bsqlite.Database,
+    db_path: str,
+    json: str,
+) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let raw = std.bytes.of_str(json)
+    call_mcp_tool(mut db, db_path, "user_computer", .Some(std.json.Cursor.new(raw.view_of())))
+}
+
+// Helper that drives a real Blood `comp_serve_conn_opts` over a live loopback TCP socket
+// (no threads needed: TCP listen backlog buffers connect + request before accept).
+priv fn cmp_test_blood_wire_roundtrip(
+    method: str,
+    path: str,
+    token: str,
+    body: str,
+    ws: str,
+    allow_cu: bool,
+) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock } {
+    let lis = try {
+        std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0u16 },
+            std.sys.ListenOptions {},
+        )?
+    } catch { _ => return (false, "listen failed") }
+    defer std.sys.Net.close_quiet(move lis)
+    let port = try { std.sys.Net.local_port(lis)? } catch { _ => return (false, "local_port failed") }
+    let cli = try {
+        std.sys.Net.connect(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: port },
+            .Some(std.os.Timespec { sec: 2, nsec: 0 }),
+        )?
+    } catch { _ => return (false, "connect failed") }
+    defer std.sys.Net.close_quiet(move cli)
+
+    let req_wire = "${method} ${path} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAuthorization: Bearer ${token}\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+    let _ = try std.sys.Net.send(cli, std.bytes.of_str(req_wire).view_of())
+    let _ = try std.sys.Net.shutdown_write(cli)
+
+    let srv_conn = try { std.sys.Net.accept(lis)? } catch { _ => return (false, "accept failed") }
+    comp_serve_conn_opts(move srv_conn, token, ws, allow_cu)
+    comp_read_remote_resp_timeout(cli, 3_000i64)
+}
+
+priv const CMP_TEST_LOOPBACK_PY: str = r#"
+import http.server, json, os, subprocess, sys
+ws, tok, limit = sys.argv[1], sys.argv[2], int(sys.argv[3])
+served = 0
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def _send(self, code, obj):
+        raw = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+        self.send_response(code); self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw))); self.end_headers(); self.wfile.write(raw)
+    def do_GET(self):
+        global served; served += 1
+        if self.path == "/health": self._send(200, {"ok": True, "role": "companion", "version": "0.5.0", "workspace": ""})
+        else: self._send(404, {"ok": False, "error": "not found"})
+    def do_POST(self):
+        global served; served += 1
+        if self.headers.get("Authorization", "") != "Bearer " + tok:
+            return self._send(401, {"ok": False, "error": "unauthorized: " + tok})
+        n = int(self.headers.get("Content-Length", "0"))
+        body = json.loads(self.rfile.read(n).decode("utf-8") or "{}")
+        if self.path == "/write":
+            p = os.path.join(ws, body["path"]); os.makedirs(os.path.dirname(p), exist_ok=True)
+            data = body.get("content", "").encode("utf-8")
+            with open(p, "ab" if body.get("append") else "wb") as f: f.write(data)
+            self._send(200, {"ok": True, "path": p, "bytes_written": len(data)})
+        elif self.path == "/read":
+            p = os.path.join(ws, body["path"])
+            with open(p, "r", encoding="utf-8") as f: c = f.read()
+            self._send(200, {"ok": True, "path": p, "content": c, "truncated": False})
+        elif self.path == "/list":
+            p = os.path.join(ws, body.get("path", "."))
+            ents = [{"name": x, "kind": "dir" if os.path.isdir(os.path.join(p, x)) else "file"} for x in sorted(os.listdir(p))]
+            self._send(200, {"ok": True, "path": p, "entries": ents})
+        elif self.path == "/run":
+            r = subprocess.run(["sh", "-c", body.get("cmd", "")], cwd=ws, capture_output=True, text=True, timeout=5)
+            self._send(200, {"ok": r.returncode == 0, "stdout": r.stdout, "stderr": r.stderr, "exit_code": r.returncode})
+        else:
+            self._send(404, {"ok": False, "error": "not found"})
+srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+print(srv.server_address[1], flush=True)
+while served < limit: srv.handle_request()
+srv.server_close()
+"#
+
+test "companion POST /write enforces workspace jail, nested dirs, append, symlink escape, and size limit" {
+    provide { std.sys.Host } {
+        let base = "/tmp/bloodbot_comp_wr_${make_id("t")}"
+        let ws = "${base}/ws"
+        let outside = "${base}/outside"
+        std.sys.Fs.make_dir_all(ws)?
+        std.sys.Fs.make_dir_all(outside)?
+        defer cmp_test_rm_tree(base)
+
+        let tok = "cmp_write_tok_alpha_42"
+        let auth = "Bearer ${tok}"
+
+        // 1. Happy path + nested directory creation
+        let r1 = comp_handle_request(
+            CompHttpRequest {
+                method: "POST",
+                path: "/write",
+                auth_header: auth.clone(),
+                body: r#"{"path":"nested/deep/hello.txt","content":"line1\n"}"#,
+            },
+            tok,
+            ws,
+        )
+        assert r1.status == 200u16
+        assert r1.body.contains("\"ok\":true")
+        assert r1.body.contains("\"bytes_written\":6")
+        assert std.sys.Fs.read_text("${ws}/nested/deep/hello.txt")? == "line1\n"
+
+        // 2. Append mode preserves existing content
+        let r2 = comp_handle_request(
+            CompHttpRequest {
+                method: "POST",
+                path: "/write",
+                auth_header: auth.clone(),
+                body: r#"{"path":"nested/deep/hello.txt","content":"line2\n","append":true}"#,
+            },
+            tok,
+            ws,
+        )
+        assert r2.status == 200u16
+        assert std.sys.Fs.read_text("${ws}/nested/deep/hello.txt")? == "line1\nline2\n"
+
+        // 3. Path traversal (`..`) blocked with 403
+        let r_trav = comp_handle_request(
+            CompHttpRequest {
+                method: "POST",
+                path: "/write",
+                auth_header: auth.clone(),
+                body: r#"{"path":"../outside/pwn.txt","content":"nope"}"#,
+            },
+            tok,
+            ws,
+        )
+        assert r_trav.status == 403u16
+        assert !file_exists_quiet("${outside}/pwn.txt")
+
+        // 4. Symlink directory escape blocked even for non-existent child file
+        std.sys.Fs.symlink(outside, "${ws}/escape_dir")?
+        let r_sym_dir = comp_handle_request(
+            CompHttpRequest {
+                method: "POST",
+                path: "/write",
+                auth_header: auth.clone(),
+                body: r#"{"path":"escape_dir/new_escape.txt","content":"nope"}"#,
+            },
+            tok,
+            ws,
+        )
+        assert r_sym_dir.status == 403u16
+        assert !file_exists_quiet("${outside}/new_escape.txt")
+
+        // 5. Dangling symlink leaf escape blocked
+        std.sys.Fs.symlink("${outside}/dangling_target.txt", "${ws}/dangling_link.txt")?
+        let r_dang = comp_handle_request(
+            CompHttpRequest {
+                method: "POST",
+                path: "/write",
+                auth_header: auth.clone(),
+                body: r#"{"path":"dangling_link.txt","content":"nope"}"#,
+            },
+            tok,
+            ws,
+        )
+        assert r_dang.status == 403u16
+        assert !file_exists_quiet("${outside}/dangling_target.txt")
+
+        // 6. Direct NUL byte rejection
+        assert comp_resolve_jailed_write_path(ws, "bad\0name.txt") is .Err(_)
+
+        // 7. Size limit enforcement (> COMP_MAX_BODY_BYTES -> 413)
+        let big = std.text.Builder.new()
+        let chunk = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        for _ in 0u64..8200u64 { big.push_str(chunk) }
+        let big_w = std.json.Writer.new()
+        big_w.begin_object()
+        big_w.field_str("path", "too_big.txt")
+        big_w.field_str("content", big.finish())
+        big_w.end_object()
+        let r_big = comp_handle_request(
+            CompHttpRequest { method: "POST", path: "/write", auth_header: auth, body: big_w.finish() },
+            tok,
+            ws,
+        )
+        assert r_big.status == 413u16
+        assert !file_exists_quiet("${ws}/too_big.txt")
+    }
+}
+
+test "companion POST /open strictly validates URLs, jailed paths, flags, schemes, and shell metacharacters" {
+    provide { std.sys.Host } {
+        let base = "/tmp/bloodbot_comp_open_${make_id("t")}"
+        std.sys.Fs.make_dir_all(base)?
+        defer cmp_test_rm_tree(base)
+        std.sys.write_text("${base}/doc.txt", "safe document")?
+
+        // Safe HTTPS URL and jailed existing file pass validation
+        let ok_url = comp_validate_open_target(base, "https://example.com/docs?tab=1")
+        assert ok_url is .Ok(pair) && pair.1 == "url"
+        let ok_file = comp_validate_open_target(base, "doc.txt")
+        assert ok_file is .Ok(pair) && pair.1 == "file"
+
+        // Dangerous schemes, flag injection, metacharacters, traversal, and metadata IPs rejected
+        assert comp_validate_open_target(base, "file:///etc/passwd") is .Err(_)
+        assert comp_validate_open_target(base, "javascript:alert(1)") is .Err(_)
+        assert comp_validate_open_target(base, "data:text/html,<script>alert(1)</script>") is .Err(_)
+        assert comp_validate_open_target(base, "-a") is .Err(_)
+        assert comp_validate_open_target(base, "-a Calculator") is .Err(_)
+        assert comp_validate_open_target(base, "https://example.com;rm -rf /") is .Err(_)
+        assert comp_validate_open_target(base, "https://example.com/$(whoami)") is .Err(_)
+        assert comp_validate_open_target(base, "doc.txt|cat /etc/passwd") is .Err(_)
+        assert comp_validate_open_target(base, "`id`") is .Err(_)
+        assert comp_validate_open_target(base, "../../etc/passwd") is .Err(_)
+        assert comp_validate_open_target(base, "http://169.254.169.254/latest/meta-data/") is .Err(_)
+
+        // HTTP endpoint returns 400 on rejected target even with valid auth
+        let tok = "cmp_open_tok_beta_77"
+        let r_bad = comp_handle_request(
+            CompHttpRequest {
+                method: "POST",
+                path: "/open",
+                auth_header: "Bearer ${tok}",
+                body: r#"{"target":"file:///etc/passwd"}"#,
+            },
+            tok,
+            base,
+        )
+        assert r_bad.status == 400u16
+    }
+}
+
+test "companion POST /computer_use hard-gates opt-in flag, validates inputs, and MCP checks agent computer_use" {
+    provide { std.sys.Host } {
+        let base = "/tmp/bloodbot_comp_cu_${make_id("t")}"
+        std.sys.Fs.make_dir_all(base)?
+        defer cmp_test_rm_tree(base)
+
+        let tok = "cmp_cu_tok_gamma_88"
+        let auth = "Bearer ${tok}"
+
+        // 1. Default allow_computer_use == false -> HTTP 403
+        let r_off = comp_handle_request_opts(
+            CompHttpRequest {
+                method: "POST",
+                path: "/computer_use",
+                auth_header: auth.clone(),
+                body: r#"{"cu_action":"frontmost"}"#,
+            },
+            tok,
+            base,
+            false,
+        )
+        assert r_off.status == 403u16
+        assert r_off.body.contains("disabled")
+
+        // 2. When allow_computer_use == true, invalid inputs are rejected with HTTP 400
+        let r_bad_act = comp_handle_request_opts(
+            CompHttpRequest {
+                method: "POST",
+                path: "/computer_use",
+                auth_header: auth.clone(),
+                body: r#"{"cu_action":"eval_shell"}"#,
+            },
+            tok,
+            base,
+            true,
+        )
+        assert r_bad_act.status == 400u16
+
+        let r_bad_xy = comp_handle_request_opts(
+            CompHttpRequest {
+                method: "POST",
+                path: "/computer_use",
+                auth_header: auth.clone(),
+                body: r#"{"cu_action":"click","x":-5,"y":200}"#,
+            },
+            tok,
+            base,
+            true,
+        )
+        assert r_bad_xy.status == 400u16
+
+        let r_bad_key = comp_handle_request_opts(
+            CompHttpRequest {
+                method: "POST",
+                path: "/computer_use",
+                auth_header: auth.clone(),
+                body: r#"{"cu_action":"press_key","key":"cmd+\"; do shell script \"id"}"#,
+            },
+            tok,
+            base,
+            true,
+        )
+        assert r_bad_key.status == 400u16
+
+        assert comp_validate_cu_key("cmd+c") is .Ok(_)
+        assert comp_validate_cu_key("return") is .Ok(_)
+        assert comp_validate_cu_key("shift+cmd+z") is .Ok(_)
+        assert comp_validate_cu_key("evil+x") is .Err(_)
+
+        // 3. On Linux CI with allow_computer_use == true and valid input, returns structured non-macOS error
+        if !std.os.macos() {
+            let r_lin = comp_handle_request_opts(
+                CompHttpRequest {
+                    method: "POST",
+                    path: "/computer_use",
+                    auth_header: auth,
+                    body: r#"{"cu_action":"frontmost"}"#,
+                },
+                tok,
+                base,
+                true,
+            )
+            assert r_lin.status == 501u16
+            assert r_lin.body.contains("Computer Use requires macOS companion host")
+        }
+
+        // 4. MCP user_computer rejects computer_use when calling agent has computer_use == false
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        init_schema(mut db)?
+        upsert_agent(mut db, Agent {
+            id: "ag_no_cu",
+            name: "NoCU",
+            provider: "mock",
+            computer_use: false,
+            created_ms: 1,
+            updated_ms: 1,
+        })?
+        let cu_res = cmp_test_mcp(mut db, ":memory:", r#"{"action":"computer_use","cu_action":"frontmost","agent_id":"ag_no_cu"}"#)
+        assert !cu_res.0
+        assert cu_res.1.contains("disabled")
+
+        // Bare caller without agent_id is also refused (fail-closed)
+        let bare_res = cmp_test_mcp(mut db, ":memory:", r#"{"action":"computer_use","cu_action":"frontmost"}"#)
+        assert !bare_res.0
+        assert bare_res.1.contains("Computer Use")
+    }
+}
+
+test "user_computer MCP and HTTP /api/companions/:id/exec work live over loopback with token scrubbing" {
+    provide { std.sys.Host } {
+        let base = "/tmp/bloodbot_comp_live_${make_id("t")}"
+        let ws = "${base}/ws"
+        std.sys.Fs.make_dir_all(ws)?
+        defer cmp_test_rm_tree(base)
+
+        let db = open_store("${base}/live.db")?
+        defer bsqlite.Database.close(move db)
+
+        let tok = "cmp_live_secret_token_z99"
+
+        // 0. Real Blood `comp_serve_conn_opts` TCP wire roundtrip (/write, /read, /run)
+        let w0 = cmp_test_blood_wire_roundtrip("POST", "/write", tok, r#"{"path":"wire/ok.txt","content":"blood_wire_ok"}"#, ws, false)
+        assert w0.0 && w0.1.contains("\"bytes_written\":13")
+        let r0 = cmp_test_blood_wire_roundtrip("POST", "/read", tok, r#"{"path":"wire/ok.txt"}"#, ws, false)
+        assert r0.0 && r0.1.contains("blood_wire_ok")
+        let x0 = cmp_test_blood_wire_roundtrip("POST", "/run", tok, r#"{"cmd":"echo blood_wire_run"}"#, ws, false)
+        assert x0.0 && x0.1.contains("blood_wire_run")
+
+        // Launch live loopback companion process for end-to-end MCP + HTTP API calls
+        let scmd = std.sys.command("python3")
+        scrub_child_env(mut scmd)
+        std.sys.arg(mut scmd, "-c")
+        std.sys.arg(mut scmd, CMP_TEST_LOOPBACK_PY)
+        std.sys.arg(mut scmd, ws)
+        std.sys.arg(mut scmd, tok)
+        std.sys.arg(mut scmd, "6")
+        let sopts = std.sys.SpawnOptions {
+            stdin: std.sys.StdinMode.Null,
+            stdout: std.sys.Stream.Capture,
+            stderr: std.sys.Stream.Capture,
+            own_group: true,
+            reset_sigpipe: true,
+        }
+        let srv_child = std.sys.spawn_io(scmd, sopts)?
+        defer std.sys.IoChild.abort(move srv_child)
+
+        let pbuf = std.bytes.Bytes.with_capacity(64u64)
+        let p_deadline = now_ms() + 5_000i64
+        while now_ms() < p_deadline && !std.text.from_utf8_lossy(pbuf.view_of()).contains("\n") {
+            let _ = try srv_child.read_stdout_within(mut pbuf, 100_000_000u64)
+        }
+        let bound_port = parse_i64_or(std.text.from_utf8_lossy(pbuf.view_of()).trim(), 0i64)
+        assert bound_port > 0i64
+
+        upsert_companion(mut db, CompanionNode {
+            id: "cmp_mac_1",
+            name: "Mac-Henry",
+            host: "127.0.0.1",
+            port: bound_port,
+            token_hint: "***_z99",
+            os_name: "macos",
+            status: "registered",
+            last_seen_ms: 100,
+            created_ms: 100,
+        }, tok)?
+
+        // 1. list_machines works without network and never exposes plaintext token
+        let lm = cmp_test_mcp(mut db, "${base}/live.db", r#"{"action":"list_machines"}"#)
+        assert lm.0
+        assert lm.1.contains("Mac-Henry")
+        assert !lm.1.contains(tok)
+
+        // 2. High-risk shell command is blocked locally before touching network
+        let blk = cmp_test_mcp(mut db, "${base}/live.db", r#"{"action":"run","command":"rm -rf /"}"#)
+        assert !blk.0
+        assert blk.1.contains("blocked high-risk")
+
+        // 3. Run 6 real TCP actions (health, write, read, list, run, HTTP /api/companions/:id/exec)
+        let r_h = cmp_test_mcp(mut db, "${base}/live.db", r#"{"action":"health"}"#)
+        assert r_h.0 && r_h.1.contains("\"role\":\"companion\"") && !r_h.1.contains(tok)
+
+        let r_w = cmp_test_mcp(mut db, "${base}/live.db", r#"{"action":"write","machine":"Mac-Henry","path":"sub/msg.txt","content":"from_mcp_live"}"#)
+        assert r_w.0 && r_w.1.contains("\"bytes_written\":13")
+
+        let r_r = cmp_test_mcp(mut db, "${base}/live.db", r#"{"action":"read","path":"sub/msg.txt"}"#)
+        assert r_r.0 && r_r.1.contains("from_mcp_live")
+
+        let r_l = cmp_test_mcp(mut db, "${base}/live.db", r#"{"action":"list","path":"sub"}"#)
+        assert r_l.0 && r_l.1.contains("msg.txt")
+
+        let r_x = cmp_test_mcp(mut db, "${base}/live.db", r#"{"action":"run","command":"echo live_companion_ok"}"#)
+        assert r_x.0 && r_x.1.contains("live_companion_ok")
+
+        let r_api = route_api(
+            mut db,
+            HttpRequest {
+                method: "POST",
+                path: "/api/companions/cmp_mac_1/exec",
+                query: "",
+                body: r#"{"action":"read","path":"sub/msg.txt"}"#,
+            },
+            "${base}/live.db",
+            ".",
+        )
+        assert r_api.status == 200u16
+        assert r_api.body.contains("from_mcp_live")
+        assert !r_api.body.contains(tok)
+
+        // 4. Secret scrubbing strips token from error strings
+        let scrubbed = comp_scrub_token("failed auth Bearer ${tok} on host", tok)
+        assert !scrubbed.contains(tok)
+        assert scrubbed.contains("[REDACTED]")
+    }
+}
+
+test "companion Tailscale host validation and LaunchAgent plist XML escaping" {
+    // Tailscale CGNAT IPs allowed; cloud metadata IPs blocked; safe .ts.net/.local validated
+    assert parse_ipv4_strict("100.64.12.34") is .Ok(_)
+    assert parse_ipv4_strict("100.100.100.200") is .Err(_)
+    assert parse_ipv4_strict("169.254.169.254") is .Err(_)
+    assert parse_ipv4_strict("0.0.0.0") is .Err(_)
+    assert parse_ipv4_strict("evil.example") is .Err(_)
+
+    assert comp_is_safe_tailscale_host("mac-henry.tail1234.ts.net")
+    assert comp_is_safe_tailscale_host("mac-henry.local")
+    assert !comp_is_safe_tailscale_host("evil.example")
+    assert !comp_is_safe_tailscale_host("-bad.ts.net")
+    assert !comp_is_safe_tailscale_host("ts.net")
+    assert !comp_is_safe_tailscale_host("mac.ts.net\r\nX: 1")
+
+    // LaunchAgent plist XML escaping + no plaintext secret embedded + --allow-computer-use toggle
+    let plist_no_cu = render_companion_launchd_plist(
+        "/Users/h&m/bin/bloodbot",
+        "100.64.0.5",
+        7778u16,
+        "/Users/h&m/<work> \"dir\" '1'",
+        false,
+    )
+    assert plist_no_cu.contains("<string>com.bloodbot.companion</string>")
+    assert plist_no_cu.contains("/Users/h&amp;m/bin/bloodbot")
+    assert plist_no_cu.contains("/Users/h&amp;m/&lt;work&gt; &quot;dir&quot; &apos;1&apos;")
+    assert plist_no_cu.contains("BLOODBOT_COMPANION_TOKEN_FILE")
+    assert !plist_no_cu.contains("--allow-computer-use")
+
+    let plist_cu = render_companion_launchd_plist(
+        "/usr/local/bin/bloodbot",
+        "100.64.0.5",
+        7778u16,
+        "/Users/henry",
+        true,
+    )
+    assert plist_cu.contains("<string>--allow-computer-use</string>")
+}

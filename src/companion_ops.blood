@@ -1,0 +1,640 @@
+namespace bloodbot
+
+// ---------------------------------------------------------------------------
+// Extended Companion Daemon Endpoints:
+//   POST /write         - workspace-jailed file write/append (symlink-safe)
+//   POST /screenshot    - argv-only screencapture/scrot/import (768 KB cap)
+//   POST /open          - strict https/http URL or jailed file open (zero shell)
+//   POST /computer_use  - opt-in gated macOS AppleScript/JXA desktop control
+// ---------------------------------------------------------------------------
+
+const COMP_MAX_SCREENSHOT_BYTES: u64 = 786_432u64
+const COMP_MAX_CU_TEXT_BYTES: u64 = 2048u64
+const COMP_MAX_CU_COORD: i64 = 16_384i64
+const COMP_MAX_CU_SCROLL: i64 = 1000i64
+const COMP_OPEN_MAX_LEN: u64 = 4096u64
+
+@derive(std.Json, Eq, Show)
+pub struct CompWritePayload {
+    pub ok: bool
+    pub path: str
+    pub bytes_written: i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CompScreenshotPayload {
+    pub ok: bool
+    pub mime: str
+    pub bytes: i64
+    pub data_base64: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CompOpenPayload {
+    pub ok: bool
+    pub target: str
+    pub kind: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CompCuResultPayload {
+    pub ok: bool
+    pub cu_action: str
+    pub os: str
+    pub output: str = ""
+    pub error: str = ""
+}
+
+pub struct CompCuReq {
+    pub cu_action: str = ""
+    pub x: i64 = -1i64
+    pub y: i64 = -1i64
+    pub text: str = ""
+    pub key: str = ""
+    pub delta_y: i64 = 0i64
+}
+
+pub fn comp_current_os() -> str {
+    if std.os.macos() { return "macos" }
+    if std.os.linux() { return "linux" }
+    "other"
+}
+
+priv fn comp_json_bool(body: str, key: str, fallback: bool) -> bool {
+    if body.is_empty() { return fallback }
+    let raw = std.bytes.of_str(body)
+    let cur = std.json.Cursor.new(raw.view_of())
+    try { cur.bool_or(key, fallback)? } catch { std.json.Bad { .. } => fallback }
+}
+
+priv fn comp_json_i64(body: str, key: str, fallback: i64) -> i64 {
+    if body.is_empty() { return fallback }
+    let raw = std.bytes.of_str(body)
+    let cur = std.json.Cursor.new(raw.view_of())
+    try { cur.i64_or(key, fallback)? } catch { std.json.Bad { .. } => fallback }
+}
+
+priv fn comp_is_symlink(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let _ = std.sys.Fs.read_link(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn comp_path_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn comp_remove_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove(path)
+}
+
+// ---------------------------------------------------------------------------
+// POST /write: Symlink-Safe Workspace Jail for New & Existing Files
+// ---------------------------------------------------------------------------
+
+priv fn comp_rel_segments(ws_norm: str, target_norm: str) -> Result<Vec<str>, str> {
+    if target_norm == ws_norm {
+        return .Err("cannot write directly to workspace root")
+    }
+    let rel = if ws_norm == "/" {
+        if target_norm.starts_with("/") { target_norm[1u64..target_norm.len()].clone() } else { target_norm.clone() }
+    } else if ws_norm == "." {
+        target_norm.clone()
+    } else {
+        let prefix = "${ws_norm}/"
+        if !target_norm.starts_with(prefix) { return .Err("path outside workspace") }
+        target_norm[prefix.len()..target_norm.len()].clone()
+    }
+    let out: Vec<str> = []
+    for seg in rel.split("/") {
+        if seg.is_empty() || seg == "." || seg == ".." || seg.contains("\0") {
+            return .Err("invalid path segment")
+        }
+        out.push(seg.clone())
+    }
+    if out.is_empty() { return .Err("path is empty") }
+    .Ok(out)
+}
+
+priv fn comp_resolve_existing_step(real_ws: str, next: str) -> Result<(str, bool), str> needs { std.sys.Fs } {
+    if comp_is_symlink(next) {
+        let real_next = try { std.sys.Fs.resolve(next)? } catch {
+            std.sys.IoError { .. } => return .Err("symlink resolves outside workspace or is dangling")
+        }
+        if !is_path_within_workspace(real_ws, real_next) {
+            return .Err("symlink resolves outside workspace")
+        }
+        return .Ok((real_next, false))
+    }
+    if !comp_path_exists(next) {
+        return .Ok((next.clone(), true))
+    }
+    let real_next = try { std.sys.Fs.resolve(next)? } catch {
+        std.sys.IoError { .. } => return .Err("ancestor path cannot be resolved")
+    }
+    if !is_path_within_workspace(real_ws, real_next) {
+        return .Err("path resolves outside workspace")
+    }
+    .Ok((real_next, false))
+}
+
+// Walk each path segment from canonicalized real_ws down to the leaf so that:
+//   - any existing ancestor or symlink is resolved and checked against real_ws,
+//   - any dangling symlink fails closed,
+//   - non-existent nested segments anchor onto the deepest canonicalized ancestor.
+pub fn comp_resolve_jailed_write_path(workspace: str, target: str) -> Result<(str, str), str> needs { std.sys.Fs } {
+    let (ws_norm, resolved, real_ws) = match comp_normalize_workspace_target(workspace, target) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let segs = match comp_rel_segments(ws_norm, resolved) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+
+    let cur = real_ws.clone()
+    let missing_seen = false
+    for seg in segs {
+        let next = std.path.join(cur, seg)
+        if missing_seen {
+            cur = next
+            continue
+        }
+        let (stepped, is_missing) = match comp_resolve_existing_step(real_ws, next) {
+            .Ok(pair) => pair
+            .Err(e) => return .Err(e)
+        }
+        cur = stepped
+        missing_seen = is_missing
+    }
+
+    if cur == real_ws || !is_path_within_workspace(real_ws, cur) {
+        return .Err("resolved target outside workspace")
+    }
+    .Ok((real_ws, cur))
+}
+
+priv fn comp_write_file_bytes(path: str, data: [u8], append: bool) -> Result<i64, str> needs { std.sys.Fs } {
+    let how = if append { std.sys.OpenHow.Append } else { std.sys.OpenHow.Truncate }
+    let fd = try {
+        std.sys.Fs.open(path, how)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("failed to open file for write: ${kind}")
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    try {
+        std.sys.Fs.write_all(fd, data)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("failed to write file: ${kind}")
+    }
+    .Ok(data.len.to_i64())
+}
+
+pub fn comp_handle_write(body: str, workspace: str) -> CompHttpResponse needs { std.sys.Fs } {
+    let path_raw = comp_json_str(body, "path", "").trim()
+    if path_raw.is_empty() {
+        return comp_resp_err(400u16, "path is required")
+    }
+    let content = comp_json_str(body, "content", "")
+    let append = comp_json_bool(body, "append", false)
+    let raw_bytes = std.bytes.of_str(content)
+    if raw_bytes.len() > COMP_MAX_BODY_BYTES {
+        return comp_resp_err(413u16, "content exceeds maximum write size")
+    }
+
+    let (real_ws, target_path) = match comp_resolve_jailed_write_path(workspace, path_raw) {
+        .Ok(p) => p
+        .Err(msg) => return comp_resp_err(403u16, msg)
+    }
+
+    let parent_dir = try { std.path.parent(target_path)? } catch { std.NotFound { .. } => return comp_resp_err(403u16, "invalid target parent") }
+    if !is_path_within_workspace(real_ws, parent_dir) {
+        return comp_resp_err(403u16, "parent directory outside workspace")
+    }
+    try {
+        std.sys.Fs.make_dir_all(parent_dir)?
+    } catch {
+        std.sys.IoError { kind, .. } => return comp_resp_err(500u16, "failed to create parent directories: ${kind}")
+    }
+
+    let real_parent = try { std.sys.Fs.resolve(parent_dir)? } catch {
+        std.sys.IoError { .. } => return comp_resp_err(403u16, "parent directory cannot be resolved")
+    }
+    if !is_path_within_workspace(real_ws, real_parent) {
+        return comp_resp_err(403u16, "parent symlink resolves outside workspace")
+    }
+
+    // Re-check final path against symlink races before opening.
+    if comp_is_symlink(target_path) {
+        let real_leaf = try { std.sys.Fs.resolve(target_path)? } catch {
+            std.sys.IoError { .. } => return comp_resp_err(403u16, "target symlink resolves outside workspace")
+        }
+        if !is_path_within_workspace(real_ws, real_leaf) {
+            return comp_resp_err(403u16, "target symlink resolves outside workspace")
+        }
+    }
+
+    match comp_write_file_bytes(target_path, raw_bytes.view_of(), append) {
+        .Ok(written) => comp_resp_json(200u16, "OK", std.json.encode(CompWritePayload {
+            ok: true,
+            path: target_path,
+            bytes_written: written,
+        }))
+        .Err(msg) => comp_resp_err(500u16, msg)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// POST /screenshot: Argv-Only Capture (macOS screencapture / Linux scrot|import)
+// ---------------------------------------------------------------------------
+
+priv fn comp_build_screenshot_cmd(tmp_path: str) -> Option<std.sys.Command> needs { std.sys.Fs, std.sys.Env } {
+    if std.os.macos() {
+        let cmd = std.sys.command("screencapture")
+        std.sys.arg(mut cmd, "-x")
+        std.sys.arg(mut cmd, "-t")
+        std.sys.arg(mut cmd, "png")
+        std.sys.arg(mut cmd, tmp_path)
+        return .Some(cmd)
+    }
+    if which_binary("scrot") is .Some(scrot_bin) {
+        let cmd = std.sys.command(scrot_bin)
+        std.sys.arg(mut cmd, tmp_path)
+        return .Some(cmd)
+    }
+    if which_binary("import") is .Some(imp_bin) {
+        let cmd = std.sys.command(imp_bin)
+        std.sys.arg(mut cmd, "-window")
+        std.sys.arg(mut cmd, "root")
+        std.sys.arg(mut cmd, tmp_path)
+        return .Some(cmd)
+    }
+    .None
+}
+
+pub fn comp_handle_screenshot() -> CompHttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let seed = std.sys.Fs.temp_seed("bbshot")
+    let tmp_path = "/tmp/bloodbot_comp_shot_${seed.0}_${seed.1}.png"
+    defer comp_remove_quiet(tmp_path)
+
+    let .Some(cmd) = comp_build_screenshot_cmd(tmp_path) else {
+        return comp_resp_err(501u16, "screenshot tool unavailable on ${comp_current_os()} (requires screencapture on macOS, or scrot/import on Linux)")
+    }
+    scrub_child_env(mut cmd)
+    std.sys.timeout(mut cmd, 15_000_000_000u64)
+
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { kind, .. } => return comp_resp_err(500u16, "screenshot command failed to start: ${kind}")
+    }
+    let ok_exit = match out.status {
+        .Code { code } => code == 0u8
+        .Signal { .. } | .Unknown => false
+    }
+    if !ok_exit || out.timed_out || !comp_path_exists(tmp_path) {
+        let detail = out.stderr.trim()
+        let msg = if detail.is_empty() { "screenshot capture failed (no display or permission denied)" } else { "screenshot capture failed: ${truncate_preview(detail, 200u64)}" }
+        return comp_resp_err(503u16, msg)
+    }
+
+    let png_bytes = try {
+        std.sys.Fs.read(tmp_path)?
+    } catch {
+        std.sys.IoError { kind, .. } => return comp_resp_err(500u16, "failed to read screenshot file: ${kind}")
+    }
+    if png_bytes.is_empty() {
+        return comp_resp_err(500u16, "captured screenshot is empty")
+    }
+    if png_bytes.len() > COMP_MAX_SCREENSHOT_BYTES {
+        return comp_resp_err(413u16, "screenshot exceeds 768 KB limit (${png_bytes.len()} bytes)")
+    }
+
+    let b64 = std.enc.base64_str(png_bytes.view_of(), std.enc.Base64.Standard)
+    comp_resp_json(200u16, "OK", std.json.encode(CompScreenshotPayload {
+        ok: true,
+        mime: "image/png",
+        bytes: png_bytes.len().to_i64(),
+        data_base64: b64,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// POST /open: Strict URL or Workspace-Jailed File Open (Argv-Only, Zero Shell)
+// ---------------------------------------------------------------------------
+
+priv fn comp_has_shell_meta(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 { return true }
+        if b == '`' || b == '$' || b == ';' || b == '|' || b == '<' || b == '>' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn comp_looks_like_scheme(s: str) -> bool {
+    if s.contains("://") { return true }
+    let colon: Option<u64> = try { .Some(s.find(":")?) } catch { NotFound { .. } => .None }
+    let .Some(ci) = colon else { return false }
+    if ci == 0u64 { return true }
+    for i in 0u64..ci {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '+' || b == '-' || b == '.'
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn comp_validate_open_target(workspace: str, raw_target: str) -> Result<(str, str), str> needs { std.sys.Fs } {
+    let tg = raw_target.trim()
+    if tg.is_empty() { return .Err("target is required") }
+    if tg.len() > COMP_OPEN_MAX_LEN { return .Err("target exceeds 4096 bytes") }
+    if tg.starts_with("-") { return .Err("target cannot start with '-'") }
+    if comp_has_shell_meta(tg) { return .Err("target contains disallowed control or shell metacharacters") }
+
+    if comp_looks_like_scheme(tg) {
+        if tg.contains(" ") || tg.contains("\t") || tg.contains("\"") || tg.contains("'") {
+            return .Err("URL contains disallowed whitespace or quotes")
+        }
+        let valid_url = match validate_browser_url(tg) {
+            .Ok(u) => u
+            .Err(e) => return .Err(e)
+        }
+        return .Ok((valid_url, "url"))
+    }
+
+    if tg.contains("&") || tg.contains("\"") || tg.contains("'") {
+        return .Err("file path contains disallowed characters")
+    }
+    let real_path = match comp_resolve_jailed_path(workspace, tg) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    if real_path.starts_with("-") { return .Err("resolved path cannot start with '-'") }
+    .Ok((real_path, "file"))
+}
+
+pub fn comp_handle_open(body: str, workspace: str) -> CompHttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let raw_target = comp_json_str(body, "target", "")
+    let (target, kind) = match comp_validate_open_target(workspace, raw_target) {
+        .Ok(p) => p
+        .Err(msg) => return comp_resp_err(400u16, msg)
+    }
+
+    let opener = if std.os.macos() {
+        "open"
+    } else {
+        match which_binary("xdg-open") {
+            .Some(b) => b
+            .None => return comp_resp_err(501u16, "no opener binary available (requires open on macOS or xdg-open on Linux)")
+        }
+    }
+    let cmd = std.sys.command(opener)
+    std.sys.arg(mut cmd, target)
+    scrub_child_env(mut cmd)
+    std.sys.timeout(mut cmd, 10_000_000_000u64)
+
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { kind, .. } => return comp_resp_err(500u16, "failed to launch opener: ${kind}")
+    }
+    let ok_exit = match out.status {
+        .Code { code } => code == 0u8
+        .Signal { .. } | .Unknown => false
+    }
+    if !ok_exit || out.timed_out {
+        let detail = out.stderr.trim()
+        let msg = if detail.is_empty() { "opener exited with error" } else { "opener failed: ${truncate_preview(detail, 200u64)}" }
+        return comp_resp_err(500u16, msg)
+    }
+    comp_resp_json(200u16, "OK", std.json.encode(CompOpenPayload {
+        ok: true,
+        target: target,
+        kind: kind,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// POST /computer_use: Strictly Opt-In, Argv-Only macOS Control
+// ---------------------------------------------------------------------------
+
+priv fn comp_key_code(name: str) -> Option<i64> {
+    if name == "return" || name == "enter" { return .Some(36i64) }
+    if name == "tab" { return .Some(48i64) }
+    if name == "space" { return .Some(49i64) }
+    if name == "delete" || name == "backspace" { return .Some(51i64) }
+    if name == "escape" || name == "esc" { return .Some(53i64) }
+    if name == "home" { return .Some(115i64) }
+    if name == "pageup" { return .Some(116i64) }
+    if name == "end" { return .Some(119i64) }
+    if name == "pagedown" { return .Some(121i64) }
+    if name == "left" { return .Some(123i64) }
+    if name == "right" { return .Some(124i64) }
+    if name == "down" { return .Some(125i64) }
+    if name == "up" { return .Some(126i64) }
+    .None
+}
+
+priv fn comp_modifier_expr(part: str) -> Option<str> {
+    if part == "cmd" || part == "command" { return .Some("command down") }
+    if part == "ctrl" || part == "control" { return .Some("control down") }
+    if part == "alt" || part == "option" { return .Some("option down") }
+    if part == "shift" { return .Some("shift down") }
+    .None
+}
+
+priv fn comp_is_single_key_char(s: str) -> bool {
+    if s.len() != 1u64 { return false }
+    let b = s.byte(0u64)
+    (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+}
+
+// Returns (applescript_modifier_list, normalized_key) or error.
+pub fn comp_validate_cu_key(raw: str) -> Result<(str, str), str> {
+    let norm = std.text.ascii_lower_str(raw.trim())
+    if norm.is_empty() || norm.len() > 40u64 { return .Err("key is empty or too long") }
+    let parts = norm.split("+")
+    if parts.is_empty() || parts.len() > 4u64 { return .Err("invalid key specification") }
+    let mods: Vec<str> = []
+    let last_idx = parts.len() - 1u64
+    for i in 0u64..last_idx {
+        let .Some(m) = comp_modifier_expr(parts[i].trim()) else {
+            return .Err("unsupported key modifier: ${parts[i]}")
+        }
+        mods.push(m)
+    }
+    let key_part = parts[last_idx].trim()
+    if comp_key_code(key_part).is_none() && !comp_is_single_key_char(key_part) {
+        return .Err("unsupported key: ${key_part}")
+    }
+    .Ok((std.text.join(mods, ", "), key_part))
+}
+
+pub fn comp_validate_cu_req(body: str) -> Result<CompCuReq, str> {
+    let act = std.text.ascii_lower_str(comp_json_str(body, "cu_action", "").trim())
+    if act != "frontmost" && act != "list_windows" && act != "screenshot"
+        && act != "click" && act != "type" && act != "press_key" && act != "scroll" {
+        return .Err("unsupported cu_action: ${act}")
+    }
+    let req = CompCuReq {
+        cu_action: act.clone(),
+        x: comp_json_i64(body, "x", -1i64),
+        y: comp_json_i64(body, "y", -1i64),
+        text: comp_json_str(body, "text", ""),
+        key: comp_json_str(body, "key", ""),
+        delta_y: comp_json_i64(body, "delta_y", 0i64),
+    }
+    if act == "click" {
+        if req.x < 0i64 || req.x > COMP_MAX_CU_COORD || req.y < 0i64 || req.y > COMP_MAX_CU_COORD {
+            return .Err("click requires valid x and y coordinates in 0..16384")
+        }
+    } else if act == "type" {
+        if req.text.is_empty() || req.text.len() > COMP_MAX_CU_TEXT_BYTES || req.text.contains("\0") {
+            return .Err("type requires non-empty text <= 2048 bytes without null bytes")
+        }
+    } else if act == "press_key" {
+        match comp_validate_cu_key(req.key) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(e)
+        }
+    } else if act == "scroll" {
+        if req.delta_y == 0i64 || req.delta_y < (0i64 - COMP_MAX_CU_SCROLL) || req.delta_y > COMP_MAX_CU_SCROLL {
+            return .Err("scroll requires non-zero delta_y in -1000..1000")
+        }
+        if (req.x >= 0i64 && req.x > COMP_MAX_CU_COORD) || (req.y >= 0i64 && req.y > COMP_MAX_CU_COORD) {
+            return .Err("scroll coordinates out of range 0..16384")
+        }
+    }
+    .Ok(req)
+}
+
+priv fn comp_run_osascript(lang: str, scripts: [str], argv_vals: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Process } {
+    let cmd = std.sys.command("osascript")
+    if !lang.is_empty() {
+        std.sys.arg(mut cmd, "-l")
+        std.sys.arg(mut cmd, lang)
+    }
+    for s in scripts {
+        std.sys.arg(mut cmd, "-e")
+        std.sys.arg(mut cmd, s)
+    }
+    if !argv_vals.is_empty() {
+        std.sys.arg(mut cmd, "--")
+        for a in argv_vals {
+            std.sys.arg(mut cmd, a)
+        }
+    }
+    scrub_child_env(mut cmd)
+    std.sys.timeout(mut cmd, 10_000_000_000u64)
+
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("failed to execute osascript: ${kind}")
+    }
+    let ok_exit = match out.status {
+        .Code { code } => code == 0u8
+        .Signal { .. } | .Unknown => false
+    }
+    if !ok_exit || out.timed_out {
+        let msg = out.stderr.trim()
+        return .Err(if msg.is_empty() { "osascript execution failed" } else { truncate_preview(msg, 240u64) })
+    }
+    .Ok(out.stdout.trim())
+}
+
+// Static JXA scripts: untrusted coordinates / deltas arrive strictly via argv.
+priv const COMP_JXA_CLICK: str = "ObjC.import('CoreGraphics'); function run(argv) { var pt = {x: Number(argv[0]), y: Number(argv[1])}; var d = $.CGEventCreateMouseEvent($(), $.kCGEventLeftMouseDown, pt, $.kCGMouseButtonLeft); var u = $.CGEventCreateMouseEvent($(), $.kCGEventLeftMouseUp, pt, $.kCGMouseButtonLeft); $.CGEventPost($.kCGHIDEventTap, d); $.CGEventPost($.kCGHIDEventTap, u); return 'clicked'; }"
+priv const COMP_JXA_SCROLL: str = "ObjC.import('CoreGraphics'); function run(argv) { var dy = parseInt(argv[0], 10); var ev = $.CGEventCreateScrollWheelEvent($(), $.kCGScrollEventUnitLine, 1, dy); $.CGEventPost($.kCGHIDEventTap, ev); return 'scrolled'; }"
+
+priv fn comp_exec_macos_press_key(key_raw: str) -> Result<str, str> needs { std.sys.Env, std.sys.Process } {
+    let (mods, key_part) = match comp_validate_cu_key(key_raw) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    let using_clause = if mods.is_empty() { "" } else { " using {${mods}}" }
+    if comp_key_code(key_part) is .Some(code) {
+        let stmt = "tell application \"System Events\" to key code (item 1 of argv as integer)${using_clause}"
+        let scripts: Vec<str> = ["on run argv", stmt, "end run"]
+        let argv: Vec<str> = [std.text.show(code)]
+        return comp_run_osascript("", scripts.view_of(), argv.view_of())
+    }
+    let stmt = "tell application \"System Events\" to keystroke (item 1 of argv)${using_clause}"
+    let scripts: Vec<str> = ["on run argv", stmt, "end run"]
+    let argv: Vec<str> = [key_part]
+    comp_run_osascript("", scripts.view_of(), argv.view_of())
+}
+
+priv fn comp_exec_macos_cu(req: CompCuReq) -> Result<str, str> needs { std.sys.Env, std.sys.Process } {
+    if req.cu_action == "frontmost" {
+        let scripts: Vec<str> = ["tell application \"System Events\" to get name of first application process whose frontmost is true"]
+        let empty: Vec<str> = []
+        return comp_run_osascript("", scripts.view_of(), empty.view_of())
+    }
+    if req.cu_action == "list_windows" {
+        let scripts: Vec<str> = ["tell application \"System Events\" to get {name, title of every window} of every application process whose visible is true"]
+        let empty: Vec<str> = []
+        return comp_run_osascript("", scripts.view_of(), empty.view_of())
+    }
+    if req.cu_action == "type" {
+        let scripts: Vec<str> = ["on run argv", "tell application \"System Events\" to keystroke (item 1 of argv)", "end run"]
+        let argv: Vec<str> = [req.text.clone()]
+        return comp_run_osascript("", scripts.view_of(), argv.view_of())
+    }
+    if req.cu_action == "press_key" {
+        return comp_exec_macos_press_key(req.key)
+    }
+    if req.cu_action == "click" {
+        let scripts: Vec<str> = [COMP_JXA_CLICK]
+        let argv: Vec<str> = [std.text.show(req.x), std.text.show(req.y)]
+        return comp_run_osascript("JavaScript", scripts.view_of(), argv.view_of())
+    }
+    let scripts: Vec<str> = [COMP_JXA_SCROLL]
+    let argv: Vec<str> = [std.text.show(req.delta_y)]
+    comp_run_osascript("JavaScript", scripts.view_of(), argv.view_of())
+}
+
+pub fn comp_handle_computer_use(body: str, allow_computer_use: bool) -> CompHttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if !allow_computer_use {
+        return comp_resp_err(403u16, "computer_use is disabled on this companion (start with --allow-computer-use to enable)")
+    }
+    let req = match comp_validate_cu_req(body) {
+        .Ok(r) => r
+        .Err(msg) => return comp_resp_err(400u16, msg)
+    }
+    if req.cu_action == "screenshot" {
+        return comp_handle_screenshot()
+    }
+    let os_name = comp_current_os()
+    if !std.os.macos() {
+        return comp_resp_json(501u16, "Not Implemented", std.json.encode(CompCuResultPayload {
+            ok: false,
+            cu_action: req.cu_action,
+            os: os_name,
+            output: "",
+            error: "Computer Use requires macOS companion host",
+        }))
+    }
+    match comp_exec_macos_cu(req) {
+        .Ok(out) => comp_resp_json(200u16, "OK", std.json.encode(CompCuResultPayload {
+            ok: true,
+            cu_action: req.cu_action,
+            os: os_name,
+            output: out,
+            error: "",
+        }))
+        .Err(err) => comp_resp_json(500u16, "Internal Server Error", std.json.encode(CompCuResultPayload {
+            ok: false,
+            cu_action: req.cu_action,
+            os: os_name,
+            output: "",
+            error: err,
+        }))
+    }
+}
