@@ -4,5 +4,17 @@ Package {
     entry: "bloodbot.main"
     toolchain: "0.0.23"
     caps: [.Fs, .Env, .Stdio, .Clock, .Process, .Net, .Random, .Scheduler]
-    deps: [Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }, Dep { name: "semver", source: .Blood }, Dep { name: "yaml", source: .Blood }, Dep { name: "mcp", source: .Blood }, Dep { name: "clot.lib", source: .Git { url: "https://github.com/henriquemeireles7/clot.git", rev: "dc0518b85e0a7b4e751ab5a9970c26e543787268", path: "lib" } }]
+    deps: [
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] },
+        Dep { name: "semver", source: .Blood },
+        Dep { name: "yaml", source: .Blood },
+        Dep { name: "mcp", source: .Blood },
+        Dep { name: "clot.lib", source: .Git { url: "https://github.com/henriquemeireles7/clot.git", tag: "v0.10.1", path: "lib" } },
+        Dep { name: "bloodkit.http", source: .Git { url: "https://github.com/henriquemeireles7/bloodkit.git", tag: "v0.1.1", path: "packages/http" }, caps: [.Net, .Clock, .Random, .Scheduler] },
+        Dep { name: "bloodkit.sqlite", source: .Git { url: "https://github.com/henriquemeireles7/bloodkit.git", tag: "v0.1.1", path: "packages/sqlite" }, caps: [.Fs, .Clock, .Random, .Stdio] },
+        Dep { name: "bloodkit.mcp", source: .Git { url: "https://github.com/henriquemeireles7/bloodkit.git", tag: "v0.1.1", path: "packages/mcp" }, caps: [.Stdio] },
+        Dep { name: "bloodkit.resilience", source: .Git { url: "https://github.com/henriquemeireles7/bloodkit.git", tag: "v0.1.1", path: "packages/resilience" }, caps: [.Clock, .Fs, .Random, .Stdio] },
+        Dep { name: "bloodkit.vault", source: .Git { url: "https://github.com/henriquemeireles7/bloodkit.git", tag: "v0.1.1", path: "packages/vault" }, caps: [.Fs, .Random] },
+        Dep { name: "bloodkit.proc", source: .Git { url: "https://github.com/henriquemeireles7/bloodkit.git", tag: "v0.1.1", path: "packages/proc" }, caps: [.Fs, .Env, .Process, .Clock] },
+    ]
 }

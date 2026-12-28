@@ -357,3 +357,42 @@ test "security: deep audit blocks SSRF bypasses, dashboard XSS bypasses, workspa
         assert srv_guard(HttpRequest { method: "GET", path: "/sites/sec-site/", query: "", host_header: "127.0.0.1:7777" }, scache) is .None
     }
 }
+
+test "security: bloodkit adoption hardens homoglyphs, Four-Stops approvals, SSE framing, vault symlinks, and env scrubbing" {
+    // Homoglyph & ZWSP command-risk normalization via bloodkit.mcp
+    assert classify_command_risk("r\u{200B}m -rf /") == "high"
+    assert classify_command_risk("\u{0441}hmod -R 777 /") == "high"
+    // SSE event name CRLF injection sanitized via bloodkit.http
+    let sse = http_sse("pulse\r\nevent: pwn", "{\"ok\":true}")
+    assert !sse.body.contains("\r\nevent: pwn")
+    // Secret redaction via bloodkit.vault
+    let env = LoginSecretEnvelope { password: "pw1", totp_secret: "totp1" }
+    let scrubbed = login_scrub_both("err pw1 Bearer abcdef123456 sk_live_secret123456", env)
+    assert !scrubbed.contains("pw1") && !scrubbed.contains("abcdef123456") && !scrubbed.contains("sk_live_secret123456")
+    // Sensitive env scrubbing via bloodkit.proc
+    assert is_scrubbed_child_env("AWS_SECRET_ACCESS_KEY")
+    assert is_scrubbed_child_env("STRIPE_SECRET_KEY")
+    assert is_scrubbed_child_env("LD_PRELOAD")
+
+    provide { std.sys.Host } {
+        // Four-Stops money gate escalates approvals to high risk
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        let r_pay = route_api(mut db, HttpRequest { method: "POST", path: "/api/approvals", query: "", body: r#"{"title":"Issue Stripe refund","kind":"action","risk":"low"}"# }, ":memory:", ".")
+        assert r_pay.status == 200u16 && r_pay.body.contains("\"risk\":\"high\"")
+        let raw_mcp = std.bytes.of_str(r#"{"title":"Raise ad budget","risk":"low"}"#)
+        let m_pay = call_mcp_tool_ask_approval(mut db, .Some(std.json.Cursor.new(raw_mcp.view_of())), 100)
+        assert m_pay.0 && m_pay.1.contains("\"risk\":\"high\"")
+        // Vault key path rejects symlinks fail-closed via bloodkit.vault
+        let base = "/tmp/bloodbot_sec_vlt_${make_id("d")}"
+        std.sys.Fs.make_dir_all(base)?
+        defer sec_rm_tree(base)
+        std.sys.write_text("${base}/real.key", "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff")?
+        let ln = std.sys.command("ln")
+        std.sys.arg(mut ln, "-s")
+        std.sys.arg(mut ln, "${base}/real.key")
+        std.sys.arg(mut ln, "${base}/link.key")
+        let _ = std.sys.Process.run_status(ln)?
+        assert v04_read_key("${base}/link.key").is_none()
+    }
+}

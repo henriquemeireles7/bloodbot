@@ -34,6 +34,8 @@ priv fn v04_vault_key_path() -> str needs { std.sys.Env } {
 }
 
 priv fn v04_read_key(key_path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let path_ok: bool = try { bloodkit.vault.validate_vault_path(key_path)?; true } catch { _ => false }
+    if !path_ok { return .None }
     try {
         let raw = std.sys.Fs.read_text(key_path)?
         let decoded = std.enc.hex_decode_vec(raw.trim())?
@@ -45,6 +47,8 @@ priv fn v04_read_key(key_path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
 
 // The key file is created 0600 and exclusively, before any key byte lands in it.
 priv fn v04_write_key_file(key_path: str, hex: str) -> bool needs { std.sys.Fs } {
+    let path_ok: bool = try { bloodkit.vault.validate_vault_path(key_path)?; true } catch { _ => false }
+    if !path_ok { return false }
     try {
         let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(key_path), std.sys.OpenHow.ReadWriteCreateNew, 0o600u32)?
         let body = std.bytes.of_str("${hex}\n")

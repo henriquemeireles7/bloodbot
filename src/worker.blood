@@ -419,7 +419,7 @@ priv fn wrk_save_pid(mut db: bsqlite.Database, run_id: str, pid: i64) needs { st
     }
 }
 
-priv fn wrk_open(db_path: str) -> Result<bsqlite.Database, str> needs { std.sys.Fs, std.sys.Clock } {
+priv fn wrk_open(db_path: str) -> Result<bsqlite.Database, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let attempt: i64 = 0
     match move try open_store_retry(db_path) {
         .Ok(db) => .Ok(move db)
@@ -443,7 +443,7 @@ priv fn wrk_safe_key(raw: str) -> str {
 }
 
 // Lock key: the run's thread (or the run itself when it has none yet).
-priv fn wrk_lock_key(db_path: str, run_id: str) -> str needs { std.sys.Fs } {
+priv fn wrk_lock_key(db_path: str, run_id: str) -> str needs { std.sys.Fs, std.sys.Random } {
     let tid: str = try {
         let db = open_store_ro(db_path)?
         let run_opt = try get_active_run(mut db, run_id)

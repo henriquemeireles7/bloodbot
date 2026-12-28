@@ -1,6 +1,6 @@
 namespace bloodbot
 
-priv fn hubtest_open_isolated(tag: str) -> (bsqlite.Database, str) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+priv fn hubtest_open_isolated(tag: str) -> (bsqlite.Database, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
     let seed = std.sys.Fs.temp_seed(tag)
     let path = "/tmp/bloodbot_hub_${tag}_${seed.0}_${seed.1}.db"
     let db = open_ready_db(path)?

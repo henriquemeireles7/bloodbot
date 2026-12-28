@@ -479,21 +479,17 @@ pub fn u64_to_hex(v: u64) -> str {
     std.text.from_utf8_lossy(out.view_of())
 }
 
-pub fn sql_text(s: str) -> bsqlite.OwnedVal {
-    bsqlite.OwnedVal.Text(std.bytes.of_str(s))
-}
+@inline
+pub fn sql_text(s: str) -> bsqlite.OwnedVal { bloodkit.sqlite.sql_text(s) }
 
-pub fn sql_int(v: i64) -> bsqlite.OwnedVal {
-    bsqlite.OwnedVal.Int(v)
-}
+@inline
+pub fn sql_int(v: i64) -> bsqlite.OwnedVal { bloodkit.sqlite.sql_int(v) }
 
-pub fn sql_real(v: f64) -> bsqlite.OwnedVal {
-    bsqlite.OwnedVal.Real(v)
-}
+@inline
+pub fn sql_real(v: f64) -> bsqlite.OwnedVal { bloodkit.sqlite.sql_real(v) }
 
-pub fn sql_bool(v: bool) -> bsqlite.OwnedVal {
-    if v { bsqlite.OwnedVal.Int(1) } else { bsqlite.OwnedVal.Int(0) }
-}
+@inline
+pub fn sql_bool(v: bool) -> bsqlite.OwnedVal { bloodkit.sqlite.sql_bool(v) }
 
 pub fn val_to_str(v: bsqlite.OwnedVal) -> str {
     match v {
@@ -505,53 +501,17 @@ pub fn val_to_str(v: bsqlite.OwnedVal) -> str {
     }
 }
 
-pub fn val_to_i64(v: bsqlite.OwnedVal) -> i64 {
-    match v {
-        .Int(n) => n
-        .Real(f) => f.to_i64()
-        .Text(bs) => {
-            let s = std.text.from_utf8_lossy(bs.view_of())
-            try { std.num.parse_i64(s)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
-        }
-        .Null | .Blob(_) => 0
-    }
-}
+@inline
+pub fn row_str(row: bsqlite.OutRow, idx: u64) -> str { bloodkit.sqlite.row_str(row, idx) }
 
-pub fn val_to_f64(v: bsqlite.OwnedVal) -> f64 {
-    match v {
-        .Real(f) => f
-        .Int(n) => n.to_f64()
-        .Text(bs) => {
-            let s = std.text.from_utf8_lossy(bs.view_of())
-            try { std.num.parse_f64(s)? } catch { std.Malformed { .. } => 0.0 }
-        }
-        .Null | .Blob(_) => 0.0
-    }
-}
+@inline
+pub fn row_i64(row: bsqlite.OutRow, idx: u64) -> i64 { bloodkit.sqlite.row_i64(row, idx) }
 
-pub fn val_to_bool(v: bsqlite.OwnedVal) -> bool {
-    val_to_i64(v) != 0
-}
+@inline
+pub fn row_f64(row: bsqlite.OutRow, idx: u64) -> f64 { bloodkit.sqlite.row_f64(row, idx) }
 
-pub fn row_str(row: bsqlite.OutRow, idx: u64) -> str {
-    if idx >= row.vals.len() { return "" }
-    val_to_str(row.vals[idx])
-}
-
-pub fn row_i64(row: bsqlite.OutRow, idx: u64) -> i64 {
-    if idx >= row.vals.len() { return 0 }
-    val_to_i64(row.vals[idx])
-}
-
-pub fn row_f64(row: bsqlite.OutRow, idx: u64) -> f64 {
-    if idx >= row.vals.len() { return 0.0 }
-    val_to_f64(row.vals[idx])
-}
-
-pub fn row_bool(row: bsqlite.OutRow, idx: u64) -> bool {
-    if idx >= row.vals.len() { return false }
-    val_to_bool(row.vals[idx])
-}
+@inline
+pub fn row_bool(row: bsqlite.OutRow, idx: u64) -> bool { bloodkit.sqlite.row_bool(row, idx) }
 
 pub fn default_home_dir() -> str needs { std.sys.Env } {
     std.sys.Env.var("HOME") ?? "/tmp"

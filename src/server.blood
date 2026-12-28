@@ -61,14 +61,13 @@ pub fn http_json(status: u16, status_text: str, body: str) -> HttpResponse {
 }
 
 pub fn http_error(status: u16, msg: str) -> HttpResponse {
-    let text = match status { 400u16 => "Bad Request", 401u16 => "Unauthorized", 403u16 => "Forbidden", 404u16 => "Not Found", 405u16 => "Method Not Allowed", 408u16 => "Request Timeout", 413u16 => "Payload Too Large", _ => "Internal Server Error" }
-    http_json(status, text, std.json.encode(ErrorPayload { ok: false, error: msg.clone() }))
+    http_json(status, bloodkit.http.status_reason(status), std.json.encode(ErrorPayload { ok: false, error: msg.clone() }))
 }
 
 priv fn ok_json<T: std.Json>(val: T) -> HttpResponse { http_json(200u16, "OK", std.json.encode(val)) }
 
 priv fn http_sse(event_name: str, data_json: str) -> HttpResponse {
-    HttpResponse { status: 200u16, status_text: "OK", content_type: "text/event-stream; charset=utf-8", body: "retry: 3000\nevent: ${event_name}\ndata: ${data_json}\n\n", is_sse: true }
+    HttpResponse { status: 200u16, status_text: "OK", content_type: "text/event-stream; charset=utf-8", body: "retry: 3000\n${bloodkit.http.encode_sse_event(event_name, data_json, "")}", is_sse: true }
 }
 
 const SEC_HEADERS: str = "X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'\r\n" // clot-ok: Mission Control SPA uses escaped inline handlers on localhost
@@ -99,90 +98,49 @@ priv fn send_http_response(conn: std.os.Fd, res: HttpResponse, keep_alive: bool)
 // ---------------------------------------------------------------------------
 
 pub fn parse_ipv4(host: str) -> std.sys.Ipv4Addr {
-    let h = host.trim()
-    if h.is_empty() || h == "localhost" || h == "127.0.0.1" { return std.sys.Ipv4Addr { addr: 0x7f00_0001u32 } }
-    if h == "0.0.0.0" { return std.sys.Ipv4Addr { addr: 0u32 } }
-    let parts = h.split(".")
-    if parts.len() != 4u64 { return std.sys.Ipv4Addr { addr: 0x7f00_0001u32 } }
-    let acc: u32 = 0u32
-    for p in parts {
-        let oct = try { std.num.parse_u64(p.trim())? } catch { std.Malformed { .. } | std.Overflow { .. } => return std.sys.Ipv4Addr { addr: 0x7f00_0001u32 } }
-        if oct > 255u64 { return std.sys.Ipv4Addr { addr: 0x7f00_0001u32 } }
-        acc = (acc << 8u32) | oct.to_u32()
-    }
-    std.sys.Ipv4Addr { addr: acc }
-}
-
-priv fn hex_nibble(b: u8) -> Option<u8> {
-    if b >= '0' && b <= '9' { return .Some(b - '0') }
-    if b >= 'a' && b <= 'f' { return .Some(10u8 + (b - 'a')) }
-    if b >= 'A' && b <= 'F' { return .Some(10u8 + (b - 'A')) }
-    .None
+    bloodkit.http.parse_bind_ipv4(host)
 }
 
 pub fn url_decode(s: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(s.len())
-    let i: u64 = 0u64
-    let n = s.len()
-    while i < n {
-        let b = s.byte(i)
-        if b == '+' { out.push_byte(' '); i += 1u64 }
-        else if b == '%' && i + 2u64 < n {
-            let decoded = false
-            if hex_nibble(s.byte(i + 1u64)) is .Some(h) {
-                if hex_nibble(s.byte(i + 2u64)) is .Some(l) { out.push_byte((h << 4u8) | l); i += 3u64; decoded = true }
-            }
-            if !decoded { out.push_byte('%'); i += 1u64 }
-        } else { out.push_byte(b); i += 1u64 }
-    }
-    std.text.from_utf8_lossy(out.view_of())
+    bloodkit.http.url_decode(s)
 }
 
 pub fn query_param(query: str, key: str) -> str {
     if query.is_empty() || key.is_empty() { return "" }
-    for pair in query.split("&") {
-        if pair.is_empty() { continue }
-        let eq_opt: Option<u64> = try { .Some(pair.find("=")?) } catch { NotFound { .. } => .None }
-        if eq_opt is .Some(eq) {
-            if url_decode(pair[0u64..eq].clone()) == key { return url_decode(pair[(eq + 1u64)..pair.len()].clone()) }
-        } else if url_decode(pair) == key { return "1" }
+    let val = bloodkit.http.query_param(query, key)
+    if !val.is_empty() { return val }
+    let bs: [u8] = query
+    let pos: u64 = 0u64
+    while pos < bs.len {
+        let amp = hdr_find_byte(bs, pos, bs.len, '&')
+        if amp > pos && hdr_find_byte(bs, pos, amp, '=') == amp && bloodkit.http.url_decode(query[pos..amp].clone()) == key {
+            return "1"
+        }
+        pos = if amp < bs.len { amp + 1u64 } else { bs.len }
     }
     ""
 }
 
+@inline
 priv fn ascii_lower_str(s: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(s.len())
-    for i in 0u64..s.len() { out.push_byte(std.text.ascii_lower(s.byte(i))) }
-    std.text.from_utf8_lossy(out.view_of())
-}
-
-priv fn build_http_request(hdr_block: str, move meta: HeaderMeta, body: str) -> Option<HttpRequest> {
-    let lines = hdr_block.lines()
-    if lines.is_empty() { return .None }
-    let parts = lines[0u64].trim().split(" ")
-    if parts.len() < 2u64 { return .None }
-    let target = parts[1u64].trim()
-    let q_opt: Option<u64> = try { .Some(target.find("?")?) } catch { NotFound { .. } => .None }
-    let raw_path = if q_opt is .Some(qi) { target[0u64..qi].clone() } else { target.clone() }
-    let query = if q_opt is .Some(qi) { target[(qi + 1u64)..target.len()].clone() } else { "" }
-    let is_http11 = parts.len() >= 3u64 && parts[2u64].trim() == "HTTP/1.1"
-    let ka = if meta.conn_close { false } else if is_http11 { true } else { meta.conn_keep }
-    .Some(HttpRequest { method: parts[0u64].trim(), path: url_decode(raw_path), query: query, auth_header: meta.auth, host_header: meta.host, origin_header: meta.origin, referer_header: meta.referer, fetch_site: meta.fetch_site, if_none_match: meta.inm, accept_gzip: meta.gzip, keep_alive: ka, content_length: meta.clen, body: body.clone() })
+    bloodkit.http.ascii_lower_str(s)
 }
 
 pub fn parse_http_request(raw: str) -> Option<HttpRequest> {
-    if raw.is_empty() { return .None }
-    let sep_pos: u64 = try { raw.find("\r\n\r\n")? } catch { NotFound { .. } => return .None }
-    let hdr_block = raw[0u64..sep_pos].clone()
-    let meta = parse_headers_meta(hdr_block)
-    if meta.bad || meta.too_large { return .None }
-    let body_start = sep_pos + 4u64
-    let body = if body_start < raw.len() {
-        let rem = raw.len() - body_start
-        let take = if meta.clen > 0u64 && rem > meta.clen { meta.clen } else { rem }
-        raw[body_start..raw.floor_char_boundary(body_start + take)].clone()
-    } else { "" }
-    build_http_request(hdr_block, move meta, body)
+    match bloodkit.http.parse_request_with_limits(raw, MAX_HTTP_HEADER_BYTES, MAX_HTTP_BODY_BYTES) {
+        .Err(_) => .None
+        .Ok(r) => {
+            let inm = bloodkit.http.get_header(r, "if-none-match")
+            let ae = bloodkit.http.ascii_lower_str(bloodkit.http.get_header(r, "accept-encoding"))
+            .Some(HttpRequest {
+                method: r.method, path: r.path, query: r.query,
+                auth_header: r.auth_header, host_header: r.host,
+                origin_header: r.origin, referer_header: r.referer, fetch_site: r.fetch_site,
+                if_none_match: inm, accept_gzip: !ae.is_empty() && accepts_gzip(ae),
+                keep_alive: r.keep_alive, content_length: r.content_length, body: r.body,
+            })
+        }
+    }
 }
 
 const HTTP_READ_TIMEOUT_MS: i64 = 5_000
@@ -191,18 +149,17 @@ priv fn validate_http_head(fd: std.os.Fd, hdr_block: str, buf_len: u64, hdr_end:
     let meta = parse_headers_meta(hdr_block)
     if meta.too_large { return .Err(http_error(413u16, "Request body exceeds 8 MB limit")) }
     if meta.bad { return .Err(http_error(400u16, "Malformed or unsupported HTTP headers")) }
-    if build_http_request(hdr_block, meta.clone(), "") is .Some(pre_req) {
-        if srv_guard(pre_req, cache) is .Some(denied) { return .Err(denied) }
+    if meta.clen > 0u64 {
+        let pre = HttpRequest {
+            method: meta.method.clone(), path: meta.path.clone(), query: "",
+            auth_header: meta.auth.clone(), host_header: meta.host.clone(),
+            origin_header: meta.origin.clone(), referer_header: meta.referer.clone(),
+            fetch_site: meta.fetch_site.clone(),
+        }
+        if srv_guard(pre, cache) is .Some(denied) { return .Err(denied) }
     }
     s04_send_continue(fd, hdr_block, buf_len < hdr_end + meta.clen)
     .Ok(meta)
-}
-
-priv fn extract_http_body(buf: std.bytes.Bytes, hdr_end: u64, clen: u64) -> str {
-    if hdr_end >= buf.len() { return "" }
-    let rem = buf.len() - hdr_end
-    let take = if clen > 0u64 && rem > clen { clen } else { rem }
-    std.text.from_utf8_lossy(buf.view_of()[hdr_end..(hdr_end + take)])
 }
 
 priv enum ReadReqOutcome {
@@ -216,7 +173,6 @@ priv fn read_http_request(fd: std.os.Fd, cache: ServerCache) -> ReadReqOutcome n
     let deadline = now_ms() + HTTP_READ_TIMEOUT_MS
     let buf = std.bytes.Bytes.with_capacity(4096)
     let hdr_end: u64 = 0u64
-    let hdr_block = ""
     let meta = HeaderMeta {}
     let have_headers = false
     let max_total = MAX_HTTP_HEADER_BYTES + MAX_HTTP_BODY_BYTES
@@ -230,7 +186,7 @@ priv fn read_http_request(fd: std.os.Fd, cache: ServerCache) -> ReadReqOutcome n
             if find_crlf_crlf(buf.view_of()) is .Some(pos) {
                 have_headers = true
                 hdr_end = pos + 4u64
-                hdr_block = std.text.from_utf8_lossy(buf.view_of()[0u64..pos])
+                let hdr_block = std.text.from_utf8_lossy(buf.view_of()[0u64..pos])
                 meta = match validate_http_head(fd, hdr_block, buf.len(), hdr_end, cache) { .Ok(m) => m, .Err(e) => return .Err(e) }
             } else if buf.len() >= MAX_HTTP_HEADER_BYTES { return .Err(http_error(400u16, "HTTP headers too large")) }
         }
@@ -238,8 +194,9 @@ priv fn read_http_request(fd: std.os.Fd, cache: ServerCache) -> ReadReqOutcome n
     }
     if buf.is_empty() { return .Closed }
     if !have_headers { return .Err(http_error(400u16, "Malformed HTTP request")) }
-    let body = extract_http_body(buf, hdr_end, meta.clen)
-    match move build_http_request(hdr_block, move meta, body) { .Some(req) => .Req(req), .None => .Err(http_error(400u16, "Malformed HTTP request")) }
+    let end = std.num.min(buf.len(), hdr_end + meta.clen)
+    let raw = std.text.from_utf8_lossy(buf.view_of()[0u64..end])
+    match move parse_http_request(raw) { .Some(req) => .Req(req), .None => .Err(http_error(400u16, "Malformed HTTP request")) }
 }
 
 // ---------------------------------------------------------------------------
@@ -450,10 +407,15 @@ priv fn srv_post_routine(mut db: bsqlite.Database, req: HttpRequest) -> HttpResp
 priv fn srv_post_approval(mut db: bsqlite.Database, req: HttpRequest) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random } fails { bsqlite.Error } {
     let title = json_str(req.body, "title", "")
     if title.is_empty() { return http_error(400u16, "title is required") }
+    let kind = json_str(req.body, "kind", "action")
+    let detail = json_str(req.body, "detail", "")
+    let raw_risk = json_str(req.body, "risk", "medium")
+    let mg = bloodkit.mcp.check_money_gate(bloodkit.mcp.MoneyGatePolicy {}, kind, title, detail, "")
+    let risk = if mg.money_gated { "high" } else { raw_risk }
     let a = ApprovalItem {
         id: make_id("apr"), agent_id: json_str(req.body, "agent_id", ""), thread_id: json_str(req.body, "thread_id", ""),
-        task_id: json_str(req.body, "task_id", ""), kind: json_str(req.body, "kind", "action"),
-        title: title, detail: json_str(req.body, "detail", ""), risk: json_str(req.body, "risk", "medium"),
+        task_id: json_str(req.body, "task_id", ""), kind: kind,
+        title: title, detail: detail, risk: risk,
         options_json: json_str(req.body, "options_json", "[]"), status: "pending",
         blocked_count: json_i64(req.body, "blocked_count", 1), created_ms: now_ms(),
     }

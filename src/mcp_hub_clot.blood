@@ -11,12 +11,11 @@ priv const CLOT_MCP_MAX_OUT: u64 = 16_384u64
 priv fn clot_mcp_safe_dir(raw: str) -> Result<str, str> {
     let d = raw.trim()
     if d.is_empty() { return .Ok(".") }
-    if d.starts_with("-") || d.contains("..") || d.len() > 512u64 { return .Err("invalid directory path") }
-    for i in 0u64..d.len() {
-        let b = d.byte(i)
-        if b < 0x20u8 || b == 0x7fu8 || b == ';' || b == '|' || b == '&' || b == '`' || b == '$' {
-            return .Err("directory path contains disallowed character")
-        }
+    if d.starts_with("-") || d.len() > 512u64 || bloodkit.proc.has_path_traversal(d) {
+        return .Err("invalid directory path")
+    }
+    if bloodkit.proc.has_shell_metachars(d) || !bloodkit.http.is_valid_header_value(d) {
+        return .Err("directory path contains disallowed character")
     }
     .Ok(d)
 }
@@ -24,8 +23,8 @@ priv fn clot_mcp_safe_dir(raw: str) -> Result<str, str> {
 priv fn clot_mcp_finish_out(out: std.sys.Output) -> (bool, str) {
     let ok = out.status is .Code { code: 0u8 }
     let raw = if !out.stdout.trim().is_empty() { out.stdout.trim() } else { out.stderr.trim() }
-    let body = if raw.len() > CLOT_MCP_MAX_OUT { truncate_preview(raw, CLOT_MCP_MAX_OUT) } else { raw }
-    (ok, body)
+    let (body, truncated) = bloodkit.proc.truncate_output_utf8(raw, CLOT_MCP_MAX_OUT)
+    (ok, if truncated { "${body}..." } else { body })
 }
 
 priv fn clot_mcp_exec(args: [str]) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {

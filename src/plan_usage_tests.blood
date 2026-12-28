@@ -40,7 +40,8 @@ test "codex rollout text gives the last rate limits and skips chat text" {
 }
 
 test "newest codex rollout is found and read from its tail" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/cx/sessions/2026/12/26")?
         std.sys.Fs.make_dir_all("/cx/sessions/2026/12/27")?
         std.sys.Fs.write("/cx/sessions/2026/12/26/rollout-a.jsonl", std.bytes.of_str("${PUT_CODEX_TC.replace("7.0", "50.0")}\n"))?
@@ -67,6 +68,7 @@ test "newest codex rollout is found and read from its tail" {
         assert pu_load(mut db, "codex")?.len() == 1u64
         let again = pu_snapshot(mut db, "/cx/sessions", 0)?
         assert again.len() == 1u64
+        }
     }
 }
 

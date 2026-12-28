@@ -12,18 +12,15 @@ pub const STORE_BUSY_TRIES: i64 = 160
 
 pub fn store_busy_delay_us(attempt: i64, clock_ns: i64) -> i64 {
     let att = if attempt < 0i64 { 0i64 } else { attempt }
-    let base_us = if att < 4i64 {
-        200i64 << att
-    } else if att < 10i64 {
-        500i64 << (att - 4i64)
-    } else {
-        15_000i64
+    if att < 4i64 {
+        let base_us = 200i64 << att
+        let jitter = bloodkit.resilience.backoff_delay_ms(att.to_u32(), 1u64, base_us.to_u64(), clock_ns.to_u64()).to_i64()
+        let us = base_us + (jitter % base_us)
+        return if us < 200i64 { 200i64 } else { us }
     }
-    let span_us = if att < 4i64 { base_us } else { 15_000i64 }
-    let mixed = (clock_ns / 1009i64) ^ (att * 37i64 + 13i64)
-    let pos = if mixed < 0i64 { -(mixed + 1i64) } else { mixed }
-    let us = base_us + (pos % span_us)
-    if us > 40_000i64 { 40_000i64 } else if us < 200i64 { 200i64 } else { us }
+    let ms = bloodkit.resilience.backoff_delay_ms((att - 4i64).to_u32(), 1u64, 40u64, clock_ns.to_u64())
+    let us = (ms * 1000u64).to_i64()
+    if us > 40_000i64 { 40_000i64 } else if us < 500i64 { 500i64 } else { us }
 }
 
 pub fn store_busy_backoff(attempt: i64) needs { std.sys.Clock } {
@@ -57,7 +54,7 @@ pub fn db_end_tx_retry(mut db: bsqlite.Database, commit: bool) -> bool needs { s
 
 // open_store, retrying while another process holds the write lock (the
 // schema check and WAL switch on open can need it).
-pub fn open_store_retry(db_path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+pub fn open_store_retry(db_path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
     let attempt: i64 = 0
     while attempt < STORE_BUSY_TRIES {
         match move try open_store(db_path) {
@@ -70,7 +67,7 @@ pub fn open_store_retry(db_path: str) -> bsqlite.Database needs { std.sys.Fs, st
     open_store(db_path)?
 }
 
-pub fn open_store_ro_retry(db_path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+pub fn open_store_ro_retry(db_path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
     let attempt: i64 = 0
     while attempt < STORE_BUSY_TRIES {
         match move try open_store_ro(db_path) {
@@ -344,7 +341,7 @@ pub fn run_stress_worker(
     db_path: str,
     agent_id: str,
     iters: i64,
-) -> StressWorkerStats needs { std.sys.Fs, std.sys.Clock } {
+) -> StressWorkerStats needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let n = if iters <= 0i64 { 1i64 } else { iters }
     let t0 = now_ms()
     let st = StressWorkerStats { agent_id: agent_id.clone(), iters: n }

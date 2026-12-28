@@ -162,64 +162,111 @@ priv fn srv_static(mut cache: ServerCache, req: HttpRequest) -> Option<HttpRespo
 }
 
 priv struct HeaderMeta {
+    method: str = ""
+    path: str = ""
     clen: u64 = 0u64
     auth: str = ""
     host: str = ""
     origin: str = ""
     referer: str = ""
     fetch_site: str = ""
-    inm: str = ""
-    gzip: bool = false
-    conn_close: bool = false
-    conn_keep: bool = false
     bad: bool = false
     too_large: bool = false
 }
 
-priv struct HeaderSeen {
-    cl: bool = false
-    host: bool = false
-    auth: bool = false
-    orig: bool = false
-    ref_hdr: bool = false
-    fs: bool = false
+priv struct HeaderSeen { cl: bool = false, host: bool = false, auth: bool = false, orig: bool = false, ref_hdr: bool = false, fs: bool = false }
+
+@inline
+priv fn hdr_lower_b(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32u8 } else { b } }
+
+@inline
+priv fn hdr_find_byte(bs: [u8], s: u64, e: u64, needle: u8) -> u64 {
+    let i = s
+    while i < e && bs[i] != needle { i += 1u64 }
+    i
 }
 
-priv fn parse_cl_header(mut m: HeaderMeta, mut seen: HeaderSeen, raw_cl: str) {
-    if seen.cl { m.bad = true }
+@inline
+priv fn hdr_trim_ws(bs: [u8], s: u64, e: u64) -> (u64, u64) {
+    let a = s
+    let b = e
+    while a < b && bs[a] <= 32u8 { a += 1u64 }
+    while b > a && bs[b - 1u64] <= 32u8 { b -= 1u64 }
+    (a, b)
+}
+
+@inline
+priv fn hdr_eq_ci(bs: [u8], s: u64, e: u64, lit_lower: str) -> bool {
+    let lb: [u8] = lit_lower
+    if e - s != lb.len { return false }
+    for i in 0u64..lb.len { if hdr_lower_b(bs[s + i]) != lb[i] { return false } }
+    true
+}
+
+priv fn parse_cl_bytes(mut m: HeaderMeta, mut seen: HeaderSeen, bs: [u8], vs: u64, ve: u64) {
+    if seen.cl || vs >= ve || ve - vs > 20u64 { m.bad = true; return }
     seen.cl = true
-    let parsed_opt: Option<u64> = try { .Some(std.num.parse_u64(raw_cl)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
-    match parsed_opt {
-        .Some(n) => if n > MAX_HTTP_BODY_BYTES { m.too_large = true } else { m.clen = n }
-        .None => { m.bad = true }
+    let acc: u64 = 0u64
+    for i in vs..ve {
+        let c = bs[i]
+        if c < '0' || c > '9' { m.bad = true; return }
+        acc = acc * 10u64 + (c - '0').to_u64()
+        if acc > MAX_HTTP_BODY_BYTES { m.too_large = true; return }
     }
+    m.clen = acc
 }
 
-priv fn parse_header_line(mut m: HeaderMeta, mut seen: HeaderSeen, line: str) {
-    let lower = ascii_lower_str(line)
-    if lower.starts_with("transfer-encoding:") { m.bad = true; return }
-    if lower.starts_with("content-length:") { parse_cl_header(mut m, mut seen, line[15u64..line.len()].trim()); return }
-    if lower.starts_with("authorization:") { if seen.auth { m.bad = true }; seen.auth = true; m.auth = line[14u64..line.len()].trim(); return }
-    if lower.starts_with("host:") { if seen.host { m.bad = true }; seen.host = true; m.host = lower[5u64..lower.len()].trim(); return }
-    if lower.starts_with("origin:") { if seen.orig { m.bad = true }; seen.orig = true; m.origin = lower[7u64..lower.len()].trim(); return }
-    if lower.starts_with("referer:") { if seen.ref_hdr { m.bad = true }; seen.ref_hdr = true; m.referer = lower[8u64..lower.len()].trim(); return }
-    if lower.starts_with("sec-fetch-site:") { if seen.fs { m.bad = true }; seen.fs = true; m.fetch_site = lower[15u64..lower.len()].trim(); return }
-    if lower.starts_with("if-none-match:") { m.inm = line[14u64..line.len()].trim(); return }
-    if lower.starts_with("accept-encoding:") { m.gzip = accepts_gzip(lower[16u64..lower.len()].trim()); return }
-    if lower.starts_with("connection:") {
-        let cv = lower[11u64..lower.len()].trim()
-        if cv.contains("close") { m.conn_close = true }
-        else if cv.contains("keep-alive") { m.conn_keep = true }
+priv fn hdr_lower_str(bs: [u8], s: u64, e: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(e - s)
+    for i in s..e { out.push_byte(hdr_lower_b(bs[i])) }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn hdr_set_once(mut flag: bool, mut bad: bool, mut dst: str, move val: str) {
+    if flag { bad = true }
+    flag = true
+    dst = move val
+}
+
+priv fn parse_header_line_bytes(mut m: HeaderMeta, mut seen: HeaderSeen, raw: str, bs: [u8], ls: u64, le: u64) {
+    let colon = hdr_find_byte(bs, ls, le, ':')
+    if colon <= ls || colon >= le { return }
+    let (ns, ne) = hdr_trim_ws(bs, ls, colon)
+    if ns >= ne { return }
+    let (vs, ve) = hdr_trim_ws(bs, colon + 1u64, le)
+    let nlen = ne - ns
+    match hdr_lower_b(bs[ns]) {
+        'c' => if nlen == 14u64 && hdr_eq_ci(bs, ns, ne, "content-length") { parse_cl_bytes(mut m, mut seen, bs, vs, ve) }
+        't' => if nlen == 17u64 && hdr_eq_ci(bs, ns, ne, "transfer-encoding") { m.bad = true }
+        'a' => if nlen == 13u64 && hdr_eq_ci(bs, ns, ne, "authorization") { let v = raw[vs..ve].clone(); hdr_set_once(mut seen.auth, mut m.bad, mut m.auth, move v) }
+        'h' => if nlen == 4u64 && hdr_eq_ci(bs, ns, ne, "host") { let v = hdr_lower_str(bs, vs, ve); hdr_set_once(mut seen.host, mut m.bad, mut m.host, move v) }
+        'o' => if nlen == 6u64 && hdr_eq_ci(bs, ns, ne, "origin") { let v = hdr_lower_str(bs, vs, ve); hdr_set_once(mut seen.orig, mut m.bad, mut m.origin, move v) }
+        'r' => if nlen == 7u64 && hdr_eq_ci(bs, ns, ne, "referer") { let v = hdr_lower_str(bs, vs, ve); hdr_set_once(mut seen.ref_hdr, mut m.bad, mut m.referer, move v) }
+        's' => if nlen == 14u64 && hdr_eq_ci(bs, ns, ne, "sec-fetch-site") { let v = hdr_lower_str(bs, vs, ve); hdr_set_once(mut seen.fs, mut m.bad, mut m.fetch_site, move v) }
+        _ => {}
     }
 }
 
 priv fn parse_headers_meta(hdr_block: str) -> HeaderMeta {
     let m = HeaderMeta {}
     let seen = HeaderSeen {}
-    let lines = hdr_block.lines()
-    for i in 1u64..lines.len() {
-        let line = lines[i].trim()
-        if !line.is_empty() { parse_header_line(mut m, mut seen, line) }
+    let bs: [u8] = hdr_block
+    let n = bs.len
+    let line0_end = hdr_find_byte(bs, 0u64, n, '\n')
+    let (r0s, r0e) = hdr_trim_ws(bs, 0u64, line0_end)
+    let sp1 = hdr_find_byte(bs, r0s, r0e, ' ')
+    if sp1 < r0e {
+        m.method = hdr_block[r0s..sp1].clone()
+        let sp2 = hdr_find_byte(bs, sp1 + 1u64, r0e, ' ')
+        let q = hdr_find_byte(bs, sp1 + 1u64, sp2, '?')
+        m.path = url_decode(hdr_block[(sp1 + 1u64)..q].clone())
+    }
+    let pos = if line0_end < n { line0_end + 1u64 } else { n }
+    while pos < n {
+        let lf = hdr_find_byte(bs, pos, n, '\n')
+        let (ls, le) = hdr_trim_ws(bs, pos, lf)
+        if ls < le { parse_header_line_bytes(mut m, mut seen, hdr_block, bs, ls, le) }
+        pos = if lf < n { lf + 1u64 } else { n }
     }
     m
 }
@@ -248,64 +295,48 @@ priv fn recv_upto_deadline(
     }
 }
 
-priv fn srv_allowed_host_names(bind_host: str, extra_csv: str) -> Vec<str> {
-    let names: Vec<str> = ["127.0.0.1", "localhost", "[::1]"]
-    let b = bind_host.trim()
-    if !b.is_empty() && b != "0.0.0.0" { names.push(ascii_lower_str(b)) }
-    for e in extra_csv.split(",") {
-        let t = e.trim()
-        if !t.is_empty() { names.push(ascii_lower_str(t)) }
-    }
-    names
-}
-
-priv fn api_origin_allowed(origin: str, port: u16, bind_host: str, extra_csv: str) -> bool {
-    if !origin.starts_with("http://") { return false }
-    let authority = origin[7u64..origin.len()].trim()
-    if authority.is_empty() || authority.contains("/") || authority.contains("@") { return false }
-    for n in srv_allowed_host_names(bind_host, extra_csv) {
-        if authority == "${n}:${port}" { return true }
-        if port == 80u16 && authority == n { return true }
-    }
-    false
-}
-
-priv fn api_referer_allowed(referer: str, port: u16, bind_host: str, extra_csv: str) -> bool {
-    let r = referer.trim()
-    if !r.starts_with("http://") { return false }
-    let rest = r[7u64..r.len()]
-    let cut: u64 = try { rest.find("/")? } catch { NotFound { .. } => rest.len() }
-    let q_cut: u64 = try { rest.find("?")? } catch { NotFound { .. } => rest.len() }
-    let end = if q_cut < cut { q_cut } else { cut }
-    api_origin_allowed("http://${rest[0u64..end]}", port, bind_host, extra_csv)
-}
-
-priv fn find_crlf_crlf(bs: [u8]) -> Option<u64> {
-    if bs.len() < 4u64 { return .None }
-    let lim = bs.len() - 3u64
-    for i in 0u64..lim {
-        if bs[i] == 13u8 && bs[i + 1u64] == 10u8 && bs[i + 2u64] == 13u8 && bs[i + 3u64] == 10u8 { return .Some(i) }
-    }
-    .None
-}
-
-// Browser-origin guard + Host allowlist (stops CSRF and DNS rebinding).
+// Browser-origin guard + Host allowlist (stops CSRF and DNS rebinding) via bloodkit.http.
 pub fn api_host_allowed(host_header: str, port: u16, bind_host: str, extra_csv: str) -> bool {
-    let h = host_header.trim()
-    if h.is_empty() { return false }
-    for n in srv_allowed_host_names(bind_host, extra_csv) {
-        if h == n || h == "${n}:${port}" { return true }
-    }
-    false
+    bloodkit.http.is_allowed_host(host_header, port, bind_host, extra_csv)
 }
 
 pub fn api_request_trusted(req: HttpRequest, port: u16, bind_host: str, api_tok: str, extra_hosts_csv: str) -> bool {
-    if !api_tok.is_empty() && comp_check_bearer(req.auth_header, api_tok) { return true }
-    if !api_host_allowed(req.host_header, port, bind_host, extra_hosts_csv) { return false }
-    if req.fetch_site == "cross-site" || req.fetch_site == "same-site" { return false }
-    if !req.origin_header.is_empty() && !api_origin_allowed(req.origin_header, port, bind_host, extra_hosts_csv) { return false }
-    if !req.referer_header.is_empty() && !api_referer_allowed(req.referer_header, port, bind_host, extra_hosts_csv) { return false }
-    true
+    let bk_req = bloodkit.http.HttpRequest {
+        method: req.method.clone(),
+        path: req.path.clone(),
+        query: req.query.clone(),
+        host: req.host_header.clone(),
+        origin: req.origin_header.clone(),
+        referer: req.referer_header.clone(),
+        fetch_site: req.fetch_site.clone(),
+        auth_header: req.auth_header.clone(),
+    }
+    let cfg = bloodkit.http.ServerConfig {
+        bind_host: bind_host.clone(),
+        port: port,
+        api_token: api_tok.clone(),
+        extra_hosts: extra_hosts_csv.clone(),
+    }
+    bloodkit.http.is_trusted_origin_or_referer(bk_req, cfg)
+}
+
+priv fn find_crlf_crlf(bs: [u8]) -> Option<u64> {
+    let n = bs.len()
+    if n < 4u64 { return .None }
+    let i: u64 = 0u64
+    let lim = n - 3u64
+    while i < lim {
+        let b3 = bs[i + 3u64]
+        if b3 == 10u8 {
+            if bs[i] == 13u8 && bs[i + 1u64] == 10u8 && bs[i + 2u64] == 13u8 { return .Some(i) }
+            i += 2u64
+        } else if b3 == 13u8 {
+            i += 1u64
+        } else {
+            i += 4u64
+        }
+    }
+    .None
 }
 
 priv struct ServerCache {

@@ -158,7 +158,7 @@ priv fn cmd_approvals_approve(mut db: bsqlite.Database, opts: CliOpts, sub: str)
     if ok { 0u8 } else { 1u8 }
 }
 
-priv fn cmd_approvals(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+priv fn cmd_approvals(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
     if opts.rest.len() < 2u64 {
         write_stderr("usage: bloodbot approvals <list|approve|deny> ...")
         return 2u8

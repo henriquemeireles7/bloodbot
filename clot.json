@@ -40,6 +40,17 @@
   "rules": [],
   "steps": [
     {
+      "id": "layer-wall",
+      "cmd": "sh scripts/check-layer-wall.sh",
+      "inputs": [
+        "package.blood",
+        "package.lock",
+        "src/",
+        "scripts/check-layer-wall.sh"
+      ],
+      "timeout_s": 60
+    },
+    {
       "id": "blood-check",
       "cmd": "blood check",
       "inputs": [
@@ -99,6 +110,7 @@
     {
       "branch": "main",
       "required": [
+        "layer-wall",
         "blood-check",
         "blood-test",
         "bandage",

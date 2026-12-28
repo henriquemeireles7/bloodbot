@@ -277,7 +277,7 @@ priv fn hub_is_safe_cmd_byte(b: u8) -> bool {
 pub fn hub_validate_cmd(cmd: str) -> Result<str, str> {
     let t = cmd.trim()
     if t.is_empty() || t.len() > 512u64 { return .Err("command is empty or too long") }
-    if t.starts_with("-") || t.contains("..") { return .Err("command must not start with '-' or contain '..'") }
+    if t.starts_with("-") || bloodkit.proc.has_path_traversal(t) { return .Err("command must not start with '-' or contain '..'") }
     for i in 0u64..t.len() {
         if !hub_is_safe_cmd_byte(t.byte(i)) { return .Err("command contains disallowed character") }
     }
@@ -649,7 +649,7 @@ priv fn cli_hub_health(mut db: bsqlite.Database, pos: Vec<str>, opts: CliOpts) -
     if all_ok { 0u8 } else { 1u8 }
 }
 
-pub fn cli_hub_dispatch(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+pub fn cli_hub_dispatch(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random } {
     if opts.rest.len() < 2u64 {
         write_stderr("usage: bloodbot hub <list|connect|disconnect|health|clot-mcp> ...")
         return 2u8

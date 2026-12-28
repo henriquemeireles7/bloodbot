@@ -43,14 +43,13 @@ pub fn detect_clot() -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Pro
 }
 
 priv fn is_scrubbed_child_env(key: str) -> bool {
+    if bloodkit.proc.is_sensitive_env_key(key) { return true }
     let k = std.text.ascii_upper_str(key)
-    k == "BLOODBOT_API_TOKEN" || k == "BLOODBOT_COMPANION_TOKEN" || k == "BLOODBOT_ALLOWED_HOSTS"
-        || k == "CLOT_BIN" || k == "BLOODGATE_BIN"
+    k == "CLOT_BIN" || k == "BLOODGATE_BIN"
 }
 
-// Strip BloodBot server/companion secrets before spawning provider CLIs,
-// companion commands, or shell gates so lower-trust children cannot call
-// the admin HTTP API using inherited credentials.
+// Strip BloodBot server/companion secrets, API keys, and loader hooks before
+// spawning provider CLIs, companion commands, or shell gates.
 pub fn scrub_child_env(mut cmd: std.sys.Command) needs { std.sys.Env } {
     let vars = std.sys.Env.vars()
     let kept: Vec<str> = []
@@ -114,27 +113,24 @@ pub fn is_path_within_workspace(workspace: str, target: str) -> bool {
 }
 
 priv fn collapse_spaces(s: str) -> str {
-    let b = std.text.Builder.new()
+    let norm = bloodkit.mcp.normalize_security_text(s)
+    let bs: [u8] = norm
+    let out = std.bytes.Bytes.with_capacity(bs.len)
     let prev_space = false
-    for i in 0u64..s.len() {
-        let ch = s.byte(i)
+    for i in 0u64..bs.len {
+        let ch = bs[i]
         let is_sp = ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r'
         if is_sp {
             if !prev_space {
-                b.push_str(" ")
+                out.push_byte(' ')
                 prev_space = true
             }
         } else {
-            let lower = std.text.ascii_lower(ch)
-            if lower < 128u8 {
-                b.push_byte(lower)
-            } else {
-                b.push_str(" ")
-            }
+            out.push_byte(ch)
             prev_space = false
         }
     }
-    b.finish().trim()
+    std.bytes.Bytes.into_str_lossy(move out).trim()
 }
 
 pub fn classify_command_risk(cmd: str) -> str {

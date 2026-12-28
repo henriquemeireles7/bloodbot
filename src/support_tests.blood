@@ -31,8 +31,8 @@ pub fn list_steers(mut db: bsqlite.Database, thread_id: str) -> Vec<SteerMessage
     out
 }
 
-pub fn open_memory_store() -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_memory_rw()?
+pub fn open_memory_store() -> bsqlite.Database needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error } {
+    let db = bloodkit.sqlite.open_memory_db()?
     let res = try init_schema(mut db)
     if res is .Err(e) {
         bsqlite.Database.close(move db)

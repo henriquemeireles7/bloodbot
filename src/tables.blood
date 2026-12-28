@@ -4,47 +4,19 @@ namespace bloodbot
 // Shared SQLite User Tables & System Table Guard (bb_* protected)
 // ---------------------------------------------------------------------------
 
-priv fn tbl_ascii_lower(s: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(s.len())
-    for i in 0u64..s.len() {
-        let b = s.byte(i)
-        if b >= 'A' && b <= 'Z' {
-            out.push_byte(b + 32u8)
-        } else {
-            out.push_byte(b)
-        }
-    }
-    std.text.from_utf8_lossy(out.view_of())
-}
+@inline
+priv fn tbl_ascii_lower(s: str) -> str { bloodkit.http.ascii_lower_str(s) }
 
-priv fn tbl_ascii_upper(s: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(s.len())
-    for i in 0u64..s.len() {
-        let b = s.byte(i)
-        if b >= 'a' && b <= 'z' {
-            out.push_byte(b - 32u8)
-        } else {
-            out.push_byte(b)
-        }
-    }
-    std.text.from_utf8_lossy(out.view_of())
-}
-
-priv fn tbl_is_ident_start(b: u8) -> bool {
-    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
-}
+@inline
+priv fn tbl_ascii_upper(s: str) -> str { std.text.ascii_upper_str(s) }
 
 priv fn tbl_is_ident_char(b: u8) -> bool {
-    tbl_is_ident_start(b) || (b >= '0' && b <= '9')
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
 }
 
+@inline
 priv fn tbl_is_safe_ident(name: str) -> bool {
-    if name.is_empty() { return false }
-    if !tbl_is_ident_start(name.byte(0u64)) { return false }
-    for i in 1u64..name.len() {
-        if !tbl_is_ident_char(name.byte(i)) { return false }
-    }
-    true
+    bloodkit.sqlite.is_safe_ident(name)
 }
 
 priv fn tbl_is_system_table(name: str) -> bool {
@@ -91,7 +63,12 @@ priv fn tbl_skip_string(sql: str, start: u64) -> Option<u64> {
     .None
 }
 
-// Pushes a "quoted", `quoted` or [bracketed] identifier; returns .None if unterminated.
+@inline
+priv fn tbl_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+// Pushes a "quoted", `quoted` or [bracketed] identifier (lowercased); returns .None if unterminated.
 priv fn tbl_quoted_ident(mut tokens: Vec<str>, sql: str, start: u64) -> Option<u64> {
     let n = sql.len()
     let b = sql.byte(start)
@@ -101,32 +78,104 @@ priv fn tbl_quoted_ident(mut tokens: Vec<str>, sql: str, start: u64) -> Option<u
     while i < n {
         let c = sql.byte(i)
         if c != end_ch {
-            buf.push_byte(c)
+            buf.push_byte(tbl_lower_byte(c))
             i += 1u64
             continue
         }
         if end_ch != ']' && i + 1u64 < n && sql.byte(i + 1u64) == end_ch {
-            buf.push_byte(c)
+            buf.push_byte(tbl_lower_byte(c))
             i += 2u64
             continue
         }
-        tokens.push(tbl_ascii_lower(std.text.from_utf8_lossy(buf.view_of())))
+        tokens.push(std.bytes.Bytes.into_str_lossy(move buf))
         return .Some(i + 1u64)
     }
     .None
 }
 
-// Pushes a bare word; returns the index after it.
+// Pushes a bare word (lowercased); returns the index after it.
 priv fn tbl_word(mut tokens: Vec<str>, sql: str, start: u64) -> u64 {
     let n = sql.len()
     let i = start
     let buf = std.bytes.Bytes.new()
     while i < n && tbl_is_ident_char(sql.byte(i)) {
-        buf.push_byte(sql.byte(i))
+        buf.push_byte(tbl_lower_byte(sql.byte(i)))
         i += 1u64
     }
-    tokens.push(tbl_ascii_lower(std.text.from_utf8_lossy(buf.view_of())))
+    tokens.push(std.bytes.Bytes.into_str_lossy(move buf))
     i
+}
+
+@inline
+priv fn tbl_prefix_ci(bs: [u8], pos: u64, end: u64, lit: str) -> bool {
+    let lb: [u8] = lit
+    if end - pos < lb.len { return false }
+    for j in 0u64..lb.len { if tbl_lower_byte(bs[pos + j]) != lb[j] { return false } }
+    true
+}
+
+priv fn tbl_buf_is_sys(buf: [u8; 7], blen: u64) -> bool {
+    (blen >= 3u64 && buf[0u64] == 'b' && buf[1u64] == 'b' && buf[2u64] == '_')
+        || (blen == 7u64 && buf[0u64] == 's' && buf[1u64] == 'q' && buf[2u64] == 'l' && buf[3u64] == 'i' && buf[4u64] == 't' && buf[5u64] == 'e' && buf[6u64] == '_')
+}
+
+priv fn tbl_quoted_is_sys(bs: [u8], start: u64) -> (u64, bool) {
+    let n = bs.len
+    let close_ch: u8 = if bs[start] == '[' { ']' } else { bs[start] }
+    let buf: [u8; 7] = [0u8; 7]
+    let blen: u64 = 0u64
+    let i = start + 1u64
+    while i < n {
+        let c = bs[i]
+        if c == close_ch && (close_ch == ']' || i + 1u64 >= n || bs[i + 1u64] != close_ch) {
+            return (i + 1u64, tbl_buf_is_sys(buf, blen))
+        }
+        if blen < 7u64 { buf[blen] = tbl_lower_byte(c); blen += 1u64 }
+        i += if c == close_ch { 2u64 } else { 1u64 }
+    }
+    (n, tbl_buf_is_sys(buf, blen))
+}
+
+priv fn tbl_step_sys(sql: str, bs: [u8], i: u64) -> (u64, bool) {
+    let n = bs.len
+    let b = bs[i]
+    if b == '-' && i + 1u64 < n && bs[i + 1u64] == '-' { return (tbl_skip_line_comment(sql, i), false) }
+    if b == '/' && i + 1u64 < n && bs[i + 1u64] == '*' { return (tbl_skip_block_comment(sql, i) ?? n, false) }
+    if b == '\'' { return (tbl_skip_string(sql, i) ?? n, false) }
+    if b == '"' || b == '`' || b == '[' { return tbl_quoted_is_sys(bs, i) }
+    if tbl_is_ident_char(b) {
+        let j = i
+        while j < n && tbl_is_ident_char(bs[j]) { j += 1u64 }
+        return (j, tbl_prefix_ci(bs, i, j, "bb_") || tbl_prefix_ci(bs, i, j, "sqlite_"))
+    }
+    (i + 1u64, false)
+}
+
+// Zero-alloc streaming check for any bare/quoted bb_* or sqlite_* identifier
+// (runs only after bloodkit.sqlite.validate_readonly_sql guarantees valid syntax).
+priv fn tbl_has_system_ident(sql: str) -> bool {
+    let bs: [u8] = sql
+    let i: u64 = 0u64
+    while i < bs.len {
+        let (next, hit) = tbl_step_sys(sql, bs, i)
+        if hit { return true }
+        i = next
+    }
+    false
+}
+
+priv fn tbl_starts_with_pragma(sql: str) -> bool {
+    let bs: [u8] = sql
+    let n = bs.len
+    let i: u64 = 0u64
+    while i < n {
+        let b = bs[i]
+        if b <= 32u8 { i += 1u64; continue }
+        if b == '-' && i + 1u64 < n && bs[i + 1u64] == '-' { i = tbl_skip_line_comment(sql, i); continue }
+        if b == '/' && i + 1u64 < n && bs[i + 1u64] == '*' { i = tbl_skip_block_comment(sql, i) ?? n; continue }
+        return tbl_prefix_ci(bs, i, n, "pragma") && (i + 6u64 == n || !tbl_is_ident_char(bs[i + 6u64]))
+    }
+    false
 }
 
 // Extracts bare/quoted SQL identifier & keyword tokens (outside single-quoted
@@ -283,12 +332,21 @@ pub fn query_table_sql(mut db: bsqlite.Database, sql: str) -> QueryResult needs 
     if trimmed.is_empty() {
         return QueryResult { ok: false, error: "empty SQL query" }
     }
-    let tokens = match tbl_tokenize_sql(trimmed) {
-        .Ok(t) => t
-        .Err(msg) => return QueryResult { ok: false, error: msg }
-    }
-    if tbl_validate_query_tokens(tokens) is .Err(msg) {
-        return QueryResult { ok: false, error: msg }
+    if tbl_starts_with_pragma(trimmed) {
+        let tokens = match tbl_tokenize_sql(trimmed) {
+            .Ok(t) => t
+            .Err(msg) => return QueryResult { ok: false, error: msg }
+        }
+        if tbl_validate_query_tokens(tokens) is .Err(msg) {
+            return QueryResult { ok: false, error: msg }
+        }
+    } else {
+        if bloodkit.sqlite.validate_readonly_sql(trimmed) is .Err(msg) {
+            return QueryResult { ok: false, error: msg }
+        }
+        if tbl_has_system_ident(trimmed) {
+            return QueryResult { ok: false, error: "blocked: cannot query system tables (bb_*)" }
+        }
     }
     let res = try db.query(trimmed)
     match res {

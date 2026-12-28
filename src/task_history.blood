@@ -368,25 +368,19 @@ priv struct ThreadMsgStats {
 priv fn th_thread_stats_map(mut db: bsqlite.Database, tids: [str]) -> std.Map<str, ThreadMsgStats> needs { std.sys.Fs } fails { bsqlite.Error } {
     let out: std.Map<str, ThreadMsgStats> = std.Map.new()
     if tids.is_empty() { return out }
-    // Indexed per-thread lookup on idx_bb_messages_thread(thread_id, created_ms):
-    // COUNT(*) + reverse-index LIMIT 1 avoids full-table scans and IN-clause scans.
-    for tid in tids {
-        let c_rs = db.query_params("SELECT COUNT(*) FROM bb_messages WHERE thread_id = ?", [sql_text(tid)])?
-        let cnt = if c_rs.rows.is_empty() { 0i64 } else { row_i64(c_rs.rows[0u64], 0u64) }
-        if cnt <= 0i64 {
-            out.insert(tid.clone(), ThreadMsgStats { count: 0i64 })
-            continue
-        }
-        let l_rs = db.query_params("SELECT content, created_ms FROM bb_messages WHERE thread_id = ? ORDER BY created_ms DESC, rowid DESC LIMIT 1", [sql_text(tid)])?
-        if l_rs.rows.is_empty() {
-            out.insert(tid.clone(), ThreadMsgStats { count: cnt })
-        } else {
-            out.insert(tid.clone(), ThreadMsgStats {
-                count: cnt,
-                last_ms: row_i64(l_rs.rows[0u64], 1u64),
-                last_preview: truncate_preview(row_str(l_rs.rows[0u64], 0u64), 160u64),
-            })
-        }
+    // Single indexed query over idx_bb_messages_thread(thread_id, created_ms)
+    // replaces 2N per-thread queries with 1 prepare + covering index GROUP BY + seek.
+    let (in_ph, params) = th_in_clause(tids)
+    let sql = "SELECT m.thread_id, s.cnt, m.content, m.created_ms FROM (SELECT thread_id, COUNT(*) AS cnt, MAX(created_ms) AS max_ms FROM bb_messages WHERE thread_id IN (${in_ph}) GROUP BY thread_id) s JOIN bb_messages m ON m.thread_id = s.thread_id AND m.created_ms = s.max_ms ORDER BY m.rowid DESC"
+    let rs = db.query_params(sql, params)?
+    for row in rs.rows {
+        let tid = row_str(row, 0u64)
+        if out.contains_str(tid) { continue }
+        out.insert(tid, ThreadMsgStats {
+            count: row_i64(row, 1u64),
+            last_ms: row_i64(row, 3u64),
+            last_preview: truncate_preview(row_str(row, 2u64), 160u64),
+        })
     }
     out
 }

@@ -301,3 +301,83 @@ test "perf: FTS5 message index stays synced on insert/update/delete and HTTP/1.1
         assert history_search(mut db, "beta_sigma_888", "", 10, 0)?.total == 0i64
     }
 }
+
+test "bench_speed_rounds: measure HTTP header parse, SQL readonly guard, and FTS5 message search" {
+    provide { std.sys.Host } {
+        // Target 1: Live HTTP header metadata parse (5000 iterations)
+        let hdr_sample = "POST /api/board/j_123/claim HTTP/1.1\r\nHost: 127.0.0.1:7777\r\nOrigin: http://127.0.0.1:7777\r\nReferer: http://127.0.0.1:7777/app\r\nSec-Fetch-Site: same-origin\r\nAccept-Encoding: gzip, deflate, br\r\nIf-None-Match: \"bb0.5.0-abc123\"\r\nContent-Type: application/json\r\nContent-Length: 42\r\nConnection: keep-alive"
+        let t1_0 = std.sys.Clock.wall().ns
+        let c1 = 0u64
+        for _i in 0u64..5000u64 {
+            let m = parse_headers_meta(hdr_sample)
+            c1 += m.clen
+        }
+        let t1_us = (std.sys.Clock.wall().ns - t1_0) / 1000i64
+        assert c1 == 5000u64 * 42u64
+
+        // Target 2: Zero-alloc bloodkit.sqlite SQL readonly guard vs legacy tokenizer (5000 iterations)
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        assert execute_table_sql(mut db, "CREATE TABLE bench_items (id INTEGER PRIMARY KEY, name TEXT, score INTEGER)").ok
+        assert execute_table_sql(mut db, "INSERT INTO bench_items VALUES (1, 'alpha', 99)").ok
+        let q_sql = "SELECT id, name, score FROM bench_items WHERE score >= 50 ORDER BY score DESC LIMIT 10"
+        let t2_old_0 = std.sys.Clock.wall().ns
+        let c2_old = 0u64
+        for _i in 0u64..5000u64 {
+            if tbl_tokenize_sql(q_sql) is .Ok(toks) {
+                if tbl_validate_query_tokens(toks).is_ok() { c2_old += 1u64 }
+            }
+        }
+        let t2_old_us = (std.sys.Clock.wall().ns - t2_old_0) / 1000i64
+        assert c2_old == 5000u64
+
+        let t2_0 = std.sys.Clock.wall().ns
+        let c2 = 0u64
+        for _i in 0u64..5000u64 {
+            if bloodkit.sqlite.validate_readonly_sql(q_sql).is_ok() && !tbl_has_system_ident(q_sql) {
+                c2 += 1u64
+            }
+        }
+        let t2_us = (std.sys.Clock.wall().ns - t2_0) / 1000i64
+        assert c2 == 5000u64
+        assert query_table_sql(mut db, q_sql).rows.len() == 1u64
+
+        // Target 3: search_messages + history_search across 2000 messages in 20 threads
+        let _ = db.exec("BEGIN IMMEDIATE")?
+        for t in 0i64..20i64 {
+            let tid = "th_b_${t}"
+            let _ = db.exec_params("INSERT INTO bb_threads (id, agent_id, title, status, created_ms, updated_ms) VALUES (?, 'ag_b', ?, 'idle', ?, ?)", [sql_text(tid), sql_text("Bench thread ${t}"), sql_int(1000i64 + t), sql_int(2000i64 + t)])?
+            for m in 0i64..100i64 {
+                let mid = "m_b_${t}_${m}"
+                let body = if t == 17i64 && m == 88i64 {
+                    "needle_hyper_fast_9912 payload for benchmark verification"
+                } else {
+                    "routine background status update number ${m} on thread ${t} with standard telemetry content"
+                }
+                let _ = db.exec_params("INSERT INTO bb_messages (id, thread_id, agent_id, role, content, created_ms) VALUES (?, ?, 'ag_b', 'assistant', ?, ?)", [sql_text(mid), sql_text(tid), sql_text(body), sql_int(1000i64 + t * 100i64 + m)])?
+            }
+        }
+        let _ = db.exec("COMMIT")?
+
+        let t3_0 = std.sys.Clock.wall().ns
+        let hits = 0u64
+        for _i in 0u64..50u64 {
+            let res = search_messages(mut db, "needle_hyper_fast_9912", 10i64)?
+            hits += res.len()
+        }
+        let t3_us = (std.sys.Clock.wall().ns - t3_0) / 1000i64
+        assert hits == 50u64
+
+        let t3b_0 = std.sys.Clock.wall().ns
+        let htot = 0i64
+        for _i in 0u64..50u64 {
+            let hr = history_search(mut db, "", "", 20i64, 0i64)?
+            htot += hr.items.len().to_i64()
+        }
+        let t3b_us = (std.sys.Clock.wall().ns - t3b_0) / 1000i64
+        assert htot == 1000i64
+
+        let rss_kb = bloodkit.proc.self_rss_kb()
+        std.sys.Stdio.eprintln("BENCH t1_http_hdr_5000_us=${t1_us} t2_sql_old_5000_us=${t2_old_us} t2_sql_new_5000_us=${t2_us} t3_msg_search_50_us=${t3_us} t3b_hist_recent_50_us=${t3b_us} rss_kb=${rss_kb}")
+    }
+}

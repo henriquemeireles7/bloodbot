@@ -241,7 +241,8 @@ pub fn delete_saved_login(mut db: bsqlite.Database, login_id: str) -> bool needs
 
 priv fn login_scrub_both(text: str, env: LoginSecretEnvelope) -> str {
     let s1 = scrub_secret_text(text, env.password)
-    scrub_secret_text(s1, env.totp_secret)
+    let s2 = scrub_secret_text(s1, env.totp_secret)
+    bloodkit.vault.redact_secrets(s2)
 }
 
 priv fn login_valid_field(raw: str) -> Result<str, str> {

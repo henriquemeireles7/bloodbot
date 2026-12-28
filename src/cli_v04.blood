@@ -656,7 +656,7 @@ priv fn cliv4_template(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, s
     2u8
 }
 
-priv fn cliv4_stress_worker(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+priv fn cliv4_stress_worker(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
     let agent_id = flag_str(opts.rest, "--agent", "stress_0")
     let iters = parse_i64_or(flag_str(opts.rest, "--iters", "20"), 20i64)
     let st = run_stress_worker(opts.db_path, agent_id, iters)

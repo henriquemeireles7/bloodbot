@@ -124,7 +124,7 @@ priv fn ctest_record_stats(
     total_other += st.other_errors
 }
 
-priv fn ctest_assert_integrity(db_path: str, workers: i64, iters: i64) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+priv fn ctest_assert_integrity(db_path: str, workers: i64, iters: i64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
     let db = open_store_retry(db_path)?
     defer bsqlite.Database.close(move db)
     let exp_rows = workers * iters
@@ -137,7 +137,7 @@ priv fn ctest_assert_integrity(db_path: str, workers: i64, iters: i64) needs { s
     assert ctest_count_table(mut db, "bb_trace_spans")? == exp_rows
 }
 
-priv fn ctest_run_8_pool(db_path: str, iters: i64, exp: i64) -> (i64, i64, i64) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+priv fn ctest_run_8_pool(db_path: str, iters: i64, exp: i64) -> (i64, i64, i64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let tot_ops: i64 = 0i64
     let tot_busy: i64 = 0i64
     let tot_other: i64 = 0i64
