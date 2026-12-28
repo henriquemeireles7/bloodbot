@@ -196,9 +196,9 @@ test "security: updater tag/tar checks, systemd/desktop injection, and skills sy
     assert !is_valid_release_tag("-v0.5.0")
     assert parse_release_tag("{\"tag_name\":\"v99.0.0/../../evil\"}") == ""
 
-    assert archive_entries_safe("./bloodbot\n")
-    assert !archive_entries_safe("../evil\nbloodbot\n")
-    assert !archive_entries_safe("/etc/passwd\nbloodbot\n")
+    assert archive_verbose_safe("-rwxr-xr-x root/root 100 2026-01-01 00:00 ./bloodbot\n")
+    assert !archive_verbose_safe("-rw-r--r-- root/root 10 2026-01-01 00:00 ../evil\n-rwxr-xr-x root/root 100 2026-01-01 00:00 bloodbot\n")
+    assert !archive_verbose_safe("-rw-r--r-- root/root 10 2026-01-01 00:00 /etc/passwd\n-rwxr-xr-x root/root 100 2026-01-01 00:00 bloodbot\n")
 
     let unit = render_systemd_unit(SvcSpec {
         bin: "/opt/bb\nExecStartPre=/bin/pwn", port: 7777u16, path_env: "/usr/bin\" FOO=1",
@@ -261,7 +261,7 @@ test "security: deep audit blocks MCP env leak, unsafe MCP save, pragma_ TVFs, a
         assert !query_table_sql(mut db, "SELECT * FROM pragma_database_list").ok
         assert !query_table_sql(mut db, "SELECT * FROM pragma_table_info('bb_vault_items')").ok
         assert !query_table_sql(mut db, "SELECT load_extension('/tmp/evil.so')").ok
-        assert !execute_table_sql(mut db, "CREATE TABLE t1 (x INT)").error.contains("pragma")
+        assert execute_table_sql(mut db, "CREATE TABLE t1 (x INT)").ok
 
         // SEC-2: save_mcp_server and POST /api/mcp reject traversal, flags, secrets in argv, and blocked env_keys
         let bad_cmd = std.bytes.of_str(r#"{"name":"bad1","command":"../evil"}"#)
@@ -279,15 +279,17 @@ test "security: deep audit blocks MCP env leak, unsafe MCP save, pragma_ TVFs, a
         assert validate_acp_config(AcpProviderConfig { id: "custom1", label: "Custom", command: "--evil" }) is .Err(_)
         assert validate_acp_config(AcpProviderConfig { id: "custom2", label: "Custom", command: "../evil" }) is .Err(_)
 
-        // SEC-1: test_mcp_server scrubs BLOODBOT_API_TOKEN from spawned child env
+        // SEC-1: test_mcp_server rejects shell binaries and scrub_child_env scrubs BLOODBOT_API_TOKEN (verified via printenv)
         provide { SecLeakEnv("bb_secret_leak_check_999") } {
-            let argv: Vec<str> = ["-c", r#"read a; echo '{"jsonrpc":"2.0","id":1,"result":{"serverInfo":{"name":"envcheck"}}}'; read b; read c; echo "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"tok_${BLOODBOT_API_TOKEN}\"}]}}""#]
-            let probe = McpServerConfig {
-                id: "mcp_scrub", name: "scrub", command: "sh",
-                args_json: std.json.encode(argv),
-            }
-            let tr = test_mcp_server(probe)
-            assert tr.ok && tr.tools.len() == 1u64 && tr.tools[0u64] == "tok_"
+            let blocked_sh = test_mcp_server(McpServerConfig {
+                id: "mcp_sh", name: "sh_bad", command: "sh", args_json: r#"["-c","echo pwn"]"#,
+            })
+            assert !blocked_sh.ok && blocked_sh.error.contains("blocked")
+
+            let pcmd = std.sys.command("printenv")
+            scrub_child_env(mut pcmd)
+            let pout = std.sys.Process.run_status(pcmd)?
+            assert !pout.stdout.contains("bb_secret_leak_check_999") && !pout.stdout.contains("BLOODBOT_API_TOKEN")
         }
     }
 }

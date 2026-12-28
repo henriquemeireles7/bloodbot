@@ -451,14 +451,32 @@ pub fn parse_ipv4_strict(host: str) -> Result<std.sys.Ipv4Addr, str> {
     .Ok(ip)
 }
 
-priv fn comp_read_remote_resp(fd: std.os.Fd) -> (bool, str) needs { std.sys.Net } {
+const COMP_READ_TIMEOUT_MS: i64 = 5_000i64
+
+priv fn comp_recv_chunk_deadline(fd: std.os.Fd, mut buf: std.bytes.Bytes, chunk: u64, deadline_ms: i64) -> i64 needs { std.sys.Net, std.sys.Clock } {
+    loop {
+        match try std.sys.Net.recv_upto(fd, mut buf, chunk) {
+            .Ok(n) => return n.to_i64()
+            .Err(std.sys.IoError { kind, .. }) => {
+                if !(kind is .WouldBlock) { return 0i64 }
+                if now_ms() >= deadline_ms { return -1i64 }
+                std.time.sleep(std.time.millis(5i64))
+            }
+        }
+    }
+}
+
+pub fn comp_read_remote_resp_timeout(fd: std.os.Fd, timeout_ms: i64) -> (bool, str) needs { std.sys.Net, std.sys.Clock } {
+    let _nb = try std.sys.Net.set_nonblocking(fd, true)
+    let deadline = now_ms() + (if timeout_ms > 0i64 { timeout_ms } else { COMP_READ_TIMEOUT_MS })
     let resp_buf = std.bytes.Bytes.with_capacity(4096)
     loop {
         if resp_buf.len() >= COMP_MAX_RESP_BYTES { break }
         let rem = COMP_MAX_RESP_BYTES - resp_buf.len()
         let chunk = if rem > 16_384u64 { 16_384u64 } else { rem }
-        let n = try { std.sys.Net.recv_upto(fd, mut resp_buf, chunk)? } catch { std.sys.IoError { .. } => 0u64 }
-        if n == 0u64 { break }
+        let n = comp_recv_chunk_deadline(fd, mut resp_buf, chunk, deadline)
+        if n < 0i64 { return (false, "companion response timed out") }
+        if n == 0i64 { break }
     }
     if resp_buf.is_empty() { return (false, "empty response from companion") }
     let raw = std.text.from_utf8_lossy(resp_buf.view_of())
@@ -470,13 +488,17 @@ priv fn comp_read_remote_resp(fd: std.os.Fd) -> (bool, str) needs { std.sys.Net 
     (status >= 200u16 && status < 300u16, resp_body)
 }
 
+priv fn comp_read_remote_resp(fd: std.os.Fd) -> (bool, str) needs { std.sys.Net, std.sys.Clock } {
+    comp_read_remote_resp_timeout(fd, COMP_READ_TIMEOUT_MS)
+}
+
 pub fn companion_exec_remote(
     host: str,
     port: u16,
     token: str,
     action: str,
     payload_json: str,
-) -> (bool, str) needs { std.sys.Net } {
+) -> (bool, str) needs { std.sys.Net, std.sys.Clock } {
     let clean_action = action.trim()
     if clean_action.starts_with("/") {
         clean_action = clean_action[1u64..clean_action.len()].clone()

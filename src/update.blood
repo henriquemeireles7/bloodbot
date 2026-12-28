@@ -114,15 +114,61 @@ priv fn download_release(tag: str, asset: str, dir: str) -> SvcOut needs { std.s
     if gh.ok { gh } else { SvcOut { ok: false, out: "${d1.out} ${d2.out} ${gh.out}" } }
 }
 
-pub fn archive_entries_safe(listing: str) -> bool {
+priv fn archive_mode_prefix_ok(tok: str) -> bool {
+    if tok.len() < 10u64 { return false }
+    let first = tok.byte(0u64)
+    if first != '-' && first != 'd' { return false }
+    for i in 1u64..10u64 {
+        let b = tok.byte(i)
+        let ok = b == 'r' || b == 'w' || b == 'x' || b == '-' || b == 's' || b == 'S' || b == 't' || b == 'T'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn archive_last_token(line: str) -> str {
+    let last = ""
+    for part in line.split(" ") {
+        let t = part.trim()
+        if !t.is_empty() { last = t }
+    }
+    last
+}
+
+pub fn archive_verbose_safe(listing: str) -> bool {
     let saw_bin = false
     for raw in listing.lines() {
-        let entry = raw.trim()
-        if entry.is_empty() { continue }
-        if entry.starts_with("/") || entry.contains("..") || entry.contains("\\") { return false }
-        if entry == "bloodbot" || entry == "./bloodbot" { saw_bin = true }
+        let line = raw.trim()
+        if line.is_empty() { continue }
+        if line.contains(" -> ") || line.contains(" link to ") { return false }
+        let sp_opt: Option<u64> = try { .Some(line.find(" ")?) } catch { NotFound { .. } => .None }
+        let .Some(sp) = sp_opt else { return false }
+        let mode = line[0u64..sp].clone()
+        if !archive_mode_prefix_ok(mode) { return false }
+        let entry = archive_last_token(line)
+        if entry.is_empty() || entry.starts_with("/") || entry.contains("..") || entry.contains("\\") { return false }
+        if mode.byte(0u64) == '-' && (entry == "bloodbot" || entry == "./bloodbot") { saw_bin = true }
     }
     saw_bin
+}
+
+priv fn update_extract_and_verify(tgz: str, asset: str, dir: str) -> Result<(str, str), str> needs { std.sys.Fs, std.sys.Process } {
+    let listing = svc_run(["tar", "-tvzf", tgz.clone()])
+    if !listing.ok || !archive_verbose_safe(listing.out) {
+        return .Err("update: unsafe or invalid archive entries in ${asset}; nothing changed")
+    }
+    if !svc_run(["tar", "-xzf", tgz.clone(), "-C", dir.clone()]).ok {
+        return .Err("update: could not unpack ${asset}")
+    }
+    let fresh = std.path.join(dir, "bloodbot")
+    let fresh_is_file = match try std.sys.Fs.lstat(fresh) { .Ok(st) => st.kind is .File, .Err(_) => false }
+    if !fresh_is_file {
+        return .Err("update: extracted bloodbot is missing or not a regular file; nothing changed")
+    }
+    let check = svc_run([fresh.clone(), "version"])
+    if !check.ok { return .Err("update: the new binary does not run: ${check.out}") }
+    let ver = if check.out.starts_with("bloodbot ") { check.out[9u64..check.out.len()].clone() } else { check.out.clone() }
+    .Ok((fresh, ver))
 }
 
 /// True when a launchd plist or systemd unit starts this binary. macOS
@@ -162,15 +208,10 @@ pub fn cmd_update(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.
         write_stderr("update: checksum mismatch for ${asset} (want ${want}, got ${got}); nothing changed")
         return 1u8
     }
-    let listing = svc_run(["tar", "-tzf", tgz.clone()])
-    if !listing.ok || !archive_entries_safe(listing.out) {
-        write_stderr("update: unsafe or invalid archive entries in ${asset}; nothing changed")
-        return 1u8
+    let (fresh, fresh_ver) = match update_extract_and_verify(tgz, asset, dir) {
+        .Ok(pair) => pair
+        .Err(msg) => { write_stderr(msg); return 1u8 }
     }
-    if !svc_run(["tar", "-xzf", tgz.clone(), "-C", dir.clone()]).ok { write_stderr("update: could not unpack ${asset}"); return 1u8 }
-    let fresh = std.path.join(dir, "bloodbot")
-    let check = svc_run([fresh.clone(), "version"])
-    if !check.ok { write_stderr("update: the new binary does not run: ${check.out}"); return 1u8 }
     let self_bin = wrk_self_bin("")
     let staged = "${self_bin}.new.${std.sys.Process.pid()}"
     if !svc_run(["cp", "--", fresh.clone(), staged.clone()]).ok || !svc_run(["chmod", "755", "--", staged.clone()]).ok {
@@ -179,7 +220,6 @@ pub fn cmd_update(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.
     }
     if is_macos() { svc_run(["codesign", "--force", "--sign", "-", staged.clone()]) }
     if !svc_run(["mv", "-f", "--", staged.clone(), self_bin.clone()]).ok { write_stderr("update: could not replace ${self_bin}"); return 1u8 }
-    let fresh_ver = if check.out.starts_with("bloodbot ") { check.out[9u64..check.out.len()].clone() } else { check.out.clone() }
     write_stdout("Updated ${self_bin}: ${VERSION} -> ${fresh_ver}\n")
     let svc = svc_file(is_macos())
     if path_exists(svc) && !service_runs_bin(read_small(svc), self_bin) {

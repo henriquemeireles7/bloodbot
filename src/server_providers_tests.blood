@@ -117,9 +117,15 @@ test "ACP HTTP CRUD round-trip registers, exposes models, and deletes cleanly" {
         std.sys.Fs.make_dir_all(dir)?
         defer wtest_cleanup_tree(dir)
         provide { SrvAcpTestEnv(dir) } {
+            let bad_sh = handle_providers_route(HttpRequest {
+                method: "POST", path: "/api/providers/acp", query: "",
+                body: "{\"id\":\"bad-sh\",\"label\":\"Bad SH\",\"command\":\"/bin/sh\",\"args\":\"-c true\"}",
+            })
+            assert bad_sh is .Some(br) && br.status == 400u16
+
             let add = handle_providers_route(HttpRequest {
                 method: "POST", path: "/api/providers/acp", query: "",
-                body: "{\"id\":\"demo-acp\",\"label\":\"Demo ACP\",\"command\":\"/bin/sh\",\"args\":\"-c true\"}",
+                body: "{\"id\":\"demo-acp\",\"label\":\"Demo ACP\",\"command\":\"/bin/true\",\"args\":\"--acp\"}",
             })
             if add is .Some(resp) {
                 assert resp.status == 200u16

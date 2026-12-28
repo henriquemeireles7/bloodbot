@@ -163,26 +163,26 @@ priv fn att_read_head(path: str, max: u64) -> Vec<u8> needs { std.sys.Fs } {
 }
 
 priv fn att_secret_dir(low_full: str) -> bool {
-    low_full.starts_with("/proc/") || low_full.starts_with("/sys/")
-        || low_full == "/etc/shadow" || low_full == "/etc/gshadow" || low_full == "/etc/master.passwd"
-        || low_full.contains("/.ssh/") || low_full.contains("/.gnupg/")
-        || low_full.contains("/.aws/") || low_full.contains("/.kube/")
-        || low_full.contains("/.config/gh/") || low_full.contains("/.claude/")
-        || low_full.contains("/.codex/") || low_full.contains("/.local/share/opencode/")
-        || low_full.contains("/.config/opencode/") || low_full.contains("/.gemini/")
-        || low_full.contains("/.config/openbot/") || low_full.contains("/.config/gcloud/")
-        || low_full.contains("/.azure/") || low_full.contains("/.docker/")
-        || low_full.contains("/.bloodbot/")
+    if low_full.starts_with("/proc/") || low_full.starts_with("/sys/")
+        || low_full == "/etc/shadow" || low_full == "/etc/gshadow" || low_full == "/etc/master.passwd" || low_full == "/etc/sudoers"
+        || low_full.starts_with("/etc/sudoers.d/") { return true }
+    for dir in ["/.ssh/", "/.gnupg/", "/.aws/", "/.kube/", "/.config/gh/", "/.config/git/", "/.claude/", "/.codex/", "/.local/share/opencode/", "/.config/opencode/", "/.gemini/", "/.config/openbot/", "/.config/gcloud/", "/.azure/", "/.docker/", "/.bloodbot/", "/library/keychains/", "/.local/share/keyrings/"] {
+        if low_full.contains(dir) { return true }
+    }
+    false
 }
 
 priv fn att_secret_name(lower: str) -> bool {
-    lower.starts_with(".vault") || lower.starts_with(".env") || lower == ".netrc" || lower == ".git-credentials"
-        || lower == ".npmrc" || lower == ".pypirc" || lower == ".pgpass"
-        || lower == "auth.json" || lower == "credentials.json" || lower == "oauth_creds.json"
-        || lower.starts_with("id_rsa") || lower.starts_with("id_ed25519") || lower.starts_with("id_ecdsa") || lower.starts_with("id_dsa")
-        || lower.ends_with(".pem") || lower.ends_with(".key") || lower.ends_with(".p12") || lower.ends_with(".pfx")
-        || lower.ends_with(".kdbx") || lower.ends_with(".jks")
-        || lower.starts_with("bloodbot.db") || lower.starts_with("mcp-config")
+    if lower.starts_with(".vault") || lower.starts_with(".env") || lower.starts_with("id_rsa") || lower.starts_with("id_ed25519") || lower.starts_with("id_ecdsa") || lower.starts_with("id_dsa") || lower.starts_with("bloodbot.db") || lower.starts_with("mcp-config") {
+        return true
+    }
+    if lower.ends_with(".pem") || lower.ends_with(".key") || lower.ends_with(".p12") || lower.ends_with(".pfx") || lower.ends_with(".kdbx") || lower.ends_with(".jks") {
+        return true
+    }
+    match lower {
+        ".netrc" | ".git-credentials" | ".npmrc" | ".pypirc" | ".pgpass" | "auth.json" | "credentials.json" | ".credentials.json" | "oauth_creds.json" | ".bash_history" | ".zsh_history" | ".python_history" | ".psql_history" | ".mysql_history" => true
+        _ => false
+    }
 }
 
 // Secrets never leave through a chat file: check both raw and canonical paths,

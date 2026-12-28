@@ -131,10 +131,13 @@ priv fn ask_new_card(mut db: bsqlite.Database, s: AskSpec, tid: str, agent_arg: 
         .None => if agent_arg.is_empty() { "agent" } else { agent_arg.clone() }
     }
     let id = make_id("apr")
+    let base_risk = if s.kind == "confirm" { "medium" } else { "low" }
+    let mg = bloodkit.mcp.check_money_gate(bloodkit.mcp.MoneyGatePolicy {}, s.kind, s.title, s.detail, "")
+    let risk = if mg.money_gated { "high" } else { base_risk }
     create_approval(mut db, ApprovalItem {
         id: id.clone(), agent_id: agent_id, thread_id: tid.clone(), kind: s.kind.clone(),
         title: s.title.clone(), detail: s.detail.clone(),
-        risk: if s.kind == "confirm" { "medium" } else { "low" },
+        risk: risk,
         options_json: std.json.encode(s.options), status: "pending", created_ms: now_ms(),
     })?
     id

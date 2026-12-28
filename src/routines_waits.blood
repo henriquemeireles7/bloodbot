@@ -136,7 +136,7 @@ priv fn rw_clean_gate(raw: str, by_http: bool) -> Result<str, str> {
     if rw_has_nul(raw) { return .Err("gate_cmd may not contain NUL bytes") }
     let g = raw.trim()
     if g.len() > RW_GATE_MAX { return .Err("gate_cmd exceeds ${RW_GATE_MAX} bytes") }
-    if by_http && !g.is_empty() && g != "board" { return .Err("HTTP API only allows empty or 'board' gate_cmd; shell gates require local MCP or CLI") }
+    if by_http && !g.is_empty() && g != "board" { return .Err("HTTP/MCP API only allows empty or 'board' gate_cmd; shell gates require local CLI") }
     .Ok(g)
 }
 
@@ -263,7 +263,7 @@ priv fn rw_eval_gate(mut db: bsqlite.Database, r: Routine, allow_shell: bool) ->
         return GateOutcome { ran: true, exit_code: if g.0 { 0i64 } else { 1i64 }, passed: g.0, output: out, skip_status: if g.0 { "" } else { "skipped:board_gate" } }
     }
     if !allow_shell {
-        return GateOutcome { ran: false, exit_code: -1i64, passed: false, output: "shell gate blocked over HTTP", skip_status: "skipped:shell_gate_blocked" }
+        return GateOutcome { ran: false, exit_code: -1i64, passed: false, output: "shell gate blocked over HTTP/MCP", skip_status: "skipped:shell_gate_blocked" }
     }
     let sh = run_shell_gate_capture(gate)
     GateOutcome { ran: true, exit_code: sh.1, passed: sh.0, output: sh.2, skip_status: if sh.0 { "" } else { "skipped:gate_cmd" } }
@@ -619,10 +619,10 @@ priv fn rw_t_close_wait(mut db: bsqlite.Database, id: str, note: str, ts: i64) -
 priv fn rw_call_routines(mut db: bsqlite.Database, db_path: str, tool_name: str, args: Option<std.json.Cursor>, ts: i64) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let rid = arg_str(args, "routine_id", arg_str(args, "id", ""))
     if tool_name == "list_routines" { return .Some(rw_t_list_routines(mut db, args)) }
-    if tool_name == "create_routine" { return .Some(rw_t_create_routine(mut db, args, false, ts)) }
-    if tool_name == "update_routine" { return .Some(rw_t_update_routine(mut db, rid, args, false)) }
+    if tool_name == "create_routine" { return .Some(rw_t_create_routine(mut db, args, true, ts)) }
+    if tool_name == "update_routine" { return .Some(rw_t_update_routine(mut db, rid, args, true)) }
     if tool_name == "delete_routine" { return .Some(rw_t_delete_routine(mut db, rid)) }
-    if tool_name == "test_routine" { return .Some(rw_t_test_routine(mut db, db_path, rid, arg_bool(args, "dry_run", false), true)) }
+    if tool_name == "test_routine" { return .Some(rw_t_test_routine(mut db, db_path, rid, arg_bool(args, "dry_run", false), false)) }
     .None
 }
 

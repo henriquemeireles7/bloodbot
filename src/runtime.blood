@@ -338,10 +338,17 @@ pub fn run_agent_turn_live(
     let next_sid = rt_next_sid(fo.switched_provider, prov_res.session_id, existing_sid)
 
     // 6. Persist fallback & tool trace spans (steps 6-10 commit as one batch)
+    let safe_prompt_prev = truncate_preview(clot.lib.redact.redact(user_prompt), 240u64)
+    let safe_reply_prev = truncate_preview(clot.lib.redact.redact(prov_res.reply), 240u64)
+    let safe_err = clot.lib.redact.redact(prov_res.error)
+    let safe_tcs: Vec<ToolCallRecord> = []
     let post_batch = begin_write_batch(mut db)
     for fb_span in fo.fallback_spans { rt_save_span(mut db, fb_span) }
     for tc in prov_res.tool_calls {
-        let tc_err = if tc.status == "error" { truncate_preview(tc.output_preview, 200u64) } else { "" }
+        let safe_in = clot.lib.redact.redact(tc.input_preview)
+        let safe_out = clot.lib.redact.redact(tc.output_preview)
+        safe_tcs.push(ToolCallRecord { id: tc.id.clone(), name: tc.name.clone(), status: tc.status.clone(), input_preview: safe_in.clone(), output_preview: safe_out.clone() })
+        let tc_err = if tc.status == "error" { truncate_preview(safe_out, 200u64) } else { "" }
         let tool_span = TraceSpan {
             id: make_id("sp"),
             trace_id: trace_id.clone(),
@@ -351,8 +358,8 @@ pub fn run_agent_turn_live(
             kind: "tool",
             name: tc.name.clone(),
             status: tc.status.clone(),
-            input_preview: truncate_preview(tc.input_preview, 240u64),
-            output_preview: truncate_preview(tc.output_preview, 240u64),
+            input_preview: truncate_preview(safe_in, 240u64),
+            output_preview: truncate_preview(safe_out, 240u64),
             error_msg: tc_err,
             started_ms: provider_start_ms,
             ended_ms: end_ms,
@@ -371,9 +378,9 @@ pub fn run_agent_turn_live(
         kind: "provider",
         name: eff_provider.clone(),
         status: status_str.clone(),
-        input_preview: truncate_preview(user_prompt, 240u64),
-        output_preview: truncate_preview(prov_res.reply, 240u64),
-        error_msg: prov_res.error.clone(),
+        input_preview: safe_prompt_prev.clone(),
+        output_preview: safe_reply_prev.clone(),
+        error_msg: safe_err.clone(),
         started_ms: provider_start_ms,
         ended_ms: end_ms,
         duration_ms: elapsed_ms,
@@ -389,9 +396,9 @@ pub fn run_agent_turn_live(
         kind: "turn",
         name: "agent.turn",
         status: status_str.clone(),
-        input_preview: truncate_preview(user_prompt, 240u64),
-        output_preview: truncate_preview(prov_res.reply, 240u64),
-        error_msg: prov_res.error.clone(),
+        input_preview: safe_prompt_prev,
+        output_preview: safe_reply_prev,
+        error_msg: safe_err,
         started_ms: start_ms,
         ended_ms: end_ms,
         duration_ms: elapsed_ms,
@@ -422,7 +429,7 @@ pub fn run_agent_turn_live(
     let _th_ok: bool = try { update_thread_session(mut db, eff_tid, next_sid, thread_status, end_ms)?; true } catch { _ => false }
 
     // 10. Persist assistant Message
-    let tool_calls_json = std.json.encode(prov_res.tool_calls)
+    let tool_calls_json = std.json.encode(safe_tcs)
     let base_reply = if prov_res.ok { prov_res.reply.clone() } else { failed_turn_reply(eff_provider, prov_res.reply, prov_res.error, end_ms / 1000i64) }
     // Files the agent attached with attach_files_to_response ride along as chips.
     let assistant_content = reply_with_agent_files(base_reply, agent_files_block(mut db, eff_tid, start_ms))

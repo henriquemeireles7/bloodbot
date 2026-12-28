@@ -349,11 +349,38 @@ priv fn mcp04_t_steer(mut db: bsqlite.Database, args: Option<std.json.Cursor>, t
     (true, encoded)
 }
 
+pub fn th_check_run_budget(mut db: bsqlite.Database) -> Result<str, str> needs { std.sys.Fs, std.sys.Env } {
+    let env_run = (std.sys.Env.var("BLOODBOT_RUN_ID") ?? "").trim()
+    if mcp04_spawn_depth(mut db, env_run) >= 3 {
+        return .Err("subagent nesting depth limit (3) reached")
+    }
+    let active = try { list_active_runs(mut db, "running", "", 32)? } catch { _ => [] }
+    if active.len() >= 16u64 {
+        return .Err("active run concurrency cap (16) reached")
+    }
+    .Ok(env_run)
+}
+
+pub fn th_check_task_auth(mut db: bsqlite.Database, task: AgentTask, live_run_id: str) -> Result<bool, str> needs { std.sys.Fs, std.sys.Env } {
+    let env_run = (std.sys.Env.var("BLOODBOT_RUN_ID") ?? "").trim()
+    if env_run.is_empty() { return .Ok(true) }
+    if !live_run_id.is_empty() && !mcp04_is_descendant(mut db, live_run_id, env_run) {
+        return .Err("can only control task runs spawned by this run")
+    }
+    let caller = fleet_caller(mut db, .None).0
+    if !caller.is_empty() && !task.owner_agent_id.is_empty() && task.owner_agent_id != caller && task.target_agent_id != caller {
+        return .Err("can only modify tasks owned by this agent")
+    }
+    .Ok(true)
+}
+
 // ask_question (low risk, with options) and request_takeover (high risk) share one queue.
 priv fn mcp04_t_approval(mut db: bsqlite.Database, args: Option<std.json.Cursor>, ts: i64, kind: str) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
     let title = arg_str(args, "title", "")
     if title.trim().is_empty() { return (false, "missing required argument: title") }
+    let detail = arg_str(args, "detail", "")
     let is_q = kind == "question"
+    let mg = bloodkit.mcp.check_money_gate(bloodkit.mcp.MoneyGatePolicy {}, kind, title, detail, "")
     let item = ApprovalItem {
         id: make_id("apr"),
         agent_id: arg_str(args, "agent_id", "agent"),
@@ -361,8 +388,8 @@ priv fn mcp04_t_approval(mut db: bsqlite.Database, args: Option<std.json.Cursor>
         task_id: "",
         kind: kind.clone(),
         title: title,
-        detail: arg_str(args, "detail", ""),
-        risk: if is_q { "low" } else { "high" },
+        detail: detail,
+        risk: if is_q && !mg.money_gated { "low" } else { "high" },
         options_json: if is_q { arg_str(args, "options_json", "[]") } else { "[]" },
         status: "pending",
         created_ms: ts,

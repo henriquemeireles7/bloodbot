@@ -88,7 +88,7 @@ pub fn same_provider_backups(backups: [str], provider: str) -> Vec<str> {
     let out: Vec<str> = []
     for raw in backups {
         let t = parse_backup_target(raw, want)
-        if std.text.ascii_lower_str(t.provider) != want || t.model.is_empty() { continue }
+        if std.text.ascii_lower_str(t.provider) != want || t.model.is_empty() || !is_safe_cli_token(t.model) { continue }
         if !ags_has(out.view_of(), t.model) { out.push(t.model) }
     }
     out
@@ -181,7 +181,7 @@ pub fn collect_backup_targets(agent: Agent) -> Vec<BackupTarget> {
     let out: Vec<BackupTarget> = []
     for spec in agent.backup_models {
         let t = parse_backup_target(spec, primary_p)
-        if t.provider.is_empty() { continue }
+        if t.provider.is_empty() || (!t.model.is_empty() && !is_safe_cli_token(t.model)) { continue }
         if t.provider == primary_p && t.model == primary_m { continue }
         if !has_backup_target(out.view_of(), t) { out.push(t) }
     }

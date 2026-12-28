@@ -156,21 +156,45 @@ test "titles and folder labels come from key lookups when a page is small next t
     }
 }
 
+priv layer LtestDataDirEnv(dir: str): std.sys.Env needs { std.sys.Env } {
+    fn var(name: str) -> Option<str> {
+        if name == "BLOODBOT_HOME" { .Some(dir.clone()) } else { std.sys.Env.var(name) }
+    }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> {
+        if name == "BLOODBOT_HOME" { .Some(std.bytes.Bytes.from_vec(std.bytes.of_str(dir))) } else { std.sys.Env.var_bytes(name) }
+    }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> {
+        let out = std.sys.Env.vars_bytes()
+        out.push(std.sys.EnvEntryBytes {
+            key: std.bytes.Bytes.from_vec(std.bytes.of_str("BLOODBOT_HOME")),
+            value: std.bytes.Bytes.from_vec(std.bytes.of_str(dir)),
+        })
+        out
+    }
+    fn arg(i: u64) -> Option<str> { std.sys.Env.arg(i) }
+    fn arg0_bytes() -> Option<std.bytes.Bytes> { std.sys.Env.arg0_bytes() }
+    fn arg_bytes(i: u64) -> Option<std.bytes.Bytes> { std.sys.Env.arg_bytes(i) }
+    fn hostname() -> str fails { std.sys.IoError } { std.sys.Env.hostname()? }
+}
+
 test "saved files are cached for good and revalidate with 304 without a read" {
     provide { std.sys.Host } {
         let base = "/tmp/bloodbot_ltest_${make_id("d")}"
-        std.sys.Fs.make_dir_all(base)?
+        let att_dir = "${base}/attachments"
+        std.sys.Fs.make_dir_all(att_dir)?
         defer ltest_rm_tree(base)
-        let db = open_store("${base}/l.db")?
-        defer bsqlite.Database.close(move db)
-        ltest_write("${base}/p.png", "PNG!")?
-        create_attachment(mut db, ltest_att("att_c", "th_1", "p.png", "image/png", "${base}/p.png", 10))?
-        let first = s04_attachments_get(mut db, HttpRequest { method: "GET", path: "/api/attachments/att_c", query: "" })?
-        assert first is .Some(r) && r.status == 200u16 && r.etag == "\"a-att_c\"" && r.cache.contains("immutable") && r.body_bytes.len() == 4u64
-        let _rm = try std.sys.Fs.remove("${base}/p.png")
-        let again = s04_attachments_get(mut db, HttpRequest { method: "GET", path: "/api/attachments/att_c", query: "", if_none_match: "\"a-att_c\"" })?
-        assert again is .Some(r2) && r2.status == 304u16 && r2.body_bytes.is_empty()
-        let other = s04_attachments_get(mut db, HttpRequest { method: "GET", path: "/api/attachments/att_c", query: "", if_none_match: "\"a-x\"" })?
-        assert other is .Some(r3) && r3.status == 404u16
+        provide { LtestDataDirEnv(base.clone()) } {
+            let db = open_store("${base}/l.db")?
+            defer bsqlite.Database.close(move db)
+            ltest_write("${att_dir}/p.png", "PNG!")?
+            create_attachment(mut db, ltest_att("att_c", "th_1", "p.png", "image/png", "${att_dir}/p.png", 10))?
+            let first = s04_attachments_get(mut db, HttpRequest { method: "GET", path: "/api/attachments/att_c", query: "" })?
+            assert first is .Some(r) && r.status == 200u16 && r.etag == "\"a-att_c\"" && r.cache.contains("immutable") && r.body_bytes.len() == 4u64
+            let _rm = try std.sys.Fs.remove("${att_dir}/p.png")
+            let again = s04_attachments_get(mut db, HttpRequest { method: "GET", path: "/api/attachments/att_c", query: "", if_none_match: "\"a-att_c\"" })?
+            assert again is .Some(r2) && r2.status == 304u16 && r2.body_bytes.is_empty()
+            let other = s04_attachments_get(mut db, HttpRequest { method: "GET", path: "/api/attachments/att_c", query: "", if_none_match: "\"a-x\"" })?
+            assert other is .Some(r3) && r3.status == 404u16
+        }
     }
 }

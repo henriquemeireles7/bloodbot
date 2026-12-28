@@ -274,6 +274,26 @@ priv fn hub_is_safe_cmd_byte(b: u8) -> bool {
         || b == '/' || b == '.' || b == '_' || b == '-' || b == ':' || b == '@' || b == '+'
 }
 
+priv fn hub_bin_basename(cmd: str) -> str {
+    let t = cmd.trim()
+    let last_sep = 0u64
+    let found = false
+    for i in 0u64..t.len() {
+        let b = t.byte(i)
+        if b == '/' || b == '\\' { last_sep = i; found = true }
+    }
+    let base = if found { t[(last_sep + 1u64)..t.len()].clone() } else { t }
+    std.text.ascii_lower_str(base)
+}
+
+pub fn is_blocked_exec_bin(cmd: str) -> bool {
+    if bloodkit.proc.is_blocked_shell_bin(cmd) { return true }
+    match hub_bin_basename(cmd) {
+        "busybox" | "script" | "timeout" | "stdbuf" | "nice" | "ionice" => true
+        _ => false
+    }
+}
+
 pub fn hub_validate_cmd(cmd: str) -> Result<str, str> {
     let t = cmd.trim()
     if t.is_empty() || t.len() > 512u64 { return .Err("command is empty or too long") }
@@ -281,6 +301,7 @@ pub fn hub_validate_cmd(cmd: str) -> Result<str, str> {
     for i in 0u64..t.len() {
         if !hub_is_safe_cmd_byte(t.byte(i)) { return .Err("command contains disallowed character") }
     }
+    if is_blocked_exec_bin(t) { return .Err("command uses a blocked shell or wrapper binary") }
     .Ok(t)
 }
 

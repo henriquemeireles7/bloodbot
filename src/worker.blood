@@ -705,6 +705,26 @@ priv fn wrk_terminate(pid: i64) needs { std.sys.Process } {
 // Webhook + Load-Guarded Routine Trigger
 // ---------------------------------------------------------------------------
 
+pub fn sanitize_webhook_payload(raw: str) -> str {
+    let bounded = if raw.len() > 32_768u64 { truncate_preview(raw, 32_768u64) } else { raw.clone() }
+    let low = std.text.ascii_lower_str(bounded)
+    let tag = "</untrusted_webhook_payload"
+    if !low.contains(tag) { return bounded }
+    let out = std.bytes.Bytes.with_capacity(bounded.len() + 16u64)
+    let i: u64 = 0u64
+    let n = bounded.len()
+    while i < n {
+        if i + tag.len() <= n && low[i..(i + tag.len())] == tag {
+            out.push_str("&lt;/untrusted_webhook_payload")
+            i += tag.len()
+        } else {
+            out.push_byte(bounded.byte(i))
+            i += 1u64
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
 pub fn trigger_webhook_routine(
     mut db: bsqlite.Database,
     self_bin: str,
@@ -742,8 +762,7 @@ pub fn trigger_webhook_routine(
     if active.len() >= 16u64 {
         return .Err("active run concurrency cap reached; webhook deferred")
     }
-    let raw_pay = payload.trim()
-    let bounded_pay = if raw_pay.len() > 32_768u64 { truncate_preview(raw_pay, 32_768u64) } else { raw_pay }
+    let bounded_pay = sanitize_webhook_payload(payload.trim())
     let combined_prompt = if bounded_pay.is_empty() {
         routine.prompt.clone()
     } else {

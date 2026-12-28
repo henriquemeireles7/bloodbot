@@ -208,8 +208,9 @@ pub fn start_agent_task(
     let run_id = ""
     let task_status = "open"
     if trigger_run {
+        let parent_run_id = match th_check_run_budget(mut db) { .Ok(r) => r, .Err(m) => return .Err(m) }
         let target_db = if db_path.is_empty() { default_db_path() } else { db_path.clone() }
-        match start_async_run(mut db, resolve_self_bin(), target_db, target.id, tid, prompt, "", "task") {
+        match start_async_run(mut db, resolve_self_bin(), target_db, target.id, tid, prompt, parent_run_id, "task") {
             .Ok(run) => { run_id = run.id; task_status = "running" }
             .Err(msg) => return .Err(msg)
         }
@@ -246,9 +247,14 @@ pub fn message_agent_task(
     if task.status == "closed" {
         return .Err("Task ${task.id} is closed and cannot receive new messages")
     }
+    if th_check_task_auth(mut db, task.clone(), "") is .Err(m) { return .Err(m) }
     let role = if raw_role.trim().is_empty() { "user" } else { raw_role.trim() }
     if role != "user" && role != "assistant" && role != "system" {
         return .Err("role must be user, assistant, or system")
+    }
+    let live_opt = th_live_run_on_thread(mut db, task.thread_id)?
+    if live_opt is .Some(live) {
+        if th_check_task_auth(mut db, task.clone(), live.id) is .Err(m) { return .Err(m) }
     }
     let msg_id = make_id("msg")
     add_message(mut db, Message {
@@ -263,7 +269,7 @@ pub fn message_agent_task(
     let status = task.status.clone()
     let run_id = ""
     let steered = false
-    if th_live_run_on_thread(mut db, task.thread_id)? is .Some(live) {
+    if live_opt is .Some(live) {
         let sm = SteerMessage {
             id: make_id("str"), run_id: live.id.clone(), thread_id: task.thread_id.clone(),
             content: content.clone(), delivered: false, created_ms: ts,
@@ -273,8 +279,9 @@ pub fn message_agent_task(
         steered = true
         status = "running"
     } else if trigger_run {
+        let parent_run_id = match th_check_run_budget(mut db) { .Ok(r) => r, .Err(m) => return .Err(m) }
         let target_db = if db_path.is_empty() { default_db_path() } else { db_path.clone() }
-        match start_async_run(mut db, resolve_self_bin(), target_db, task.target_agent_id, task.thread_id, content, "", "task") {
+        match start_async_run(mut db, resolve_self_bin(), target_db, task.target_agent_id, task.thread_id, content, parent_run_id, "task") {
             .Ok(run) => { run_id = run.id; status = "running" }
             .Err(msg) => return .Err(msg)
         }
@@ -299,10 +306,12 @@ pub fn close_agent_task(
     let .Some(task) = get_agent_task(mut db, key)? else {
         return .Err("No task ${key}")
     }
+    if th_check_task_auth(mut db, task.clone(), "") is .Err(m) { return .Err(m) }
     let stopped: Vec<str> = []
     let live_rs = db.query_params("SELECT id FROM bb_active_runs WHERE thread_id = ? AND status IN ('running', 'queued')", [sql_text(task.thread_id)])?
     for row in live_rs.rows {
         let rid = row_str(row, 0u64)
+        if th_check_task_auth(mut db, task.clone(), rid) is .Err(m) { return .Err(m) }
         if stop_active_run(mut db, rid) { stopped.push(rid) }
     }
     let summary = raw_summary.trim()
@@ -690,8 +699,12 @@ priv fn th_t_start(mut db: bsqlite.Database, db_path: str, args: Option<std.json
 }
 
 priv fn th_t_message(mut db: bsqlite.Database, db_path: str, args: Option<std.json.Cursor>, ts: i64) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let raw_role = arg_str(args, "role", "user").trim()
+    if !raw_role.is_empty() && raw_role != "user" {
+        return (false, "MCP message_task only allows role 'user'")
+    }
     let body = arg_str(args, "message", arg_str(args, "content", ""))
-    let r = try { message_agent_task(mut db, db_path, arg_str(args, "task_id", ""), body, arg_str(args, "role", "user"), arg_bool(args, "run", false), ts)? } catch { e => return mcp04_db_res(e) }
+    let r = try { message_agent_task(mut db, db_path, arg_str(args, "task_id", ""), body, "user", arg_bool(args, "run", false), ts)? } catch { e => return mcp04_db_res(e) }
     st_res(move r)
 }
 

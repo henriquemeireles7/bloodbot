@@ -303,7 +303,7 @@ pub fn list_user_tables(mut db: bsqlite.Database, include_system: bool) -> Vec<T
     out
 }
 
-priv fn tbl_validate_query_tokens(tokens: Vec<str>) -> Result<bool, str> {
+priv fn tbl_validate_query_tokens(sql: str, tokens: Vec<str>) -> Result<bool, str> {
     if tokens.is_empty() { return .Err("empty SQL query") }
     if tbl_has_trailing_stmt(tokens) { return .Err("read-only query allows a single statement only") }
     if tbl_refs_system_table(tokens) { return .Err("blocked: cannot query system tables (bb_*)") }
@@ -312,8 +312,11 @@ priv fn tbl_validate_query_tokens(tokens: Vec<str>) -> Result<bool, str> {
         return .Err("read-only query must start with SELECT, PRAGMA, or WITH")
     }
     if first == "pragma" {
-        if tokens.len() < 2u64 || !tbl_is_readonly_pragma(tokens[1u64]) {
-            return .Err("read-only query allows only table_info/table_xinfo/index_list/index_info PRAGMAs")
+        if sql.contains("'") {
+            return .Err("blocked: single-quoted PRAGMA arguments are not allowed")
+        }
+        if tokens.len() < 3u64 || !tbl_is_readonly_pragma(tokens[1u64]) || tbl_is_system_table(tokens[2u64]) {
+            return .Err("read-only query allows only table_info/table_xinfo/index_list/index_info PRAGMAs on user tables")
         }
     }
     for tok in tokens {
@@ -337,7 +340,7 @@ pub fn query_table_sql(mut db: bsqlite.Database, sql: str) -> QueryResult needs 
             .Ok(t) => t
             .Err(msg) => return QueryResult { ok: false, error: msg }
         }
-        if tbl_validate_query_tokens(tokens) is .Err(msg) {
+        if tbl_validate_query_tokens(trimmed, tokens) is .Err(msg) {
             return QueryResult { ok: false, error: msg }
         }
     } else {

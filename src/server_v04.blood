@@ -424,13 +424,9 @@ priv fn s04_attachment_bytes(att: Attachment) -> Result<Vec<u8>, str> needs { st
     let data_dir = default_data_dir()
     let real_data = try { std.sys.Fs.resolve(data_dir)? } catch { std.sys.IoError { .. } => data_dir.clone() }
     let att_root = std.path.join(real_data, "attachments")
-    let in_att_root = is_path_within_workspace(att_root, real_file)
-    if !in_att_root {
-        if is_path_within_workspace(real_data, real_file) { return .Err("Attachment path outside attachments root") }
-        let low = std.text.ascii_lower_str(real_file)
-        if att_secret_dir(low) || att_secret_name(std.text.ascii_lower_str(att_base(real_file))) {
-            return .Err("Attachment path blocked")
-        }
+    let real_att_root = try { std.sys.Fs.resolve(att_root)? } catch { std.sys.IoError { .. } => att_root.clone() }
+    if !is_path_within_workspace(real_att_root, real_file) {
+        return .Err("Attachment path outside attachments root")
     }
     try { .Ok(std.sys.Fs.read(real_file)?) } catch { std.sys.IoError { .. } => .Err("Attachment file missing on disk") }
 }

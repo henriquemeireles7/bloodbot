@@ -110,7 +110,7 @@ pub fn agt_resolve(mut db: bsqlite.Database, key: str) -> Option<Agent> needs { 
     find_agent_by_name(mut db, key)?
 }
 
-priv fn agt_check_workspace(old_ws: str, new_ws: str, by_agent: bool, is_new: bool) -> Result<str, str> {
+priv fn agt_check_workspace(old_ws: str, new_ws: str, by_agent: bool) -> Result<str, str> needs { std.sys.Fs } {
     let ws = if new_ws.trim().is_empty() { "." } else { new_ws.trim() }
     if ws.len() > AGS_TEXT_MAX { return .Err("workspace path is too long") }
     for i in 0u64..ws.len() {
@@ -121,21 +121,25 @@ priv fn agt_check_workspace(old_ws: str, new_ws: str, by_agent: bool, is_new: bo
         return .Err("workspace may not contain '..' path traversal")
     }
     if by_agent {
-        if fs_is_blocked_folder(ws) { return .Err("Agents cannot set workspace to a restricted system or secret path") }
+        let real_ws = ags_resolve_path(ws)
+        if fs_is_blocked_folder(ws) || fs_is_blocked_folder(real_ws) {
+            return .Err("Agents cannot set workspace to a restricted system or secret path")
+        }
         let cur = if old_ws.trim().is_empty() { "." } else { old_ws.trim() }
-        if !is_new && ws != cur && !is_path_within_workspace(cur, ws) {
+        let real_cur = ags_resolve_path(cur)
+        if real_ws != real_cur && !is_path_within_workspace(real_cur, real_ws) {
             return .Err("Only the user can widen an agent's workspace; ask them in the agent settings")
         }
     }
     .Ok(ws)
 }
 
-priv fn agt_patch_text(mut a: Agent, c: std.json.Cursor, by_agent: bool, is_new: bool) -> Result<bool, str> fails { std.json.Bad } {
+priv fn agt_patch_text(mut a: Agent, c: std.json.Cursor, by_agent: bool) -> Result<bool, str> needs { std.sys.Fs } fails { std.json.Bad } {
     if c.opt_str("title")? is .Some(v) { a.title = v.trim() }
     if c.opt_str("description")? is .Some(v) { a.description = v.trim() }
     if c.opt_str("model")? is .Some(v) { a.model = v.trim() }
     if c.opt_str("workspace")? is .Some(v) {
-        match agt_check_workspace(a.workspace, v, by_agent, is_new) {
+        match agt_check_workspace(a.workspace, v, by_agent) {
             .Ok(clean_ws) => { a.workspace = clean_ws }
             .Err(m) => return .Err(m)
         }
@@ -149,10 +153,9 @@ priv fn agt_patch_text(mut a: Agent, c: std.json.Cursor, by_agent: bool, is_new:
 
 /// Apply only the fields present in `c` to `a`, checking name, provider and
 /// section.
-pub fn agt_patch(move a: Agent, c: std.json.Cursor, by_agent: bool) -> Result<Agent, str> fails { std.json.Bad } {
-    let is_new = a.name.is_empty()
+pub fn agt_patch(move a: Agent, c: std.json.Cursor, by_agent: bool) -> Result<Agent, str> needs { std.sys.Fs } fails { std.json.Bad } {
     let out = a
-    match agt_patch_text(mut out, c, by_agent, is_new)? { .Err(m) => return .Err(m), .Ok(_) => {} }
+    match agt_patch_text(mut out, c, by_agent)? { .Err(m) => return .Err(m), .Ok(_) => {} }
     match agt_patch_extra(mut out, c, by_agent)? { .Err(m) => return .Err(m), .Ok(_) => {} }
     if c.opt_str("name")? is .Some(v) {
         match agt_clean_name(v, AGT_NAME_MAX, "Name") { .Err(m) => return .Err(m), .Ok(n) => out.name = n }
@@ -243,8 +246,23 @@ priv fn agt_key(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> str 
     fleet_caller(mut db, args).0
 }
 
-priv fn agt_t_create(mut db: bsqlite.Database, args: Option<std.json.Cursor>, by_agent: bool) -> (bool, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    let r = try { agt_apply(mut db, .None, args, by_agent)? } catch { e => return (false, "db error: ${e}") }
+priv fn agt_caller_workspace(mut db: bsqlite.Database) -> str needs { std.sys.Fs, std.sys.Env } {
+    let caller_id = fleet_caller(mut db, .None).0
+    if caller_id.is_empty() { return "." }
+    let ag = try { get_agent(mut db, caller_id)? } catch { _ => .None }
+    match ag {
+        .Some(a) => if a.workspace.trim().is_empty() { "." } else { a.workspace.trim() }
+        .None => "."
+    }
+}
+
+priv fn agt_t_create(mut db: bsqlite.Database, args: Option<std.json.Cursor>, by_agent: bool) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let base: Option<Agent> = if by_agent {
+        .Some(Agent { id: make_id("ag"), name: "", workspace: agt_caller_workspace(mut db), created_ms: now_ms() })
+    } else {
+        .None
+    }
+    let r = try { agt_apply(mut db, move base, args, by_agent)? } catch { e => return (false, "db error: ${e}") }
     agt_res(move r)
 }
 
@@ -401,12 +419,17 @@ priv fn agt_http_get(mut db: bsqlite.Database, req: HttpRequest) -> Option<HttpR
     .None
 }
 
+priv fn agt_t_create_user(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> (bool, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let r = try { agt_apply(mut db, .None, args, false)? } catch { e => return (false, "db error: ${e}") }
+    agt_res(move r)
+}
+
 pub fn handle_agent_tools_route(mut db: bsqlite.Database, req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
     if req.method == "GET" { return agt_http_get(mut db, req)? }
     if req.method != "POST" { return .None }
     let raw = std.bytes.of_str(req.body)
     let args: Option<std.json.Cursor> = .Some(std.json.Cursor.new(raw.view_of()))
-    if req.path == "/api/agents/new" { return .Some(agt_http(agt_t_create(mut db, args, false))) }
+    if req.path == "/api/agents/new" { return .Some(agt_http(agt_t_create_user(mut db, args))) }
     if req.path == "/api/agents/bulk" { return .Some(agt_http(agt_t_bulk(mut db, args, false))) }
     if req.path == "/api/sections" { return .Some(agt_http(agt_t_create_section(mut db, args))) }
     if req.path == "/api/sections/delete" { return .Some(agt_http(agt_t_delete_section(mut db, args))) }

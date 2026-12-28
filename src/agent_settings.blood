@@ -93,19 +93,51 @@ priv fn ags_clean_list(xs: [str], max: u64, what: str) -> Result<Vec<str>, str> 
     .Ok(out)
 }
 
+pub fn ags_resolve_path(p: str) -> str needs { std.sys.Fs } {
+    if (try std.sys.Fs.resolve(p)) is .Ok(r) { return r }
+    let par = try { std.path.parent(p)? } catch { _ => return p.clone() }
+    let base = try { std.path.file_name(p)? } catch { _ => return p.clone() }
+    if (try std.sys.Fs.resolve(par)) is .Ok(rp) { return std.path.join(rp, base) }
+    p.clone()
+}
+
+priv fn ags_has_resolved(xs: [str], target: str) -> bool needs { std.sys.Fs } {
+    for x in xs {
+        if x == target || ags_resolve_path(x) == target { return true }
+    }
+    false
+}
+
 // Folders are absolute paths. An agent may drop folders, never add one.
-priv fn ags_folders(mut a: Agent, raw: [str], by_agent: bool) -> Result<bool, str> {
+priv fn ags_folders(mut a: Agent, raw: [str], by_agent: bool) -> Result<bool, str> needs { std.sys.Fs } {
     let clean = match ags_clean_list(raw, AGS_MAX_FOLDERS, "folders") { .Err(m) => return .Err(m), .Ok(v) => v }
     for f in clean {
         if !f.starts_with("/") { return .Err("Folder ${f} is not an absolute path") }
         if f.contains(",") || bloodkit.proc.has_path_traversal(f) {
             return .Err("Folder ${f} contains disallowed path characters")
         }
-        if fs_is_blocked_folder(f) { return .Err("Folder ${f} is a restricted system or secret directory") }
-        if by_agent && !ags_has(a.folders.view_of(), f) { return .Err("Only the user can add folder ${f}; ask them in the agent settings") }
+        let real_f = ags_resolve_path(f)
+        if fs_is_blocked_folder(f) || fs_is_blocked_folder(real_f) {
+            return .Err("Folder ${f} is a restricted system or secret directory")
+        }
+        if by_agent && !ags_has(a.folders.view_of(), f) && !ags_has_resolved(a.folders.view_of(), real_f) {
+            return .Err("Only the user can add folder ${f}; ask them in the agent settings")
+        }
     }
     a.folders = clean
     .Ok(true)
+}
+
+priv fn ags_validate_backups(raw: [str], primary_provider: str) -> Result<Vec<str>, str> {
+    let clean = match ags_clean_list(raw, AGS_MAX_BACKUPS, "backup models") { .Err(m) => return .Err(m), .Ok(v) => v }
+    for spec in clean {
+        if spec.starts_with("-") { return .Err("backup model '${spec}' must not start with '-'") }
+        let t = parse_backup_target(spec, primary_provider)
+        if !t.model.is_empty() && !is_safe_cli_token(t.model) {
+            return .Err("backup model '${spec}' contains unsafe characters or leading '-'")
+        }
+    }
+    .Ok(clean)
 }
 
 priv fn ags_access(mut a: Agent, v: str, by_agent: bool) -> Result<bool, str> {
@@ -141,7 +173,7 @@ priv fn ags_switches(mut a: Agent, c: std.json.Cursor, by_agent: bool) -> Result
 }
 
 /// Apply the run settings present in `c` to `a`.
-pub fn agt_patch_extra(mut a: Agent, c: std.json.Cursor, by_agent: bool) -> Result<bool, str> fails { std.json.Bad } {
+pub fn agt_patch_extra(mut a: Agent, c: std.json.Cursor, by_agent: bool) -> Result<bool, str> needs { std.sys.Fs } fails { std.json.Bad } {
     if c.opt_str("reasoning_effort")? is .Some(v) {
         if !ags_effort_ok(v.trim()) { return .Err("reasoning_effort is none, minimal, low, medium, high, xhigh or max") }
         a.reasoning_effort = v.trim()
@@ -154,7 +186,7 @@ pub fn agt_patch_extra(mut a: Agent, c: std.json.Cursor, by_agent: bool) -> Resu
         match ags_folders(mut a, fs.view_of(), by_agent) { .Err(m) => return .Err(m), .Ok(_) => {} }
     }
     if ags_strs(c, "backup_models")? is .Some(ms) {
-        match ags_clean_list(ms.view_of(), AGS_MAX_BACKUPS, "backup models") { .Err(m) => return .Err(m), .Ok(v) => a.backup_models = v }
+        match ags_validate_backups(ms.view_of(), a.provider) { .Err(m) => return .Err(m), .Ok(v) => a.backup_models = v }
     }
     if c.opt_str("browser_profile")? is .Some(v) {
         match ags_profile(v) { .Err(m) => return .Err(m), .Ok(p) => a.browser_profile = p }

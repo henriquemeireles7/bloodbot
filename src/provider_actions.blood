@@ -135,9 +135,11 @@ priv fn pa_redact_kv_val(orig: str, low: str, pos: u64, sep: u64) -> Option<(u64
     .Some((after, "${orig[pos..(sep + 1u64)]}[REDACTED]"))
 }
 priv fn pa_try_redact_kv(orig: str, low: str, pos: u64) -> Option<(u64, str)> {
-    for key in ["access_token", "refresh_token", "api_key", "password", "token"] {
+    for key in ["access_token", "refresh_token", "api_key", "password", "secret", "token"] {
         if !pa_match_at(low, pos, key) { continue }
         let sep = pos + key.len()
+        if sep < low.len() && pa_in_bytes(low.byte(sep), "\"'") { sep += 1u64 }
+        while sep < low.len() && pa_in_bytes(low.byte(sep), " \t") { sep += 1u64 }
         if sep < low.len() && pa_in_bytes(low.byte(sep), "=:") {
             if pa_redact_kv_val(orig, low, pos, sep) is .Some(m) { return .Some(m) }
         }
@@ -160,7 +162,33 @@ priv fn pa_redact_secrets(s: str) -> str {
         out.push_byte(s.byte(i))
         i += 1u64
     }
-    std.text.from_utf8_lossy(out.view_of())
+    clot.lib.redact.redact(std.text.from_utf8_lossy(out.view_of()))
+}
+priv fn pa_is_secret_query_key(k: str) -> bool {
+    let lo = std.text.ascii_lower_str(k)
+    lo == "token" || lo == "access_token" || lo == "refresh_token" || lo == "id_token" || lo == "api_key" || lo == "secret" || lo == "password"
+}
+pub fn pa_strip_url_secrets(u: str) -> str {
+    let q_opt: Option<u64> = try { .Some(u.find("?")?) } catch { NotFound { .. } => .None }
+    let .Some(qi) = q_opt else { return u.clone() }
+    let base = u[0u64..qi].clone()
+    let qs = u[(qi + 1u64)..u.len()].clone()
+    let b = std.text.Builder.new()
+    b.push_str(base)
+    b.push_str("?")
+    let first = true
+    for part in qs.split("&") {
+        if !first { b.push_str("&") }
+        first = false
+        let eq: Option<u64> = try { .Some(part.find("=")?) } catch { NotFound { .. } => .None }
+        if eq is .Some(ei) && pa_is_secret_query_key(part[0u64..ei].clone()) {
+            b.push_str(part[0u64..(ei + 1u64)].clone())
+            b.push_str("[REDACTED]")
+        } else {
+            b.push_str(part)
+        }
+    }
+    b.finish()
 }
 priv fn pa_ceil_boundary(s: str, pos: u64) -> u64 {
     let i = pos
@@ -398,7 +426,7 @@ priv fn pa_append_capped(mut buf: std.bytes.Bytes, chunk: std.bytes.Bytes) {
 priv fn pa_apply_output(mut st: ProviderActionState, raw: str, now: i64) {
     st.output_tail = sanitize_action_output(raw, ACTION_TAIL_MAX_BYTES)
     let (u, c) = parse_login_hints(raw)
-    if !u.is_empty() { st.url = u }
+    if !u.is_empty() { st.url = pa_strip_url_secrets(u) }
     if !c.is_empty() { st.code = c }
     if st.state == "running" && (!st.url.is_empty() || !st.code.is_empty()) { st.state = "waiting_browser" }
     st.updated_ms = now

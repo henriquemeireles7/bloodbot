@@ -112,131 +112,53 @@ priv fn brh_save_session(profile_dir: str, s: BrHttpSession) needs { std.sys.Fs 
 // URL & SSRF Security Guardrails
 // ---------------------------------------------------------------------------
 
-priv fn br_ascii_lo(b: u8) -> u8 {
-    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
-}
-
-priv fn br_scheme_len(u: str) -> u64 {
-    if u.len() < 8u64 { return 0u64 }
-    if br_ascii_lo(u.byte(0u64)) != 'h' || br_ascii_lo(u.byte(1u64)) != 't' || br_ascii_lo(u.byte(2u64)) != 't' || br_ascii_lo(u.byte(3u64)) != 'p' {
-        return 0u64
-    }
-    if u.byte(4u64) == ':' && u.byte(5u64) == '/' && u.byte(6u64) == '/' { return 7u64 }
-    if u.len() >= 9u64 && br_ascii_lo(u.byte(4u64)) == 's' && u.byte(5u64) == ':' && u.byte(6u64) == '/' && u.byte(7u64) == '/' { return 8u64 }
-    0u64
-}
-
-pub fn extract_url_host(url: str) -> str {
-    let u = url.trim()
-    let start = br_scheme_len(u)
-    if start == 0u64 { return "" }
-    let end = u.len()
-    for i in start..u.len() {
-        let b = u.byte(i)
-        if b == '/' || b == '?' || b == '#' { end = i; break }
-    }
-    let auth = u[start..end].clone()
-    let at_opt: Option<u64> = try { .Some(auth.find("@")?) } catch { NotFound { .. } => .None }
-    if at_opt is .Some(ai) { auth = auth[(ai + 1u64)..auth.len()].clone() }
-    if auth.starts_with("[") {
-        let rb: Option<u64> = try { .Some(auth.find("]")?) } catch { NotFound { .. } => .None }
-        return match rb { .Some(r) => std.text.ascii_lower_str(auth[1u64..r].clone()), .None => "" }
-    }
-    let col: Option<u64> = try { .Some(auth.find(":")?) } catch { NotFound { .. } => .None }
-    let host = if col is .Some(ci) { auth[0u64..ci].clone() } else { auth }
-    std.text.ascii_lower_str(host)
-}
-
-priv fn br_is_all_digits(s: str) -> bool {
-    if s.is_empty() { return false }
-    for i in 0u64..s.len() {
-        let b = s.byte(i)
-        if b < '0' || b > '9' { return false }
-    }
-    true
-}
-
-priv fn br_is_nonstandard_ip(h: str) -> bool {
-    // Reject pure-integer IPs (2852039166), hex IPs (0xa9fea9fe), and octal/short dotted IPs (0251.0376.0251.0376, 169.254.43518).
-    if br_is_all_digits(h) || h.starts_with("0x") { return true }
-    let parts = h.split(".")
-    let all_num = true
-    let has_octal_or_hex = false
-    for p in parts {
-        if p.is_empty() { return true }
-        if p.starts_with("0x") { has_octal_or_hex = true; continue }
-        if !br_is_all_digits(p) { all_num = false; break }
-        if p.len() > 1u64 && p.byte(0u64) == '0' { has_octal_or_hex = true }
-    }
-    if all_num && (has_octal_or_hex || parts.len() != 4u64) { return true }
-    false
-}
-
-priv fn br_is_blocked_ipv6(h: str) -> bool {
-    if !h.contains(":") { return false }
-    if h == "::" || h == "0:0:0:0:0:0:0:0" || h == "fd00:ec2::254" { return true }
-    if h.starts_with("::ffff:") || h.starts_with("0:0:0:0:0:ffff:") { return true }
-    h.starts_with("fe8") || h.starts_with("fe9") || h.starts_with("fea") || h.starts_with("feb")
-}
-
-priv fn br_is_blocked_host(host: str) -> bool {
-    let h = std.text.ascii_lower_str(host.trim())
-    while h.ends_with(".") && h.len() > 1u64 { h = h[0u64..(h.len() - 1u64)].clone() }
-    if h.is_empty() { return true }
-    if br_is_blocked_ipv6(h) || br_is_nonstandard_ip(h) { return true }
-    if h == "169.254.169.254" || h.starts_with("169.254.") || h == "100.100.100.200" { return true }
-    if h == "metadata.google.internal" || h == "metadata.goog" { return true }
-    h == "0.0.0.0" || h.starts_with("0.")
-}
-
-pub fn validate_browser_url(raw: str) -> Result<str, str> {
-    let u = raw.trim()
-    if u.is_empty() { return .Err("URL is required") }
-    if u.len() > 4096u64 { return .Err("URL exceeds 4096 bytes") }
-    if br_scheme_len(u) == 0u64 {
-        return .Err("Blocked URL scheme: only http:// and https:// are allowed")
-    }
-    for i in 0u64..u.len() {
-        if u.byte(i) < 0x20u8 { return .Err("URL contains control characters") }
-    }
-    let host = extract_url_host(u)
-    if br_is_blocked_host(host) {
-        return .Err("Blocked target host: ${host}")
-    }
-    .Ok(u)
-}
-
 // ---------------------------------------------------------------------------
 // URL Parsing & Cookie Jar
 // ---------------------------------------------------------------------------
 
+priv fn brh_split_host_port(authority: str, default_port: u16) -> Result<(str, u16), str> {
+    if authority.starts_with("[") {
+        let rb: Option<u64> = try { .Some(authority.find("]")?) } catch { NotFound { .. } => .None }
+        let .Some(r) = rb else { return .Err("Invalid IPv6 host") }
+        let host = std.text.ascii_lower_str(authority[1u64..r].clone())
+        if r + 1u64 == authority.len() { return .Ok((host, default_port)) }
+        if authority.byte(r + 1u64) != ':' { return .Err("Invalid IPv6 authority") }
+        let p_val = s04_parse_i64_or(authority[(r + 2u64)..authority.len()].clone(), -1i64)
+        if p_val <= 0i64 || p_val > 65535i64 { return .Err("Invalid URL port") }
+        return .Ok((host, p_val.to_u16()))
+    }
+    let colon_pos: Option<u64> = try { .Some(authority.find(":")?) } catch { NotFound { .. } => .None }
+    let .Some(ci) = colon_pos else { return .Ok((std.text.ascii_lower_str(authority), default_port)) }
+    let host = std.text.ascii_lower_str(authority[0u64..ci].clone())
+    let p_val = s04_parse_i64_or(authority[(ci + 1u64)..authority.len()].clone(), -1i64)
+    if p_val <= 0i64 || p_val > 65535i64 { return .Err("Invalid URL port") }
+    .Ok((host, p_val.to_u16()))
+}
+
 priv fn brh_parse_url(raw: str) -> Result<BrParsedUrl, str> {
     let u = raw.trim()
-    let low = std.text.ascii_lower_str(u)
-    let is_https = low.starts_with("https://")
+    let start = br_scheme_len(u)
+    if start == 0u64 { return .Err("URL must begin with http:// or https://") }
+    let is_https = start == 8u64
     let scheme = if is_https { "https" } else { "http" }
-    let rest = if is_https {
-        u[8u64..u.len()].clone()
-    } else if low.starts_with("http://") {
-        u[7u64..u.len()].clone()
+    let auth_end = br_raw_auth_end(u, start)
+    let authority = u[start..auth_end].clone()
+    if authority.is_empty() || br_auth_has_unsafe(authority) {
+        return .Err("Blocked URL authority: userinfo or backslash disallowed")
+    }
+    let path = if auth_end >= u.len() {
+        "/"
+    } else if u.byte(auth_end) == '/' {
+        u[auth_end..u.len()].clone()
     } else {
-        return .Err("URL must begin with http:// or https://")
+        "/${u[auth_end..u.len()]}"
     }
-    let slash_pos: Option<u64> = try { .Some(rest.find("/")?) } catch { NotFound { .. } => .None }
-    let authority = if slash_pos is .Some(i) { rest[0u64..i].clone() } else { rest.clone() }
-    let path = if slash_pos is .Some(i) { rest[i..rest.len()].clone() } else { "/" }
-    let at_pos: Option<u64> = try { .Some(authority.find("@")?) } catch { NotFound { .. } => .None }
-    if at_pos is .Some(ai) { authority = authority[(ai + 1u64)..authority.len()].clone() }
-    let colon_pos: Option<u64> = try { .Some(authority.find(":")?) } catch { NotFound { .. } => .None }
-    let host = if colon_pos is .Some(ci) { authority[0u64..ci].clone() } else { authority.clone() }
-    let port: u16 = if is_https { 443u16 } else { 80u16 }
-    if colon_pos is .Some(ci) {
-        let p_str = authority[(ci + 1u64)..authority.len()].clone()
-        let p_val = s04_parse_i64_or(p_str, -1i64)
-        if p_val <= 0i64 || p_val > 65535i64 { return .Err("Invalid URL port") }
-        port = p_val.to_u16()
+    let (host, port) = match brh_split_host_port(authority, if is_https { 443u16 } else { 80u16 }) {
+        .Ok(hp) => hp
+        .Err(e) => return .Err(e)
     }
-    .Ok(BrParsedUrl { host: std.text.ascii_lower_str(host), port: port, path: path, scheme: scheme })
+    if host.is_empty() { return .Err("URL host is empty") }
+    .Ok(BrParsedUrl { host: host, port: port, path: path, scheme: scheme })
 }
 
 priv fn brh_resolve_rel_url(base_url: str, href: str) -> str {
@@ -334,14 +256,22 @@ priv struct BrhWireResp {
 }
 
 priv const BRH_FETCH_PY: str = """
-import http.client, ipaddress, json, socket, sys
+import http.client, ipaddress, json, socket, ssl, sys
 req = json.loads(sys.stdin.read())
-host = req["host"]; port = int(req["port"])
+host = req["host"]; port = int(req["port"]); is_tls = req.get("scheme") == "https"
 def bad_ip(s):
     try:
         ip = ipaddress.ip_address(s)
-        if getattr(ip, "ipv4_mapped", None) is not None: ip = ip.ipv4_mapped
-        return ip.is_link_local or ip.is_unspecified or str(ip) in ("100.100.100.200", "fd00:ec2::254")
+        if isinstance(ip, ipaddress.IPv6Address):
+            if ip.ipv4_mapped is not None: ip = ip.ipv4_mapped
+            else:
+                pk = ip.packed
+                return (ip.is_loopback or ip.is_link_local or ip.is_private or ip.is_multicast
+                        or ip.is_unspecified or ip.sixtofour is not None or ip.teredo is not None
+                        or int(ip) < (1 << 32)
+                        or (pk[0] == 0x00 and pk[1] == 0x64 and pk[2] == 0xff and pk[3] == 0x9b)
+                        or (pk[0] == 0x01 and pk[1] == 0x00 and pk[2:8] == b"\\x00" * 6))
+        return ip.is_link_local or ip.is_unspecified or ip.is_multicast or str(ip) == "100.100.100.200"
     except Exception:
         return True
 try:
@@ -349,11 +279,18 @@ try:
     if not infos or any(bad_ip(i[4][0]) for i in infos):
         print(json.dumps({"ok": False, "error": "Blocked resolved target IP"}))
         sys.exit(0)
+    pinned = infos[0][4][0]
 except Exception as e:
     print(json.dumps({"ok": False, "error": str(e)}))
     sys.exit(0)
-cls = http.client.HTTPSConnection if req.get("scheme") == "https" else http.client.HTTPConnection
-conn = cls(host, port, timeout=10)
+class PinnedHTTP(http.client.HTTPConnection):
+    def connect(self):
+        self.sock = socket.create_connection((pinned, self.port), self.timeout)
+class PinnedHTTPS(http.client.HTTPSConnection):
+    def connect(self):
+        raw = socket.create_connection((pinned, self.port), self.timeout)
+        self.sock = ssl.create_default_context().wrap_socket(raw, server_hostname=host)
+conn = (PinnedHTTPS if is_tls else PinnedHTTP)(host, port, timeout=10)
 hdrs = {"User-Agent": "BloodBot/0.5", "Connection": "close"}
 if req.get("cookie"): hdrs["Cookie"] = req["cookie"]
 body = (req.get("body") or "").encode("utf-8")
@@ -590,9 +527,23 @@ priv fn brh_set_field(mut fields: Vec<BrFormField>, selector: str, name: str, va
     fields = next
 }
 
-priv fn brh_submit_form(profile_dir: str, sess: BrHttpSession, fields: [BrFormField], ts: i64, secret: str) -> Result<BrHttpSession, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+priv fn brh_check_secret_target(sess_url: str, target: str, method: str, expected_domain: str) -> Result<bool, str> {
+    if method == "GET" { return .Err("Refusing to submit secret over GET form") }
+    let act_host = extract_url_host(target)
+    if act_host.is_empty() { return .Err("Refusing to submit secret to invalid form action") }
+    let dom = if !expected_domain.is_empty() { expected_domain } else { extract_url_host(sess_url) }
+    if !dom.is_empty() && !login_domain_matches(act_host, dom) {
+        return .Err("Refusing to submit secret to cross-domain form action: ${act_host}")
+    }
+    .Ok(true)
+}
+
+priv fn brh_submit_form(profile_dir: str, sess: BrHttpSession, fields: [BrFormField], ts: i64, secret: str, expected_domain: str) -> Result<BrHttpSession, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let info = brh_form_info(sess.html)
     let target = if info.0.is_empty() { sess.url.clone() } else { brh_resolve_rel_url(sess.url, info.0) }
+    if !secret.is_empty() {
+        if brh_check_secret_target(sess.url, target, info.1, expected_domain) is .Err(e) { return .Err(e) }
+    }
     let encoded = brh_encode_form(fields)
     let fetched = if info.1 == "GET" {
         let sep = if target.contains("?") { "&" } else { "?" }
@@ -602,7 +553,10 @@ priv fn brh_submit_form(profile_dir: str, sess: BrHttpSession, fields: [BrFormFi
     }
     match fetched {
         .Ok(pair) => {
-            let next = BrHttpSession { url: pair.0, title: brh_extract_title(pair.1), html: pair.1, inputs: [], updated_ms: ts }
+            let safe_url = scrub_secret_text(pair.0, secret)
+            let safe_html = scrub_secret_text(pair.1, secret)
+            let safe_title = scrub_secret_text(brh_extract_title(safe_html), secret)
+            let next = BrHttpSession { url: safe_url, title: safe_title, html: safe_html, inputs: [], updated_ms: ts }
             brh_save_session(profile_dir, next.clone())
             .Ok(next)
         }
@@ -654,7 +608,7 @@ priv fn brh_exec_click(profile: str, profile_dir: str, sess: BrHttpSession, sele
                 .Err(msg) => BrowserActionResult { ok: false, backend: "blood-http", profile: profile.clone(), profile_dir: profile_dir.clone(), error: msg }
             }
         }
-        return match brh_submit_form(profile_dir, sess, sess.inputs.view_of(), ts, "") {
+        return match brh_submit_form(profile_dir, sess, sess.inputs.view_of(), ts, "", "") {
             .Ok(ns) => brh_make_res(profile, profile_dir, ns, "submitted:${e.selector}")
             .Err(msg) => BrowserActionResult { ok: false, backend: "blood-http", profile: profile.clone(), profile_dir: profile_dir.clone(), error: msg }
         }
@@ -686,7 +640,7 @@ pub fn br_http_exec(profile: str, profile_dir: str, req: BrDriverReq, ts: i64) -
         brh_set_field(mut sess.inputs, req.selector, fname, req.text)
         brh_save_session(profile_dir, sess.clone())
         if !req.submit { return brh_make_res(profile, profile_dir, sess, "typed:${req.selector}") }
-        return match brh_submit_form(profile_dir, sess, sess.inputs.view_of(), ts, "") {
+        return match brh_submit_form(profile_dir, sess, sess.inputs.view_of(), ts, "", "") {
             .Ok(ns) => brh_make_res(profile, profile_dir, ns, "typed_and_submitted")
             .Err(msg) => BrowserActionResult { ok: false, backend: "blood-http", profile: profile.clone(), profile_dir: profile_dir.clone(), error: msg }
         }
@@ -724,7 +678,7 @@ priv fn brh_exec_fill_secret(profile: str, profile_dir: str, sess: BrHttpSession
     if !req.submit {
         return BrowserActionResult { ok: true, backend: "blood-http", profile: profile.clone(), profile_dir: profile_dir.clone(), url: sess.url.clone(), title: sess.title.clone(), result: "filled" }
     }
-    match brh_submit_form(profile_dir, sess, fields.view_of(), ts, req.password) {
+    match brh_submit_form(profile_dir, sess, fields.view_of(), ts, req.password, req.expected_domain) {
         .Ok(ns) => BrowserActionResult { ok: true, backend: "blood-http", profile: profile.clone(), profile_dir: profile_dir.clone(), url: ns.url, title: ns.title, result: "filled_and_submitted" }
         .Err(msg) => BrowserActionResult { ok: false, backend: "blood-http", profile: profile.clone(), profile_dir: profile_dir.clone(), error: scrub_secret_text(msg, req.password) }
     }

@@ -133,65 +133,52 @@ priv fn collapse_spaces(s: str) -> str {
     std.bytes.Bytes.into_str_lossy(move out).trim()
 }
 
+priv fn risk_is_rm_destructive(c: str) -> bool {
+    if c.contains("rm -rf /") || c.contains("rm -fr /") || c.contains("rm -rf ~") || c.contains("rm -fr ~") || c.contains("rm -rf *") {
+        return true
+    }
+    let has_rm = c.starts_with("rm ") || c.contains(" rm ") || c.contains(";rm ") || c.contains("&& rm ")
+    if !has_rm { return false }
+    let has_r = c.contains(" -r ") || c.contains(" --recursive")
+    let has_f = c.contains(" -f ") || c.contains(" --force")
+    let has_root = c.ends_with(" /") || c.contains(" / ") || c.ends_with(" ~") || c.contains(" ~ ") || c.ends_with(" *")
+    has_r && has_f && has_root
+}
+
+priv fn risk_is_sudo(c: str) -> bool {
+    c.starts_with("sudo ") || c.contains(" sudo ") || c.contains(";sudo ") || c.contains("&& sudo ")
+        || c.contains("/sudo ") || c.starts_with("env sudo ") || c.contains(" env sudo ")
+}
+
+priv fn risk_is_pipe_shell(c: str) -> bool {
+    if !c.contains("curl ") && !c.contains("wget ") { return false }
+    for sh in ["| sh", "|sh", "| bash", "|bash", "| dash", "|dash", "| zsh", "|zsh", "| ksh", "| ash", "| /bin/sh", "|/bin/sh", "| /bin/bash", "|/bin/bash", "| /usr/bin/sh", "| /bin/dash", "| /bin/zsh"] {
+        if c.contains(sh) { return true }
+    }
+    false
+}
+
+priv fn risk_is_high_core(c: str) -> bool {
+    c.contains("mkfs") || c.contains("dd if=") || c.contains(":(){") || c.contains("chmod -r 777 /")
+        || c.contains("git push --force") || c.contains("git push -f") || c.contains("git reset --hard")
+        || c.contains("drop table") || c.contains("drop database") || c.contains("truncate table")
+        || c.contains("> /dev/sd") || c.contains("shutdown") || c.contains("reboot")
+}
+
+priv fn risk_is_medium(c: str) -> bool {
+    for kw in ["git push", "npm publish", "cargo publish", "railway deploy", "railway up", "docker push", "kubectl apply", "kubectl delete", "terraform apply", "terraform destroy", "rm -rf", "rm -r ", "chmod ", "chown ", "kill -9", "pkill ", "systemctl "] {
+        if c.contains(kw) { return true }
+    }
+    false
+}
+
 pub fn classify_command_risk(cmd: str) -> str {
     let c = collapse_spaces(cmd)
-    if c.is_empty() {
-        return "low"
-    }
-
-    if c.contains("rm -rf /")
-        || c.contains("rm -fr /")
-        || c.contains("rm -rf ~")
-        || c.contains("rm -fr ~")
-        || c.contains("rm -rf *")
-        || c.starts_with("sudo ")
-        || c.contains(" sudo ")
-        || c.contains(";sudo ")
-        || c.contains("&& sudo ")
-        || c.contains("mkfs")
-        || c.contains("dd if=")
-        || c.contains(":(){")
-        || c.contains("chmod -r 777 /")
-        || c.contains("git push --force")
-        || c.contains("git push -f")
-        || c.contains("git reset --hard")
-        || c.contains("drop table")
-        || c.contains("drop database")
-        || c.contains("truncate table")
-        || c.contains("> /dev/sd")
-        || c.contains("shutdown")
-        || c.contains("reboot")
-    {
+    if c.is_empty() { return "low" }
+    if risk_is_rm_destructive(c) || risk_is_sudo(c) || risk_is_pipe_shell(c) || risk_is_high_core(c) {
         return "high"
     }
-
-    if (c.contains("curl ") || c.contains("wget "))
-        && (c.contains("| sh") || c.contains("| bash") || c.contains("|sh") || c.contains("|bash"))
-    {
-        return "high"
-    }
-
-    if c.contains("git push")
-        || c.contains("npm publish")
-        || c.contains("cargo publish")
-        || c.contains("railway deploy")
-        || c.contains("railway up")
-        || c.contains("docker push")
-        || c.contains("kubectl apply")
-        || c.contains("kubectl delete")
-        || c.contains("terraform apply")
-        || c.contains("terraform destroy")
-        || c.contains("rm -rf")
-        || c.contains("rm -r ")
-        || c.contains("chmod ")
-        || c.contains("chown ")
-        || c.contains("kill -9")
-        || c.contains("pkill ")
-        || c.contains("systemctl ")
-    {
-        return "medium"
-    }
-
+    if risk_is_medium(c) { return "medium" }
     "low"
 }
 

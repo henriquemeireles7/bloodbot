@@ -204,6 +204,9 @@ pub fn cron_is_valid(expr: str) -> bool {
 }
 
 pub fn run_shell_gate_capture(gate_cmd: str) -> (bool, i64, str) needs { std.sys.Process, std.sys.Env } {
+    if classify_command_risk(gate_cmd) == "high" {
+        return (false, -1i64, "gate command blocked: high risk")
+    }
     let cmd = std.sys.command("sh") // clot-ok: routine gate command calls scrub_child_env with timeout
     std.sys.arg(mut cmd, "-c")
     std.sys.arg(mut cmd, gate_cmd)
@@ -215,7 +218,7 @@ pub fn run_shell_gate_capture(gate_cmd: str) -> (bool, i64, str) needs { std.sys
         let out = std.sys.Process.run_status(cmd)?
         if out.timed_out { return (false, -1i64, "gate command timed out") }
         let code = exit_code_i64(out.status)
-        let combined = "${out.stdout}${out.stderr}".trim()
+        let combined = clot.lib.redact.redact("${out.stdout}${out.stderr}".trim())
         (code == 0i64, code, truncate_preview(combined, 2048u64))
     } catch {
         std.sys.IoError { .. } => (false, -1i64, "failed to execute gate command")
@@ -223,6 +226,7 @@ pub fn run_shell_gate_capture(gate_cmd: str) -> (bool, i64, str) needs { std.sys
 }
 
 priv fn run_shell_gate(gate_cmd: str) -> bool needs { std.sys.Process, std.sys.Env } {
+    if classify_command_risk(gate_cmd) == "high" { return false }
     let cmd = std.sys.command("sh") // clot-ok: routine gate command calls scrub_child_env with timeout
     std.sys.arg(mut cmd, "-c")
     std.sys.arg(mut cmd, gate_cmd)

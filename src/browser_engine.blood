@@ -240,7 +240,7 @@ pub fn detect_playwright_chromium() -> (bool, str, str) needs { std.sys.Fs, std.
 // syncs session cookies strictly inside <profile_dir>/.bloodbot_cookies.json (0600),
 // and verifies hostname match right before filling any secret.
 priv const BR_PW_DRIVER_PY: str = r#"
-import ctypes, json, os, select, signal, subprocess, sys, time
+import ctypes, ipaddress, json, os, select, signal, socket, subprocess, sys, time
 from urllib.parse import urlparse
 
 req = json.loads(sys.stdin.read())
@@ -264,6 +264,35 @@ def save_priv(p, obj):
 def dom_match(host, dom):
     h, d = (host or "").lower().strip("."), (dom or "").lower().strip(".")
     return bool(h and d and (h == d or h.endswith("." + d)))
+def bad_ip(s):
+    try:
+        ip = ipaddress.ip_address(s)
+        if isinstance(ip, ipaddress.IPv6Address):
+            if ip.ipv4_mapped is not None: ip = ip.ipv4_mapped
+            else:
+                pk = ip.packed
+                return (ip.is_loopback or ip.is_link_local or ip.is_private or ip.is_multicast
+                        or ip.is_unspecified or ip.sixtofour is not None or ip.teredo is not None
+                        or int(ip) < (1 << 32)
+                        or (pk[0] == 0x00 and pk[1] == 0x64 and pk[2] == 0xff and pk[3] == 0x9b)
+                        or (pk[0] == 0x01 and pk[1] == 0x00 and pk[2:8] == b"\x00" * 6))
+        return ip.is_link_local or ip.is_unspecified or ip.is_multicast or str(ip) == "100.100.100.200"
+    except Exception: return True
+def check_nav_url(u):
+    u = str(u or "").strip()
+    if u == "about:blank": return True
+    p = urlparse(u)
+    if p.scheme not in ("http", "https"): return False
+    rest = u.split("://", 1)[1] if "://" in u else ""
+    auth = rest.split("/", 1)[0].split("?", 1)[0].split(chr(35), 1)[0]
+    if "@" in auth or "\\" in auth: return False
+    fh = (p.hostname or "").lower().strip(".")
+    if not fh or fh in ("metadata.google.internal", "metadata.goog", "0.0.0.0", "100.100.100.200"): return False
+    port = p.port or (443 if p.scheme == "https" else 80)
+    try:
+        infos = socket.getaddrinfo(fh, port, type=socket.SOCK_STREAM)
+        return bool(infos) and not any(bad_ip(i[4][0]) for i in infos)
+    except Exception: return False
 proc = r_in = w_in = r_out = w_out = res_obj = None
 try:
     sess, saved_ck = load_json(sess_path, {}), load_json(ck_path, [])
@@ -303,10 +332,21 @@ try:
         chunk = os.read(r_out, 65536)
         if not chunk: raise RuntimeError(f"chromium pipe closed (rc={proc.poll()})")
         buf[0] += chunk; return True
+    cur_sid = [None]
     def drain_buf():
         while b"\0" in buf[0]:
             frame, buf[0] = buf[0].split(b"\0", 1)
-            if frame: events.append(json.loads(frame.decode("utf-8", errors="replace")))
+            if not frame: continue
+            obj = json.loads(frame.decode("utf-8", errors="replace"))
+            if obj.get("method") == "Fetch.requestPaused":
+                fp = obj.get("params") or {}
+                rid, rurl = fp.get("requestId"), (fp.get("request") or {}).get("url") or ""
+                if rurl == "about:blank" or rurl.startswith("data:") or check_nav_url(rurl):
+                    _quiet(send, "Fetch.continueRequest", {"requestId": rid}, obj.get("sessionId") or cur_sid[0])
+                else:
+                    _quiet(send, "Fetch.failRequest", {"requestId": rid, "errorReason": "BlockedByClient"}, obj.get("sessionId") or cur_sid[0])
+                continue
+            events.append(obj)
     def wait_id(want, timeout=35.0):
         dl = time.monotonic() + timeout
         while True:
@@ -332,10 +372,13 @@ try:
 
     tid = wait_id(send("Target.createTarget", {"url": "about:blank"}))["targetId"]
     sid = wait_id(send("Target.attachToTarget", {"targetId": tid, "flatten": True}))["sessionId"]
+    cur_sid[0] = sid
     wait_id(send("Page.enable", {}, sid)); wait_id(send("Network.enable", {}, sid))
+    wait_id(send("Fetch.enable", {"patterns": [{"urlPattern": "*"}]}, sid))
     if saved_ck: _quiet(lambda: wait_id(send("Network.setCookies", {"cookies": saved_ck}, sid)))
 
     def goto(u):
+        if not check_nav_url(u): raise RuntimeError("Blocked target URL: " + str(u))
         events.clear()
         nav = wait_id(send("Page.navigate", {"url": u}, sid))
         if nav.get("errorText"): raise RuntimeError("navigate failed: " + str(nav["errorText"]))
@@ -383,24 +426,30 @@ try:
             res_str = val if isinstance(val, str) else json.dumps(val)
         elif act == "fill_secret":
             events.clear(); host = urlparse(eval_js("window.location.href") or "").hostname or ""
+            exp_dom = req.get("expected_domain") or host
             if req.get("expected_domain") and not dom_match(host, req["expected_domain"]): raise RuntimeError("Domain mismatch on " + host)
             fld = req.get("field") or "password"
             usel = json.dumps(req.get("username_selector") or (req.get("selector") if fld == "username" else "") or "input[name=username],input[type=email],input[type=text]")
             psel = json.dumps(req.get("password_selector") or req.get("selector") or "input[type=password]")
             uval, pval, sub = json.dumps(req.get("username") or ""), json.dumps(sec), ("true" if req.get("submit") else "false")
-            ok = eval_js(f"(() => {{ let f=null; if ({json.dumps(fld)}==='username'||{json.dumps(fld)}==='both'){{ const u=document.querySelector({usel}); if(!u) return false; u.value={uval}; u.dispatchEvent(new Event('input',{{bubbles:true}})); f=u.form; }} if ({json.dumps(fld)}==='password'||{json.dumps(fld)}==='both'){{ const p=document.querySelector({psel}); if(!p) return false; p.value={pval}; p.dispatchEvent(new Event('input',{{bubbles:true}})); f=p.form||f; }} if ({sub} && f) f.submit(); return true; }})()")
-            if not ok: raise RuntimeError("Target secret input not found")
-            if req.get("submit"): wait_ev("Page.loadEventFired", 6.0, sid)
+            finfo = eval_js(f"(() => {{ let f=null; if ({json.dumps(fld)}==='username'||{json.dumps(fld)}==='both'){{ const u=document.querySelector({usel}); if(!u) return {{ok:false}}; u.value={uval}; u.dispatchEvent(new Event('input',{{bubbles:true}})); f=u.form; }} if ({json.dumps(fld)}==='password'||{json.dumps(fld)}==='both'){{ const p=document.querySelector({psel}); if(!p) return {{ok:false}}; p.value={pval}; p.dispatchEvent(new Event('input',{{bubbles:true}})); f=p.form||f; }} if (!{sub}) return {{ok:true}}; if (!f) return {{ok:true}}; const m=(f.getAttribute('method')||'get').toUpperCase(); const act=new URL(f.getAttribute('action')||location.href, location.href).href; return {{ok:true,submit:true,method:m,action:act}}; }})()") or {}
+            if not finfo.get("ok"): raise RuntimeError("Target secret input not found")
+            if req.get("submit") and finfo.get("submit"):
+                if (finfo.get("method") or "GET").upper() == "GET": raise RuntimeError("Refusing to submit secret over GET form")
+                ah = (urlparse(finfo.get("action") or "").hostname or "").lower().strip(".")
+                if not dom_match(ah, exp_dom): raise RuntimeError("Refusing cross-domain secret form action: " + ah)
+                eval_js(f"(() => {{ const p=document.querySelector({psel})||document.querySelector({usel}); if(p&&p.form) p.form.submit(); }})()")
+                wait_ev("Page.loadEventFired", 6.0, sid)
             res_str = "filled_and_submitted" if req.get("submit") else "filled"
 
     snap_js = "(() => ({url:location.href,title:document.title,text:(document.body?document.body.innerText:'').slice(0,16384),elements:Array.from(document.querySelectorAll('a,button,input,textarea,select')).slice(0,80).map(e=>({tag:e.tagName.toLowerCase(),selector:e.id?'#'+e.id:(e.name?e.tagName.toLowerCase()+'[name=\"'+e.name+'\"]':e.tagName.toLowerCase()),text:(e.innerText||e.value||'').trim().slice(0,120),input_type:(e.getAttribute('type')||'').toLowerCase(),name:e.getAttribute('name')||'',href:e.getAttribute('href')||''}))}))()"
     out = eval_js(snap_js) or {}
-    fu = urlparse(out.get("url") or ""); fh = (fu.hostname or "").lower().strip(".")
-    if fu.scheme not in ("http", "https") or not fh or fh.startswith("169.254.") or fh.startswith("0.") or fh.startswith("::ffff:") or fh.startswith("fe80:") or fh in ("100.100.100.200", "metadata.google.internal", "metadata.goog", "0.0.0.0", "::", "fd00:ec2::254"):
-        raise RuntimeError("Blocked redirected URL host: " + fh)
+    if not check_nav_url(out.get("url") or ""):
+        raise RuntimeError("Blocked redirected URL host")
+    safe_url, safe_title = scrub(out.get("url", "")), scrub(out.get("title", ""))
     save_priv(ck_path, wait_id(send("Network.getAllCookies", {}, sid)).get("cookies", []))
-    save_priv(sess_path, {"url": out.get("url",""), "title": out.get("title","")})
-    res_obj = {"ok": True, "backend": "chromium", "url": out.get("url",""), "title": out.get("title",""), "text": scrub(out.get("text","")), "elements": out.get("elements") or [], "result": scrub(res_str)}
+    save_priv(sess_path, {"url": safe_url, "title": safe_title})
+    res_obj = {"ok": True, "backend": "chromium", "url": safe_url, "title": safe_title, "text": scrub(out.get("text","")), "elements": out.get("elements") or [], "result": scrub(res_str)}
 except Exception as e:
     res_obj = {"ok": False, "backend": "chromium", "error": scrub(e)}
 finally:

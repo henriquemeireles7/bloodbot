@@ -40,8 +40,9 @@ priv fn opencode_status_fast() -> ProviderStatus needs { std.sys.Fs, std.sys.Env
     }
 }
 
-priv fn spawn_version_probe(bin: str) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+priv fn spawn_version_probe(bin: str) -> Option<std.sys.IoChild> needs { std.sys.Env, std.sys.Process } {
     let cmd = std.sys.command(bin)
+    scrub_child_env(mut cmd)
     std.sys.arg(mut cmd, "--version")
     try { .Some(std.sys.spawn_io(cmd, probe_capture_spawn_opts())?) } catch { std.sys.IoError { .. } => .None }
 }

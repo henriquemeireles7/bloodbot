@@ -75,7 +75,7 @@ priv fn acp_has_shell_meta(s: str) -> bool {
 priv fn acp_looks_like_secret_env(arg: str) -> bool {
     let eq = try { arg.find("=")? } catch { NotFound { .. } => return false }
     if eq == 0u64 { return false }
-    let key = arg[0u64..eq]
+    let key = std.text.ascii_upper_str(arg[0u64..eq].clone())
     if key.starts_with("-") { return false }
     key.contains("KEY") || key.contains("TOKEN") || key.contains("SECRET") || key.contains("PASSWORD")
 }
@@ -119,6 +119,9 @@ priv fn acp_validate_command(command: str) -> Result<bool, str> {
     }
     if acp_has_shell_meta(command) {
         return .Err("acp provider command must not contain spaces, control chars, or shell metacharacters")
+    }
+    if is_blocked_exec_bin(command) {
+        return .Err("acp provider command uses a blocked shell or wrapper binary")
     }
     .Ok(true)
 }
@@ -323,6 +326,9 @@ pub fn run_registered_acp_turn_in(data_dir: str, provider_id: str, prompt: str, 
     let bin = resolve_acp_command(cfg.command)
     if bin.is_empty() {
         return err_turn(full_id, model, now_ms() - start_ms, "acp provider binary not found: ${cfg.command}")
+    }
+    if is_blocked_exec_bin(cfg.command) || is_blocked_exec_bin(bin) {
+        return err_turn(full_id, model, now_ms() - start_ms, "acp provider command uses a blocked shell or wrapper binary")
     }
     let spec = AcpLaunchSpec {
         provider_id: full_id,

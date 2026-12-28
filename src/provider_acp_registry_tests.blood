@@ -92,8 +92,10 @@ test "acp provider registry CRUD, 0600 permissions, and provider cards" {
         assert list_acp_providers_in(dir).is_empty()
         assert get_acp_provider_in(dir, "goose") == .None
 
-        let c1 = acp_test_cfg("goose", "Goose (ACP)", "/bin/sh")
-        c1.args = ["-c", "echo"]
+        assert upsert_acp_provider_in(dir, acp_test_cfg("badsh", "Shell", "/bin/sh")).is_err()
+
+        let c1 = acp_test_cfg("goose", "Goose (ACP)", "/bin/true")
+        c1.args = ["--acp"]
         assert upsert_acp_provider_in(dir, c1).is_ok()
 
         let c2 = acp_test_cfg("missing_cli", "Missing Agent", "/nonexistent/acp-bin-xyz")
@@ -113,7 +115,7 @@ test "acp provider registry CRUD, 0600 permissions, and provider cards" {
         assert g1 is .Some(found) && found.label == "Goose (ACP)"
 
         // Upsert updates existing entry in place
-        let c1_upd = acp_test_cfg("goose", "Goose Updated", "/bin/sh")
+        let c1_upd = acp_test_cfg("goose", "Goose Updated", "/bin/true")
         assert upsert_acp_provider_in(dir, c1_upd).is_ok()
         assert list_acp_providers_in(dir).len() == 2u64
         assert get_acp_provider_in(dir, "acp:goose") is .Some(u) && u.label == "Goose Updated"
@@ -123,7 +125,7 @@ test "acp provider registry CRUD, 0600 permissions, and provider cards" {
         assert cards.len() == 2u64
         assert cards[0u64].id == "acp:goose"
         assert cards[0u64].installed && cards[0u64].signed_in && cards[0u64].ready && cards[0u64].login_optional
-        assert cards[0u64].binary_path == "/bin/sh"
+        assert cards[0u64].binary_path == "/bin/true"
         assert cards[1u64].id == "acp:missing_cli"
         assert !cards[1u64].installed && !cards[1u64].ready && cards[1u64].login_optional
 

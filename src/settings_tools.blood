@@ -212,7 +212,11 @@ pub fn mcp_take_replies(mut res: McpTestResult, text: str) -> bool {
 }
 
 priv fn st_spawn(srv: McpServerConfig) -> Result<std.sys.IoChild, str> needs { std.sys.Env, std.sys.Process } {
-    let cmd = std.sys.command(srv.command.trim())
+    let valid_cmd = match hub_validate_cmd(srv.command) {
+        .Ok(c) => c
+        .Err(e) => return .Err(e)
+    }
+    let cmd = std.sys.command(valid_cmd)
     scrub_child_env(mut cmd)
     for a in mcp04_parse_str_array(srv.args_json) { std.sys.arg(mut cmd, a) }
     let opts = std.sys.SpawnOptions {

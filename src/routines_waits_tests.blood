@@ -100,25 +100,30 @@ test "test_routine runs $0 shell and board gates, honors dry_run, and executes m
         defer bsqlite.Database.close(move db)
         upsert_agent(mut db, rwtest_mock_agent("ag_m", "MockCEO"))?
 
-        // 1. Shell gate passes + dry_run:true -> does not run agent or bump run_count
-        let mk_ok = rwtest_call(mut db, "create_routine", r#"{"name":"GatePass","schedule":"@hourly","prompt":"Run report","agent_id":"ag_m","gate_cmd":"echo gate_ok_42"}"#, 100)
-        assert mk_ok.0
-        let id_ok = rwtest_json_id(mk_ok.1)
-        let dry = rwtest_call(mut db, "test_routine", "{\"routine_id\":\"${id_ok}\",\"dry_run\":true}", 200)
-        assert dry.0 && dry.1.contains("\"gate_ran\":true") && dry.1.contains("\"gate_passed\":true") && dry.1.contains("gate_ok_42") && dry.1.contains("\"status\":\"dry_run\"")
+        // 0. MCP create_routine refuses shell gate_cmd (CLI-only)
+        assert !rwtest_call(mut db, "create_routine", r#"{"name":"McpShell","schedule":"@hourly","prompt":"Run","agent_id":"ag_m","gate_cmd":"echo gate_ok_42"}"#, 100).0
+
+        // 1. CLI-registered shell gate passes + dry_run:true -> does not run agent or bump run_count
+        let id_ok = "rtn_cli_ok"
+        upsert_routine(mut db, Routine { id: id_ok.clone(), agent_id: "ag_m", name: "GatePass", schedule: "@hourly", prompt: "Run report", gate_cmd: "echo gate_ok_42", enabled: true, created_ms: 100 })?
+        // MCP test_routine refuses shell gates even on CLI-registered routines
+        let mcp_blk = rwtest_call(mut db, "test_routine", "{\"routine_id\":\"${id_ok}\",\"dry_run\":true}", 199)
+        assert mcp_blk.0 && mcp_blk.1.contains("skipped:shell_gate_blocked") && !mcp_blk.1.contains("gate_ok_42")
+        // CLI test_routine (allow_shell = true) executes shell gate
+        let dry = run_test_routine(mut db, "", id_ok.clone(), true, true)?
+        assert dry is .Ok(dr) && dr.gate_ran && dr.gate_passed && dr.gate_output.contains("gate_ok_42") && dr.status == "dry_run"
         assert get_routine(mut db, id_ok)? is .Some(r_before) && r_before.run_count == 0
 
         // 2. Shell gate passes + dry_run:false -> executes mock turn and updates routine stats
-        let live = rwtest_call(mut db, "test_routine", "{\"routine_id\":\"${id_ok}\",\"dry_run\":false}", 201)
-        assert live.0 && live.1.contains("\"ok\":true") && live.1.contains("\"gate_passed\":true") && live.1.contains("\"status\":\"ok\"") && !live.1.contains("\"run_id\":\"\"")
+        let live = run_test_routine(mut db, "", id_ok.clone(), false, true)?
+        assert live is .Ok(lr) && lr.ok && lr.gate_passed && lr.status == "ok" && !lr.run_id.is_empty()
         assert get_routine(mut db, id_ok)? is .Some(r_after) && r_after.run_count == 1 && r_after.last_status == "ok" && r_after.last_run_ms > 0
 
         // 3. Shell gate fails -> skipped, exit code captured, agent NOT run
-        let mk_fail = rwtest_call(mut db, "create_routine", r#"{"name":"GateFail","schedule":"@hourly","prompt":"Should skip","agent_id":"ag_m","gate_cmd":"echo nope_gate; exit 7"}"#, 100)
-        assert mk_fail.0
-        let id_fail = rwtest_json_id(mk_fail.1)
-        let failed = rwtest_call(mut db, "test_routine", "{\"id\":\"${id_fail}\"}", 202)
-        assert failed.0 && failed.1.contains("\"gate_ran\":true") && failed.1.contains("\"gate_exit_code\":7") && failed.1.contains("\"gate_passed\":false") && failed.1.contains("nope_gate") && failed.1.contains("\"status\":\"skipped:gate_cmd\"")
+        let id_fail = "rtn_cli_fail"
+        upsert_routine(mut db, Routine { id: id_fail.clone(), agent_id: "ag_m", name: "GateFail", schedule: "@hourly", prompt: "Should skip", gate_cmd: "echo nope_gate; exit 7", enabled: true, created_ms: 100 })?
+        let failed = run_test_routine(mut db, "", id_fail.clone(), false, true)?
+        assert failed is .Ok(fr) && fr.gate_ran && fr.gate_exit_code == 7i64 && !fr.gate_passed && fr.gate_output.contains("nope_gate") && fr.status == "skipped:gate_cmd"
         assert get_routine(mut db, id_fail)? is .Some(rf) && rf.run_count == 0
 
         // 4. Board gate: fails with no tasks, passes once an open task is owned by agent

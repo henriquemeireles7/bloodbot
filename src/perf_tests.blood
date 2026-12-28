@@ -369,7 +369,7 @@ test "bench_speed_rounds: measure HTTP header parse, SQL readonly guard, and FTS
         let c2_old = 0u64
         for _i in 0u64..5000u64 {
             if tbl_tokenize_sql(q_sql) is .Ok(toks) {
-                if tbl_validate_query_tokens(toks).is_ok() { c2_old += 1u64 }
+                if tbl_validate_query_tokens(q_sql, toks).is_ok() { c2_old += 1u64 }
             }
         }
         let t2_old_us = (std.sys.Clock.wall().ns - t2_old_0) / 1000i64
