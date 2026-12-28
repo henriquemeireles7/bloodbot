@@ -1,10 +1,6 @@
 namespace bloodbot_desktop
 
-// Native Blood GPU Desktop Shell for BloodBot v0.5.0 Mission Control.
-// Connects to local bloodbotd (127.0.0.1:${BLOODBOT_PORT|7777}) over std.sys.Net,
-// parses live SSE frames + fleet status + pending approvals, tracks explicit Dock
-// badge counts (`pending_approvals + active_runs + open_waits`), and renders a
-// dark-themed native Metal/Vulkan window via pkg/ui (`ui.app.run` + `ui.kit`).
+// Native Blood GPU desktop shell for BloodBot Mission Control (127.0.0.1:${BLOODBOT_PORT|7777}).
 
 const VERSION: str = "0.5.0"
 const DEFAULT_DAEMON_PORT: u16 = 7777u16
@@ -185,27 +181,25 @@ priv fn refresh_state(mut s: AppState) needs { std.sys.Net, std.sys.Env } {
     s.poll_count += 1
 }
 
-priv fn text_primary<Msg>(mut v: ui.View<Msg>, size: f32, face: u8) -> ui.StyleId {
-    let t = ui.Theme.dark()
+priv fn text_primary<Msg>(mut v: ui.View<Msg>, t: ui.Theme, size: f32, face: u8) -> ui.StyleId {
     v.style(ui.Style.plain().with_font(ui.Font.sized(size, face)).with_color(t.text))
 }
 
-priv fn text_muted<Msg>(mut v: ui.View<Msg>, size: f32) -> ui.StyleId {
-    let t = ui.Theme.dark()
+priv fn text_muted<Msg>(mut v: ui.View<Msg>, t: ui.Theme, size: f32) -> ui.StyleId {
     v.style(ui.Style.plain().with_font(ui.Font.sized(size, ui.FACE_REGULAR)).with_color(t.muted))
 }
 
-priv fn stat_card(mut v: ui.View<Msg>, key: str, label: str, value: str) {
-    let lbl_st = text_muted(mut v, 11.5)
-    let val_st = text_primary(mut v, 18.0, ui.FACE_SEMIBOLD)
+priv fn stat_card(mut v: ui.View<Msg>, t: ui.Theme, key: str, label: str, value: str) {
+    let lbl_st = text_muted(mut v, t, 11.5)
+    let val_st = text_primary(mut v, t, 18.0, ui.FACE_SEMIBOLD)
     ui.kit.card_toned(mut v, key, .Default, .Dark) { mut v =>
         v.text("${key}_lbl", label, lbl_st)
         v.text("${key}_val", value, val_st)
     }
 }
 
-priv fn draw_header(s: AppState, mut v: ui.View<Msg>) {
-    let title_st = text_primary(mut v, 18.0, ui.FACE_SEMIBOLD)
+priv fn draw_header(s: AppState, t: ui.Theme, mut v: ui.View<Msg>) {
+    let title_st = text_primary(mut v, t, 18.0, ui.FACE_SEMIBOLD)
     let badge_total = dock_badge_count(s.shell)
     let (conn_label, conn_tone) = match s.shell.pulse.conn {
         ConnectionState.Connected => ("Live", ui.kit.BadgeTone.Ok)
@@ -224,21 +218,21 @@ priv fn draw_header(s: AppState, mut v: ui.View<Msg>) {
     }
 }
 
-priv fn draw_kpis(s: AppState, mut v: ui.View<Msg>) {
+priv fn draw_kpis(s: AppState, t: ui.Theme, mut v: ui.View<Msg>) {
     let p = s.shell.pulse
     let waits = effective_open_waits(s.shell)
     v.row("kpis", ui.Box { gap: 12.0 }) { mut v =>
-        stat_card(mut v, "kpi_agents", "Agents Active", "${p.agents_active} / ${p.agents_total}")
-        stat_card(mut v, "kpi_runs", "Active Runs", "${p.active_runs} running")
-        stat_card(mut v, "kpi_tasks", "Work Board", "${p.open_tasks} open · ${p.in_progress_tasks} active")
-        stat_card(mut v, "kpi_approvals", "Needs You", "${p.pending_approvals} pending")
-        stat_card(mut v, "kpi_waits", "Waits & Turns", "${waits} waits · ${p.total_turns} turns")
+        stat_card(mut v, t, "kpi_agents", "Agents Active", "${p.agents_active} / ${p.agents_total}")
+        stat_card(mut v, t, "kpi_runs", "Active Runs", "${p.active_runs} running")
+        stat_card(mut v, t, "kpi_tasks", "Work Board", "${p.open_tasks} open · ${p.in_progress_tasks} active")
+        stat_card(mut v, t, "kpi_approvals", "Needs You", "${p.pending_approvals} pending")
+        stat_card(mut v, t, "kpi_waits", "Waits & Turns", "${waits} waits · ${p.total_turns} turns")
     }
 }
 
-priv fn draw_approvals_bar(s: AppState, mut v: ui.View<Msg>) {
-    let body_st = text_primary(mut v, 13.0, ui.FACE_MEDIUM)
-    let sub_st = text_muted(mut v, 12.0)
+priv fn draw_approvals_bar(s: AppState, t: ui.Theme, mut v: ui.View<Msg>) {
+    let body_st = text_primary(mut v, t, 13.0, ui.FACE_MEDIUM)
+    let sub_st = text_muted(mut v, t, 12.0)
     let count = s.shell.approvals.len()
     ui.kit.card_titled(mut v, "approvals_card", "Pending Approvals (${count})", "Approve or deny queued actions directly from the native shell", .Elevated, .Dark) { mut v =>
         if count == 0u64 {
@@ -265,10 +259,10 @@ priv fn status_badge_tone(status: str) -> ui.kit.BadgeTone {
     .Neutral
 }
 
-priv fn draw_fleet_panel(s: AppState, mut v: ui.View<Msg>) {
+priv fn draw_fleet_panel(s: AppState, t: ui.Theme, mut v: ui.View<Msg>) {
     let f = s.shell.fleet
-    let row_st = text_primary(mut v, 12.5, ui.FACE_MEDIUM)
-    let meta_st = text_muted(mut v, 11.5)
+    let row_st = text_primary(mut v, t, 12.5, ui.FACE_MEDIUM)
+    let meta_st = text_muted(mut v, t, 11.5)
     let subtitle = "${f.working} working · ${f.idle} idle · ${f.paused} paused · ${f.queued_messages} queued · ${f.open_waits} waits"
     ui.kit.card_titled(mut v, "fleet_card", "Live Fleet Status", subtitle, .Default, .Dark) { mut v =>
         if f.agents.is_empty() {
@@ -288,9 +282,9 @@ priv fn draw_fleet_panel(s: AppState, mut v: ui.View<Msg>) {
     }
 }
 
-priv fn draw_stream_panel(s: AppState, mut v: ui.View<Msg>) {
-    let row_st = text_primary(mut v, 12.0, ui.FACE_REGULAR)
-    let meta_st = text_muted(mut v, 11.5)
+priv fn draw_stream_panel(s: AppState, t: ui.Theme, mut v: ui.View<Msg>) {
+    let row_st = text_primary(mut v, t, 12.0, ui.FACE_REGULAR)
+    let meta_st = text_muted(mut v, t, 11.5)
     let alert_count = s.shell.unread_alerts.len()
     ui.kit.card_titled(mut v, "stream_card", "Live SSE Feed & Native Alerts", "${s.shell.feed.len()} event(s) · ${alert_count} alert(s) · poll #${s.poll_count}", .Default, .Dark) { mut v =>
         if alert_count > 0u64 {
@@ -317,18 +311,19 @@ priv fn draw_stream_panel(s: AppState, mut v: ui.View<Msg>) {
 }
 
 priv fn draw(s: AppState, mut v: ui.View<Msg>) {
-    let bg_st = v.style(ui.Style.plain().with_bg(ui.Theme.dark().bg).with_pad_all(18.0))
-    let meta_st = text_muted(mut v, 11.5)
+    let t = ui.Theme.dark()
+    let bg_st = v.style(ui.Style.plain().with_bg(t.bg).with_pad_all(18.0))
+    let meta_st = text_muted(mut v, t, 11.5)
     let p = s.shell.pulse
     let footer_note = if s.action_banner.is_empty() { p.status_line } else { "${s.action_banner}  ·  ${p.status_line}" }
 
     v.col("root", ui.Box { gap: 14.0, style: bg_st }) { mut v =>
-        draw_header(s, mut v)
-        draw_kpis(s, mut v)
-        draw_approvals_bar(s, mut v)
+        draw_header(s, t, mut v)
+        draw_kpis(s, t, mut v)
+        draw_approvals_bar(s, t, mut v)
         v.row("panels", ui.Box { gap: 12.0 }) { mut v =>
-            draw_fleet_panel(s, mut v)
-            draw_stream_panel(s, mut v)
+            draw_fleet_panel(s, t, mut v)
+            draw_stream_panel(s, t, mut v)
         }
         ui.kit.divider_h(mut v, "foot_div", .Dark)
         v.row("controls", ui.Box { gap: 12.0, align: .Center }) { mut v =>

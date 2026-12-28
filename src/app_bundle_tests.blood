@@ -100,7 +100,7 @@ test "write_mac_bundle_tree and collect_app_status verify full macOS bundle tree
         assert before.mode == "dock"
 
         let app_dir = std.path.join(tmp, "Applications/BloodBot.app")
-        let err = write_mac_bundle_tree(app_dir, "/usr/local/bin/bloodbot", 7799u16, "0.5.0", true, false, true)
+        let err = write_mac_bundle_tree(app_dir, "/usr/local/bin/bloodbot", 7799u16, "0.5.0", true, mac_launch_mode(false, true))
         assert err.is_empty()
 
         // Simulate a bundled native Metal shell binary.

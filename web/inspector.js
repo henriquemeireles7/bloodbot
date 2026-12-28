@@ -383,15 +383,18 @@ function uiRenderInspectorTabs() {
   const bar = el('insp-tabs');
   if (!bar) return;
   const onMain = !INSP.subTab && !INSP.activePreviewId;
-  let html = `<button class="tb-tab${onMain ? ' on' : ''}" onclick="uiCloseInspSub()"><span style="opacity:.7">⚙</span><span class="tb-lbl">Agent settings</span></button>`;
+  const gearSvg = '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="8" r="2.2"/><path d="M8 2.2v1.6M8 12.2v1.6M2.2 8h1.6M12.2 8h1.6M3.9 3.9l1.1 1.1M11 11l1.1 1.1M12.1 3.9L11 5M5 11l-1.1 1.1"/></svg>';
+  let html = `<button class="tb-tab${onMain ? ' on' : ''}" onclick="uiCloseInspSub()">${gearSvg}<span class="tb-lbl">Agent settings</span></button>`;
   if (INSP.subTab) {
     const lbl = INSP.subTab === 'instructions' ? 'Instructions' : INSP.subTab === 'skills' ? 'Agent skills' : 'Memories';
     html += `<button class="tb-tab${!INSP.activePreviewId ? ' on' : ''}" onclick="uiOpenInspSub(${ja(INSP.subTab)})"><span class="tb-lbl">${lbl}</span><span class="tb-x" onclick="event.stopPropagation();uiCloseInspSub()">×</span></button>`;
   }
   for (const p of INSP.previews) {
     const on = INSP.activePreviewId === p.id ? ' on' : '';
-    const ico = p.kind === 'image' ? '🖼' : '📄';
-    html += `<button class="tb-tab${on}" onclick="uiSelectPreviewTab(${ja(p.id)})" title="${esc(p.title)}"><span style="opacity:.7;font-size:11px">${ico}</span><span class="tb-lbl">${esc(p.title)}</span><span class="tb-x" onclick="event.stopPropagation();uiClosePreviewTab(${ja(p.id)})">×</span></button>`;
+    const ico = p.kind === 'image'
+      ? '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="2.5" y="3" width="11" height="10" rx="1.5"/><circle cx="6" cy="6.5" r="1"/><path d="M3 11.5l3-3 2.5 2.5 2-2 2.5 2.5"/></svg>'
+      : '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M4 2.5h5.5L12.5 5.5v8h-8.5z"/><path d="M9.5 2.5v3h3"/></svg>';
+    html += `<button class="tb-tab${on}" onclick="uiSelectPreviewTab(${ja(p.id)})" title="${esc(p.title)}"><span style="opacity:.75;display:inline-flex">${ico}</span><span class="tb-lbl">${esc(p.title)}</span><span class="tb-x" onclick="event.stopPropagation();uiClosePreviewTab(${ja(p.id)})">×</span></button>`;
   }
   bar.innerHTML = html;
 }

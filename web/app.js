@@ -48,7 +48,7 @@ function previewCode(btn) {
 // Each pass runs only when its marker is present; emitted HTML is stored in
 // placeholder tokens so later passes never rewrite inside tag attributes.
 function inlineMd(s) {
-  let h = esc(s);
+  let h = esc(String(s ?? '').replace(/\u0000/g, ''));
   const toks = [];
   const hold = (html) => { const idx = toks.length; toks.push(html); return `\u0000M${idx}\u0000`; };
   if (h.includes('`')) h = h.replace(/`([^`]+)`/g, (_, c) => hold(`<code>${c}</code>`));
@@ -63,9 +63,9 @@ function inlineMd(s) {
 }
 // One html string per top-level block, so the live view can swap only changed blocks.
 function renderMarkdownParts(src) {
-  const text = String(src ?? ''), parts = []; if (!text) return parts;
+  const text = String(src ?? '').replace(/[\u0000\u0001]/g, ''), parts = []; if (!text) return parts;
   const blocks = [];
-  const put = (html) => { const idx = blocks.length; blocks.push(html); return `\u0000BLK${idx}\u0000`; };
+  const put = (html) => { const idx = blocks.length; blocks.push(html); return `\u0001BLK${idx}\u0001`; };
   const stripped = text.replace(/\r\n/g, '\n').replace(/```([a-zA-Z0-9_+-]*)[^\S\n]*\n([\s\S]*?)```/g, (_, lang, code) =>
     put((typeof renderRichBlock === 'function' && renderRichBlock(lang, code)) ||
       `<div class="codeblk"><div class="codehdr"><span>${esc(lang || 'code')}</span><div class="row" style="gap:4px"><button class="xs" onclick="previewCode(this)">Preview</button><button class="xs" onclick="copyCode(this)">Copy</button></div></div><pre><code>${esc(code.replace(/\n$/, ''))}</code></pre></div>`)
@@ -74,7 +74,7 @@ function renderMarkdownParts(src) {
   let list = '', inUl = false, inOl = false, i = 0;
   const close = () => { if (inUl || inOl) { parts.push(list + (inUl ? '</ul>' : '</ol>')); list = ''; inUl = false; inOl = false; } };
   while (i < lines.length) {
-    const ln = lines[i], blk = ln.match(/^\u0000BLK(\d+)\u0000$/);
+    const ln = lines[i], blk = ln.match(/^\u0001BLK(\d+)\u0001$/);
     if (blk) { close(); parts.push(blocks[Number(blk[1])]); i++; continue; }
     if (ln.trim().startsWith('|') && i + 1 < lines.length && /^\s*\|?[\s:-]+\|/.test(lines[i + 1])) {
       close();
@@ -93,7 +93,7 @@ function renderMarkdownParts(src) {
     if (/^\s*[-*]\s+/.test(ln)) { if (!inUl) { close(); list = '<ul>'; inUl = true; } list += `<li>${inlineMd(ln.replace(/^\s*[-*]\s+/, ''))}</li>`; i++; continue; }
     if (/^\s*\d+\.\s+/.test(ln)) { if (!inOl) { close(); list = '<ol>'; inOl = true; } list += `<li>${inlineMd(ln.replace(/^\s*\d+\.\s+/, ''))}</li>`; i++; continue; }
     if (!ln.trim()) { close(); i++; continue; }
-    close(); parts.push(`<p>${inlineMd(ln).replace(/\u0000BLK(\d+)\u0000/g, (_, idx) => blocks[Number(idx)])}</p>`); i++;
+    close(); parts.push(`<p>${inlineMd(ln).replace(/\u0001BLK(\d+)\u0001/g, (_, idx) => blocks[Number(idx)])}</p>`); i++;
   }
   close(); return parts;
 }
@@ -102,7 +102,7 @@ function renderMarkdown(src) {
   return parts.length ? `<div class="md">${parts.join('')}</div>` : '';
 }
 
-// 11-Tab Navigation
+// View Navigation
 const TITLES = {
   mission: 'Mission Control', chat: 'Chat & Threads', channels: 'Group Channels',
   agents: 'Agents Fleet', board: 'Unified Work Board', usage: 'Subscription Usage',
@@ -295,7 +295,7 @@ async function loadThreads(keepCur) {
   vis.sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0) || (b.updated_ms || 0) - (a.updated_ms || 0));
   S.threads = vis; el('b-thr').textContent = vis.length;
   if (typeof UI !== 'undefined' && S.curAgent) UI.threadsByAgent[S.curAgent] = vis;
-  el('c-list').innerHTML = vis.length ? vis.map((t) => `<div class="item" style="cursor:pointer;border-color:${t.id === S.curThread ? 'var(--bd-focus)' : 'var(--bd)'}" onclick="openThread(${ja(t.id)});el('threads-pop')?.classList.remove('on')"><div class="row sp"><strong>${t.pinned ? '📌 ' : ''}${esc(t.title)}</strong>${t.archived ? '<span class="badge wr">archived</span>' : ''}</div><div class="row sp"><span class="muted">${fmtT(t.updated_ms)}</span><div class="row" onclick="event.stopPropagation()"><button class="xs" onclick="pinThread(${ja(t.id)},${!t.pinned})">${t.pinned ? 'Unpin' : 'Pin'}</button><button class="xs" onclick="renameThreadUI(${ja(t.id)},${ja(t.title)})">✎</button><button class="xs" onclick="archiveThread(${ja(t.id)},${!t.archived})">${t.archived ? 'Restore' : 'Arch'}</button><button class="xs bad" onclick="deleteThreadUI(${ja(t.id)})">×</button></div></div></div>`).join('') : '<div class="muted">No chats yet. Type below to start one.</div>';
+  el('c-list').innerHTML = vis.length ? vis.map((t) => `<div class="item" style="cursor:pointer;border-color:${t.id === S.curThread ? 'var(--bd-focus)' : 'var(--bd)'}" onclick="openThread(${ja(t.id)});el('threads-pop')?.classList.remove('on')"><div class="row sp"><strong>${esc(t.title)}</strong><div class="row">${t.pinned ? '<span class="badge">pinned</span>' : ''}${t.archived ? '<span class="badge wr">archived</span>' : ''}</div></div><div class="row sp"><span class="muted">${fmtT(t.updated_ms)}</span><div class="row" onclick="event.stopPropagation()"><button class="xs" onclick="pinThread(${ja(t.id)},${!t.pinned})">${t.pinned ? 'Unpin' : 'Pin'}</button><button class="xs" onclick="renameThreadUI(${ja(t.id)},${ja(t.title)})">✎</button><button class="xs" onclick="archiveThread(${ja(t.id)},${!t.archived})">${t.archived ? 'Restore' : 'Arch'}</button><button class="xs bad" onclick="deleteThreadUI(${ja(t.id)})">×</button></div></div></div>`).join('') : '<div class="muted">No chats yet. Type below to start one.</div>';
   if (typeof uiRenderTopTabs === 'function') uiRenderTopTabs();
   if (S.curThread && (keepCur || vis.some((t) => t.id === S.curThread))) await openThread(S.curThread);
   else if (vis[0]) await openThread(vis[0].id);
@@ -331,7 +331,13 @@ function splitAtts(content) {
   return { text: src.slice(0, m.index), files };
 }
 const fmtBytes = (n) => n >= 1048576 ? (n / 1048576).toFixed(1) + ' MB' : n >= 1024 ? Math.round(n / 1024) + ' KB' : n + ' B';
-const attIcon = (mime) => mime.startsWith('image/') ? '🖼' : mime.startsWith('video/') ? '🎬' : mime.startsWith('audio/') ? '🎵' : mime === 'application/pdf' ? '📕' : /zip|tar|gzip/.test(mime) ? '🗜' : '📄';
+const attIcon = (mime) => {
+  const d = mime.startsWith('image/') ? '<rect x="2.5" y="3" width="11" height="10" rx="1.5"/><circle cx="6" cy="6.5" r="1"/><path d="M3 11.5l3-3 2.5 2.5 2-2 2.5 2.5"/>'
+    : mime.startsWith('video/') ? '<rect x="2" y="3.5" width="9" height="9" rx="1.5"/><path d="M11 6.5l3-2v7l-3-2z"/>'
+    : mime.startsWith('audio/') ? '<path d="M6 12V4.5l6-1.5v7.5"/><circle cx="4.5" cy="12" r="1.5"/><circle cx="10.5" cy="10.5" r="1.5"/>'
+    : '<path d="M4 2.5h5.5L12.5 5.5v8h-8.5z"/><path d="M9.5 2.5v3h3"/>';
+  return `<svg width="1em" height="1em" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" style="vertical-align:-0.15em">${d}</svg>`;
+};
 const IMG_INLINE = /^image\/(png|jpeg|gif|webp)$/;
 function attChip(a, removable) {
   const href = '/api/attachments/' + encodeURIComponent(a.id), mime = a.mime_type || '';
@@ -388,7 +394,7 @@ function reactRow(msg, list) {
   const mine = list.find((r) => r.by_role === 'user'), theirs = list.find((r) => r.by_role === 'agent');
   const badge = (r, who) => `<span class="react-b" title="${who}">${esc(r.emoji)}</span>`;
   let h = (theirs ? badge(theirs, 'Agent reacted') : '') + (mine ? `<button class="react-b mine" title="Your reaction (click to remove)" onclick="setReact(${ja(msg.dataset.mid)}, '')">${esc(mine.emoji)}</button>` : '');
-  if (msg.dataset.mid && msg.dataset.role !== 'user') h += '<span class="react-add"><button class="react-plus" title="React" onclick="openPick(this)">🙂+</button></span>';
+  if (msg.dataset.mid && msg.dataset.role !== 'user') h += '<span class="react-add"><button class="react-plus" title="React" aria-label="Add reaction" onclick="openPick(this)">+</button></span>';
   return h;
 }
 // The picker is built on first open, so a long chat draws one button per reply.

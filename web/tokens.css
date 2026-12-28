@@ -28,12 +28,13 @@
   --ring-track: rgba(255, 255, 255, 0.10);
   --ring-fill: rgba(255, 255, 255, 0.03);
   --ring-mark: #ececec;
+  --ring-pill-bg: #d8b4fe;
+  --ring-pill-hover: #e9d5ff;
+  --ring-pill-tx: #1a1026;
+  --av-live-bg: #27272a;
+  --av-live-dot: #ececec;
 
-  /* Legacy token aliases so existing blocks/charts stay cohesive */
   --bg: #141414;
-  --bg2: #191919;
-  --bg3: #202020;
-  --bg4: #2a2a2a;
 
   --bd: rgba(255, 255, 255, 0.075);
   --bd2: rgba(255, 255, 255, 0.13);
@@ -42,31 +43,31 @@
   --tx: #ececec;
   --tx-body: #e2e2e2;
   --tx2: #9b9b9b;
-  --tx3: #7c7c7c;
+  --tx3: #8f8f8f;
 
   --ac: #ececec;
   --ac-inv: #111111;
   --ac2: #ffffff;
-  --acg: rgba(255, 255, 255, 0.09);
 
-  --unread: #4c6ef5;
+  --unread: #3b5bdb;
   --unread-bg: rgba(76, 110, 245, 0.22);
   --unread-tx: #91a7ff;
 
   --ok: #34d399;
   --ok-tx: #6ee7b7;
   --okg: rgba(52, 211, 153, 0.14);
+  --ok-bd: rgba(52, 211, 153, 0.35);
   --wr: #fbbf24;
   --wr-tx: #fde68a;
   --wrg: rgba(251, 191, 36, 0.14);
+  --wr-bd: rgba(251, 191, 36, 0.35);
   --bad: #f87171;
   --bad-tx: #fca5a5;
   --badg: rgba(248, 113, 113, 0.14);
+  --bad-bd: rgba(248, 113, 113, 0.35);
   --in: #60a5fa;
   --in-tx: #93c5fd;
   --ing: rgba(96, 165, 250, 0.14);
-  --lav: #c4b5fd;
-  --lav-bg: rgba(196, 181, 253, 0.22);
 
   --top-h: 40px;
   --rail-w: 48px;
@@ -74,8 +75,6 @@
   --insp-w: 336px;
 
   --r: 10px;
-  --r-sm: 7px;
-  --r-lg: 14px;
   --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", Roboto, sans-serif;
 }
@@ -109,11 +108,13 @@
   --ring-track: rgba(15, 23, 42, 0.12);
   --ring-fill: rgba(15, 23, 42, 0.03);
   --ring-mark: #18181b;
+  --ring-pill-bg: #ede9fe;
+  --ring-pill-hover: #ddd6fe;
+  --ring-pill-tx: #3b0764;
+  --av-live-bg: #18181b;
+  --av-live-dot: #ffffff;
 
   --bg: #ffffff;
-  --bg2: #f4f5f7;
-  --bg3: #eceef2;
-  --bg4: #e0e3e9;
 
   --bd: rgba(15, 23, 42, 0.11);
   --bd2: rgba(15, 23, 42, 0.19);
@@ -122,12 +123,11 @@
   --tx: #141416;
   --tx-body: #27272a;
   --tx2: #4b5563;
-  --tx3: #64748b;
+  --tx3: #525e6f;
 
   --ac: #141416;
   --ac-inv: #ffffff;
   --ac2: #27272a;
-  --acg: rgba(15, 23, 42, 0.08);
 
   --unread: #3b5bdb;
   --unread-bg: rgba(59, 91, 219, 0.14);
@@ -136,17 +136,18 @@
   --ok: #059669;
   --ok-tx: #065f46;
   --okg: rgba(5, 150, 105, 0.14);
+  --ok-bd: rgba(5, 150, 105, 0.35);
   --wr: #d97706;
   --wr-tx: #92400e;
   --wrg: rgba(217, 119, 6, 0.14);
+  --wr-bd: rgba(217, 119, 6, 0.35);
   --bad: #dc2626;
   --bad-tx: #991b1b;
   --badg: rgba(220, 38, 38, 0.13);
+  --bad-bd: rgba(220, 38, 38, 0.35);
   --in: #2563eb;
   --in-tx: #1e40af;
   --ing: rgba(37, 99, 235, 0.13);
-  --lav: #7c3aed;
-  --lav-bg: rgba(124, 58, 237, 0.14);
 }
 
 * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -192,9 +193,9 @@ button:hover { background: var(--bg-btn-hover); border-color: var(--bd2); }
 button:disabled { opacity: 0.45; cursor: not-allowed; }
 button.pri { background: var(--ac); border-color: var(--ac); color: var(--ac-inv); font-weight: 600; }
 button.pri:hover { background: var(--ac2); border-color: var(--ac2); }
-button.ok { background: var(--okg); border-color: rgba(5, 150, 105, 0.35); color: var(--ok-tx); }
-button.bad { background: var(--badg); border-color: rgba(220, 38, 38, 0.35); color: var(--bad-tx); }
-button.wr { background: var(--wrg); border-color: rgba(217, 119, 6, 0.35); color: var(--wr-tx); }
+button.ok { background: var(--okg); border-color: var(--ok-bd); color: var(--ok-tx); }
+button.bad { background: var(--badg); border-color: var(--bad-bd); color: var(--bad-tx); }
+button.wr { background: var(--wrg); border-color: var(--wr-bd); color: var(--wr-tx); }
 button.sm { padding: 4px 9px; font-size: 12px; border-radius: 7px; }
 button.xs { padding: 2px 6px; font-size: 11px; border-radius: 6px; }
 button.icon-btn {

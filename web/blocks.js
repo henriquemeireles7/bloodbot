@@ -100,7 +100,7 @@ function bbPieChart(spec) {
   rows.forEach((r, i) => {
     const a1 = a0 + (r[1] / total) * Math.PI * 2, c = BB_PAL[i % BB_PAL.length], big = a1 - a0 > Math.PI ? 1 : 0;
     const p = (a) => `${(cx + R * Math.cos(a)).toFixed(2)},${(cy + R * Math.sin(a)).toFixed(2)}`;
-    out += rows.length === 1 ? `<circle cx="${cx}" cy="${cy}" r="${R}" fill="${c}"/>` : `<path d="M${cx},${cy} L${p(a0)} A${R},${R} 0 ${big} 1 ${p(a1)} Z" fill="${c}" stroke="#090a0f" stroke-width="1.5"><title>${bbEsc(r[0])}: ${r[1]}</title></path>`;
+    out += rows.length === 1 ? `<circle cx="${cx}" cy="${cy}" r="${R}" fill="${c}"/>` : `<path d="M${cx},${cy} L${p(a0)} A${R},${R} 0 ${big} 1 ${p(a1)} Z" fill="${c}" stroke="var(--bg-surf)" stroke-width="1.5"><title>${bbEsc(r[0])}: ${r[1]}</title></path>`;
     out += `<rect x="232" y="${14 + i * 22}" width="10" height="10" rx="2" fill="${c}"/><text x="248" y="${23 + i * 22}">${bbEsc(bbCut(r[0], 20))} <tspan class="bbmut">${Math.round((r[1] / total) * 1000) / 10}%</tspan></text>`;
     a0 = a1;
   });
@@ -109,7 +109,7 @@ function bbPieChart(spec) {
 function bbGauge(spec) {
   const r = spec.rows[0] || ['', 0], v = r[1] || 0, max = r[2] || bbNum(spec.opts.max) || 100, f = Math.max(0, Math.min(1, v / (max || 1)));
   const a = Math.PI * (1 - f), cx = 240, cy = 130, R = 100, end = `${(cx + R * Math.cos(a)).toFixed(1)},${(cy - R * Math.sin(a)).toFixed(1)}`;
-  const out = `<path d="M${cx - R},${cy} A${R},${R} 0 0 1 ${cx + R},${cy}" fill="none" stroke="#202433" stroke-width="18"/>`
+  const out = `<path d="M${cx - R},${cy} A${R},${R} 0 0 1 ${cx + R},${cy}" fill="none" stroke="var(--bg-surf2)" stroke-width="18"/>`
     + `<path d="M${cx - R},${cy} A${R},${R} 0 0 1 ${end}" fill="none" stroke="${BB_PAL[0]}" stroke-width="18"/>`
     + `<text x="${cx}" y="${cy - 10}" text-anchor="middle" class="bbbig">${bbFmt(v)}</text><text x="${cx}" y="${cy + 14}" text-anchor="middle" class="bbmut">of ${bbFmt(max)} ${bbEsc(r[0])}</text>`;
   return { svg: out, w: 480, h: 150, series: [] };
@@ -229,7 +229,7 @@ function renderFlowchart(lines) {
     if (e.label) { const lx = (a[0] + b[0]) / 2, ly = (a[1] + b[1]) / 2, lw = Math.min(160, e.label.length * 6.5 + 10); edges += `<rect x="${lx - lw / 2}" y="${ly - 9}" width="${lw}" height="17" rx="4" class="bbelbl"/><text x="${lx}" y="${ly + 4}" text-anchor="middle" class="bbmut">${bbEsc(bbCut(e.label, 24))}</text>`; }
   });
   g.nodes.forEach((n, id) => { const p = P.get(id); nodes += bbDrawNode(n, p[0], p[1], n.w, n.h); });
-  const defs = '<defs><marker id="bbarrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#969db2"/></marker></defs>';
+  const defs = '<defs><marker id="bbarrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--tx2)"/></marker></defs>';
   return `<svg class="bbsvg" width="${Math.min(W, 640)}" style="max-width:100%" viewBox="0 0 ${W} ${H}" role="img">${defs}${edges}${nodes}</svg>`;
 }
 function renderSequence(lines) {
@@ -243,7 +243,7 @@ function renderSequence(lines) {
   }
   if (!parts.length) return null;
   const col = 150, W = parts.length * col, H = 70 + msgs.length * 38 + 30, X = (i) => i * col + col / 2;
-  let out = '<defs><marker id="bbsarrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#969db2"/></marker></defs>';
+  let out = '<defs><marker id="bbsarrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="var(--tx2)"/></marker></defs>';
   parts.forEach((p, i) => { out += `<line x1="${X(i)}" y1="40" x2="${X(i)}" y2="${H - 6}" class="bbgrid"/><rect x="${X(i) - 62}" y="6" width="124" height="30" rx="5" class="bbnode"/><text x="${X(i)}" y="25" text-anchor="middle">${bbEsc(bbCut(p, 18))}</text>`; });
   msgs.forEach((m, k) => {
     const y = 70 + k * 38;

@@ -11,6 +11,30 @@ pub const APP_URL_SCHEME: str = "bloodbot"
 
 pub const APP_ICON_SVG: str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1024 1024\"><defs><linearGradient id=\"bb_bg\" x1=\"0\" y1=\"0\" x2=\"1\" y2=\"1\"><stop offset=\"0%\" stop-color=\"#e11d48\"/><stop offset=\"55%\" stop-color=\"#9f1239\"/><stop offset=\"100%\" stop-color=\"#4c0519\"/></linearGradient><linearGradient id=\"bb_sheen\" x1=\"0\" y1=\"0\" x2=\"0\" y2=\"1\"><stop offset=\"0%\" stop-color=\"#ffffff\" stop-opacity=\"0.22\"/><stop offset=\"45%\" stop-color=\"#ffffff\" stop-opacity=\"0\"/></linearGradient></defs><rect x=\"64\" y=\"64\" width=\"896\" height=\"896\" rx=\"204\" fill=\"url(#bb_bg)\" stroke=\"#fda4af\" stroke-opacity=\"0.28\" stroke-width=\"12\"/><rect x=\"70\" y=\"70\" width=\"884\" height=\"442\" rx=\"198\" fill=\"url(#bb_sheen)\"/><path d=\"M332 252h214c102 0 166 50 166 130 0 56-30 98-82 118 68 18 108 66 108 134 0 92-72 146-184 146H332V252zm118 92v118h84c44 0 70-22 70-60 0-36-26-58-70-58h-84zm0 206v138h98c50 0 78-24 78-68 0-46-28-70-78-70h-98z\" fill=\"#ffffff\"/></svg>\n"
 
+@derive(Copy, Eq, Show)
+pub enum MacLaunchMode {
+    BrowserUrl
+    NativeShell { dock: bool }
+    DockApp
+}
+
+pub fn mac_launch_mode(dock_mode: bool, native_mode: bool) -> MacLaunchMode {
+    if native_mode { return .NativeShell { dock: dock_mode } }
+    if dock_mode { .DockApp } else { .BrowserUrl }
+}
+
+priv fn mac_mode_is_dock(mode: MacLaunchMode) -> bool {
+    match mode {
+        .DockApp => true
+        .BrowserUrl => false
+        .NativeShell { dock } => dock
+    }
+}
+
+priv fn mac_mode_is_native(mode: MacLaunchMode) -> bool {
+    mode is .NativeShell { .. }
+}
+
 @derive(std.Json, Eq, Show)
 pub struct AppBundleStatus {
     pub platform: str
@@ -246,8 +270,7 @@ pub fn write_mac_bundle_tree(
     port: u16,
     version: str,
     has_icon: bool,
-    dock_mode: bool,
-    native_mode: bool,
+    mode: MacLaunchMode,
 ) -> str needs { std.sys.Fs } {
     let contents = std.path.join(app_dir, "Contents")
     let macos_dir = std.path.join(contents, "MacOS")
@@ -259,8 +282,15 @@ pub fn write_mac_bundle_tree(
     } catch { std.sys.IoError { .. } => false }
     if !made { return "could not create ${app_dir}" }
     let exe = std.path.join(macos_dir, APP_NAME)
-    let launcher = if native_mode { render_app_launcher_ex(bin, port, true) } else { render_app_launcher(bin, port) }
-    let plist = if dock_mode { render_app_info_plist(version, has_icon) } else { render_app_info_plist_ex(version, has_icon, false) }
+    let launcher = match mode {
+        .NativeShell { .. } => render_app_launcher_ex(bin, port, true)
+        _ => render_app_launcher(bin, port)
+    }
+    let plist = if mac_mode_is_dock(mode) {
+        render_app_info_plist(version, has_icon)
+    } else {
+        render_app_info_plist_ex(version, has_icon, false)
+    }
     write_files([
         (exe, launcher),
         (std.path.join(contents, "Info.plist"), plist),
@@ -278,11 +308,12 @@ priv fn find_native_desktop_bin(bin: str) -> str needs { std.sys.Fs, std.sys.Env
     find_cli("bloodbot-desktop")
 }
 
-priv fn install_mac_app(bin: str, port: u16, dock_mode: bool, native_mode: bool, dry: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
+priv fn install_mac_app(bin: str, port: u16, mode: MacLaunchMode, dry: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
     let app = app_bundle_path()
     let contents = std.path.join(app, "Contents")
     let exe = std.path.join(contents, "MacOS/${APP_NAME}")
-    let mode_lbl = if dock_mode { "dock" } else { "menubar" }
+    let native_mode = mac_mode_is_native(mode)
+    let mode_lbl = if mac_mode_is_dock(mode) { "dock" } else { "menubar" }
     if dry {
         write_stdout("# would write ${app} (mode=${mode_lbl}, native=${native_mode}, scheme=${APP_URL_SCHEME}://)\n# ${exe}:\n${render_app_launcher_ex(bin, port, native_mode)}")
         return 0u8
@@ -291,7 +322,7 @@ priv fn install_mac_app(bin: str, port: u16, dock_mode: bool, native_mode: bool,
     let icns_path = std.path.join(contents, "Resources/bloodbot.icns")
     let _ = try { std.sys.Fs.make_dir_all(std.path.join(contents, "Resources"))?; true } catch { std.sys.IoError { .. } => false }
     let icon = build_mac_icon(work, icns_path)
-    let err = write_mac_bundle_tree(app, bin, port, VERSION, icon, dock_mode, native_mode)
+    let err = write_mac_bundle_tree(app, bin, port, VERSION, icon, mode)
     if !err.is_empty() { write_stderr("app: could not write the bundle: ${err}"); return 1u8 }
     svc_run(["chmod", "755", exe.clone()])
     let native_bundled = false
@@ -430,10 +461,9 @@ pub fn cmd_app(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Std
     let pos = positional_args(opts.rest, 1u64)
     let sub = if pos.is_empty() { "install" } else { pos[0u64].clone() }
     let bin = wrk_self_bin("")
-    let dock_mode = !flag_bool(opts.rest, "--menubar") || flag_bool(opts.rest, "--dock")
-    let native_mode = flag_bool(opts.rest, "--native")
+    let mode = mac_launch_mode(!flag_bool(opts.rest, "--menubar") || flag_bool(opts.rest, "--dock"), flag_bool(opts.rest, "--native"))
     match sub {
-        "install" => if is_macos() { install_mac_app(bin, opts.port, dock_mode, native_mode, opts.dry_run) } else { install_linux_entry(bin, opts.port, opts.dry_run) }
+        "install" => if is_macos() { install_mac_app(bin, opts.port, mode, opts.dry_run) } else { install_linux_entry(bin, opts.port, opts.dry_run) }
         "uninstall" | "remove" => uninstall_app(opts.dry_run)
         "status" => cmd_app_status(opts)
         "open-url" => cmd_app_open_url(opts, pos)

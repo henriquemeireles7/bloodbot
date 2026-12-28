@@ -109,35 +109,11 @@ pub fn sanitize_safe_url(raw: str) -> Option<str> {
     clot.lib.sanitize.safe_url(raw)
 }
 
-priv fn out_contains_fold_any(s: str, toks: [str]) -> bool {
-    for tok in toks {
-        if (try { let _ = std.text.find_fold_from(s, tok, 0u64)?; true } catch { std.NotFound { .. } => false }) {
-            return true
-        }
-    }
-    false
-}
-
-priv fn out_has_html_tag(s: str) -> bool {
-    let n = s.len()
-    let i = std.text.find_byte_in(s, 0u64, n, '<')
-    while i + 1u64 < n {
-        let c = s.byte(i + 1u64)
-        let is_tag = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '/' || c == '!' || c == '?'
-        if is_tag { return true }
-        i = std.text.find_byte_in(s, i + 1u64, n, '<')
-    }
-    false
-}
-
 priv fn out_has_unsafe_html(s: str) -> bool {
+    if clot.lib.textsec.has_unsafe_html_or_xss(s) { return true }
     let n = s.len()
-    if n == 0u64 { return false }
-    if out_has_html_tag(s) { return true }
-    if std.text.find_byte_in(s, 0u64, n, ':') < n && out_contains_fold_any(s, ["javascript:", "vbscript:", "data:text/html", "data:image/svg"]) {
-        return true
-    }
-    std.text.find_byte_in(s, 0u64, n, '&') < n && out_contains_fold_any(s, ["javascript&#"])
+    std.text.find_byte_in(s, 0u64, n, '&') < n
+        && (try { let _ = std.text.find_fold_from(s, "javascript&#", 0u64)?; true } catch { std.NotFound { .. } => false })
 }
 
 priv fn out_sanitize_dashboard_body(raw: str) -> str {
@@ -165,14 +141,7 @@ priv fn out_is_slug_alnum(b: u8) -> bool {
 
 /// Strictly 1..48 chars, `[a-z0-9-]`, no leading/trailing hyphen, no `..`, no `/`.
 pub fn is_valid_site_slug(slug: str) -> bool {
-    let n = slug.len()
-    if n == 0u64 || n > OUT_SITE_SLUG_MAX { return false }
-    if !out_is_slug_alnum(slug.byte(0u64)) || !out_is_slug_alnum(slug.byte(n - 1u64)) { return false }
-    for i in 0u64..n {
-        let b = slug.byte(i)
-        if !out_is_slug_alnum(b) && b != '-' { return false }
-    }
-    true
+    slug.len() <= OUT_SITE_SLUG_MAX && !slug.contains("_") && clot.lib.pathguard.is_safe_slug(slug)
 }
 
 priv fn out_slugify(title: str, fallback: str) -> str {
@@ -194,28 +163,19 @@ priv fn out_slugify(title: str, fallback: str) -> str {
     if is_valid_site_slug(clean) { clean } else { fallback.clone() }
 }
 
-priv fn out_has_ctrl_or_bs(s: str) -> bool {
-    for i in 0u64..s.len() {
-        let b = s.byte(i)
-        if b < 0x20u8 || b == 0x7Fu8 || b == '\\' { return true }
-    }
-    false
-}
-
 /// Relative site file path: no leading `/`, no `..`/`.`/hidden segments, no `\`, no control chars.
 pub fn validate_site_rel_path(raw: str) -> Result<str, str> {
-    if raw.is_empty() || raw.len() > OUT_SITE_MAX_PATH_BYTES { return .Err("Invalid file path length") }
-    if raw.starts_with("/") || raw.ends_with("/") || out_has_ctrl_or_bs(raw) {
+    if raw.len() > OUT_SITE_MAX_PATH_BYTES { return .Err("Invalid file path length") }
+    let .Some(norm) = clot.lib.pathguard.normalize_rel_path(raw) else {
         return .Err("Invalid site file path: ${raw}")
     }
-    let segs = raw.split("/")
+    if norm != raw { return .Err("Invalid site file path: ${raw}") }
+    let segs = norm.split("/")
     if segs.len() > OUT_SITE_MAX_DEPTH.to_u64() { return .Err("File path exceeds max directory depth") }
     for seg in segs {
-        if seg.is_empty() || seg.starts_with(".") {
-            return .Err("Disallowed path segment in site file: ${raw}")
-        }
+        if seg.starts_with(".") { return .Err("Disallowed path segment in site file: ${raw}") }
     }
-    .Ok(raw.clone())
+    .Ok(norm)
 }
 
 priv fn out_ext_lower(path: str) -> str {

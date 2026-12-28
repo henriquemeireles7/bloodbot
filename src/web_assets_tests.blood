@@ -61,8 +61,8 @@ test "chat shows emoji reactions and picks them up live during a run" {
     assert app.contains("function openPick(btn)")
     assert app.contains("if (reacted) refreshReacts();")
     assert !app.contains("S.activeTick % 4")
-    let index = embedded_web_asset("web/index.html")
-    assert index.contains(".react-pick{")
+    let views = embedded_web_asset("web/views.css")
+    assert views.contains(".react-pick {")
 }
 
 test "ask cards take typed answers, show live mid-run and send late answers as a message" {
@@ -74,8 +74,8 @@ test "ask cards take typed answers, show live mid-run and send late answers as a
     assert app.contains("if (S.tab === 'mission') loadMission(); else api('/api/pulse')")
     assert app.contains("if (askDone) { S.askWatch = 0; refreshCards(); }")
     assert app.contains("!S.activeRunId) openThread(S.curThread);")
-    let index = embedded_web_asset("web/index.html")
-    assert index.contains(".ask-row .ask-in{")
+    let views = embedded_web_asset("web/views.css")
+    assert views.contains(".ask-row .ask-in {")
 }
 
 test "the library tab lists folders, moves files by drag or menu and previews safely" {

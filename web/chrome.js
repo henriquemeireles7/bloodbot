@@ -324,7 +324,9 @@ function uiRenderTopTabs() {
     const on = t.id === S.curThread ? ' on' : '';
     const title = t.title || 'New thread';
     if (on && /^new (thread|chat)$/i.test(title.trim())) activeIsNew = true;
-    const ico = t.pinned ? '📌' : '⎇';
+    const ico = t.pinned
+      ? '<svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M5 3h6l-1 4 2 2H4l2-2-1-4zM8 9v4.5"/></svg>'
+      : '⎇';
     html += `<button class="tb-tab${on}" onclick="openThread(${ja(t.id)})" title="${esc(title)}"><span style="opacity:.55;font-size:11px">${ico}</span><span class="tb-lbl">${esc(title)}</span><span class="tb-x" title="Delete thread" onclick="event.stopPropagation();deleteThreadUI(${ja(t.id)})">×</span></button>`;
   }
   html += '<span class="tb-sep" aria-hidden="true"></span>';

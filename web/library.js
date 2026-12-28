@@ -30,7 +30,7 @@ function libFolderRow(key, label, count, named) {
 function renderLibFolders() {
   const d = LIB.data;
   const rows = [libFolderRow('*', 'All files', d.total, false), libFolderRow('', 'Unsorted', d.unsorted, false)];
-  for (const f of d.folders) rows.push(libFolderRow(f.name, '📁 ' + f.name, f.count, true));
+  for (const f of d.folders) rows.push(libFolderRow(f.name, f.name, f.count, true));
   el('lib-folders').innerHTML = rows.join('');
   const opts = ['<option value="">Move to…</option>', '<option value="u">Unsorted</option>'];
   for (const f of d.folders) opts.push(`<option value="f:${esc(f.name)}">${esc(f.name)}</option>`);
@@ -42,7 +42,7 @@ function libCard(it) {
   const pic = libIsImg(it.mime_type) ? `<img loading="lazy" src="${libRaw(it.id)}" alt="">` : `<span class="lib-ic">${attIcon(it.mime_type || '')}</span>`;
   const sel = LIB.sel.has(it.id) ? ' sel' : '', cur = LIB.prev === it.id ? ' cur' : '';
   const who = it.from_agent ? 'agent' : 'you';
-  const where = it.folder ? '📁 ' + esc(it.folder) : 'Unsorted';
+  const where = it.folder ? esc(it.folder) : 'Unsorted';
   return `<div class="lib-card${sel}${cur}" draggable="true" data-id="${esc(it.id)}">
 <input type="checkbox" ${sel ? 'checked' : ''} title="Select">
 <div class="lib-pic">${pic}</div><div class="lib-nm" title="${esc(it.filename)}">${esc(it.filename)}</div>

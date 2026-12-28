@@ -158,16 +158,12 @@ function uiUsageSparkline(events) {
     const cx = i * slot + slot / 2;
     const h = Math.max(4, Math.round((p.tokens / maxT) * span));
     const y = H - padB - h;
-    svg += `<rect x="${(cx - bw / 2).toFixed(1)}" y="${y}" width="${bw.toFixed(1)}" height="${h}" rx="4" fill="#60a5fa" opacity="0.85"><title>${esc(p.label)}: ${fmtN(p.tokens)} tokens · ${p.turns} turns</title></rect>`;
+    svg += `<rect x="${(cx - bw / 2).toFixed(1)}" y="${y}" width="${bw.toFixed(1)}" height="${h}" rx="4" fill="var(--in)" opacity="0.85"><title>${esc(p.label)}: ${fmtN(p.tokens)} tokens · ${p.turns} turns</title></rect>`;
     if (pts.length <= 10 || i % 2 === 0 || i === pts.length - 1) {
       svg += `<text x="${cx.toFixed(1)}" y="${H - 5}" text-anchor="middle" fill="var(--tx3)" font-size="11" font-family="sans-serif">${esc(p.label)}</text>`;
     }
   });
   return `<svg width="100%" viewBox="0 0 ${W} ${H}" style="display:block;max-height:104px">${svg}</svg>`;
-}
-
-function uiAgentById(id) {
-  return (S.agents || []).find((a) => a.id === id) || null;
 }
 
 function uiRenderUsageView(d) {
@@ -243,7 +239,7 @@ function uiRenderUsageView(d) {
     const agName = ag ? ag.name : (e.agent_name || e.agent_id);
     const av = ag && typeof uiAvatarSvg === 'function' ? uiAvatarSvg(ag, 18) : '';
     const provCol = USAGE_PROV_COLORS[e.provider] || '#8b93a7';
-    return `<tr><td class="mono muted">${esc(uiFmtChatTime(e.created_ms))}</td><td><div class="u-ag-cell">${av}<span>${esc(agName)}</span></div></td><td><span class="badge" style="color:${provCol};background:rgba(255,255,255,0.05)">${esc(e.provider)}</span></td><td class="mono">${esc(uiFmtModelName(e.model || ''))}</td><td class="mono">${fmtN(e.input_tokens)} / ${fmtN(e.cached_tokens)} / ${fmtN(e.output_tokens)}</td><td class="mono">${esc(uiFmtDur(e.duration_ms))}</td><td><span class="badge ${e.status === 'ok' ? 'ok' : 'red'}">${esc(e.status)}</span></td></tr>`;
+    return `<tr><td class="mono muted">${esc(uiFmtChatTime(e.created_ms))}</td><td><div class="u-ag-cell">${av}<span>${esc(agName)}</span></div></td><td><span class="badge u-prov-badge"><span class="u-dot" style="background:${provCol}"></span>${esc(e.provider)}</span></td><td class="mono">${esc(uiFmtModelName(e.model || ''))}</td><td class="mono">${fmtN(e.input_tokens)} / ${fmtN(e.cached_tokens)} / ${fmtN(e.output_tokens)}</td><td class="mono">${esc(uiFmtDur(e.duration_ms))}</td><td><span class="badge ${e.status === 'ok' ? 'ok' : 'red'}">${esc(e.status)}</span></td></tr>`;
   }).join('') || '<tr><td colspan="7" class="muted">No usage events in this window.</td></tr>';
 }
 
@@ -404,11 +400,11 @@ function uiBuildCmdKItems(q) {
     ['New agent', 'Create an agent', '+', () => uiOpenNewAgentModal()],
     ['Usage', 'Tokens, turns & provider quota', '∿', () => go('usage')],
     ['Dashboards', 'Persistent KPI, chart & status cards', '◫', () => go('dashboards')],
-    ['Static Sites', 'Sandboxed hosted static sites', '🌐', () => go('sites')],
+    ['Static Sites', 'Sandboxed hosted static sites', '◎', () => go('sites')],
     ['Settings', 'API keys, logins, browser profiles & MCP', '⚙', () => go('vault')],
     ['Toggle theme', 'Switch light / dark mode', '◐', () => { if (typeof uiToggleTheme === 'function') uiToggleTheme(); }],
     ['Files', 'Browse library files', '▤', () => go('library')],
-    ['Skills', 'Manage reusable skills', '⚡', () => go('skills')],
+    ['Skills', 'Manage reusable skills', '◇', () => go('skills')],
     ['Tables', 'Query SQLite tables', '▦', () => go('tables')],
     ['Routines', 'Scheduled runs & webhooks', '◷', () => go('routines')],
     ['Toggle inspector', 'Show or hide right panel', '◫', () => uiToggleInspector()],

@@ -74,13 +74,12 @@
   flex-wrap: wrap;
 }
 .msg .meta strong { color: var(--tx); font-weight: 600; font-size: 12.5px; }
-.msg.user .meta { justify-content: flex-end; }
 .utext { white-space: pre-wrap; color: var(--tx); }
 
 /* Floating Pill Composer (OpenBot bottom pill) */
 .composer-area {
   flex: 0 0 auto;
-  padding: 6px clamp(14px, 3vw, 28px) 14px;
+  padding: 6px clamp(14px, 3vw, 28px) calc(14px + env(safe-area-inset-bottom, 0px));
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -149,7 +148,7 @@
   flex: 0 0 28px;
 }
 .comp-mic:hover { background: var(--bg-hover); color: var(--tx); }
-.comp-mic.listening { background: var(--badg); color: #fca5a5; animation: pulse 1s infinite; }
+.comp-mic.listening { background: var(--badg); color: var(--bad-tx); animation: pulse 1s infinite; }
 .chat-jump {
   position: absolute;
   left: 50%;
@@ -215,14 +214,14 @@
 .tc-chev { color: var(--tx3); font-size: 13px; line-height: 1; transition: transform 0.14s ease; display: inline-block; width: 10px; text-align: center; }
 details[open] > summary .tc-chev { transform: rotate(90deg); }
 .tc-ico { width: 13px; height: 13px; color: var(--tx2); flex: 0 0 13px; }
-.tool-group-list { padding: 4px 8px 8px; border-top: 1px solid var(--bd); background: rgba(0, 0, 0, 0.18); display: flex; flex-direction: column; gap: 4px; }
+.tool-group-list { padding: 4px 8px 8px; border-top: 1px solid var(--bd); background: var(--bg-code); display: flex; flex-direction: column; gap: 4px; }
 .tool-group-list .toolcard { margin: 0; background: var(--bg-surf); border-radius: 8px; }
 .tc-dot { width: 6px; height: 6px; border-radius: 50%; flex: 0 0 6px; background: var(--ok); }
 .tc-running .tc-dot { background: var(--in); animation: pulse 1s infinite; }
 .tc-error .tc-dot { background: var(--bad); }
 .tc-in { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--tx3); }
 .tc-st { color: var(--tx3); font-size: 11px; flex: 0 0 auto; }
-.tc-error .tc-st { color: #fca5a5; }
+.tc-error .tc-st { color: var(--bad-tx); }
 .tc-lbl { padding: 5px 11px 0; color: var(--tx3); font-size: 11px; }
 .toolcard pre { margin: 2px 11px 9px; max-height: 220px; overflow: auto; white-space: pre-wrap; word-break: break-word; font-family: var(--mono); font-size: 11.5px; color: var(--tx-body); }
 .stream-dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--ok); animation: pulse 1s infinite; }
@@ -242,6 +241,7 @@ details[open] > summary .tc-chev { transform: rotate(90deg); }
 }
 .inline-card.takeover { border-color: rgba(248, 113, 113, 0.4); border-left-color: var(--bad); }
 .ask-row { gap: 6px; }
+.ask-row .ask-in { flex: 1; min-width: 0; margin: 0; }
 .att-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; max-width: 860px; margin: 0 auto; width: 100%; }
 .att-chip {
   background: var(--bg-surf2);
@@ -264,8 +264,8 @@ details[open] > summary .tc-chev { transform: rotate(90deg); }
 .att-x { border: 0; background: var(--bg-surf); color: var(--tx2); border-radius: 50%; width: 18px; height: 18px; padding: 0; font-size: 10px; line-height: 18px; }
 .att-pic .att-x { position: absolute; top: 4px; right: 4px; }
 .msg-atts { margin-top: 6px; }
-.chatbox.dropping { outline: 2px dashed rgba(255, 255, 255, 0.35); outline-offset: -8px; }
-.chatbox.dropping::after { content: "Drop files to attach"; position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; font-weight: 600; background: rgba(0, 0, 0, 0.45); pointer-events: none; }
+.chatbox.dropping { outline: 2px dashed var(--bd-focus); outline-offset: -8px; }
+.chatbox.dropping::after { content: "Drop files to attach"; position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; font-weight: 600; color: #ffffff; background: rgba(0, 0, 0, 0.56); pointer-events: none; }
 
 .reacts { display: flex; gap: 4px; align-items: center; margin-top: 6px; flex-wrap: wrap; }
 .react-b { font-size: 14px; line-height: 1; padding: 3px 7px; border-radius: 999px; border: 1px solid var(--bd); background: var(--bg-surf); }
@@ -273,6 +273,7 @@ button.react-b.mine { cursor: pointer; border-color: var(--bd2); }
 .react-add { position: relative; display: inline-flex; }
 .react-plus { font-size: 12px; padding: 2px 7px; border-radius: 999px; opacity: 0; transition: opacity 0.12s ease; }
 .msg:hover .react-plus, .react-add.open .react-plus { opacity: 0.9; }
+.react-pick { display: none; position: absolute; bottom: 120%; left: 0; z-index: 5; background: var(--bg-surf2); border: 1px solid var(--bd2); border-radius: 10px; padding: 4px; gap: 2px; white-space: nowrap; }
 .react-add.open .react-pick { display: flex; }
 .react-pick button { font-size: 16px; padding: 3px 5px; background: none; border: 0; cursor: pointer; }
 
@@ -371,6 +372,7 @@ tr:hover td { background: var(--bg-hover); }
 .u-bar-val { font-size: 11.5px; color: var(--tx2); white-space: nowrap; text-align: right; }
 .u-bar-pct { color: var(--tx3); margin-left: 4px; }
 .u-ag-cell { display: inline-flex; align-items: center; gap: 7px; font-weight: 500; }
+.u-prov-badge { display: inline-flex; align-items: center; gap: 5px; background: var(--bg-surf2); color: var(--tx); }
 .insp-preview-pre { background: var(--bg-code); border: 1px solid var(--bd); border-radius: 9px; padding: 10px 12px; font-family: var(--mono); font-size: 12px; line-height: 1.5; white-space: pre-wrap; word-break: break-word; overflow: auto; max-height: calc(100vh - 130px); color: var(--tx-body); }
 .insp-preview-img { width: 100%; max-height: calc(100vh - 140px); object-fit: contain; border-radius: 9px; border: 1px solid var(--bd); background: var(--bg-code); }
 
@@ -430,8 +432,8 @@ pre.code { background: var(--bg-code); border: 1px solid var(--bd); border-radiu
 .ob-card.sel { border-color: var(--bd-focus); }
 .ob-cmd { display: flex; flex-direction: column; gap: 4px; font-size: 12px; }
 .ob-cmd code { flex: 1; min-width: 0; overflow-x: auto; white-space: nowrap; background: var(--bg-code); border: 1px solid var(--bd); border-radius: 7px; padding: 6px 8px; font-family: var(--mono); }
-.ob-ok { color: var(--ok); }
-.ob-bad { color: var(--bad); word-break: break-word; }
+.ob-ok { color: var(--ok-tx); }
+.ob-bad { color: var(--bad-tx); word-break: break-word; }
 .ob-dots { display: flex; gap: 6px; }
 .ob-dot { width: 24px; height: 4px; border-radius: 4px; background: var(--bg-surf2); }
 .ob-dot.on { background: var(--tx); }
@@ -475,7 +477,6 @@ pre.code { background: var(--bg-code); border: 1px solid var(--bd); border-radiu
 }
 .ag-row:hover .ag-new-btn, .ag-row.on .ag-new-btn, .ag-new-btn:focus { opacity: 0.9; }
 .ag-new-btn:hover { background: var(--bg-active); color: var(--tx); }
-.pin-tile { position: relative; }
 .pin-new-btn {
   position: absolute;
   top: 4px;
@@ -593,6 +594,13 @@ pre.code { background: var(--bg-code); border: 1px solid var(--bd); border-radiu
   .u-bar-row { grid-template-columns: minmax(84px, 110px) 1fr auto; gap: 6px; font-size: 11.5px; }
   .dash-val { font-size: 26px; }
 }
+@media (hover: none) {
+  .ag-new-btn, .pin-new-btn, .react-plus { opacity: 0.85; }
+}
+@media (max-width: 820px), (pointer: coarse) {
+  .comp-plus, .comp-send, .comp-mic { min-width: 44px; min-height: 44px; flex: 0 0 44px; }
+  .ag-new-btn, .pin-new-btn { min-width: 36px; min-height: 36px; width: 36px; height: 36px; flex: 0 0 36px; }
+}
 
 /* In-app provider install/sign-in, ACP adapters & cross-provider backup chips */
 .ob-action { background: var(--bg-surf2); border: 1px solid var(--bd); border-radius: 10px; padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; font-size: 12.5px; }
@@ -608,5 +616,6 @@ pre.code { background: var(--bg-code); border: 1px solid var(--bd); border-radiu
 .ob-acp-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px; }
 .ob-plan { text-transform: lowercase; }
 a.btn { display: inline-flex; align-items: center; justify-content: center; text-decoration: none; border-radius: 8px; padding: 5px 10px; font-weight: 500; }
-a.btn.pri { background: var(--tx); color: var(--bg); }
+a.btn.pri { background: var(--ac); border-color: var(--ac); color: var(--ac-inv); }
+a.btn.pri:hover { background: var(--ac2); border-color: var(--ac2); }
 .chip-prov { font-family: var(--mono); font-size: 10.5px; padding: 1px 5px; border-radius: 4px; background: var(--bg-surf2); border: 1px solid var(--bd); color: var(--tx2); margin-right: 4px; }
