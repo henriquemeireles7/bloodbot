@@ -110,3 +110,109 @@ test "live_map_line shows opencode tool cards and text parts as they finish" {
         assert evs[3u64].text == "note.txt\nDone."
     }
 }
+
+test "live_stream redacts secrets in delta, tool_start, tool_done, and error events while keeping valid JSON" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/bloodbot_ltest_${make_id("dir")}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer wtest_cleanup_tree(dir)
+        let sink = ltest_sink(dir)
+
+        let gh_pat = "${"ghp_"}1234567890abcdefghij1234567890"
+        let ant_key = "${"sk-"}ant-api03-1234567890abcdefghij1234"
+        let aws_id = "${"AK"}IAIOSFODNN7EXAMPLE"
+        let bearer_tok = "AbCdEf1234567890"
+        let pem = "${"-----BEGIN "}PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0\n${"-----END "}PRIVATE KEY-----"
+
+        // 1. Delta event: normal text preserved, leaked GitHub PAT redacted
+        live_delta(mut sink, "Deploy ok. Token: ${gh_pat} done.")
+        live_flush(mut sink)
+
+        // 2. tool_start: Authorization Bearer header + Anthropic key in input; JSON & tool ID stay valid
+        let tool_id = "toolu_01Xk9m2P8qR4sT7vW0yZ3bC5dE6fG8hI"
+        let start_meta = live_tool_meta(tool_id, "bash", "curl -H \"Authorization: Bearer ${bearer_tok}\" -d \"${ant_key}\"", "", "running")
+        live_emit(mut sink, "tool_start", "bash", start_meta)
+
+        // 3. tool_done: AWS key + PEM block in output; JSON stays decodable as LiveTool
+        let done_meta = live_tool_meta(tool_id, "bash", "", "aws=${aws_id}\n${pem}", "ok")
+        live_emit(mut sink, "tool_done", "ok", done_meta)
+
+        // 4. error event: raw secret in error text & meta redacted
+        live_emit(mut sink, "error", "CLI failed with key=${ant_key}", "https://bot:myPass99@api.example.com/v1")
+
+        let evs = read_stream_events(sink.path, 0)
+        assert evs.len() == 4u64
+
+        assert evs[0u64].kind == "delta"
+        assert evs[0u64].text.contains("Deploy ok.") && evs[0u64].text.contains("[REDACTED:github-token]")
+        assert !evs[0u64].text.contains(gh_pat)
+
+        assert evs[1u64].kind == "tool_start"
+        let t_start = std.json.decode<LiveTool>(evs[1u64].meta)?
+        assert t_start.id == tool_id && t_start.name == "bash" && t_start.status == "running"
+        assert !t_start.input.contains(bearer_tok) && !t_start.input.contains(ant_key)
+        assert t_start.input.contains("[REDACTED:auth-credential]") && t_start.input.contains("[REDACTED:anthropic-key]")
+
+        assert evs[2u64].kind == "tool_done"
+        let t_done = std.json.decode<LiveTool>(evs[2u64].meta)?
+        assert t_done.id == tool_id && t_done.status == "ok"
+        assert !t_done.output.contains(aws_id) && !t_done.output.contains("MIIEvQIBADANBgkqhkiG9w0")
+        assert t_done.output.contains("[REDACTED:aws-key-id]") && t_done.output.contains("[REDACTED:private-key]")
+
+        assert evs[3u64].kind == "error"
+        assert !evs[3u64].text.contains(ant_key) && evs[3u64].text.contains("[REDACTED:anthropic-key]")
+        assert !evs[3u64].meta.contains("myPass99") && evs[3u64].meta.contains("[REDACTED:url-password]")
+
+        // Verify persisted file bytes contain zero raw secrets
+        let raw_file = std.sys.Fs.read_text(sink.path)?
+        assert !raw_file.contains(gh_pat) && !raw_file.contains(ant_key)
+        assert !raw_file.contains(aws_id) && !raw_file.contains(bearer_tok)
+        assert !raw_file.contains("myPass99")
+    }
+}
+
+test "worker redacts secrets before persisting error_msg in bb_active_runs and error stream events" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/bloodbot_ltest_${make_id("dir")}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer wtest_cleanup_tree(dir)
+        let stream_path = "${dir}/wrk_err.jsonl"
+
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        init_schema(mut db)?
+
+        create_active_run(mut db, ActiveRun {
+            id: "run_redact_1",
+            thread_id: "th_redact_1",
+            agent_id: "ag_redact_1",
+            prompt: "check deploy",
+            status: "running",
+            pid: 0,
+            stream_path: stream_path.clone(),
+            started_ms: 1000,
+            updated_ms: 1000,
+        })?
+
+        let oai_key = "${"sk-"}proj-1234567890abcdefghij123456"
+        let slack_tok = "${"xox"}b-1234567890-abcdefghij"
+        let raw_err = "provider exited 1: Authorization: Bearer AbCdEf1234567890 key=${oai_key}"
+        let raw_reply = "partial leak ${slack_tok}"
+
+        wrk_set_state(mut db, "run_redact_1", "failed", "tr_1", raw_reply, raw_err, true)
+        let seq: i64 = 0
+        wrk_emit(stream_path, mut seq, "run_redact_1", "th_redact_1", "error", raw_err, "tr_1")
+
+        let .Some(saved) = get_active_run(mut db, "run_redact_1")? else { assert false; return }
+        assert saved.status == "failed"
+        assert !saved.error_msg.contains(oai_key) && !saved.error_msg.contains("AbCdEf1234567890")
+        assert saved.error_msg.contains("[REDACTED:openai-key]") && saved.error_msg.contains("[REDACTED:auth-credential]")
+        assert !saved.reply_preview.contains(slack_tok) && saved.reply_preview.contains("[REDACTED:slack-token]")
+
+        let evs = read_stream_events(stream_path, 0)
+        assert evs.len() == 1u64
+        assert evs[0u64].kind == "error" && evs[0u64].meta == "tr_1"
+        assert !evs[0u64].text.contains(oai_key) && !evs[0u64].text.contains("AbCdEf1234567890")
+        assert evs[0u64].text.contains("[REDACTED:openai-key]")
+    }
+}

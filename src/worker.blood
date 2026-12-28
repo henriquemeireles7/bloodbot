@@ -97,6 +97,11 @@ priv fn wrk_last_stream_seq(stream_path: str) -> i64 needs { std.sys.Fs } {
     evs[evs.len() - 1u64].seq
 }
 
+priv fn wrk_redact(s: str) -> str {
+    if s.is_empty() { return "" }
+    clot.lib.redact.redact(s)
+}
+
 priv fn wrk_emit(
     stream_path: str,
     mut seq: i64,
@@ -113,8 +118,8 @@ priv fn wrk_emit(
         run_id: run_id.clone(),
         thread_id: thread_id.clone(),
         kind: kind.clone(),
-        text: text.clone(),
-        meta: meta.clone(),
+        text: wrk_redact(text),
+        meta: wrk_redact(meta),
         ts_ms: now_ms(),
     })
 }
@@ -128,20 +133,21 @@ priv fn wrk_emit_reply_deltas(
     trace_id: str,
 ) needs { std.sys.Fs, std.sys.Clock } {
     if reply.is_empty() { return }
-    if reply.len() <= WRK_STREAM_CHUNK_BYTES {
-        wrk_emit(stream_path, mut seq, run_id, thread_id, "delta", reply, trace_id)
+    let safe_reply = wrk_redact(reply)
+    if safe_reply.len() <= WRK_STREAM_CHUNK_BYTES {
+        wrk_emit(stream_path, mut seq, run_id, thread_id, "delta", safe_reply, trace_id)
         return
     }
     let pos: u64 = 0u64
-    let total = reply.len()
+    let total = safe_reply.len()
     while pos < total {
         let target = if pos + WRK_STREAM_CHUNK_BYTES < total { pos + WRK_STREAM_CHUNK_BYTES } else { total }
-        let cut = if target >= total { total } else { reply.floor_char_boundary(target) }
+        let cut = if target >= total { total } else { safe_reply.floor_char_boundary(target) }
         if cut <= pos {
-            wrk_emit(stream_path, mut seq, run_id, thread_id, "delta", reply[pos..total].clone(), trace_id)
+            wrk_emit(stream_path, mut seq, run_id, thread_id, "delta", safe_reply[pos..total].clone(), trace_id)
             break
         }
-        wrk_emit(stream_path, mut seq, run_id, thread_id, "delta", reply[pos..cut].clone(), trace_id)
+        wrk_emit(stream_path, mut seq, run_id, thread_id, "delta", safe_reply[pos..cut].clone(), trace_id)
         pos = cut
     }
 }
@@ -179,8 +185,9 @@ priv fn wrk_record_spawn_fail(
     err_msg: str,
 ) -> Result<ActiveRun, str> needs { std.sys.Fs, std.sys.Clock } {
     let fail_ms = now_ms()
+    let safe_err = wrk_redact(err_msg)
     let _u: bool = try {
-        update_active_run_state(mut db, run_id, "failed", "", "", err_msg, fail_ms, fail_ms)?
+        update_active_run_state(mut db, run_id, "failed", "", "", safe_err, fail_ms, fail_ms)?
         true
     } catch {
         _ => false
@@ -190,11 +197,11 @@ priv fn wrk_record_spawn_fail(
         run_id: run_id.clone(),
         thread_id: thread_id.clone(),
         kind: "error",
-        text: err_msg.clone(),
+        text: safe_err.clone(),
         meta: "",
         ts_ms: fail_ms,
     })
-    .Err(err_msg.clone())
+    .Err(safe_err)
 }
 
 pub fn start_async_run(
@@ -261,7 +268,7 @@ pub fn start_async_run(
         run_id: run_id.clone(),
         thread_id: eff_tid.clone(),
         kind: "start",
-        text: truncate_preview(prompt, 200u64),
+        text: truncate_preview(wrk_redact(prompt), 200u64),
         meta: agent.id.clone(),
         ts_ms: now,
     })
@@ -499,10 +506,11 @@ priv fn wrk_load_run(mut db: bsqlite.Database, run_id: str) -> Option<ActiveRun>
 priv fn wrk_set_state(mut db: bsqlite.Database, run_id: str, status: str, trace_id: str, reply: str, err: str, done: bool) needs { std.sys.Fs, std.sys.Clock } {
     let ts = now_ms()
     let fin = if done { ts } else { 0 }
-    let preview = truncate_preview(reply, 240u64)
+    let preview = truncate_preview(wrk_redact(reply), 240u64)
+    let safe_err = wrk_redact(err)
     let attempt: i64 = 0
     while attempt <= WRK_BUSY_TRIES {
-        match try update_active_run_state(mut db, run_id, status, trace_id, preview, err, ts, fin) {
+        match try update_active_run_state(mut db, run_id, status, trace_id, preview, safe_err, ts, fin) {
             .Ok(_) => { return }
             .Err(.Busy) => wrk_backoff(attempt)
             .Err(_) => { return }

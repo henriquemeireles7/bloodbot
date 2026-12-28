@@ -59,6 +59,33 @@ pub fn live_emit(mut sink: LiveSink, kind: str, text: str, meta: str) needs { st
     live_write(mut sink, kind, text, meta)
 }
 
+priv fn live_redact(s: str) -> str {
+    if s.is_empty() { return "" }
+    clot.lib.redact.redact(s)
+}
+
+priv fn live_redact_tool_json(meta: str) -> Option<str> {
+    let t = try { std.json.decode<LiveTool>(meta)? } catch { std.json.Bad { .. } => return .None }
+    if t.status.is_empty() && t.id.is_empty() && t.name.is_empty() && t.input.is_empty() && t.output.is_empty() {
+        return .None
+    }
+    .Some(std.json.encode(LiveTool {
+        id: t.id,
+        name: live_redact(t.name),
+        input: live_redact(t.input),
+        output: live_redact(t.output),
+        status: t.status,
+    }))
+}
+
+priv fn live_redact_meta(kind: str, meta: str) -> str {
+    if meta.is_empty() { return "" }
+    if (kind == "tool_start" || kind == "tool_done") && meta.starts_with("{") {
+        if live_redact_tool_json(meta) is .Some(safe) { return safe }
+    }
+    live_redact(meta)
+}
+
 priv fn live_write(mut sink: LiveSink, kind: str, text: str, meta: str) needs { std.sys.Fs, std.sys.Clock } {
     let cur_len = live_resync(mut sink)
     sink.seq += 1
@@ -67,8 +94,8 @@ priv fn live_write(mut sink: LiveSink, kind: str, text: str, meta: str) needs { 
         run_id: sink.run_id.clone(),
         thread_id: sink.thread_id.clone(),
         kind: kind.clone(),
-        text: text.clone(),
-        meta: meta.clone(),
+        text: live_redact(text),
+        meta: live_redact_meta(kind, meta),
         ts_ms: now_ms(),
     }
     // Hot path: the file exists, so append directly and track its size
