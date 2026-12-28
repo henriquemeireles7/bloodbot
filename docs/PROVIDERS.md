@@ -103,3 +103,42 @@ marks the agent's own work folder as trusted for that one run.
 | Gemini says the quota is used up | Free Google accounts have a daily limit. | Wait for the reset, or use a paid Google plan. |
 | OpenCode: no models in the picker | `opencode models` failed on this computer. | Run `opencode models` in a terminal to see its error. |
 | A reply never arrives | The provider is still working or stuck. | Press **■ Stop**. It ends the provider process too. |
+
+## In-app install, sign-in & trusted auth checks
+
+You do not need to open a terminal to connect a provider:
+
+- **Install from the app:** click **Install** on any missing provider card in
+  **Connect providers**. BloodBot runs the whitelisted installer for your OS
+  (Homebrew on macOS when available, official script or `npm` on Linux), shows
+  live sanitized progress, and refreshes the card when finished.
+- **Sign in from the app:** click **Sign in** to launch the CLI's own login
+  flow in the background. When the CLI outputs a sign-in URL or one-time device
+  code, BloodBot shows an **Open sign-in page** button and a copyable code box
+  right on the card. Secrets and tokens are always redacted from logs.
+- **Trusted auth checks:** BloodBot checks real login status (`claude auth
+  status`, `codex login status`, Gemini credential files, and `opencode auth
+  list`) instead of guessing from folder presence. Results are cached for 60 s
+  and refreshed immediately after sign-in or **Check again** (`?refresh=1`).
+
+## Cross-provider backup models (quota failover)
+
+In **Agents**, add up to 5 backup models to any agent:
+
+- Same-provider backup: `sonnet`, `opus`, `o3`
+- Cross-provider backup: `codex:gpt-5`, `gemini:gemini-2.5-pro`,
+  `opencode:opencode/big-pickle`, `acp:goose`
+
+When a turn hits a usage limit, rate limit, missing CLI, or (across providers)
+an expired login, BloodBot automatically tries each backup in order, streams a
+status notice into chat, passes concise recent conversation context if switching
+providers, records usage under the backup that actually answered, and preserves
+the primary provider's session ID for when your main plan resets.
+
+## General ACP providers
+
+Any CLI that speaks the Agent Client Protocol (ACP) over stdio can be connected
+from **Connect providers -> + Add ACP provider** or via `bloodbot providers
+acp-add --id <slug> --label <name> --command <bin> --args "<args>"`. Registered
+ACP adapters appear as `acp:<slug>` providers with live token/tool streaming,
+session resume (`session/load`), and BloodBot's MCP tools.

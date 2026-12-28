@@ -91,11 +91,13 @@ async function agLoadModels() {
 }
 
 async function loadAgents() {
-  const [agents] = await Promise.all([
+  const [agents, provCards] = await Promise.all([
     api('/api/agents?lite=1'),
+    api('/api/providers').catch(() => []),
     agFetchSections(),
     typeof uiRefreshFleetStatus === 'function' ? uiRefreshFleetStatus(true) : Promise.resolve(),
   ]);
+  if (Array.isArray(provCards)) agSyncProviderSelect(provCards);
   S.agents = Array.isArray(agents) ? agents : []; el('b-ag').textContent = S.agents.length;
   agWireForm(); agRenderGrid(); agLoadModels(); agSyncHueUI();
 }
@@ -174,9 +176,32 @@ function agAddFormFolder() {
   agRenderFormFolders();
 }
 function agDelFormFolder(f) { AG.formFolders = AG.formFolders.filter((x) => x !== f); agRenderFormFolders(); }
+function agSyncProviderSelect(cards) {
+  const sel = el('af-prov'); if (!sel) return;
+  const prev = sel.value;
+  const builtins = new Set(['claude', 'codex', 'gemini', 'opencode', 'mock']);
+  Array.from(sel.options).forEach((o) => { if (!builtins.has(o.value)) o.remove(); });
+  (cards || []).filter((c) => c.is_acp).forEach((c) => {
+    const opt = document.createElement('option');
+    opt.value = c.id;
+    opt.textContent = `${c.id} (${c.label} · ACP)`;
+    sel.appendChild(opt);
+  });
+  if (prev && Array.from(sel.options).some((o) => o.value === prev)) sel.value = prev;
+}
+function agFormatBackupChip(m) {
+  const known = ['claude', 'codex', 'gemini', 'antigravity', 'opencode', 'mock'];
+  if (m.startsWith('acp:')) return `<span class="chip-prov">acp</span><span>${esc(m.slice(4))}</span>`;
+  const idx = m.indexOf(':');
+  if (idx > 0 && known.includes(m.slice(0, idx).toLowerCase())) {
+    const p = m.slice(0, idx), mod = m.slice(idx + 1) || 'default';
+    return `<span class="chip-prov">${esc(p)}</span><span>${esc(mod)}</span>`;
+  }
+  return `<span>${esc(m)}</span>`;
+}
 function agRenderFormBackups() {
   const box = el('af-bmodels'); if (!box) return;
-  box.innerHTML = AG.formBackups.map((m) => `<span class="chip"><span>${esc(m)}</span><button type="button" onclick="agDelFormBackup(${ja(m)})">×</button></span>`).join('');
+  box.innerHTML = AG.formBackups.map((m) => `<span class="chip">${agFormatBackupChip(m)}<button type="button" onclick="agDelFormBackup(${ja(m)})">×</button></span>`).join('');
 }
 function agAddFormBackup() {
   const inp = el('af-bmodel-in'), raw = (inp?.value || '').trim();

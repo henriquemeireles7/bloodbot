@@ -317,11 +317,6 @@ priv fn antigravity_acp_spec(bin: str, model: str) -> AcpLaunchSpec needs { std.
     }
 }
 
-priv fn run_antigravity_acp_inner(bin: str, prompt: str, system_prompt: str, cwd: str, model: str, session_id: str, mcp_config_path: str, start_ms: i64) -> ProviderTurnResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
-    let sink = live_off()
-    run_acp_turn_io(antigravity_acp_spec(bin, model), prompt, system_prompt, cwd, session_id, mcp_config_path, mut sink, start_ms)?
-}
-
 pub fn run_antigravity_acp_live(bin: str, prompt: str, system_prompt: str, cwd: str, model: str, session_id: str, mcp_config_path: str, mut sink: LiveSink, start_ms: i64) -> ProviderTurnResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     run_acp_turn(antigravity_acp_spec(bin, model), prompt, system_prompt, cwd, session_id, mcp_config_path, mut sink, start_ms)
 }

@@ -1,26 +1,27 @@
 namespace bloodbot
 
-// Provider catalog API for onboarding and the model picker.
+// Provider catalog API for onboarding, in-app install/login, ACP adapters,
+// and the model picker.
 //
-//   GET  /api/providers               -> [ProviderCard]
-//   GET  /api/providers/<id>/models   -> [ModelInfo]
-//   POST /api/providers/<id>/test     -> ProviderTestResult   body: {"model":""}
-//   GET  /api/providers/<id>/test     -> ProviderTestResult (poll until !pending)
-//
-// The test turn runs in a detached `bloodbot _provider-test` worker so the
-// single-threaded server keeps answering while a CLI takes 5-30 s.
-//
-// Install and sign-in commands come from each vendor's docs and the CLIs'
-// own --help (claude auth login, codex login, opencode auth login). Claude
-// aliases are from `claude --help` (--model). Homebrew names checked with
-// `brew info` (claude-code and codex casks, gemini-cli and opencode formulae).
-// The OpenCode driver is verified on 1.19 and 2.6. Codex and Gemini expose no
-// model list, so they offer the CLI default plus a free-text model.
+//   GET    /api/providers                 [?refresh=1] -> [ProviderCard]
+//   GET    /api/providers/acp             -> [AcpProviderConfig]
+//   POST   /api/providers/acp             -> AcpProviderConfig
+//   DELETE /api/providers/acp/<id>        -> {"ok":true,"deleted":bool}
+//   GET    /api/providers/<id>/models     -> [ModelInfo]
+//   POST   /api/providers/<id>/test       -> ProviderTestResult
+//   GET    /api/providers/<id>/test       -> ProviderTestResult
+//   POST   /api/providers/<id>/install    -> ProviderActionState
+//   GET    /api/providers/<id>/install    -> ProviderActionState
+//   POST   /api/providers/<id>/install/cancel -> ProviderActionState
+//   POST   /api/providers/<id>/login      -> ProviderActionState
+//   GET    /api/providers/<id>/login      -> ProviderActionState
+//   POST   /api/providers/<id>/login/cancel   -> ProviderActionState
 
 const MODELS_CACHE_TTL_MS: i64 = 600_000
 const MODELS_FAIL_RETRY_MS: i64 = 60_000
 const MODELS_PROBE_TIMEOUT_NS: u64 = 20_000_000_000u64
 const PROVIDER_TEST_STALE_MS: i64 = 180_000
+const PROVIDER_CARDS_CACHE_TTL_MS: i64 = 10_000
 
 @derive(std.Json, Eq, Show)
 pub struct ModelInfo {
@@ -46,6 +47,9 @@ pub struct ProviderCard {
     pub login_optional: bool = false
     pub docs_url: str = ""
     pub custom_models: bool = true
+    pub auth_state: str = ""
+    pub plan: str = ""
+    pub is_acp: bool = false
 }
 
 @derive(std.Json, Eq, Show)
@@ -72,7 +76,7 @@ priv fn provider_card_base(id: str) -> ProviderCard {
             id: "codex", label: "Codex", blurb: "OpenAI Codex CLI on your ChatGPT plan",
             install_cmd: "npm install -g @openai/codex",
             install_mac: "brew install --cask codex",
-            login_cmd: "codex login", docs_url: "https://github.com/openai/codex",
+            login_cmd: "codex login --device-auth", docs_url: "https://github.com/openai/codex",
         }
         "gemini" => ProviderCard {
             id: "gemini", label: "Gemini", blurb: "Gemini CLI or Antigravity on your Google account",
@@ -90,21 +94,75 @@ priv fn provider_card_base(id: str) -> ProviderCard {
     }
 }
 
+// Extracts safe plan label from notes like "claude subscription ready (max_5x)".
+priv fn plan_from_note(note: str) -> str {
+    let open = try { note.find("(")? } catch { NotFound { .. } => return "" }
+    let rest = note[(open + 1u64)..note.len()].clone()
+    let close = try { rest.find(")")? } catch { NotFound { .. } => return "" }
+    let val = rest[0u64..close].trim()
+    if val.is_empty() || val.contains(" ") || val.len() > 24u64 { return "" }
+    val
+}
+
 pub fn provider_card_from(st: ProviderStatus) -> ProviderCard {
     let card = provider_card_base(st.name)
     card.installed = st.available
     card.signed_in = st.available && st.auth_detected
-    card.ready = card.signed_in
+    card.ready = card.installed && (card.signed_in || card.login_optional)
+    card.auth_state = if !st.available { "missing_cli" } else if st.auth_detected { "signed_in" } else { "signed_out" }
+    card.plan = if card.signed_in { plan_from_note(st.note) } else { "" }
     card.version = st.version.clone()
     card.binary_path = st.binary_path.clone()
     card.note = st.note.clone()
     card
 }
 
-pub fn list_provider_cards() -> Vec<ProviderCard> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+priv fn provider_cards_cache_path() -> str needs { std.sys.Env } {
+    std.path.join(default_data_dir(), "cache/provider-cards.txt")
+}
+
+pub fn invalidate_provider_cards_cache() needs { std.sys.Fs, std.sys.Env } {
+    try { std.sys.Fs.remove(provider_cards_cache_path())? } catch { std.sys.IoError { .. } => () }
+}
+
+priv fn read_provider_cards_json_cache(now: i64) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let raw = read_cache_text(provider_cards_cache_path())
+    match split_models_cache(raw) {
+        .Some((ts, body)) => if now >= ts && now - ts <= PROVIDER_CARDS_CACHE_TTL_MS && body.starts_with("[") { .Some(body) } else { .None }
+        .None => .None
+    }
+}
+
+priv fn write_provider_cards_json_cache(now: i64, encoded: str) needs { std.sys.Fs, std.sys.Env } {
+    if now <= 0 || encoded.is_empty() { return }
+    try {
+        std.sys.Fs.make_dir_all(std.path.join(default_data_dir(), "cache"))?
+        std.sys.write_text(provider_cards_cache_path(), "${now}
+${encoded}")?
+    } catch { std.sys.IoError { .. } => () }
+}
+
+pub fn list_provider_cards_json_at(refresh: bool, now: i64) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if !refresh {
+        if read_provider_cards_json_cache(now) is .Some(cached_json) { return cached_json }
+    }
     let out: Vec<ProviderCard> = []
-    for st in detect_providers() { out.push(provider_card_from(st)) }
+    for st in detect_providers_at(refresh, now) { out.push(provider_card_from(st)) }
+    for acp in acp_provider_cards() { out.push(acp.clone()) }
+    let encoded = std.json.encode(out)
+    write_provider_cards_json_cache(now, encoded)
+    encoded
+}
+
+pub fn list_provider_cards_at(refresh: bool, now: i64) -> Vec<ProviderCard> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let out: Vec<ProviderCard> = []
+    for st in detect_providers_at(refresh, now) { out.push(provider_card_from(st)) }
+    for acp in acp_provider_cards() { out.push(acp.clone()) }
     out
+}
+
+pub fn list_provider_cards_fresh(refresh: bool) -> Vec<ProviderCard> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    list_provider_cards_at(refresh, fs_now_ms(default_data_dir()))
 }
 
 /// One model id per line, as `opencode models` prints them.
@@ -134,7 +192,6 @@ priv fn models_cache_path(id: str) -> str needs { std.sys.Env } {
 }
 
 // Cache file: first line is the write time in ms, the rest is CLI output.
-// The write time and the list, or None for a missing or broken file.
 priv fn split_models_cache(text: str) -> Option<(i64, str)> {
     let nl = try { text.find("\n")? } catch { NotFound { .. } => return .None }
     let at = srv_parse_i64_or(text[0u64..nl].clone(), 0)
@@ -151,9 +208,7 @@ pub fn models_cache_fresh(text: str, now: i64) -> Option<str> {
 }
 
 /// What to write after a failed probe: the last good list (or nothing),
-/// dated so it counts as fresh for one more minute. `opencode models` can fail
-/// after seconds of work, and the server answers one request at a time, so
-/// retrying on every open of the model picker froze the app each time.
+/// dated so it counts as fresh for one more minute.
 pub fn models_cache_after_fail(prev: str, now: i64) -> str {
     let body = match split_models_cache(prev) { .Some((_, b)) => b, .None => "" }
     "${now - MODELS_CACHE_TTL_MS + MODELS_FAIL_RETRY_MS}\n${body}"
@@ -216,8 +271,17 @@ pub fn run_provider_test(id: str, model: str) -> ProviderTestResult needs { std.
     }
 }
 
+priv fn safe_provider_cache_key(id: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(id.len())
+    for i in 0u64..id.len() {
+        let b = id.byte(i)
+        if b == ':' || b == '/' { out.push_byte('_') } else { out.push_byte(b) }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
 priv fn provider_test_path(id: str) -> str needs { std.sys.Env } {
-    std.path.join(default_data_dir(), "cache/test-${id}.json")
+    std.path.join(default_data_dir(), "cache/test-${safe_provider_cache_key(id)}.json")
 }
 
 priv fn write_test_result(path: str, r: ProviderTestResult) needs { std.sys.Fs, std.sys.Env } {
@@ -281,8 +345,8 @@ pub fn start_provider_test(id: str, model: str) -> ProviderTestResult needs { st
 /// `bloodbot _provider-test <id> [--model M]`: the detached worker body.
 pub fn cli_provider_test(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     let pos = positional_args(opts.rest, 1u64)
-    if pos.is_empty() || !known_provider(pos[0u64]) {
-        write_stderr("usage: bloodbot _provider-test <claude|codex|gemini|opencode> [--model M]")
+    if pos.is_empty() || !registered_provider(pos[0u64]) {
+        write_stderr("usage: bloodbot _provider-test <claude|codex|gemini|opencode|acp:id> [--model M]")
         return 2u8
     }
     let id = pos[0u64].clone()
@@ -291,24 +355,164 @@ pub fn cli_provider_test(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, s
     if r.ok { 0u8 } else { 1u8 }
 }
 
-priv fn known_provider(id: str) -> bool {
+pub fn is_builtin_provider(id: str) -> bool {
     id == "claude" || id == "codex" || id == "gemini" || id == "opencode"
+}
+
+priv fn known_provider(id: str) -> bool {
+    if is_builtin_provider(id) { return true }
+    if acp_strip_prefix(id) is .Some(slug) { return !slug.is_empty() && slug.len() <= 32u64 }
+    false
+}
+
+priv fn registered_provider(id: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if is_builtin_provider(id) { return true }
+    if acp_strip_prefix(id) is .Some(_) { return get_acp_provider(id).is_some() }
+    false
+}
+
+priv fn parse_acp_args_field(c: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    let .Some(f) = c.opt_field("args")? else { return out }
+    let k = f.kind()?
+    if k is .Array {
+        return f.decode<Vec<str>>()?
+    }
+    if k is .Str {
+        let raw = f.as_str()?
+        for part in raw.split(" ") {
+            let t = part.trim()
+            if !t.is_empty() { out.push(t) }
+        }
+    }
+    out
+}
+
+priv fn parse_acp_body(body: str) -> Result<AcpProviderConfig, str> {
+    let c = std.json.Cursor.new(body)
+    try {
+        .Ok(AcpProviderConfig {
+            id: c.str_or("id", "")?,
+            label: c.str_or("label", "")?,
+            blurb: c.str_or("blurb", "")?,
+            command: c.str_or("command", "")?,
+            args: parse_acp_args_field(c)?,
+            install_cmd: c.str_or("install_cmd", "")?,
+            install_mac: c.str_or("install_mac", "")?,
+            login_cmd: c.str_or("login_cmd", "")?,
+            docs_url: c.str_or("docs_url", "")?,
+        })
+    } catch { std.json.Bad { .. } => .Err("invalid ACP provider payload") }
+}
+
+priv fn handle_acp_providers_route(req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env } {
+    if req.method == "GET" && req.path == "/api/providers/acp" {
+        return .Some(ok_json(list_acp_providers()))
+    }
+    if req.method == "POST" && req.path == "/api/providers/acp" {
+        let cfg = match parse_acp_body(req.body) { .Ok(v) => v, .Err(m) => return .Some(http_error(400u16, m)) }
+        return match upsert_acp_provider(cfg) {
+            .Ok(saved) => { invalidate_provider_cards_cache(); .Some(ok_json(saved)) }
+            .Err(msg) => .Some(http_error(400u16, msg))
+        }
+    }
+    let del_slug = if req.method == "DELETE" && req.path.starts_with("/api/providers/acp/") {
+        req.path[19u64..req.path.len()].clone()
+    } else if req.method == "POST" && s04_seg_between(req.path, "/api/providers/acp/", "/delete") is .Some(s) {
+        s
+    } else { "" }
+    if !del_slug.is_empty() {
+        return match delete_acp_provider(del_slug) {
+            .Ok(deleted) => if deleted { invalidate_provider_cards_cache(); .Some(http_json(200u16, "OK", "{\"ok\":true,\"deleted\":true}")) } else { .Some(http_error(404u16, "acp provider not found: ${del_slug}")) }
+            .Err(msg) => .Some(http_error(400u16, msg))
+        }
+    }
+    .None
+}
+
+priv fn handle_provider_action_kind(req: HttpRequest, kind: str) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let suffix = "/${kind}"
+    let cancel_suffix = "/${kind}/cancel"
+    if req.method == "POST" && s04_seg_between(req.path, "/api/providers/", cancel_suffix) is .Some(pid) {
+        if !is_builtin_provider(pid) { return .Some(http_error(404u16, "unknown provider: ${pid}")) }
+        return .Some(ok_json(cancel_provider_action(kind, pid)))
+    }
+    if s04_seg_between(req.path, "/api/providers/", suffix) is .Some(pid) {
+        if !is_builtin_provider(pid) { return .Some(http_error(404u16, "unknown provider: ${pid}")) }
+        if req.method == "POST" { return .Some(ok_json(start_provider_action(kind, pid))) }
+        if req.method == "GET" { return .Some(ok_json(read_provider_action(kind, pid, now_ms()))) }
+    }
+    .None
 }
 
 pub fn handle_providers_route(req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     if !req.path.starts_with("/api/providers") { return .None }
-    if req.method == "GET" && req.path == "/api/providers" { return .Some(ok_json(list_provider_cards())) }
+    if req.method == "GET" && req.path == "/api/providers" {
+        return .Some(http_json(200u16, "OK", list_provider_cards_json_at(query_param(req.query, "refresh") == "1", now_ms())))
+    }
+    if handle_acp_providers_route(req) is .Some(r) { return .Some(r) }
+    if handle_provider_action_kind(req, "install") is .Some(r) { return .Some(r) }
+    if handle_provider_action_kind(req, "login") is .Some(r) { return .Some(r) }
     if req.method == "GET" && s04_seg_between(req.path, "/api/providers/", "/models") is .Some(pid) {
-        if !known_provider(pid) { return .Some(http_error(404u16, "unknown provider: ${pid}")) }
+        if !registered_provider(pid) { return .Some(http_error(404u16, "unknown provider: ${pid}")) }
         return .Some(ok_json(list_provider_models(pid, query_param(req.query, "refresh") == "1")))
     }
     if req.method == "POST" && s04_seg_between(req.path, "/api/providers/", "/test") is .Some(pid) {
-        if !known_provider(pid) { return .Some(http_error(404u16, "unknown provider: ${pid}")) }
+        if !registered_provider(pid) { return .Some(http_error(404u16, "unknown provider: ${pid}")) }
         return .Some(ok_json(start_provider_test(pid, s04_json_str(req.body, "model", ""))))
     }
     if req.method == "GET" && s04_seg_between(req.path, "/api/providers/", "/test") is .Some(pid) {
-        if !known_provider(pid) { return .Some(http_error(404u16, "unknown provider: ${pid}")) }
+        if !registered_provider(pid) { return .Some(http_error(404u16, "unknown provider: ${pid}")) }
         return .Some(ok_json(read_provider_test(pid, now_ms())))
     }
     .None
+}
+
+priv fn cli_providers_acp_add(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let args_raw = flag_str(opts.rest, "--args", "")
+    let args: Vec<str> = []
+    for p in args_raw.split(" ") {
+        let t = p.trim()
+        if !t.is_empty() { args.push(t) }
+    }
+    let cfg = AcpProviderConfig {
+        id: flag_str(opts.rest, "--id", ""),
+        label: flag_str(opts.rest, "--label", ""),
+        blurb: flag_str(opts.rest, "--blurb", ""),
+        command: flag_str(opts.rest, "--command", ""),
+        args: args,
+        docs_url: flag_str(opts.rest, "--docs", ""),
+    }
+    match upsert_acp_provider(cfg) {
+        .Ok(saved) => { write_stdout("${std.json.encode(saved)}\n"); 0u8 }
+        .Err(msg) => { write_stderr("error: ${msg}\n"); 1u8 }
+    }
+}
+
+pub fn cli_providers_cmd(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let pos = positional_args(opts.rest, 1u64)
+    let sub = if pos.is_empty() { "list" } else { pos[0u64].clone() }
+    if sub == "list" {
+        let cards = list_provider_cards_fresh(opts.rest.contains("--refresh"))
+        if opts.json { write_stdout("${std.json.encode(cards)}\n"); return 0u8 }
+        for c in cards {
+            let st = if c.ready { "ready" } else if c.installed { "sign-in needed" } else { "not installed" }
+            write_stdout("${c.id}\t${st}\t${c.version}\t${c.note}\n")
+        }
+        return 0u8
+    }
+    if sub == "acp-list" {
+        write_stdout("${std.json.encode(list_acp_providers())}\n")
+        return 0u8
+    }
+    if sub == "acp-add" { return cli_providers_acp_add(opts) }
+    if sub == "acp-remove" {
+        if pos.len() < 2u64 { write_stderr("usage: bloodbot providers acp-remove <id>\n"); return 2u8 }
+        return match delete_acp_provider(pos[1u64]) {
+            .Ok(del) => { write_stdout("{\"ok\":true,\"deleted\":${if del { "true" } else { "false" }}}\n"); 0u8 }
+            .Err(msg) => { write_stderr("error: ${msg}\n"); 1u8 }
+        }
+    }
+    write_stderr("usage: bloodbot providers <list|acp-list|acp-add|acp-remove>\n")
+    2u8
 }

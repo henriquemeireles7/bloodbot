@@ -277,7 +277,7 @@ test "auth cache hits within TTL, expires after TTL, and busts on invalidation o
         assert r5.checked_ms == 1_063_000
 
         // check_provider_auth_in uses real fs clock and caches cleanly on disk.
-        let r6 = check_provider_auth_in(cache, "claude", bin, home, true)
+        let r6 = check_provider_auth_at(cache, "claude", bin, home, true, fs_now_ms(cache))
         assert r6.state == "signed_out"
         assert r6.checked_ms > 1_700_000_000_000
     }

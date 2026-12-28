@@ -128,11 +128,25 @@ priv fn dispatch_provider(
             agent.model,
             existing_session_id,
         )
-        _ => ProviderTurnResult {
-            ok: false,
-            provider: agent.provider.clone(),
-            model: agent.model.clone(),
-            error: "unsupported provider: ${agent.provider}",
+        _ => {
+            if acp_strip_prefix(agent.provider) is .Some(_) {
+                return run_registered_acp_turn(
+                    agent.provider,
+                    user_prompt,
+                    system_prompt,
+                    agent.workspace,
+                    agent.model,
+                    existing_session_id,
+                    mcp_config_path,
+                    mut sink,
+                )
+            }
+            ProviderTurnResult {
+                ok: false,
+                provider: agent.provider.clone(),
+                model: agent.model.clone(),
+                error: "unsupported provider: ${agent.provider}",
+            }
         }
     }
 }

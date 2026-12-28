@@ -142,29 +142,34 @@ priv fn provider_status_from_auth(id: str, bin: str, info: ProviderAuthInfo) -> 
     }
 }
 
-pub fn detect_providers_fresh(refresh: bool) -> Vec<ProviderStatus> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
-    if refresh { invalidate_all_provider_auth_caches() }
+pub fn detect_providers_at(refresh: bool, now: i64) -> Vec<ProviderStatus> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let home = default_home_dir()
+    let data_dir = default_data_dir()
     let out: Vec<ProviderStatus> = []
 
     let cb = find_claude_bin()
-    out.push(provider_status_from_auth("claude", cb.clone(), check_provider_auth("claude", cb, home, refresh)))
-
     let xb = find_codex_bin()
-    out.push(provider_status_from_auth("codex", xb.clone(), check_provider_auth("codex", xb, home, refresh)))
+    let (c_info, x_info) = check_claude_codex_auth_parallel(data_dir, cb, xb, home, refresh, now)
+    out.push(provider_status_from_auth("claude", cb, c_info))
+    out.push(provider_status_from_auth("codex", xb, x_info))
 
     let gb = find_gemini_bin()
-    out.push(provider_status_from_auth("gemini", gb.clone(), check_provider_auth("gemini", gb, home, refresh)))
+    out.push(provider_status_from_auth("gemini", gb.clone(), check_provider_auth_at(data_dir, "gemini", gb, home, refresh, now)))
 
     let oc = opencode_status_fast()
     if oc.available {
-        let oinfo = check_provider_auth("opencode", oc.binary_path, home, refresh)
+        let oinfo = check_provider_auth_at(data_dir, "opencode", oc.binary_path, home, refresh, now)
+        oc.auth_detected = auth_is_signed_in(oinfo)
         if !oinfo.note.is_empty() { oc.note = oinfo.note }
     }
     out.push(oc)
 
     probe_versions_parallel(mut out)
     out
+}
+
+pub fn detect_providers_fresh(refresh: bool) -> Vec<ProviderStatus> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    detect_providers_at(refresh, fs_now_ms(default_data_dir()))
 }
 
 pub fn detect_providers() -> Vec<ProviderStatus> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
@@ -595,8 +600,7 @@ pub fn run_gemini_turn(prompt: str, system_prompt: str, cwd: str, model: str, se
     if bin.is_empty() { return err_turn("gemini", model, 0, "gemini/antigravity subscription cli not found") }
     let start_ms = now_ms()
     if bin.ends_with("antigravity") || bin.contains("antigravity") {
-        return try { run_antigravity_acp_inner(bin, prompt, system_prompt, cwd, model, session_id, mcp_config_path, start_ms)? }
-            catch { std.sys.IoError { path, .. } => err_turn("gemini", model, now_ms() - start_ms, "failed to spawn antigravity acp (${path})") }
+        return run_antigravity_acp_live(bin, prompt, system_prompt, cwd, model, session_id, mcp_config_path, mut sink, start_ms)
     }
     run_gemini_cli_turn(bin, prompt, system_prompt, cwd, model, session_id, mcp_config_path, mut sink, start_ms)
 }

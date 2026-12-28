@@ -355,6 +355,8 @@ priv fn acp_card_from(cfg: AcpProviderConfig) -> ProviderCard needs { std.sys.Fs
         login_optional: true,
         docs_url: cfg.docs_url.clone(),
         custom_models: true,
+        auth_state: if ready { "signed_in" } else { "missing_cli" },
+        is_acp: true,
     }
 }
 

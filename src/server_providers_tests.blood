@@ -21,17 +21,27 @@ test "claude offers CLI default plus aliases, codex only the default" {
     assert x[0].is_default
 }
 
-test "provider card needs the CLI for signed_in and ready" {
+test "provider card needs the CLI for signed_in and ready, extracts plan, respects login_optional" {
     let missing = provider_card_from(ProviderStatus { name: "codex", available: false, auth_detected: true })
     assert !missing.installed
     assert !missing.signed_in
     assert !missing.ready
-    assert missing.login_cmd == "codex login"
+    assert missing.auth_state == "missing_cli"
+    assert missing.login_cmd == "codex login --device-auth"
     assert missing.install_mac.starts_with("brew ")
-    let oc = provider_card_from(ProviderStatus { name: "opencode", available: true, auth_detected: true, version: "1.19.6" })
+
+    let cl = provider_card_from(ProviderStatus { name: "claude", available: true, auth_detected: true, version: "2.1.352", note: "claude subscription ready (max_5x)" })
+    assert cl.ready
+    assert cl.signed_in
+    assert cl.auth_state == "signed_in"
+    assert cl.plan == "max_5x"
+
+    let oc = provider_card_from(ProviderStatus { name: "opencode", available: true, auth_detected: false, version: "2.5.1" })
+    assert oc.installed
+    assert !oc.signed_in
     assert oc.ready
     assert oc.login_optional
-    assert oc.version == "1.19.6"
+    assert oc.auth_state == "signed_out"
     assert oc.install_mac == "brew install opencode"
 }
 
@@ -47,21 +57,91 @@ test "stale pending test becomes a timeout, fresh one stays pending" {
     assert !done.pending
 }
 
-test "providers route rejects unknown ids and ignores other paths" {
+test "providers route rejects unknown ids and handles models, actions, and ACP CRUD" {
     provide { std.sys.Host } {
         let r = handle_providers_route(HttpRequest { method: "GET", path: "/api/providers/nope/models", query: "" })
         if r is .Some(resp) {
             assert resp.status == 404u16
             assert resp.body.contains("unknown provider")
         } else { assert false }
+
         let t = handle_providers_route(HttpRequest { method: "POST", path: "/api/providers/nope/test", query: "", body: "{}" })
         if t is .Some(resp) { assert resp.status == 404u16 } else { assert false }
+
+        let bad_act = handle_providers_route(HttpRequest { method: "POST", path: "/api/providers/nope/login", query: "", body: "{}" })
+        if bad_act is .Some(resp) { assert resp.status == 404u16 } else { assert false }
+
+        let login_st = handle_providers_route(HttpRequest { method: "GET", path: "/api/providers/claude/login", query: "" })
+        if login_st is .Some(resp) {
+            assert resp.status == 200u16
+            assert resp.body.contains("\"kind\":\"login\"")
+        } else { assert false }
+
+        let inst_st = handle_providers_route(HttpRequest { method: "GET", path: "/api/providers/codex/install", query: "" })
+        if inst_st is .Some(resp) {
+            assert resp.status == 200u16
+            assert resp.body.contains("\"kind\":\"install\"")
+        } else { assert false }
+
         let other = handle_providers_route(HttpRequest { method: "GET", path: "/api/agents", query: "" })
         assert other.is_none()
+
         let claude = handle_providers_route(HttpRequest { method: "GET", path: "/api/providers/claude/models", query: "" })
         if claude is .Some(resp) {
             assert resp.status == 200u16
             assert resp.body.contains("fable")
         } else { assert false }
+
+        let bad_acp = handle_providers_route(HttpRequest { method: "POST", path: "/api/providers/acp", query: "", body: "{\"id\":\"bad;id\",\"label\":\"Bad\",\"command\":\"echo\"}" })
+        if bad_acp is .Some(resp) { assert resp.status == 400u16 } else { assert false }
+    }
+}
+
+priv layer SrvAcpTestEnv(dir: str): std.sys.Env needs { std.sys.Env } {
+    fn var(name: str) -> Option<str> {
+        if name == "BLOODBOT_HOME" { .Some(dir.clone()) } else { std.sys.Env.var(name) }
+    }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> {
+        if name == "BLOODBOT_HOME" { .Some(std.bytes.Bytes.from_vec(std.bytes.of_str(dir))) } else { std.sys.Env.var_bytes(name) }
+    }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { std.sys.Env.vars_bytes() }
+    fn arg(i: u64) -> Option<str> { std.sys.Env.arg(i) }
+    fn arg0_bytes() -> Option<std.bytes.Bytes> { std.sys.Env.arg0_bytes() }
+    fn arg_bytes(i: u64) -> Option<std.bytes.Bytes> { std.sys.Env.arg_bytes(i) }
+    fn hostname() -> str fails { std.sys.IoError } { std.sys.Env.hostname()? }
+}
+
+test "ACP HTTP CRUD round-trip registers, exposes models, and deletes cleanly" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/bb-srv-acp-${now_ms()}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer wtest_cleanup_tree(dir)
+        provide { SrvAcpTestEnv(dir) } {
+            let add = handle_providers_route(HttpRequest {
+                method: "POST", path: "/api/providers/acp", query: "",
+                body: "{\"id\":\"demo-acp\",\"label\":\"Demo ACP\",\"command\":\"/bin/sh\",\"args\":\"-c true\"}",
+            })
+            if add is .Some(resp) {
+                assert resp.status == 200u16
+                assert resp.body.contains("\"id\":\"demo-acp\"")
+            } else { assert false }
+
+            assert agt_provider_ok("acp:demo-acp")
+
+            let models = handle_providers_route(HttpRequest { method: "GET", path: "/api/providers/acp:demo-acp/models", query: "" })
+            if models is .Some(resp) {
+                assert resp.status == 200u16
+                assert resp.body.contains("CLI default")
+            } else { assert false }
+
+            let del = handle_providers_route(HttpRequest { method: "DELETE", path: "/api/providers/acp/demo-acp", query: "" })
+            if del is .Some(resp) {
+                assert resp.status == 200u16
+                assert resp.body.contains("\"deleted\":true")
+            } else { assert false }
+
+            let gone = handle_providers_route(HttpRequest { method: "GET", path: "/api/providers/acp:demo-acp/models", query: "" })
+            if gone is .Some(resp) { assert resp.status == 404u16 } else { assert false }
+        }
     }
 }

@@ -670,6 +670,8 @@ pub fn cmd_v04_dispatch(
 ) -> Option<u8> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
     if cmd == "_exec-run" { return .Some(cliv4_exec_run(opts)) }
     if cmd == "_provider-test" { return .Some(cli_provider_test(opts)) }
+    if cmd == "_provider-action" { return .Some(cli_provider_action(opts)) }
+    if cmd == "providers" { return .Some(cli_providers_cmd(opts)) }
     if cmd == "stress-worker" { return .Some(cliv4_stress_worker(opts)) }
     if cmd == "spawn" { return .Some(cliv4_spawn(opts)) }
     if cmd == "runs" { return .Some(cliv4_runs(opts)) }

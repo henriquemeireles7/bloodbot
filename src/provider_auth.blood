@@ -104,22 +104,31 @@ pub fn invalidate_provider_auth_cache(id: str) needs { std.sys.Fs, std.sys.Env }
     invalidate_provider_auth_cache_in(default_data_dir(), id)
 }
 
-pub fn invalidate_all_provider_auth_caches() needs { std.sys.Fs, std.sys.Env } {
-    for id in ["claude", "codex", "gemini", "opencode"] {
-        invalidate_provider_auth_cache(id)
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Subprocess Probe Helper (Scrubbed Env + 2.5 s Timeout)
 // ---------------------------------------------------------------------------
 
-priv fn run_auth_cli(bin: str, a1: str, a2: str) -> Option<(str, str, bool)> needs { std.sys.Env, std.sys.Process } {
-    if bin.is_empty() { return .None }
+priv fn build_auth_cmd(bin: str, a1: str, a2: str) -> std.sys.Command needs { std.sys.Env } {
     let cmd = std.sys.command(bin)
     scrub_child_env(mut cmd)
     if !a1.is_empty() { std.sys.arg(mut cmd, a1) }
     if !a2.is_empty() { std.sys.arg(mut cmd, a2) }
+    cmd
+}
+
+pub fn probe_capture_spawn_opts() -> std.sys.SpawnOptions {
+    std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+}
+
+priv fn run_auth_cli(bin: str, a1: str, a2: str) -> Option<(str, str, bool)> needs { std.sys.Env, std.sys.Process } {
+    if bin.is_empty() { return .None }
+    let cmd = build_auth_cmd(bin, a1, a2)
     std.sys.timeout(mut cmd, AUTH_PROBE_TIMEOUT_NS)
     try {
         let out = std.sys.Process.run_status(cmd)?
@@ -348,7 +357,11 @@ priv fn opencode_auth_json_path(home: str) -> str needs { std.sys.Fs, std.sys.En
 }
 
 priv fn probe_opencode_auth(bin: str, home: str) -> ProviderAuthInfo needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
-    let raw = read_file_quiet(opencode_auth_json_path(home))
+    let auth_path = opencode_auth_json_path(home)
+    if !path_exists(auth_path) {
+        return ProviderAuthInfo { provider: "opencode", state: "signed_out", plan: "free", note: "free models ready (sign-in optional)" }
+    }
+    let raw = read_file_quiet(auth_path)
     match json_object_has_fields(raw) {
         .Some(true) => return ProviderAuthInfo { provider: "opencode", state: "signed_in", note: "opencode signed-in providers + free models" }
         .Some(false) => return ProviderAuthInfo { provider: "opencode", state: "signed_out", plan: "free", note: "free models ready (sign-in optional)" }
@@ -405,10 +418,107 @@ priv fn fs_now_ms(cache_dir: str) -> i64 needs { std.sys.Fs } {
     } catch { std.sys.IoError { .. } => 0 }
 }
 
-pub fn check_provider_auth_in(cache_dir: str, id: str, bin: str, home: str, refresh: bool) -> ProviderAuthInfo needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
-    check_provider_auth_at(cache_dir, id, bin, home, refresh, fs_now_ms(cache_dir))
+
+
+// ---------------------------------------------------------------------------
+// Parallel Auth Probe Helpers (Speed Round 1: max(T) instead of sum(T))
+// ---------------------------------------------------------------------------
+
+priv fn spawn_auth_cli_async(bin: str, a1: str, a2: str) -> Option<std.sys.IoChild> needs { std.sys.Env, std.sys.Process } {
+    if bin.is_empty() { return .None }
+    let cmd = build_auth_cmd(bin, a1, a2)
+    try { .Some(std.sys.spawn_io(cmd, probe_capture_spawn_opts())?) } catch { std.sys.IoError { .. } => .None }
 }
 
-pub fn check_provider_auth(id: str, bin: str, home: str, refresh: bool) -> ProviderAuthInfo needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
-    check_provider_auth_in(default_data_dir(), id, bin, home, refresh)
+priv fn drain_auth_stdout(mut child: std.sys.IoChild, mut out_buf: std.bytes.Bytes) {
+    let reads: i64 = 0
+    while reads < 16 && out_buf.len() < 8192u64 {
+        let n: u64 = try { child.read_stdout_within(mut out_buf, AUTH_PROBE_TIMEOUT_NS)? } catch { std.sys.IoError { .. } => 0u64 }
+        if n == 0u64 { break }
+        reads += 1
+    }
+}
+
+priv fn finish_auth_cli_async(move child: std.sys.IoChild) -> Option<(str, str, bool)> needs { std.sys.Process } {
+    let out_buf = std.bytes.Bytes.with_capacity(512u64)
+    let err_buf = std.bytes.Bytes.with_capacity(256u64)
+    drain_auth_stdout(mut child, mut out_buf)
+    let _ = try child.read_stderr_within(mut err_buf, 200_000_000u64)
+    let exited = try { child.wait_within(500_000_000u64)? } catch { std.sys.IoError { .. } => .None }
+    let ok = match exited {
+        .Some(st) => {
+            let _ = try std.sys.IoChild.wait(move child)
+            exit_ok(st)
+        }
+        .None => {
+            std.sys.IoChild.abort(move child)
+            return .None
+        }
+    }
+    .Some((std.text.from_utf8_lossy(out_buf.view_of()), std.text.from_utf8_lossy(err_buf.view_of()), ok))
+}
+
+priv fn resolve_cached_auth(cache_dir: str, id: str, bin: str, refresh: bool, now: i64) -> Option<ProviderAuthInfo> needs { std.sys.Fs } {
+    if bin.is_empty() || !path_exists(bin) {
+        return .Some(ProviderAuthInfo { provider: id.clone(), state: "missing_cli", note: "${id} cli not found", checked_ms: now })
+    }
+    if refresh {
+        invalidate_provider_auth_cache_in(cache_dir, id)
+        return .None
+    }
+    read_auth_cache(cache_dir, id, auth_bin_key(bin), now)
+}
+
+priv fn finalize_parallel_claude(cache_dir: str, bin: str, home: str, now: i64, move proc_opt: Option<std.sys.IoChild>) -> ProviderAuthInfo needs { std.sys.Fs, std.sys.Process } {
+    let info = match move proc_opt {
+        .Some(child) => match finish_auth_cli_async(move child) {
+            .Some((so, _, ok)) => {
+                let p = parse_claude_auth_status(so, ok)
+                if p.state != "unknown" { p } else { claude_fallback_creds(home) }
+            }
+            .None => claude_fallback_creds(home)
+        }
+        .None => claude_fallback_creds(home)
+    }
+    info.checked_ms = now
+    write_auth_cache(cache_dir, "claude", auth_bin_key(bin), info.clone())
+    info
+}
+
+priv fn finalize_parallel_codex(cache_dir: str, bin: str, home: str, now: i64, move proc_opt: Option<std.sys.IoChild>) -> ProviderAuthInfo needs { std.sys.Fs, std.sys.Process } {
+    let info = match move proc_opt {
+        .Some(child) => match finish_auth_cli_async(move child) {
+            .Some((so, se, ok)) => {
+                let p = parse_codex_auth_status(so, se, ok)
+                if p.state != "unknown" { p } else { codex_fallback_creds(home) }
+            }
+            .None => codex_fallback_creds(home)
+        }
+        .None => codex_fallback_creds(home)
+    }
+    info.checked_ms = now
+    write_auth_cache(cache_dir, "codex", auth_bin_key(bin), info.clone())
+    info
+}
+
+/// Checks Claude and Codex auth in parallel when uncached so cold refreshes
+/// pay max(T_claude, T_codex) instead of their sum.
+priv fn drop_opt_child(move opt: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    match move opt { .Some(c) => std.sys.IoChild.abort(move c), .None => () }
+}
+
+pub fn check_claude_codex_auth_parallel(cache_dir: str, claude_bin: str, codex_bin: str, home: str, refresh: bool, now: i64) -> (ProviderAuthInfo, ProviderAuthInfo) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let c_cached = resolve_cached_auth(cache_dir, "claude", claude_bin, refresh, now)
+    let x_cached = resolve_cached_auth(cache_dir, "codex", codex_bin, refresh, now)
+    let c_proc: Option<std.sys.IoChild> = if c_cached.is_none() { spawn_auth_cli_async(claude_bin, "auth", "status") } else { .None }
+    let x_proc: Option<std.sys.IoChild> = if x_cached.is_none() { spawn_auth_cli_async(codex_bin, "login", "status") } else { .None }
+    let c_info = match c_cached {
+        .Some(v) => { drop_opt_child(move c_proc); v }
+        .None => finalize_parallel_claude(cache_dir, claude_bin, home, now, move c_proc)
+    }
+    let x_info = match x_cached {
+        .Some(v) => { drop_opt_child(move x_proc); v }
+        .None => finalize_parallel_codex(cache_dir, codex_bin, home, now, move x_proc)
+    }
+    (c_info, x_info)
 }

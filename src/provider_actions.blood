@@ -300,11 +300,11 @@ priv fn pa_install_unix(id: str, mac: bool, has_npm: bool, has_curl: bool) -> Re
     }
 }
 pub fn install_spec_for(id: str, mac: bool, has_brew: bool, has_npm: bool, has_curl: bool) -> Result<(str, str, Vec<str>), str> {
-    if !known_provider(id) { return .Err("unknown provider: ${id}") }
+    if !is_builtin_provider(id) { return .Err("unknown provider: ${id}") }
     if mac && has_brew { pa_install_mac_brew(id) } else { pa_install_unix(id, mac, has_npm, has_curl) }
 }
 pub fn login_spec_for(id: str, bin: str) -> Result<(str, str, Vec<str>), str> {
-    if !known_provider(id) { return .Err("unknown provider: ${id}") }
+    if !is_builtin_provider(id) { return .Err("unknown provider: ${id}") }
     let b = bin.trim()
     if b.is_empty() { return .Err("${id} cli is not installed") }
     match id {
@@ -344,7 +344,7 @@ pub fn settle_action_state(src: ProviderActionState, now: i64) -> ProviderAction
 }
 pub fn read_provider_action_in(data_dir: str, kind: str, id: str, now: i64) -> ProviderActionState needs { std.sys.Fs } {
     let idle = ProviderActionState { provider: id.clone(), kind: kind.clone(), state: "idle" }
-    if !pa_valid_kind(kind) || !known_provider(id) { return idle }
+    if !pa_valid_kind(kind) || !is_builtin_provider(id) { return idle }
     let text = try { std.sys.Fs.read_text(pa_state_path(data_dir, kind, id))? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return idle }
     match move try std.json.decode<ProviderActionState>(text) { .Ok(st) => settle_action_state(st, now), .Err(_) => idle }
 }
@@ -361,7 +361,7 @@ priv fn pa_provider_bin(id: str) -> str needs { std.sys.Fs, std.sys.Env } {
 }
 priv fn pa_resolve_spec(kind: str, id: str) -> Result<(str, str, Vec<str>), str> needs { std.sys.Fs, std.sys.Env } {
     if !pa_valid_kind(kind) { return .Err("unknown action kind: ${kind}") }
-    if !known_provider(id) { return .Err("unknown provider: ${id}") }
+    if !is_builtin_provider(id) { return .Err("unknown provider: ${id}") }
     if kind == "login" { return login_spec_for(id, pa_provider_bin(id)) }
     match install_spec_for(id, is_macos(), !find_cli("brew").is_empty(), !find_cli("npm").is_empty(), !find_cli("curl").is_empty()) {
         .Err(e) => .Err(e)
@@ -492,7 +492,7 @@ priv fn pa_spawn_detached_worker(kind: str, id: str) -> str needs { std.sys.Env,
 pub fn start_provider_action(kind: str, id: str) -> ProviderActionState needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let now = now_ms()
     let data_dir = default_data_dir()
-    if !pa_valid_kind(kind) || !known_provider(id) {
+    if !pa_valid_kind(kind) || !is_builtin_provider(id) {
         return ProviderActionState { provider: id.clone(), kind: kind.clone(), state: "failed", error: "invalid provider action: ${kind}/${id}", updated_ms: now, done_ms: now }
     }
     let cur = read_provider_action_in(data_dir, kind, id, now)
@@ -519,17 +519,27 @@ pub fn cancel_provider_action_in(data_dir: str, kind: str, id: str) -> ProviderA
 pub fn cancel_provider_action(kind: str, id: str) -> ProviderActionState needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     cancel_provider_action_in(default_data_dir(), kind, id)
 }
+priv fn pa_bust_caches(data_dir: str, kind: str, id: str) needs { std.sys.Fs, std.sys.Env } {
+    invalidate_provider_auth_cache(id)
+    invalidate_provider_cards_cache()
+    if kind == "install" {
+        let _ = try std.sys.Fs.remove(std.path.join(data_dir, "cache/version-${id}.txt"))
+    }
+}
 pub fn run_provider_action_worker(kind: str, id: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
-    if !pa_valid_kind(kind) || !known_provider(id) { return 2u8 }
+    if !pa_valid_kind(kind) || !is_builtin_provider(id) { return 2u8 }
     let data_dir = default_data_dir()
     match pa_resolve_spec(kind, id) {
         .Err(msg) => { let st = ProviderActionState { provider: id.clone(), kind: kind.clone(), started_ms: now_ms() }; let _ = pa_fail_state(data_dir, mut st, msg); 1u8 }
-        .Ok((display, prog, args)) => if run_action_command_in(data_dir, kind, id, display, prog, args.view_of(), ACTION_TIMEOUT_MS).state == "succeeded" { 0u8 } else { 1u8 }
+        .Ok((display, prog, args)) => {
+            let res = run_action_command_in(data_dir, kind, id, display, prog, args.view_of(), ACTION_TIMEOUT_MS)
+            if res.state == "succeeded" { pa_bust_caches(data_dir, kind, id); 0u8 } else { 1u8 }
+        }
     }
 }
 pub fn cli_provider_action(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     let pos = positional_args(opts.rest, 1u64)
-    if pos.len() < 2u64 || !pa_valid_kind(pos[0u64]) || !known_provider(pos[1u64]) {
+    if pos.len() < 2u64 || !pa_valid_kind(pos[0u64]) || !is_builtin_provider(pos[1u64]) {
         write_stderr("usage: bloodbot _provider-action <login|install> <claude|codex|gemini|opencode>")
         return 2u8
     }
