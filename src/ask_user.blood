@@ -183,10 +183,13 @@ pub struct DecidePayload {
     pub deliver: bool = false
 }
 
-/// `POST /api/approvals/<id>/decide` {status, note}.
+/// `POST /api/approvals/<id>/decide` {status|decision, note}.
 pub fn ask_decide(mut db: bsqlite.Database, id: str, req: HttpRequest) -> HttpResponse needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let before = get_approval(mut db, id)?
-    let ok = decide_approval(mut db, id, json_str(req.body, "status", "approved"), json_str(req.body, "note", ""), now_ms())?
+    let raw_st = json_str(req.body, "status", "").trim()
+    let raw_dec = if raw_st.is_empty() { json_str(req.body, "decision", "").trim() } else { raw_st }
+    let eff_status = if raw_dec.is_empty() { "approved" } else { raw_dec }
+    let ok = decide_approval(mut db, id, eff_status, json_str(req.body, "note", ""), now_ms())?
     let deliver = match before {
         .Some(a) => ok && a.status == "pending" && (a.kind == "question" || a.kind == "confirm") && !thread_has_live_run(mut db, a.thread_id)?
         .None => false

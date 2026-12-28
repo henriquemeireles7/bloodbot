@@ -1,0 +1,261 @@
+namespace bloodbot
+
+// End-to-end & Bug-Back verification for Cutover Blocker #7 (cl-0b32):
+// 1. Per-agent run settings across PATCH /api/agents/:id, POST /api/agents/:id/profile,
+//    POST /api/agents/bulk, MCP update_profile & update_agents, GET /api/agents & read_agent,
+//    plus narrowing-only enforcement for by_agent: true vs full user toggling (by_agent: false).
+// 2. Per-agent skills install/toggle/uninstall + read_agent state/version + per-agent prompt
+//    filtering (disabling a skill for Agent A excludes it from Agent A while keeping Agent B on).
+// 3. start_new_chat (MCP + HTTP) fresh thread with empty provider_session_id + title/message/prompt.
+// 4. add_agent_folders approval round-trip (symlink/secret block, pending card metadata,
+//    POST /api/approvals/:id/decide with decision/status approved & rejected).
+
+priv fn actest_call(mut db: bsqlite.Database, tool: str, json: str) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let raw = std.bytes.of_str(json)
+    call_mcp_tool(mut db, ":memory:", tool, .Some(std.json.Cursor.new(raw.view_of())))
+}
+
+priv fn actest_req(method: str, path: str, query: str, body: str) -> HttpRequest {
+    HttpRequest { method: method.clone(), path: path.clone(), query: query.clone(), content_length: body.len(), body: body.clone() }
+}
+
+priv fn actest_ln(target: str, link_path: str) needs { std.sys.Process } {
+    let cmd = std.sys.command("ln")
+    std.sys.arg(mut cmd, "-s")
+    std.sys.arg(mut cmd, target)
+    std.sys.arg(mut cmd, link_path)
+    let _ = try std.sys.Process.run_status(cmd)
+}
+
+test "cl-0b32: all run settings persist across PATCH, /profile, /bulk, MCP update_profile/update_agents and enforce narrowing" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        upsert_agent(mut db, Agent { id: "ag_one", name: "Alpha", provider: "claude", workspace: "/srv/alpha" })?
+        upsert_agent(mut db, Agent { id: "ag_two", name: "Beta", provider: "claude", workspace: "/srv/beta" })?
+
+        // 1. User PATCH /api/agents/:id toggles ALL 8 run settings (by_agent: false)
+        let patch_body = r#"{"reasoning_effort":"xhigh","access":"full","computer_use":true,"notifications":false,"avatar_hue":185,"folders":["/srv/shared","/srv/builds"],"backup_models":["sonnet","codex:o3"],"browser_profile":"alpha-prof"}"#
+        let p_res = route_api(mut db, actest_req("PATCH", "/api/agents/ag_one", "", patch_body), ":memory:", ".")
+        assert p_res.status == 200u16
+        assert get_agent(mut db, "ag_one")? is .Some(a1)
+            && a1.reasoning_effort == "xhigh"
+            && a1.access == "full"
+            && a1.computer_use
+            && !a1.notifications
+            && a1.avatar_hue == 185i64
+            && a1.folders.len() == 2u64
+            && a1.backup_models.len() == 2u64
+            && a1.browser_profile == "alpha-prof"
+
+        // 2. User POST /api/agents/:id/profile updates run settings cleanly too
+        let prof_body = r#"{"reasoning_effort":"high","access":"full","computer_use":true,"notifications":true,"avatar_hue":42,"folders":["/srv/beta_extra"],"backup_models":["haiku"],"browser_profile":"beta_prof"}"#
+        let pr_res = route_api(mut db, actest_req("POST", "/api/agents/ag_two/profile", "", prof_body), ":memory:", ".")
+        assert pr_res.status == 200u16
+        assert get_agent(mut db, "ag_two")? is .Some(a2)
+            && a2.reasoning_effort == "high"
+            && a2.access == "full"
+            && a2.computer_use
+            && a2.avatar_hue == 42i64
+            && a2.folders.len() == 1u64
+            && a2.browser_profile == "beta_prof"
+
+        // 3. GET /api/agents, GET /api/agents/:id, and MCP read_agent return all run settings + skills
+        let list_res = route_api(mut db, actest_req("GET", "/api/agents", "", ""), ":memory:", ".")
+        assert list_res.status == 200u16 && list_res.body.contains("\"reasoning_effort\":\"xhigh\"") && list_res.body.contains("\"browser_profile\":\"alpha-prof\"")
+        let rd = actest_call(mut db, "read_agent", r#"{"agent_id":"ag_one"}"#)
+        assert rd.0
+        for needle in ["\"reasoning_effort\":\"xhigh\"", "\"access\":\"full\"", "\"computer_use\":true", "\"notifications\":false", "\"avatar_hue\":185", "\"/srv/shared\"", "\"sonnet\"", "\"browser_profile\":\"alpha-prof\"", "\"skills\":["] {
+            assert rd.1.contains(needle)
+        }
+
+        // 4. Bug-Back: Agent MCP update_profile can NARROW, never ESCALATE
+        let narrow = actest_call(mut db, "update_profile", r#"{"agent_id":"ag_one","access":"workspace","computer_use":false,"folders":["/srv/shared"],"reasoning_effort":"medium","notifications":true,"avatar_hue":90,"browser_profile":"own"}"#)
+        assert narrow.0
+        assert get_agent(mut db, "ag_one")? is .Some(a1n)
+            && a1n.access == "workspace"
+            && !a1n.computer_use
+            && a1n.folders.len() == 1u64
+            && a1n.reasoning_effort == "medium"
+            && a1n.notifications
+            && a1n.avatar_hue == 90i64
+            && a1n.browser_profile == "own"
+
+        // Escalations via MCP update_profile MUST be refused and leave state untouched
+        assert !actest_call(mut db, "update_profile", r#"{"agent_id":"ag_one","access":"full"}"#).0
+        assert !actest_call(mut db, "update_profile", r#"{"agent_id":"ag_one","computer_use":true}"#).0
+        assert !actest_call(mut db, "update_profile", r#"{"agent_id":"ag_one","folders":["/srv/shared","/srv/escalated"]}"#).0
+        assert get_agent(mut db, "ag_one")? is .Some(a1s) && a1s.access == "workspace" && !a1s.computer_use && a1s.folders.len() == 1u64
+
+        // 5. Bug-Back: MCP update_agents refuses escalation while HTTP POST /api/agents/bulk allows full toggling
+        let mcp_esc = actest_call(mut db, "update_agents", r#"{"agent_ids":["ag_one"],"access":"full","computer_use":true}"#)
+        assert mcp_esc.0 && mcp_esc.1.contains("\"updated\":0") && mcp_esc.1.contains("\"failed\":1") && mcp_esc.1.contains("Only the user")
+        assert get_agent(mut db, "ag_one")? is .Some(a1k) && a1k.access == "workspace" && !a1k.computer_use
+
+        let mcp_ok = actest_call(mut db, "update_agents", r#"{"agent_ids":["ag_one","ag_two"],"reasoning_effort":"low","notifications":false,"browser_profile":"shared"}"#)
+        assert mcp_ok.0 && mcp_ok.1.contains("\"updated\":2") && mcp_ok.1.contains("\"failed\":0")
+        let bulk_http = route_api(mut db, actest_req("POST", "/api/agents/bulk", "", r#"{"agent_ids":["ag_one","ag_two"],"access":"full","computer_use":true,"avatar_hue":300,"backup_models":["opus"]}"#), ":memory:", ".")
+        assert bulk_http.status == 200u16 && bulk_http.body.contains("\"updated\":2")
+        assert get_agent(mut db, "ag_one")? is .Some(a1f) && a1f.access == "full" && a1f.computer_use && a1f.avatar_hue == 300i64 && a1f.backup_models[0u64] == "opus"
+    }
+}
+
+test "cl-0b32: per-agent skills isolate Agent A from Agent B in prompt injection and expose state and version" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bb-cl0b32-sk")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+        let s1_dir = std.path.join(root, "skills/alpha-ops")
+        let s2_dir = std.path.join(root, "skills/beta-ops")
+        std.sys.Fs.make_dir_all(s1_dir)?
+        std.sys.Fs.make_dir_all(s2_dir)?
+        std.sys.write_text(std.path.join(s1_dir, "SKILL.md"), "---\nname: alpha-ops\ndescription: Alpha deployment workflow with detailed runbook steps\nversion: \"2.4.0\"\n---\n\n# Alpha\n")?
+        std.sys.write_text(std.path.join(s2_dir, "SKILL.md"), "---\nname: beta-ops\ndescription: Beta verification workflow\n---\n\n# Beta\n")?
+
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        upsert_agent(mut db, Agent { id: "ag_a", name: "AgentA", provider: "mock", instructions: "You are Agent A." })?
+        upsert_agent(mut db, Agent { id: "ag_b", name: "AgentB", provider: "mock", instructions: "You are Agent B." })?
+
+        // Bug-Back #1: Fresh default-all Agent A disables alpha-ops -> excluded from Agent A, beta-ops stays on, Agent B keeps BOTH
+        let tog_a = route_api(mut db, actest_req("POST", "/api/agents/ag_a/skills/toggle", "", r#"{"skill_id":"alpha-ops","enabled":false}"#), ":memory:", root)
+        assert tog_a.status == 200u16 && tog_a.body.contains("\"state\":\"disabled\"") && tog_a.body.contains("\"enabled\":false") && tog_a.body.contains("\"version\":\"2.4.0\"")
+        let .Some(ag_a) = get_agent(mut db, "ag_a")? else { assert false; return }
+        let .Some(ag_b) = get_agent(mut db, "ag_b")? else { assert false; return }
+        assert ag_a.skills_csv == "-alpha-ops" && ag_b.skills_csv == ""
+
+        let hdrs = discover_skill_headers(root)
+        let prompt_a = build_effective_system_prompt(ag_a.instructions, [], render_skills_prompt(hdrs.view_of(), ag_a.skills_csv))
+        let prompt_b = build_effective_system_prompt(ag_b.instructions, [], render_skills_prompt(hdrs.view_of(), ag_b.skills_csv))
+        assert !prompt_a.contains("alpha-ops") && prompt_a.contains("beta-ops")
+        assert prompt_b.contains("alpha-ops") && prompt_b.contains("beta-ops")
+
+        // Live HTTP /api/chat/send proves Agent A's turn injects fewer prompt tokens than Agent B's
+        let turn_a = route_api(mut db, actest_req("POST", "/api/chat/send", "", r#"{"agent_id":"ag_a","prompt":"hello"}"#), ":memory:", root)
+        let turn_b = route_api(mut db, actest_req("POST", "/api/chat/send", "", r#"{"agent_id":"ag_b","prompt":"hello"}"#), ":memory:", root)
+        assert turn_a.status == 200u16 && turn_b.status == 200u16
+        let tok_a = json_i64(turn_a.body, "input_tokens", 0i64)
+        let tok_b = json_i64(turn_b.body, "input_tokens", 0i64)
+        assert tok_a > 0i64 && tok_b > tok_a
+
+        // Enriched GET /api/agents/:id?include_skills=1 shows state, enabled, installed, version accurately
+        let view_a = route_api(mut db, actest_req("GET", "/api/agents/ag_a", "include_skills=1", ""), ":memory:", root)
+        assert view_a.status == 200u16 && view_a.body.contains("\"id\":\"alpha-ops\"") && view_a.body.contains("\"state\":\"disabled\"") && view_a.body.contains("\"version\":\"2.4.0\"")
+        assert view_a.body.contains("\"id\":\"beta-ops\"") && view_a.body.contains("\"state\":\"enabled\"") && view_a.body.contains("\"version\":\"1.0.0\"")
+
+        // Bug-Back #2: Allowlist agent installs ONLY alpha-ops, then disables alpha-ops -> skills_csv becomes "none" (NEVER falls back to allow-all!)
+        let inst_b = route_api(mut db, actest_req("POST", "/api/agents/ag_b/skills/install", "", r#"{"skill_id":"alpha-ops"}"#), ":memory:", root)
+        assert inst_b.status == 200u16 && inst_b.body.contains("\"skills_csv\":\"alpha-ops\"") && inst_b.body.contains("\"state\":\"enabled\"")
+        let off_b = route_api(mut db, actest_req("POST", "/api/agents/ag_b/skills/toggle", "", r#"{"skill_id":"alpha-ops","enabled":false}"#), ":memory:", root)
+        assert off_b.status == 200u16 && off_b.body.contains("\"skills_csv\":\"none\"") && off_b.body.contains("\"state\":\"disabled\"")
+        let .Some(ag_b2) = get_agent(mut db, "ag_b")? else { assert false; return }
+        let empty_prompt = render_skills_prompt(hdrs.view_of(), ag_b2.skills_csv)
+        assert empty_prompt.is_empty()
+
+        // Uninstall restores default-all when no per-agent overrides remain
+        let del_b = route_api(mut db, actest_req("DELETE", "/api/agents/ag_b/skills/alpha-ops", "", ""), ":memory:", root)
+        assert del_b.status == 200u16 && del_b.body.contains("\"deleted\":true") && del_b.body.contains("\"skills_csv\":\"\"")
+        let .Some(ag_b3) = get_agent(mut db, "ag_b")? else { assert false; return }
+        assert render_skills_prompt(hdrs.view_of(), ag_b3.skills_csv).contains("alpha-ops")
+    }
+}
+
+test "cl-0b32: start_new_chat resets provider session and accepts initial_message, message, and prompt" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        upsert_agent(mut db, Agent { id: "ag_nc", name: "NewChatter", provider: "mock" })?
+        create_thread(mut db, Thread { id: "th_old", agent_id: "ag_nc", title: "Old", provider_session_id: "sess_prev_99", status: "idle", created_ms: 100, updated_ms: 100 })?
+
+        // MCP with "message" alias
+        let r_mcp = actest_call(mut db, "start_new_chat", r#"{"agent_id":"ag_nc","title":"MCP Clean","message":"Hello via message"}"#)
+        assert r_mcp.0 && r_mcp.1.contains("\"provider_session_id\":\"\"") && r_mcp.1.contains("\"MCP Clean\"") && r_mcp.1.contains("\"created\":true")
+
+        // HTTP with "prompt" alias
+        let r_http = route_api(mut db, actest_req("POST", "/api/agents/ag_nc/new-chat", "", r#"{"title":"HTTP Clean","prompt":"Hello via prompt"}"#), ":memory:", ".")
+        assert r_http.status == 200u16 && r_http.body.contains("\"provider_session_id\":\"\"") && r_http.body.contains("\"HTTP Clean\"")
+
+        let threads = list_threads(mut db, "ag_nc")?
+        assert threads.len() == 3u64
+        let saw_mcp = false
+        let saw_http = false
+        for th in threads {
+            if th.id == "th_old" {
+                assert th.provider_session_id == "sess_prev_99"
+            } else if th.title == "MCP Clean" {
+                saw_mcp = true
+                assert th.provider_session_id == "" && th.status == "idle"
+                let ms = list_messages(mut db, th.id)?
+                assert ms.len() == 1u64 && ms[0u64].content == "Hello via message"
+            } else if th.title == "HTTP Clean" {
+                saw_http = true
+                assert th.provider_session_id == "" && th.status == "idle"
+                let ms = list_messages(mut db, th.id)?
+                assert ms.len() == 1u64 && ms[0u64].content == "Hello via prompt"
+            }
+        }
+        assert saw_mcp && saw_http
+    }
+}
+
+test "cl-0b32: add_agent_folders blocks symlinks and secret dirs, records structured card, and honors decision approved/rejected" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bb-cl0b32-fld")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+        let d1 = std.path.join(root, "work_a")
+        let d2 = std.path.join(root, "work_b")
+        let d3 = std.path.join(root, "work_c")
+        let bad_ln = std.path.join(root, "etc_symlink")
+        std.sys.Fs.make_dir_all(d1)?
+        std.sys.Fs.make_dir_all(d2)?
+        std.sys.Fs.make_dir_all(d3)?
+        actest_ln("/etc", bad_ln)
+
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        upsert_agent(mut db, Agent { id: "ag_fld", name: "FolderBot", provider: "mock" })?
+
+        // Bug-Back: Sensitive dirs and symlink-to-/etc MUST be refused immediately before creating an approval
+        assert !actest_call(mut db, "add_agent_folders", r#"{"agent_id":"ag_fld","folders":["/etc"]}"#).0
+        assert !actest_call(mut db, "add_agent_folders", r#"{"agent_id":"ag_fld","folders":["/home/user/.ssh"]}"#).0
+        assert !actest_call(mut db, "add_agent_folders", "{\"agent_id\":\"ag_fld\",\"folders\":[${std.json.encode(bad_ln)}]}").0
+        assert !actest_call(mut db, "add_agent_folders", "{\"agent_id\":\"ag_fld\",\"folders\":[${std.json.encode("${bad_ln}/nested")}]}").0
+        assert list_approvals(mut db, "pending")?.is_empty()
+
+        // Valid request creates pending approval with structured metadata (agent_id, agent_name, folders, reason)
+        let req1 = actest_call(mut db, "add_agent_folders", "{\"agent_id\":\"ag_fld\",\"folders\":[${std.json.encode(d1)},${std.json.encode(d2)},${std.json.encode(d1)}],\"reason\":\"Need build workspaces\"}")
+        assert req1.0 && req1.1.contains("\"pending\":true") && req1.1.contains("Grant folder access to FolderBot")
+        let p1 = list_approvals(mut db, "pending")?
+        assert p1.len() == 1u64
+            && p1[0u64].kind == "add_folders"
+            && p1[0u64].options_json.contains("\"agent_name\":\"FolderBot\"")
+            && p1[0u64].options_json.contains("\"reason\":\"Need build workspaces\"")
+        let apr_approve_id = p1[0u64].id.clone()
+        assert get_agent(mut db, "ag_fld")? is .Some(ag0) && ag0.folders.is_empty()
+
+        // Bug-Back: Rejecting with {"decision":"rejected"} MUST NOT default to approved and MUST leave folders empty!
+        let req2 = actest_call(mut db, "add_agent_folders", "{\"agent_id\":\"ag_fld\",\"folders\":[${std.json.encode(d3)}],\"reason\":\"Optional cache\"}")
+        assert req2.0
+        let all_p = list_approvals(mut db, "pending")?
+        let apr_reject_id = if all_p[0u64].id == apr_approve_id { all_p[1u64].id.clone() } else { all_p[0u64].id.clone() }
+        let dec_rej = route_api(mut db, actest_req("POST", "/api/approvals/${apr_reject_id}/decide", "", r#"{"decision":"rejected","note":"denied by user"}"#), ":memory:", ".")
+        assert dec_rej.status == 200u16
+        assert get_approval(mut db, apr_reject_id)? is .Some(rej_item) && rej_item.status == "rejected"
+        assert get_agent(mut db, "ag_fld")? is .Some(ag1) && ag1.folders.is_empty()
+
+        // Approving with {"decision":"approved"} automatically appends deduped folders via fs_apply_approved_folders
+        let dec_ok = route_api(mut db, actest_req("POST", "/api/approvals/${apr_approve_id}/decide", "", r#"{"decision":"approved","note":"granted"}"#), ":memory:", ".")
+        assert dec_ok.status == 200u16
+        assert get_agent(mut db, "ag_fld")? is .Some(ag2) && ag2.folders.len() == 2u64 && ag2.folders[0u64] == d1 && ag2.folders[1u64] == d2
+
+        // Second approved request deduplicates overlapping folder d2 and appends d3
+        let req3 = actest_call(mut db, "add_agent_folders", "{\"agent_id\":\"ag_fld\",\"folders\":[${std.json.encode(d2)},${std.json.encode(d3)}],\"reason\":\"Add cache\"}")
+        assert req3.0
+        let p3 = list_approvals(mut db, "pending")?
+        assert p3.len() == 1u64
+        let dec_ok2 = route_api(mut db, actest_req("POST", "/api/approvals/${p3[0u64].id}/decide", "", r#"{"decision":"approved"}"#), ":memory:", ".")
+        assert dec_ok2.status == 200u16
+        assert get_agent(mut db, "ag_fld")? is .Some(ag3) && ag3.folders.len() == 3u64 && ag3.folders[0u64] == d1 && ag3.folders[1u64] == d2 && ag3.folders[2u64] == d3
+    }
+}

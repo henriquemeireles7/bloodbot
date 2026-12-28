@@ -19,7 +19,7 @@ pub struct AgentLiveStatus {
 pub struct NewChatResult { pub thread: Thread, pub agent_id: str, pub created: bool = true }
 
 @derive(std.Json, Eq, Show)
-pub struct AddFoldersPayload { pub agent_id: str = "", pub folders: Vec<str> = [] }
+pub struct AddFoldersPayload { pub agent_id: str = "", pub agent_name: str = "", pub folders: Vec<str> = [], pub reason: str = "" }
 
 @derive(std.Json, Eq, Show)
 pub struct AddFoldersRequestResult {
@@ -32,7 +32,7 @@ pub struct AgentFoldersPayload { pub agent_id: str, pub folders: Vec<str> = [] }
 @derive(std.Json, Eq, Show)
 pub struct AgentSkillEntry {
     pub id: str, pub name: str, pub description: str = "", pub scope: str = "global",
-    pub enabled: bool = true, pub version: str = "1.0.0", pub installed: bool = false,
+    pub state: str = "enabled", pub enabled: bool = true, pub version: str = "1.0.0", pub installed: bool = false,
 }
 
 @derive(std.Json, Eq, Show)
@@ -384,19 +384,17 @@ pub fn fs_request_add_folders(
         .Err(m) => return .Err(m)
         .Ok(v) => v
     }
-    let payload = AddFoldersPayload { agent_id: agent.id.clone(), folders: clean.clone() }
-    let b = std.text.Builder.new()
-    b.push_str("Requested folders:\n")
     for f in clean {
-        b.push_str("- ")
-        b.push_str(f)
-        b.push_str("\n")
+        if fs_is_blocked_folder(ags_resolve_path(f)) {
+            return .Err("Folder ${f} resolves to a restricted system or secret directory")
+        }
     }
     let r = truncate_preview(reason.trim(), 1000u64)
-    if !r.is_empty() {
-        b.push_str("Reason: ")
-        b.push_str(r)
-    }
+    let payload = AddFoldersPayload { agent_id: agent.id.clone(), agent_name: agent.name.clone(), folders: clean.clone(), reason: r.clone() }
+    let b = std.text.Builder.new()
+    b.push_str("Requested folders:\n")
+    for f in clean { b.push_str("- "); b.push_str(f); b.push_str("\n") }
+    if !r.is_empty() { b.push_str("Reason: "); b.push_str(r) }
     let item = ApprovalItem {
         id: make_id("apr"),
         agent_id: agent.id.clone(),
@@ -444,8 +442,7 @@ pub fn fs_apply_approved_folders(mut db: bsqlite.Database, item: ApprovalItem, d
     }
     let safe_resolved: Vec<str> = []
     for f in valid {
-        let target = try { std.sys.Fs.resolve(f)? } catch { std.sys.IoError { .. } => f.clone() }
-        if !fs_is_blocked_folder(target) { safe_resolved.push(f.clone()) }
+        if !fs_is_blocked_folder(ags_resolve_path(f)) { safe_resolved.push(f.clone()) }
     }
     if safe_resolved.is_empty() { return }
     let updated = agent
@@ -495,55 +492,48 @@ priv fn fs_load_agent_skill_rows(mut db: bsqlite.Database, agent_id: str) -> Vec
     out
 }
 
-priv fn fs_sync_agent_skills_csv(mut db: bsqlite.Database, agent_id: str, ts: i64) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rs = db.query_params("SELECT skill_id FROM bb_agent_skills WHERE agent_id = ? AND enabled = 1 ORDER BY skill_id ASC", [sql_text(agent_id)])?
-    let b = std.text.Builder.new()
-    let first = true
+priv fn fs_sk_state(en: bool) -> str { if en { "enabled" } else { "disabled" } }
+
+priv fn fs_sync_agent_skills_csv(mut db: bsqlite.Database, agent_id: str, old_csv: str, ts: i64) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query_params("SELECT skill_id, enabled FROM bb_agent_skills WHERE agent_id = ? ORDER BY skill_id ASC", [sql_text(agent_id)])?
+    let on: Vec<str> = []
+    let off: Vec<str> = []
     for row in rs.rows {
-        if !first { b.push_str(",") }
-        b.push_str(row_str(row, 0u64))
-        first = false
+        let sid = row_str(row, 0u64)
+        if row_bool(row, 1u64) { on.push(sid) } else { off.push("-${sid}") }
     }
-    let csv = b.finish()
+    let oc = std.text.ascii_lower_str(old_csv.trim())
+    let was_all = oc.is_empty() || oc == "*" || oc == "all" || oc.starts_with("-")
+    let csv = if !on.is_empty() { std.text.join(on, ",") } else if !off.is_empty() { if was_all { std.text.join(off, ",") } else { "none" } } else { "" }
     let _ = db.exec_params("UPDATE bb_agents SET skills_csv = ?, updated_ms = ? WHERE id = ?", [sql_text(csv), sql_int(ts), sql_text(agent_id)])?
     csv
-}
-
-priv fn fs_csv_set(csv: str) -> (bool, Set<str>) {
-    let set: Set<str> = Set.new()
-    let trimmed = csv.trim()
-    if trimmed.is_empty() { return (true, set) }
-    let allow_all = false
-    for part in trimmed.split(",") {
-        let tok = std.text.ascii_lower_str(part.trim())
-        if tok == "*" || tok == "all" { allow_all = true }
-        else if !tok.is_empty() { let _ = set.insert(move tok) }
-    }
-    (allow_all, set)
 }
 
 pub fn list_agent_skills_view(mut db: bsqlite.Database, agent: Agent, repo_dir: str) -> Vec<AgentSkillEntry> needs { std.sys.Fs, std.sys.Env } fails { bsqlite.Error } {
     let stored = fs_load_agent_skill_rows(mut db, agent.id)?
     let by_id: std.Map<str, StoredAgentSkill> = std.Map.new()
     for s in stored { by_id.insert(s.skill_id.clone(), s.clone()) }
-    let (allow_all, csv_filter) = fs_csv_set(agent.skills_csv)
+    let (allow_all, csv_filter, csv_excl) = parse_skills_filter(agent.skills_csv)
     let seen: Set<str> = Set.new()
     let out: Vec<AgentSkillEntry> = []
     for sk in discover_skill_headers(repo_dir) {
         let _ = seen.insert(sk.id.clone())
         let entry = match by_id.get_cloned_str(sk.id) {
-            .Some(st) => AgentSkillEntry {
-                id: sk.id.clone(), name: sk.name.clone(), description: sk.description.clone(),
-                scope: sk.scope.clone(), enabled: st.enabled && sk.enabled,
-                version: if st.version.is_empty() { skill_version_of(sk.source_path) } else { st.version },
-                installed: true,
+            .Some(st) => {
+                let en = st.enabled && sk.enabled
+                AgentSkillEntry {
+                    id: sk.id.clone(), name: sk.name.clone(), description: sk.description.clone(),
+                    scope: sk.scope.clone(), state: fs_sk_state(en), enabled: en,
+                    version: if st.version.is_empty() { skill_version_of(sk.source_path) } else { st.version },
+                    installed: true,
+                }
             }
             .None => {
                 let in_csv = csv_filter.contains(sk.id)
-                let en = sk.enabled && (in_csv || (allow_all && stored.is_empty()))
+                let en = sk.enabled && !csv_excl.contains(sk.id) && (in_csv || allow_all)
                 AgentSkillEntry {
                     id: sk.id.clone(), name: sk.name.clone(), description: sk.description.clone(),
-                    scope: sk.scope.clone(), enabled: en,
+                    scope: sk.scope.clone(), state: fs_sk_state(en), enabled: en,
                     version: skill_version_of(sk.source_path), installed: in_csv,
                 }
             }
@@ -554,7 +544,7 @@ pub fn list_agent_skills_view(mut db: bsqlite.Database, agent: Agent, repo_dir: 
         if !seen.contains(st.skill_id) {
             out.push(AgentSkillEntry {
                 id: st.skill_id.clone(), name: st.skill_id.clone(),
-                description: "", scope: "agent", enabled: st.enabled,
+                description: "", scope: "agent", state: fs_sk_state(st.enabled), enabled: st.enabled,
                 version: st.version.clone(), installed: true,
             })
         }
@@ -574,10 +564,11 @@ pub fn install_agent_skill(mut db: bsqlite.Database, agent_key: str, raw_skill_i
     let .Some(sk) = find_skill(repo_dir, sid) else { return .Err("No skill ${sid}") }
     let ver = skill_version_of(sk.source_path)
     fs_upsert_agent_skill_row(mut db, agent.id, sk.id, enabled, ver, ts)?
-    let csv = fs_sync_agent_skills_csv(mut db, agent.id, ts)?
+    let csv = fs_sync_agent_skills_csv(mut db, agent.id, agent.skills_csv, ts)?
+    let en = enabled && sk.enabled
     let entry = AgentSkillEntry {
         id: sk.id, name: sk.name, description: sk.description, scope: sk.scope,
-        enabled: enabled && sk.enabled, version: ver, installed: true,
+        state: fs_sk_state(en), enabled: en, version: ver, installed: true,
     }
     .Ok(AgentSkillOpResult { ok: true, agent_id: agent.id, skill: entry, skills_csv: csv })
 }
@@ -592,17 +583,20 @@ pub fn set_agent_skill(mut db: bsqlite.Database, agent_key: str, raw_skill_id: s
     }
     let ver = row_str(ex.rows[0u64], 0u64)
     let _ = db.exec_params("UPDATE bb_agent_skills SET enabled = ? WHERE agent_id = ? AND skill_id = ?", [sql_bool(enabled), sql_text(agent.id), sql_text(sid)])?
-    let csv = fs_sync_agent_skills_csv(mut db, agent.id, ts)?
+    let csv = fs_sync_agent_skills_csv(mut db, agent.id, agent.skills_csv, ts)?
     let entry = match find_skill(repo_dir, sid) {
-        .Some(sk) => AgentSkillEntry {
-            id: sk.id, name: sk.name, description: sk.description, scope: sk.scope,
-            enabled: enabled && sk.enabled,
-            version: if ver.is_empty() { skill_version_of(sk.source_path) } else { ver },
-            installed: true,
+        .Some(sk) => {
+            let en = enabled && sk.enabled
+            AgentSkillEntry {
+                id: sk.id, name: sk.name, description: sk.description, scope: sk.scope,
+                state: fs_sk_state(en), enabled: en,
+                version: if ver.is_empty() { skill_version_of(sk.source_path) } else { ver },
+                installed: true,
+            }
         }
         .None => AgentSkillEntry {
             id: sid.clone(), name: sid, description: "", scope: "agent",
-            enabled: enabled, version: if ver.is_empty() { "1.0.0" } else { ver }, installed: true,
+            state: fs_sk_state(enabled), enabled: enabled, version: if ver.is_empty() { "1.0.0" } else { ver }, installed: true,
         }
     }
     .Ok(AgentSkillOpResult { ok: true, agent_id: agent.id, skill: entry, skills_csv: csv })
@@ -613,7 +607,7 @@ pub fn uninstall_agent_skill(mut db: bsqlite.Database, agent_key: str, raw_skill
     let .Some(agent) = agt_resolve(mut db, agent_key.trim())? else { return .Err("No agent ${agent_key}") }
     let sid = match clean_skill_name(raw_skill_id) { .Err(m) => return .Err(m), .Ok(n) => n }
     let n = db.exec_params("DELETE FROM bb_agent_skills WHERE agent_id = ? AND skill_id = ?", [sql_text(agent.id), sql_text(sid)])?
-    let csv = fs_sync_agent_skills_csv(mut db, agent.id, ts)?
+    let csv = fs_sync_agent_skills_csv(mut db, agent.id, agent.skills_csv, ts)?
     .Ok(AgentSkillDeleteResult { ok: true, deleted: n > 0i64, agent_id: agent.id, skill_id: sid, skills_csv: csv })
 }
 
@@ -622,7 +616,7 @@ pub fn uninstall_agent_skill(mut db: bsqlite.Database, agent_key: str, raw_skill
 // ---------------------------------------------------------------------------
 
 pub fn fs_push_tools(mut w: Vec<ToolSpec>) {
-    push_tool_spec(mut w, "start_new_chat", "Start a fresh chat thread with an empty provider session for an agent", r#"{"type":"object","properties":{"agent_id":{"type":"string"},"title":{"type":"string"},"initial_message":{"type":"string"}}}"#)
+    push_tool_spec(mut w, "start_new_chat", "Start a fresh chat thread with an empty provider session for an agent", r#"{"type":"object","properties":{"agent_id":{"type":"string"},"title":{"type":"string"},"initial_message":{"type":"string"},"message":{"type":"string"},"prompt":{"type":"string"}}}"#)
     push_tool_spec(mut w, "add_agent_folders", "Request human approval to grant an agent write access to extra absolute folders (never adds folders without approval)", r#"{"type":"object","properties":{"agent_id":{"type":"string"},"folders":{"type":"array","items":{"type":"string"}},"reason":{"type":"string"}},"required":["folders"]}"#)
     push_tool_spec(mut w, "install_agent_skill", "Install a discovered skill onto an agent and sync its active skills list", r#"{"type":"object","properties":{"agent_id":{"type":"string"},"skill_id":{"type":"string"},"enabled":{"type":"boolean"}},"required":["skill_id"]}"#)
     push_tool_spec(mut w, "set_agent_skill", "Enable or disable a per-agent skill and sync its active skills list", r#"{"type":"object","properties":{"agent_id":{"type":"string"},"skill_id":{"type":"string"},"enabled":{"type":"boolean"}},"required":["skill_id","enabled"]}"#)
@@ -642,9 +636,14 @@ priv fn fs_arg_strs(args: Option<std.json.Cursor>, key: str) -> Vec<str> {
     out
 }
 
+priv fn fs_pick3(a: str, b: str, c: str) -> str {
+    if !a.trim().is_empty() { a.clone() } else if !b.trim().is_empty() { b.clone() } else { c.clone() }
+}
+
 priv fn fs_t_new_chat(mut db: bsqlite.Database, args: Option<std.json.Cursor>, ts: i64) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
     let key = agt_key(mut db, args)
-    let r = try { start_new_chat(mut db, key, arg_str(args, "title", ""), arg_str(args, "initial_message", ""), ts)? } catch { e => return mcp04_db_res(e) }
+    let msg = fs_pick3(arg_str(args, "initial_message", ""), arg_str(args, "message", ""), arg_str(args, "prompt", ""))
+    let r = try { start_new_chat(mut db, key, arg_str(args, "title", ""), msg, ts)? } catch { e => return mcp04_db_res(e) }
     st_res(move r)
 }
 
@@ -745,7 +744,8 @@ priv fn fs_http_get(mut db: bsqlite.Database, req: HttpRequest, repo_dir: str) -
 priv fn fs_http_post(mut db: bsqlite.Database, req: HttpRequest, repo_dir: str) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
     let ts = now_ms()
     if seg_between(req.path, "/api/agents/", "/new-chat") is .Some(id) {
-        let r = start_new_chat(mut db, id, json_str(req.body, "title", ""), json_str(req.body, "initial_message", ""), ts)?
+        let msg = fs_pick3(json_str(req.body, "initial_message", ""), json_str(req.body, "message", ""), json_str(req.body, "prompt", ""))
+        let r = start_new_chat(mut db, id, json_str(req.body, "title", ""), msg, ts)?
         return .Some(st_http(st_res(move r)))
     }
     if seg_between(req.path, "/api/agents/", "/skills/install") is .Some(id) {

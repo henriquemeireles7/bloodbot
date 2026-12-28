@@ -370,38 +370,43 @@ pub fn skill_roots_signature(repo_dir: str) -> str needs { std.sys.Fs, std.sys.E
     b.finish()
 }
 
-pub fn render_skills_prompt(skills: [SkillInfo], enabled_csv: str) -> str {
+/// Parses an agent's `skills_csv` into `(allow_all, included_ids, excluded_ids)`.
+/// Empty allows all; `"none"` allows none; `"-id"` excludes `id` from allow-all.
+pub fn parse_skills_filter(enabled_csv: str) -> (bool, Set<str>, Set<str>) {
     let filter: Set<str> = Set.new()
-    let allow_all = true
+    let excluded: Set<str> = Set.new()
     let trimmed_csv = enabled_csv.trim()
-    if !trimmed_csv.is_empty() {
-        allow_all = false
-        let parts = trimmed_csv.split(",")
-        for part in parts {
-            let tok = std.text.ascii_lower_str(part.trim())
-            if tok == "*" || tok == "all" {
-                allow_all = true
-            } else if !tok.is_empty() {
-                let _ = filter.insert(move tok)
-            }
-        }
-        if filter.len() == 0u64 && !allow_all {
+    if trimmed_csv.is_empty() { return (true, filter, excluded) }
+    let allow_all = false
+    let explicit_none = false
+    for part in trimmed_csv.split(",") {
+        let tok = std.text.ascii_lower_str(part.trim())
+        if tok == "none" {
+            explicit_none = true
+        } else if tok == "*" || tok == "all" {
             allow_all = true
+        } else if tok.starts_with("-") && tok.len() > 1u64 {
+            let _ = excluded.insert(tok[1u64..tok.len()].clone())
+        } else if !tok.is_empty() {
+            let _ = filter.insert(move tok)
         }
     }
+    if filter.len() == 0u64 && !allow_all && !explicit_none {
+        allow_all = true
+    }
+    (allow_all, filter, excluded)
+}
 
+pub fn render_skills_prompt(skills: [SkillInfo], enabled_csv: str) -> str {
+    let (allow_all, filter, excluded) = parse_skills_filter(enabled_csv)
     let b = std.text.Builder.new()
     let count: u64 = 0u64
     for sk in skills {
         if !sk.enabled { continue }
-        let matched = if allow_all {
-            true
-        } else {
-            let lname = std.text.ascii_lower_str(sk.name)
-            let lid = std.text.ascii_lower_str(sk.id)
-            filter.contains(lname) || filter.contains(lid)
-        }
-        if !matched { continue }
+        let lname = std.text.ascii_lower_str(sk.name)
+        let lid = std.text.ascii_lower_str(sk.id)
+        if excluded.contains(lname) || excluded.contains(lid) { continue }
+        if !allow_all && !filter.contains(lname) && !filter.contains(lid) { continue }
         if count == 0u64 {
             b.push_str("# Available Skills\n")
             b.push_str("Read the matching SKILL.md before executing specialized workflows:\n")

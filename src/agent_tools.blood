@@ -155,6 +155,10 @@ priv fn agt_patch_text(mut a: Agent, c: std.json.Cursor, by_agent: bool) -> Resu
 /// section.
 pub fn agt_patch(move a: Agent, c: std.json.Cursor, by_agent: bool) -> Result<Agent, str> needs { std.sys.Fs } fails { std.json.Bad } {
     let out = a
+    if c.opt_str("provider")? is .Some(v) {
+        if !agt_provider_ok(v.trim()) { return .Err("Unknown provider ${v}; use claude, codex, gemini, opencode or mock") }
+        out.provider = v.trim()
+    }
     match agt_patch_text(mut out, c, by_agent)? { .Err(m) => return .Err(m), .Ok(_) => {} }
     match agt_patch_extra(mut out, c, by_agent)? { .Err(m) => return .Err(m), .Ok(_) => {} }
     if c.opt_str("name")? is .Some(v) {
@@ -162,10 +166,6 @@ pub fn agt_patch(move a: Agent, c: std.json.Cursor, by_agent: bool) -> Result<Ag
     }
     if c.opt_str("section")? is .Some(v) {
         match agt_clean_name(v, AGT_SECTION_MAX, "Section name") { .Err(m) => return .Err(m), .Ok(n) => out.section = n }
-    }
-    if c.opt_str("provider")? is .Some(v) {
-        if !agt_provider_ok(v.trim()) { return .Err("Unknown provider ${v}; use claude, codex, gemini, opencode or mock") }
-        out.provider = v.trim()
     }
     if out.name.is_empty() { return .Err("name is required") }
     .Ok(out)
@@ -223,7 +223,7 @@ priv fn agt_specs(mut w: Vec<ToolSpec>) {
     push_tool_spec(mut w, "create_agent", "Create a teammate agent. name is required and unique; provider is claude, codex, gemini, opencode or mock (default claude); a new section is created", r#"{"type":"object","properties":{"name":{"type":"string"},"title":{"type":"string"},"description":{"type":"string"},"provider":{"type":"string"},"model":{"type":"string","description":"Model id from list_models; empty uses the provider default"},"instructions":{"type":"string"},"section":{"type":"string"},"workspace":{"type":"string"},"browser_enabled":{"type":"boolean"},"reasoning_effort":{"type":"string","enum":["","none","minimal","low","medium","high","xhigh","max"]},"access":{"type":"string","enum":["full","workspace"],"description":"workspace: edits only in the workspace and folders. An agent can narrow it; only the user sets full"},"computer_use":{"type":"boolean","description":"false turns it off; only the user turns it on"},"notifications":{"type":"boolean"},"avatar_hue":{"type":"integer","description":"-1 automatic, else 0..359"},"folders":{"type":"array","items":{"type":"string"},"description":"Absolute folders the agent may change besides its workspace. An agent can remove folders; only the user adds them"},"backup_models":{"type":"array","items":{"type":"string"},"description":"Model ids tried in order when the main model is busy (claude --fallback-model)"},"browser_profile":{"type":"string","description":"shared, own, or a profile name"}},"required":["name"]}"#)
     push_tool_spec(mut w, "read_agent", "Read an agent's full setup: profile, provider, model, reasoning effort, access, Computer Use, notifications, folders, backup models, browser profile, section and instructions. Without agent_id or name it reads your own", r#"{"type":"object","properties":{"agent_id":{"type":"string"},"name":{"type":"string"}}}"#)
     push_tool_spec(mut w, "update_profile", "Change an agent profile; only the fields you pass change. Without agent_id it changes your own", r#"{"type":"object","properties":{"agent_id":{"type":"string"},"name":{"type":"string"},"title":{"type":"string"},"description":{"type":"string"},"provider":{"type":"string"},"model":{"type":"string"},"instructions":{"type":"string"},"section":{"type":"string"},"workspace":{"type":"string"},"paused":{"type":"boolean"},"browser_enabled":{"type":"boolean"},"reasoning_effort":{"type":"string","enum":["","none","minimal","low","medium","high","xhigh","max"]},"access":{"type":"string","enum":["full","workspace"],"description":"workspace: edits only in the workspace and folders. An agent can narrow it; only the user sets full"},"computer_use":{"type":"boolean","description":"false turns it off; only the user turns it on"},"notifications":{"type":"boolean"},"avatar_hue":{"type":"integer","description":"-1 automatic, else 0..359"},"folders":{"type":"array","items":{"type":"string"},"description":"Absolute folders the agent may change besides its workspace. An agent can remove folders; only the user adds them"},"backup_models":{"type":"array","items":{"type":"string"},"description":"Model ids tried in order when the main model is busy (claude --fallback-model)"},"browser_profile":{"type":"string","description":"shared, own, or a profile name"}}}"#)
-    push_tool_spec(mut w, "update_agents", "Give several agents the same provider, model, reasoning effort, access, Computer Use or notifications in one call. Each agent gets the update_profile checks; one failure does not stop or undo the others. Returns updated, failed and a result per id", r#"{"type":"object","properties":{"agent_ids":{"type":"array","items":{"type":"string"}},"provider":{"type":"string"},"model":{"type":"string"},"reasoning_effort":{"type":"string"},"access":{"type":"string","enum":["full","workspace"]},"computer_use":{"type":"boolean"},"notifications":{"type":"boolean"}},"required":["agent_ids"]}"#)
+    push_tool_spec(mut w, "update_agents", "Give several agents the same provider, model, reasoning effort, access, Computer Use, notifications, avatar hue, folders, backup models or browser profile in one call. Each agent gets the update_profile checks; one failure does not stop or undo the others. Returns updated, failed and a result per id", r#"{"type":"object","properties":{"agent_ids":{"type":"array","items":{"type":"string"}},"provider":{"type":"string"},"model":{"type":"string"},"reasoning_effort":{"type":"string","enum":["","none","minimal","low","medium","high","xhigh","max"]},"access":{"type":"string","enum":["full","workspace"]},"computer_use":{"type":"boolean"},"notifications":{"type":"boolean"},"avatar_hue":{"type":"integer"},"folders":{"type":"array","items":{"type":"string"}},"backup_models":{"type":"array","items":{"type":"string"}},"browser_profile":{"type":"string"}},"required":["agent_ids"]}"#)
     push_tool_spec(mut w, "delete_agent", "Delete another agent (never yourself); its chats stay. Needs confirm:true", r#"{"type":"object","properties":{"agent_id":{"type":"string","description":"Id or name"},"confirm":{"type":"boolean"}},"required":["agent_id","confirm"]}"#)
     push_tool_spec(mut w, "list_sections", "List the sidebar sections with the agents in each", r#"{"type":"object","properties":{}}"#)
     push_tool_spec(mut w, "create_section", "Add a sidebar section (no-op when it exists)", r#"{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}"#)
@@ -411,7 +411,7 @@ priv fn agt_http_get(mut db: bsqlite.Database, req: HttpRequest) -> Option<HttpR
     if req.path == "/api/sections" { return .Some(http_json(200u16, "OK", std.json.encode(list_sections(mut db)?))) }
     if req.path == "/api/agents" && query_param(req.query, "lite") == "1" { return .Some(http_json(200u16, "OK", std.json.encode(list_agents_lite(mut db)?))) }
     if seg_after(req.path, "/api/agents/") is .Some(id) {
-        return .Some(match move get_agent(mut db, id)? {
+        return .Some(match move agt_resolve(mut db, id)? {
             .Some(a) => http_json(200u16, "OK", std.json.encode(a))
             .None => http_error(404u16, "No agent ${id}")
         })
@@ -426,6 +426,14 @@ priv fn agt_t_create_user(mut db: bsqlite.Database, args: Option<std.json.Cursor
 
 pub fn handle_agent_tools_route(mut db: bsqlite.Database, req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
     if req.method == "GET" { return agt_http_get(mut db, req)? }
+    if req.method == "PATCH" {
+        if seg_after(req.path, "/api/agents/") is .Some(id) {
+            let raw = std.bytes.of_str(req.body)
+            let args: Option<std.json.Cursor> = .Some(std.json.Cursor.new(raw.view_of()))
+            return .Some(agt_http(agt_update_key(mut db, id, args, false)))
+        }
+        return .None
+    }
     if req.method != "POST" { return .None }
     let raw = std.bytes.of_str(req.body)
     let args: Option<std.json.Cursor> = .Some(std.json.Cursor.new(raw.view_of()))
@@ -434,6 +442,7 @@ pub fn handle_agent_tools_route(mut db: bsqlite.Database, req: HttpRequest) -> O
     if req.path == "/api/sections" { return .Some(agt_http(agt_t_create_section(mut db, args))) }
     if req.path == "/api/sections/delete" { return .Some(agt_http(agt_t_delete_section(mut db, args))) }
     if seg_between(req.path, "/api/agents/", "/patch") is .Some(id) { return .Some(agt_http(agt_update_key(mut db, id, args, false))) }
+    if seg_between(req.path, "/api/agents/", "/profile") is .Some(id) { return .Some(agt_http(agt_update_key(mut db, id, args, false))) }
     if seg_between(req.path, "/api/agents/", "/section") is .Some(id) { return .Some(agt_http(agt_assign_key(mut db, id, arg_str(args, "section", "")))) }
     .None
 }
