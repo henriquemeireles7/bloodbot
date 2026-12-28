@@ -1,0 +1,380 @@
+namespace bloodbot_desktop
+
+// Explicit macOS voice, dictation, read-aloud, and turn-call state machine with
+// consent gating, chat-switch cancellation, draft-preserving dictation append,
+// and a deterministic simulated-audio verification driver (VoiceDriver.Simulated).
+
+const MAX_VOICE_EVENTS: u64 = 24u64
+const MAX_SPEAK_CHARS: u64 = 2000u64
+
+@derive(Copy, Eq, Show)
+pub enum VoiceState {
+    Idle
+    ConsentNeeded
+    Dictating
+    Speaking
+    TurnCallActive
+    Error
+}
+
+@derive(Copy, Eq, Show)
+pub enum VoiceDriver {
+    NativeMacOS
+    Simulated
+}
+
+@derive(Copy, Eq, Show)
+pub enum VoicePendingIntent {
+    None
+    Dictate
+    Speak
+    TurnCall
+}
+
+@derive(Eq, Show)
+pub struct VoiceEvent {
+    pub kind: str
+    pub detail: str
+}
+
+pub struct VoiceController {
+    pub state: VoiceState = .Idle
+    pub driver: VoiceDriver = .NativeMacOS
+    pub consent_granted: bool = false
+    pub pending_intent: VoicePendingIntent = .None
+    pub pending_speak_text: str = ""
+    pub active_thread_id: str = ""
+    pub speaking_text: str = ""
+    pub partial_transcript: str = ""
+    pub last_error: str = ""
+    pub simulated_chunks: Vec<str> = []
+    pub simulated_cursor: u64 = 0u64
+    pub turn_call_turns: u64 = 0u64
+    pub helper_path: str = "bloodbot-voice"
+    pub temp_dir: str = ""
+    pub transcript_path: str = ""
+    pub events: Vec<VoiceEvent> = []
+}
+
+/// Human-readable voice status label for the desktop shell header.
+pub fn voice_state_label(st: VoiceState) -> str {
+    match st {
+        VoiceState.Idle => "Voice idle"
+        VoiceState.ConsentNeeded => "Mic consent needed"
+        VoiceState.Dictating => "Dictating..."
+        VoiceState.Speaking => "Reading aloud..."
+        VoiceState.TurnCallActive => "Voice turn-call"
+        VoiceState.Error => "Voice error"
+    }
+}
+
+priv fn push_voice_event(mut vc: VoiceController, kind: str, detail: str) {
+    vc.events.push(VoiceEvent { kind: kind.clone(), detail: detail.clone() })
+    if vc.events.len() > MAX_VOICE_EVENTS {
+        let trimmed: Vec<VoiceEvent> = []
+        let start = vc.events.len() - MAX_VOICE_EVENTS
+        for i in start..vc.events.len() {
+            trimmed.push(VoiceEvent { kind: vc.events[i].kind.clone(), detail: vc.events[i].detail.clone() })
+        }
+        vc.events = trimmed
+    }
+}
+
+pub fn safe_prefix(text: str, limit: u64) -> str {
+    if text.len() <= limit { return text.clone() }
+    let end = limit
+    while end > 0u64 && (text.byte(end) & 192u8) == 128u8 { end -= 1u64 }
+    text[0u64..end].clone()
+}
+
+priv fn sanitize_voice_text(raw: str) -> str {
+    let cleaned = raw.replace("\r", " ").replace("\n", " ").replace("\0", "").trim().clone()
+    if cleaned.len() > MAX_SPEAK_CHARS {
+        return safe_prefix(cleaned, MAX_SPEAK_CHARS)
+    }
+    cleaned
+}
+
+/// Appends dictated text to an existing composer draft without ever wiping existing text.
+pub fn append_dictation_to_draft(existing_draft: str, spoken: str) -> str {
+    let clean = spoken.trim()
+    if clean.is_empty() { return existing_draft.clone() }
+    if existing_draft.is_empty() { return clean.clone() }
+    let last = existing_draft.byte(existing_draft.len() - 1u64)
+    if last == 32u8 || last == 10u8 || last == 9u8 {
+        return "${existing_draft}${clean}"
+    }
+    "${existing_draft} ${clean}"
+}
+
+/// Creates a native macOS voice controller backed by `ReadAloud.swift` (`bloodbot-voice`).
+/// Create an exclusive, private session file only after the user starts voice.
+pub fn voice_native_new(helper_path: str, temp_dir: str) -> VoiceController {
+    let path = if helper_path.trim().is_empty() { "bloodbot-voice" } else { helper_path.trim().clone() }
+    VoiceController {
+        driver: .NativeMacOS,
+        helper_path: path,
+        temp_dir: temp_dir.clone(),
+    }
+}
+
+/// Creates a deterministic offline simulated-audio voice controller for Linux & macOS tests.
+pub fn voice_simulated_new(chunks: [str]) -> VoiceController {
+    let copy: Vec<str> = []
+    for c in chunks {
+        copy.push(c.clone())
+    }
+    VoiceController {
+        driver: .Simulated,
+        simulated_chunks: copy,
+    }
+}
+
+priv fn stop_active_playback_if_needed(mut vc: VoiceController) {
+    if vc.state is .Speaking {
+        vc.speaking_text = ""
+        push_voice_event(mut vc, "stop_playback", "interrupted")
+    }
+}
+
+/// Starts dictation for `thread_id`. Stops active playback first and requires mic consent.
+pub fn voice_start_dictation(mut vc: VoiceController, thread_id: str) -> VoiceState {
+    stop_active_playback_if_needed(mut vc)
+    vc.active_thread_id = thread_id.clone()
+    vc.last_error = ""
+    if !vc.consent_granted {
+        vc.pending_intent = .Dictate
+        vc.state = .ConsentNeeded
+        push_voice_event(mut vc, "consent_required", "dictate")
+        return vc.state
+    }
+    vc.partial_transcript = ""
+    vc.pending_intent = .None
+    vc.state = .Dictating
+    push_voice_event(mut vc, "dictation_started", thread_id)
+    vc.state
+}
+
+/// Appends incremental speech recognition text while dictating or in turn-call.
+pub fn voice_ingest_transcript(mut vc: VoiceController, chunk: str) {
+    if !(vc.state is .Dictating) && !(vc.state is .TurnCallActive) { return }
+    let clean = chunk.trim()
+    if clean.is_empty() { return }
+    vc.partial_transcript = append_dictation_to_draft(vc.partial_transcript, clean)
+    push_voice_event(mut vc, "transcript_chunk", "received")
+}
+
+/// Advances the deterministic simulated-audio driver by one chunk when dictating or in turn-call.
+pub fn voice_sim_deliver_next(mut vc: VoiceController) -> Option<str> {
+    if !(vc.driver is .Simulated) { return .None }
+    if !(vc.state is .Dictating) && !(vc.state is .TurnCallActive) { return .None }
+    if vc.simulated_cursor >= vc.simulated_chunks.len() { return .None }
+    let chunk = vc.simulated_chunks[vc.simulated_cursor].clone()
+    vc.simulated_cursor += 1u64
+    voice_ingest_transcript(mut vc, chunk)
+    .Some(chunk)
+}
+
+/// Finishes active dictation and returns the updated composer draft with transcript appended.
+pub fn voice_finish_dictation(mut vc: VoiceController, existing_draft: str) -> str {
+    if !(vc.state is .Dictating) {
+        return existing_draft.clone()
+    }
+    let merged = append_dictation_to_draft(existing_draft, vc.partial_transcript)
+    vc.partial_transcript = ""
+    vc.state = .Idle
+    push_voice_event(mut vc, "dictation_finished", "appended")
+    merged
+}
+
+/// Starts read-aloud playback for a reply, cancelling any active dictation first.
+pub fn voice_start_speaking(mut vc: VoiceController, thread_id: str, text: str) -> VoiceState {
+    let clean = sanitize_voice_text(text)
+    if clean.is_empty() {
+        vc.last_error = "Nothing to read aloud"
+        vc.state = .Error
+        push_voice_event(mut vc, "error", "empty_speak_text")
+        return vc.state
+    }
+    if vc.state is .Dictating {
+        vc.partial_transcript = ""
+        push_voice_event(mut vc, "dictation_cancelled", "read_aloud_started")
+    }
+    vc.active_thread_id = thread_id.clone()
+    vc.speaking_text = clean.clone()
+    vc.last_error = ""
+    vc.state = .Speaking
+    push_voice_event(mut vc, "speak_started", "playing")
+    vc.state
+}
+
+/// Stops any active speech synthesis playback and returns to Idle.
+pub fn voice_stop_speaking(mut vc: VoiceController) {
+    if vc.state is .Speaking {
+        vc.speaking_text = ""
+        vc.state = .Idle
+        push_voice_event(mut vc, "speak_stopped", "user_stop")
+    }
+}
+
+/// Starts a hands-free voice turn-call loop (requires microphone/speech consent).
+pub fn voice_start_turn_call(mut vc: VoiceController, thread_id: str) -> VoiceState {
+    stop_active_playback_if_needed(mut vc)
+    vc.active_thread_id = thread_id.clone()
+    vc.last_error = ""
+    if !vc.consent_granted {
+        vc.pending_intent = .TurnCall
+        vc.state = .ConsentNeeded
+        push_voice_event(mut vc, "consent_required", "turn_call")
+        return vc.state
+    }
+    vc.partial_transcript = ""
+    vc.pending_intent = .None
+    vc.state = .TurnCallActive
+    push_voice_event(mut vc, "turn_call_started", thread_id)
+    vc.state
+}
+
+/// Commits one spoken turn during an active voice turn-call and returns the merged draft.
+pub fn voice_turn_call_commit(mut vc: VoiceController, existing_draft: str) -> str {
+    if !(vc.state is .TurnCallActive) { return existing_draft.clone() }
+    let merged = append_dictation_to_draft(existing_draft, vc.partial_transcript)
+    vc.partial_transcript = ""
+    vc.turn_call_turns += 1u64
+    push_voice_event(mut vc, "turn_call_turn", "committed")
+    merged
+}
+
+/// Ends an active voice turn-call cleanly.
+pub fn voice_end_turn_call(mut vc: VoiceController) {
+    if vc.state is .TurnCallActive {
+        vc.partial_transcript = ""
+        vc.state = .Idle
+        push_voice_event(mut vc, "turn_call_ended", "closed")
+    }
+}
+
+/// Grants microphone/speech consent and automatically resumes any pending voice intent.
+pub fn voice_grant_consent(mut vc: VoiceController) -> VoiceState {
+    vc.consent_granted = true
+    push_voice_event(mut vc, "consent_granted", "ok")
+    if !(vc.state is .ConsentNeeded) { return vc.state }
+    match vc.pending_intent {
+        VoicePendingIntent.Dictate => voice_start_dictation(mut vc, vc.active_thread_id.clone())
+        VoicePendingIntent.TurnCall => voice_start_turn_call(mut vc, vc.active_thread_id.clone())
+        VoicePendingIntent.Speak => voice_start_speaking(mut vc, vc.active_thread_id.clone(), vc.pending_speak_text.clone())
+        VoicePendingIntent.None => {
+            vc.state = .Idle
+            vc.state
+        }
+    }
+}
+
+/// Declines microphone/speech consent and returns cleanly to Idle.
+pub fn voice_deny_consent(mut vc: VoiceController) {
+    vc.consent_granted = false
+    vc.pending_intent = .None
+    vc.state = .Idle
+    push_voice_event(mut vc, "consent_denied", "idle")
+}
+
+/// Transitions to Error with an actionable message; `voice_recover` returns to Idle.
+pub fn voice_report_error(mut vc: VoiceController, message: str) {
+    vc.last_error = message.clone()
+    vc.partial_transcript = ""
+    vc.speaking_text = ""
+    vc.state = .Error
+    push_voice_event(mut vc, "error", message)
+}
+
+/// Clears a voice error and resets state to Idle.
+pub fn voice_recover(mut vc: VoiceController) {
+    vc.last_error = ""
+    vc.partial_transcript = ""
+    vc.speaking_text = ""
+    vc.pending_intent = .None
+    vc.state = .Idle
+    push_voice_event(mut vc, "recovered", "idle")
+}
+
+/// Mandatory chat-switch guard: switching chats cancels active dictation,
+/// stops playback, and ends active turn-calls cleanly.
+pub fn voice_on_chat_switch(mut vc: VoiceController, next_thread_id: str) {
+    if next_thread_id == vc.active_thread_id { return }
+    match vc.state {
+        VoiceState.Dictating => {
+            vc.partial_transcript = ""
+            vc.state = .Idle
+            push_voice_event(mut vc, "dictation_cancelled", "chat_switch")
+        }
+        VoiceState.Speaking => {
+            vc.speaking_text = ""
+            vc.state = .Idle
+            push_voice_event(mut vc, "speak_stopped", "chat_switch")
+        }
+        VoiceState.TurnCallActive => {
+            vc.partial_transcript = ""
+            vc.state = .Idle
+            push_voice_event(mut vc, "turn_call_ended", "chat_switch")
+        }
+        VoiceState.ConsentNeeded => {
+            vc.pending_intent = .None
+            vc.state = .Idle
+            push_voice_event(mut vc, "consent_cancelled", "chat_switch")
+        }
+        VoiceState.Idle | VoiceState.Error => ()
+    }
+    vc.active_thread_id = next_thread_id.clone()
+}
+
+/// No transcript or reply text in the process list. Stop is an unlink, never a PID signal.
+pub fn voice_build_helper_args(action: str, path: str) -> Vec<str> {
+    if action == "speak" { ["--speak", path.clone()] } else { ["--dictate", path.clone()] }
+}
+
+pub fn stop_voice_helper(mut vc: VoiceController) needs { std.sys.Fs } {
+    if vc.transcript_path.is_empty() { return }
+    let _ = try std.sys.Fs.remove(vc.transcript_path)
+    vc.transcript_path = ""
+}
+
+pub fn voice_dispatch_helper(mut vc: VoiceController, action: str) -> bool needs { std.sys.Process, std.sys.Fs } {
+    if vc.driver is .Simulated { return true }
+    stop_voice_helper(mut vc)
+    if action == "stop" { return true }
+    let seed = std.sys.Fs.temp_seed("voice")
+    let path = "${vc.temp_dir}/bloodbot-voice-${seed.0}-${seed.1}"
+    let fd = try {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.ReadWriteCreateNew, 384u32)?
+    } catch { std.sys.IoError { .. } => return false }
+    let ok = try {
+        if action == "speak" { std.sys.Fs.write_all(fd, std.bytes.of_str(vc.speaking_text))? }
+        true
+    } catch { std.sys.IoError { .. } => false }
+    std.sys.Fs.close_quiet(move fd)
+    vc.transcript_path = path.clone()
+    let argv: Vec<str> = [vc.helper_path.clone()]
+    for arg in voice_build_helper_args(action, path) { argv.push(arg.clone()) }
+    if ok && spawn_desktop_helper(move argv) { return true }
+    stop_voice_helper(mut vc)
+    false
+}
+
+pub fn spawn_desktop_helper(move argv: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.argv_command(argv)
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: true,
+    }
+    try {
+        let child = std.sys.spawn_io(cmd, opts)?
+        match move std.sys.IoChild.detach(move child) {
+            .Ok(_) => true
+            .Err(std.sys.IoDetachError { child: c, .. }) => { std.sys.IoChild.abort(move c); false }
+        }
+    } catch { std.sys.IoError { .. } => false }
+}

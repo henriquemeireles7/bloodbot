@@ -1,0 +1,343 @@
+namespace bloodbot_desktop
+
+// Anchored `/btw` side-chat drawer backed by the daemon's side-chat API
+// (`src/side_chats.blood`): this file only plans requests and applies responses;
+// main.blood performs the HTTP calls. No server logic is duplicated here.
+
+const SIDE_CHAT_MAX_LINES: u64 = 40u64
+
+@derive(Copy, Eq, Show)
+pub enum SideChatOp {
+    List
+    LoadDraft
+    LoadMessages
+    SaveDraft
+    Create
+    Post
+    StartReply
+    CheckReply
+}
+
+@derive(Eq, Show)
+pub struct SideChatRequest {
+    pub op: SideChatOp
+    pub method: str
+    pub path: str
+    pub body: str = ""
+}
+
+@derive(Eq, Show)
+pub struct SideChatLine {
+    pub role: str
+    pub content: str
+}
+
+@derive(Eq, Show)
+pub struct SideChatDraft {
+    pub thread_id: str
+    pub anchor_message_id: str
+    pub draft: str
+}
+
+@derive(Eq, Show)
+pub struct SideChatDrawer {
+    pub open: bool = false
+    pub thread_id: str = ""
+    pub anchor_message_id: str = ""
+    pub anchor_preview: str = ""
+    pub draft: str = ""
+    pub active_id: str = ""
+    pub title: str = ""
+    pub lines: Vec<SideChatLine> = []
+    pub saved_drafts: Vec<SideChatDraft> = []
+    pub want_load: bool = false
+    pub want_messages: bool = false
+    pub want_save_draft: bool = false
+    pub reply_message_id: str = ""
+    pub check_reply: bool = false
+    pub waiting_reply: bool = false
+    pub outgoing: str = ""
+    pub in_flight: str = ""
+    pub error: str = ""
+}
+
+@derive(std.Json)
+pub struct SideChatCreateBody {
+    pub anchor_message_id: str
+    pub prompt: str
+}
+
+@derive(std.Json)
+pub struct SideReplyBody {
+    pub message_id: str
+}
+
+@derive(std.Json)
+pub struct SideChatPostBody {
+    pub role: str
+    pub content: str
+}
+
+@derive(std.Json)
+pub struct SideChatDraftBody {
+    pub anchor_message_id: str
+    pub content: str
+}
+
+/// Percent-encodes one URL path/query component (RFC 3986 unreserved set kept as-is).
+pub fn url_component(s: str) -> str {
+    let b = std.text.Builder.new()
+    for i in 0u64..s.len() {
+        let ch = s.byte(i)
+        let safe = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')
+            || ch == '-' || ch == '_' || ch == '.' || ch == '~'
+        if safe {
+            b.push_str(s[i..(i + 1u64)].clone())
+        } else {
+            let one: Vec<u8> = [ch]
+            b.push_str("%${std.text.ascii_upper_str(std.enc.hex_str(one.view_of()))}")
+        }
+    }
+    b.finish()
+}
+
+priv fn anchor_query(anchor: str) -> str {
+    if anchor.is_empty() { "" } else { "?anchor_message_id=${url_component(anchor)}" }
+}
+
+priv fn save_local_draft(mut drawer: SideChatDrawer) {
+    if drawer.thread_id.is_empty() { return }
+    for i in 0u64..drawer.saved_drafts.len() {
+        let d = drawer.saved_drafts[i]
+        if d.thread_id == drawer.thread_id && d.anchor_message_id == drawer.anchor_message_id {
+            drawer.saved_drafts[i].draft = drawer.draft.clone()
+            return
+        }
+    }
+    if drawer.draft.is_empty() { return }
+    drawer.saved_drafts.push(SideChatDraft {
+        thread_id: drawer.thread_id.clone(),
+        anchor_message_id: drawer.anchor_message_id.clone(),
+        draft: drawer.draft.clone(),
+    })
+}
+
+priv fn load_local_draft(drawer: SideChatDrawer, thread_id: str, anchor_message_id: str) -> str {
+    for d in drawer.saved_drafts {
+        if d.thread_id == thread_id && d.anchor_message_id == anchor_message_id {
+            return d.draft.clone()
+        }
+    }
+    ""
+}
+
+/// Opens the drawer anchored to `(thread_id, anchor_message_id)`; an empty anchor means a
+/// thread-level side chat. Restores the local draft immediately and schedules a server load.
+pub fn side_chat_open(mut drawer: SideChatDrawer, thread_id: str, anchor_message_id: str, preview: str) {
+    if drawer.open {
+        save_local_draft(mut drawer)
+    }
+    drawer.open = true
+    drawer.thread_id = thread_id.clone()
+    drawer.anchor_message_id = anchor_message_id.clone()
+    drawer.anchor_preview = preview.clone()
+    drawer.draft = load_local_draft(drawer, thread_id, anchor_message_id)
+    drawer.active_id = ""
+    drawer.reply_message_id = ""
+    drawer.check_reply = false
+    drawer.waiting_reply = false
+    drawer.title = ""
+    drawer.lines = []
+    drawer.error = ""
+    drawer.want_load = !thread_id.is_empty()
+    drawer.want_messages = false
+}
+
+/// Updates the side-chat draft (kept locally; persisted to the server on close).
+pub fn side_chat_set_draft(mut drawer: SideChatDrawer, text: str) {
+    drawer.draft = text.clone()
+    save_local_draft(mut drawer)
+}
+
+/// Closes the drawer, keeping its unsent draft locally and scheduling a server draft save.
+pub fn side_chat_close(mut drawer: SideChatDrawer) {
+    if !drawer.open { return }
+    save_local_draft(mut drawer)
+    drawer.open = false
+    drawer.want_save_draft = !drawer.thread_id.is_empty()
+}
+
+/// Queues the current draft as a side-chat message; returns false when there is nothing to send.
+pub fn side_chat_send(mut drawer: SideChatDrawer) -> bool {
+    let text = drawer.draft.trim().clone()
+    if !drawer.open || text.is_empty() || drawer.thread_id.is_empty() { return false }
+    if drawer.waiting_reply || !drawer.in_flight.is_empty() || !drawer.outgoing.is_empty() { return false }
+    drawer.outgoing = text
+    drawer.draft = ""
+    save_local_draft(mut drawer)
+    true
+}
+
+/// Only an acknowledged user message from an explicit send can start a reply.
+/// Resuming or polling a chat exclusively issues reads.
+priv fn take_side_reply(mut drawer: SideChatDrawer, mut out: Vec<SideChatRequest>) {
+    if !drawer.open || drawer.active_id.is_empty() { return }
+    let path = "/api/side-chats/${url_component(drawer.active_id)}/reply"
+    if !drawer.reply_message_id.is_empty() {
+        let body = std.json.encode(SideReplyBody { message_id: drawer.reply_message_id.clone() })
+        drawer.reply_message_id = ""
+        out.push(SideChatRequest { op: .StartReply, method: "POST", path: path, body: body })
+    } else if drawer.check_reply {
+        drawer.check_reply = false
+        out.push(SideChatRequest { op: .CheckReply, method: "GET", path: path })
+    }
+}
+
+/// Takes every request the drawer currently needs, clearing the matching pending flags.
+pub fn side_chat_take_requests(mut drawer: SideChatDrawer) -> Vec<SideChatRequest> {
+    let out: Vec<SideChatRequest> = []
+    let tid = url_component(drawer.thread_id)
+    let aq = anchor_query(drawer.anchor_message_id)
+    if drawer.want_load {
+        drawer.want_load = false
+        out.push(SideChatRequest { op: .List, method: "GET", path: "/api/threads/${tid}/side-chats${aq}" })
+        out.push(SideChatRequest { op: .LoadDraft, method: "GET", path: "/api/threads/${tid}/side-chat-draft${aq}" })
+    }
+    take_side_reply(mut drawer, mut out)
+    if drawer.want_messages && !drawer.active_id.is_empty() {
+        drawer.want_messages = false
+        out.push(SideChatRequest { op: .LoadMessages, method: "GET", path: "/api/side-chats/${url_component(drawer.active_id)}/messages" })
+    }
+    if drawer.want_save_draft {
+        drawer.want_save_draft = false
+        let body = std.json.encode(SideChatDraftBody { anchor_message_id: drawer.anchor_message_id.clone(), content: drawer.draft.clone() })
+        out.push(SideChatRequest { op: .SaveDraft, method: "PUT", path: "/api/threads/${tid}/side-chat-draft", body: body })
+    }
+    if !drawer.outgoing.is_empty() {
+        let text = drawer.outgoing.clone()
+        drawer.outgoing = ""
+        drawer.in_flight = text.clone()
+        if drawer.active_id.is_empty() {
+            let body = std.json.encode(SideChatCreateBody { anchor_message_id: drawer.anchor_message_id.clone(), prompt: text })
+            out.push(SideChatRequest { op: .Create, method: "POST", path: "/api/threads/${tid}/side-chats", body: body })
+        } else {
+            let body = std.json.encode(SideChatPostBody { role: "user", content: text })
+            out.push(SideChatRequest { op: .Post, method: "POST", path: "/api/side-chats/${url_component(drawer.active_id)}/messages", body: body })
+        }
+    }
+    out
+}
+
+priv fn sc_str(cur: std.json.Cursor, key: str) -> str {
+    try { cur.str_or(key, "")? } catch { std.json.Bad { .. } => "" }
+}
+
+priv fn push_line(mut drawer: SideChatDrawer, cur: std.json.Cursor) {
+    let content = sc_str(cur, "content")
+    if content.is_empty() { return }
+    let role = if sc_str(cur, "role") == "assistant" { "assistant" } else { "user" }
+    drawer.lines.push(SideChatLine { role: role, content: content })
+    if drawer.lines.len() > SIDE_CHAT_MAX_LINES {
+        let kept: Vec<SideChatLine> = []
+        for i in (drawer.lines.len() - SIDE_CHAT_MAX_LINES)..drawer.lines.len() {
+            kept.push(SideChatLine { role: drawer.lines[i].role.clone(), content: drawer.lines[i].content.clone() })
+        }
+        drawer.lines = kept
+    }
+}
+
+priv fn apply_line_array(mut drawer: SideChatDrawer, mut cur: std.json.Cursor) {
+    let _ok: bool = try {
+        if !(cur.kind()? is .Array) { return }
+        while cur.next_elem()? is .Some(elem) { push_line(mut drawer, elem) }
+        true
+    } catch { std.json.Bad { .. } => false }
+}
+
+priv fn apply_list(mut drawer: SideChatDrawer, mut cur: std.json.Cursor) {
+    let _ok: bool = try {
+        if !(cur.kind()? is .Array) { return }
+        // The server orders side chats by most recently updated; resume the newest one.
+        if cur.next_elem()? is .Some(first) {
+            drawer.active_id = sc_str(first, "id")
+            drawer.title = sc_str(first, "title")
+            drawer.want_messages = !drawer.active_id.is_empty()
+            drawer.check_reply = drawer.want_messages
+        }
+        true
+    } catch { std.json.Bad { .. } => false }
+}
+
+priv fn queue_side_reply(mut drawer: SideChatDrawer, msg: std.json.Cursor) {
+    if drawer.active_id.is_empty() || drawer.in_flight.is_empty() { return }
+    if sc_str(msg, "side_chat_id") != drawer.active_id || sc_str(msg, "role") != "user" { return }
+    if sc_str(msg, "content") != drawer.in_flight { return }
+    drawer.reply_message_id = sc_str(msg, "id")
+    drawer.waiting_reply = !drawer.reply_message_id.is_empty()
+}
+
+priv fn apply_create(mut drawer: SideChatDrawer, cur: std.json.Cursor) {
+    let _ok: bool = try {
+        let chat = cur.field("side_chat")?
+        drawer.active_id = sc_str(chat, "id")
+        drawer.title = sc_str(chat, "title")
+        let msgs = cur.field("messages")?
+        apply_line_array(mut drawer, mut msgs)
+        let first = cur.field("messages")?
+        if first.next_elem()? is .Some(msg) { queue_side_reply(mut drawer, msg) }
+        true
+    } catch { std.json.Bad { .. } => false }
+}
+
+/// Applies a daemon response for `op`. `.None` means the request failed (offline or non-200):
+/// a failed send puts the in-flight text back into the draft so nothing typed is ever lost.
+pub fn side_chat_apply_response(mut drawer: SideChatDrawer, op: SideChatOp, body: Option<str>) {
+    let .Some(text) = body else {
+        if op is .StartReply {
+            drawer.error = "Question saved. Reply not confirmed. Reopen this chat to check."
+            drawer.waiting_reply = false
+        }
+        if op is .CheckReply { drawer.error = "Could not check the reply. Refresh to retry." }
+        if op is .Create || op is .Post {
+            drawer.draft = append_dictation_to_draft(drawer.in_flight, drawer.draft)
+            drawer.in_flight = ""
+            save_local_draft(mut drawer)
+            drawer.error = "Side chat not sent (daemon unreachable or chat not synced yet)"
+        }
+        return
+    }
+    let raw = std.bytes.of_str(text)
+    let cur = std.json.Cursor.new(raw.view_of())
+    if op is .Create || op is .Post { drawer.error = "" }
+    match op {
+        SideChatOp.List => apply_list(mut drawer, mut cur)
+        SideChatOp.LoadDraft => {
+            let server_draft = sc_str(cur, "content")
+            if drawer.draft.is_empty() && !server_draft.is_empty() {
+                drawer.draft = server_draft
+                save_local_draft(mut drawer)
+            }
+        }
+        SideChatOp.LoadMessages => {
+            drawer.lines = []
+            apply_line_array(mut drawer, mut cur)
+        }
+        SideChatOp.Create => apply_create(mut drawer, cur)
+        SideChatOp.Post => {
+            push_line(mut drawer, cur)
+            queue_side_reply(mut drawer, cur)
+        }
+        SideChatOp.StartReply => {
+            drawer.waiting_reply = !sc_str(cur, "id").is_empty()
+            if !drawer.waiting_reply { drawer.error = "Question saved but no reply started." }
+        }
+        SideChatOp.CheckReply => {
+            let was_waiting = drawer.waiting_reply
+            drawer.waiting_reply = !sc_str(cur, "id").is_empty()
+            if was_waiting && !drawer.waiting_reply { drawer.want_messages = true }
+            drawer.error = ""
+        }
+        SideChatOp.SaveDraft => ()
+    }
+    if op is .Create || op is .Post { drawer.in_flight = "" }
+}

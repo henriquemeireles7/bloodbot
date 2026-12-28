@@ -143,3 +143,20 @@ test "apply_live_event tolerates hostile/wrong-typed JSON fields and caps feed l
     }
     assert st.feed.len() == 12u64
 }
+
+test "parse_threads_json and parse_thread_messages_json decode cleanly and hide raw internal IDs" {
+    let raw_threads = "[{\"id\":\"th_1\",\"title\":\"Q4 Launch\",\"agent_name\":\"CEO\",\"updated_ms\":100,\"unread\":2},{\"id\":\"th_2\",\"title\":\"th_2\",\"agent_id\":\"ag_99\",\"updated_ms\":90}]"
+    let threads = parse_threads_json(raw_threads)
+    assert threads.len() == 2u64
+    assert threads[0u64].title == "Q4 Launch"
+    assert threads[0u64].agent_name == "CEO"
+    assert threads[0u64].unread == 2
+    assert threads[1u64].title == "Untitled chat"
+    assert threads[1u64].agent_name == "Assistant"
+
+    let raw_msgs = "[{\"id\":\"m1\",\"role\":\"user\",\"content\":\"Hello\",\"created_ms\":10,\"pinned\":true},{\"id\":\"m2\",\"role\":\"assistant\",\"content\":\"Ready\"}]"
+    let msgs = parse_thread_messages_json(raw_msgs)
+    assert msgs.len() == 2u64
+    assert msgs[0u64].pinned
+    assert msgs[1u64].content == "Ready"
+}

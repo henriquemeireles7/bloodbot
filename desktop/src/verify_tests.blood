@@ -1,0 +1,326 @@
+namespace bloodbot_desktop
+
+// Comprehensive offline verification & retry-history test suite for the native Blood desktop shell.
+// Runs deterministically on Linux & macOS via `blood test --engine vm` without requiring audio/GPU hardware.
+
+priv fn make_msg(id: str, role: str, content: str) -> CachedMessage {
+    CachedMessage { id: id.clone(), role: role.clone(), content: content.clone(), created_ms: 1700000000000 }
+}
+
+test "lru cache hits immediately, evicts least-recently-used under thread and byte budgets, and preserves drafts" {
+    let c = cache_new(3u64, 1024u64)
+    cache_set_draft(mut c, "th_1", "unsent thought in thread 1")
+    cache_put(mut c, "th_1", 1, "e1", [make_msg("m1", "user", "hello one")])
+    cache_put(mut c, "th_2", 1, "e2", [make_msg("m2", "user", "hello two")])
+    cache_put(mut c, "th_3", 1, "e3", [make_msg("m3", "user", "hello three")])
+    assert c.entries.len() == 3u64
+
+    // Touch th_1 so th_2 becomes the least-recently-used entry.
+    let hit1 = cache_get(mut c, "th_1")
+    assert hit1.hit
+    assert !hit1.stale
+    assert !hit1.needs_refresh
+    assert hit1.messages.len() == 1u64
+    assert hit1.messages[0u64].content == "hello one"
+
+    // Inserting th_4 evicts th_2, keeping th_1, th_3, th_4.
+    cache_put(mut c, "th_4", 1, "e4", [make_msg("m4", "user", "hello four")])
+    assert c.entries.len() == 3u64
+    assert c.stats.evictions == 1u64
+    assert !cache_get(mut c, "th_2").hit
+    assert cache_get(mut c, "th_1").hit
+
+    // Evict th_1 by loading three more threads; unsent draft for th_1 must still survive.
+    cache_put(mut c, "th_5", 1, "e5", [make_msg("m5", "user", "five")])
+    cache_put(mut c, "th_6", 1, "e6", [make_msg("m6", "user", "six")])
+    cache_put(mut c, "th_7", 1, "e7", [make_msg("m7", "user", "seven")])
+    assert cache_get_draft(c, "th_1") == "unsent thought in thread 1"
+    assert c.stats.total_bytes <= c.max_bytes
+}
+
+test "lru cache 100 rapid chat switches stay strictly within thread and byte budgets" {
+    let c = cache_new(8u64, 2048u64)
+    let payload = "Assistant response payload with meaningful length for budget enforcement."
+    for i in 0..100 {
+        // Two hot chats revisited every 4 switches, interleaved with one-off cold chats:
+        // pure cyclic access over more chats than the budget would never hit under LRU.
+        let tid = if i % 2 == 0 { "th_hot_${i % 4}" } else { "th_cold_${i}" }
+        let look = cache_get(mut c, tid)
+        if !look.hit || look.needs_refresh {
+            let msgs = [
+                make_msg("u_${i}", "user", "Prompt ${i}"),
+                make_msg("a_${i}", "assistant", "${payload} #${i}"),
+            ]
+            cache_put(mut c, tid, (i + 1).to_i64(), "rev-${i + 1}", msgs)
+        }
+        assert c.entries.len() <= 8u64
+        assert c.stats.total_bytes <= 2048u64
+    }
+    assert c.stats.hits > 0u64
+    assert c.stats.evictions > 0u64
+}
+
+test "content-free SSE invalidation nudges mark entries stale without losing cached messages or drafts" {
+    let s = AppState {
+        cache: cache_new(8u64, 4096u64),
+    }
+    cache_put(mut s.cache, "th_alpha", 3, "rev-3", [
+        make_msg("m1", "user", "Check deploy"),
+        make_msg("m2", "assistant", "Build green"),
+    ])
+    cache_set_draft(mut s.cache, "th_alpha", "Follow-up question")
+    let needs_initial = shell_switch_thread(mut s, "th_alpha")
+    assert !needs_initial
+    assert s.active_messages.len() == 2u64
+    assert s.composer_draft == "Follow-up question"
+
+    // Older rev=2 nudge is ignored; newer rev=4 nudge marks entry stale.
+    let old_nudge = "id: 10\nevent: invalidate\ndata: {\"topic\":\"thread:th_alpha\",\"rev\":2}\n\n"
+    assert shell_apply_sse_chunk(mut s, old_nudge) == 0u64
+    assert !cache_get(mut s.cache, "th_alpha").stale
+
+    let new_nudge = "id: 11\nevent: invalidate\ndata: {\"topic\":\"thread:th_alpha\",\"rev\":4}\n\n"
+    assert shell_apply_sse_chunk(mut s, new_nudge) == 1u64
+    assert s.reconnect.last_event_id == "11"
+
+    // Switching back renders stale cached messages immediately AND requests refresh while preserving draft.
+    let needs_refresh = shell_switch_thread(mut s, "th_alpha")
+    assert needs_refresh
+    assert s.active_messages.len() == 2u64
+    assert s.composer_draft == "Follow-up question"
+}
+
+test "cmd+k palette ranks exact prefix > word boundary > subsequence across all item kinds and supports keyboard nav" {
+    let items: Vec<PaletteItem> = palette_builtin_actions()
+    items.push(PaletteItem { id: "c1", title: "Deploy checklist", subtitle: "Release ops", kind: .Chat, action: .OpenThread, target_id: "th_dep" })
+    items.push(PaletteItem { id: "a1", title: "Release Deployer", subtitle: "Agent · working", kind: .Agent, action: .SelectAgent, target_id: "ag_rel" })
+    items.push(PaletteItem { id: "p1", title: "Living Page: Q4 Plan", subtitle: "docs/plan", kind: .LivingPage, action: .OpenPage, target_id: "pg_q4" })
+    items.push(PaletteItem { id: "s1", title: "Side chat: deep dive layout", subtitle: "/btw thread", kind: .SideChat, action: .OpenSideChat, target_id: "sc_1" })
+    items.push(PaletteItem { id: "r1", title: "Daily health routine", subtitle: "09:00 UTC", kind: .Routine, action: .RunRoutine, target_id: "rt_1" })
+
+    let p = PaletteState {}
+    palette_set_catalog(mut p, items.view_of())
+    palette_open(mut p)
+    assert p.open
+
+    // "dep": exact prefix "Deploy checklist" > word boundary "Release Deployer" > subsequence "Side chat: deep dive layout"
+    palette_set_query(mut p, "dep")
+    assert p.results.len() >= 3u64
+    assert p.results[0u64].item.id == "c1"
+    assert p.results[1u64].item.id == "a1"
+    assert p.results[0u64].score > p.results[1u64].score
+    assert p.results[1u64].score > p.results[2u64].score
+
+    // Keyboard navigation wraps cleanly and confirm closes palette.
+    assert p.selected_idx == 0u64
+    palette_move_down(mut p)
+    assert p.selected_idx == 1u64
+    palette_move_up(mut p)
+    assert p.selected_idx == 0u64
+    palette_move_up(mut p)
+    assert p.selected_idx == p.results.len() - 1u64
+    palette_move_down(mut p)
+    assert p.selected_idx == 0u64
+
+    let chosen = palette_confirm(mut p)
+    assert chosen is .Some(_)
+    if chosen is .Some(it) {
+        assert it.id == "c1"
+    }
+    assert !p.open
+    assert p.query.is_empty()
+}
+
+test "sidebar Chats/Activity toggle, /btw side-chat draft recovery, quiet composer default, and zero raw internal IDs" {
+    let s = AppState {}
+    assert s.sidebar is .Chats
+    assert !s.show_model_picker
+
+    let cmds = ui.Cmds.new<Msg>()
+
+    // The sidebar switch toggles cleanly between Chats and Activity.
+    shell_update(mut s, Msg.ToggleSidebar, mut cmds)
+    assert s.sidebar is .Activity
+    shell_update(mut s, Msg.ToggleSidebar, mut cmds)
+    assert s.sidebar is .Chats
+
+    // Open /btw side-chat anchored to (th_a, msg_42), write draft, close, open another anchor, and recover original draft.
+    side_chat_open(mut s.side_chat, "th_a", "msg_42", "Can we benchmark this?")
+    side_chat_set_draft(mut s.side_chat, "Compare Linux vs macOS latency")
+    side_chat_close(mut s.side_chat)
+    assert !s.side_chat.open
+    assert s.side_chat.want_save_draft
+
+    side_chat_open(mut s.side_chat, "th_a", "msg_99", "Other message")
+    assert s.side_chat.draft.is_empty()
+    side_chat_set_draft(mut s.side_chat, "Second side note")
+    side_chat_close(mut s.side_chat)
+
+    side_chat_open(mut s.side_chat, "th_a", "msg_42", "Can we benchmark this?")
+    assert s.side_chat.open
+    assert s.side_chat.draft == "Compare Linux vs macOS latency"
+
+    // Cmd+K opens the palette (and focuses its query field); Enter runs Toggle Activity.
+    shell_update(mut s, Msg.TogglePalette, mut cmds)
+    assert s.palette.open
+    shell_update(mut s, Msg.PaletteQuery { q: "Toggle Activity" }, mut cmds)
+    shell_update(mut s, Msg.PaletteConfirm, mut cmds)
+    assert !s.palette.open
+    assert s.sidebar is .Activity
+
+    // Settings live in the same palette: the theme toggle flips light/dark.
+    assert s.theme is .Dark
+    shell_update(mut s, Msg.TogglePalette, mut cmds)
+    shell_update(mut s, Msg.PaletteQuery { q: "theme" }, mut cmds)
+    assert s.palette.results[0u64].item.kind is .Setting
+    shell_update(mut s, Msg.PaletteConfirm, mut cmds)
+    assert s.theme is .Light
+
+    // Escape closes the innermost surface first (palette, then side chat).
+    shell_update(mut s, Msg.TogglePalette, mut cmds)
+    shell_update(mut s, Msg.Escape, mut cmds)
+    assert !s.palette.open
+    assert s.side_chat.open
+    shell_update(mut s, Msg.Escape, mut cmds)
+    assert !s.side_chat.open
+
+    // Friendly display names never expose raw internal IDs.
+    assert friendly_display_name("th_019abc", "Untitled chat") == "Untitled chat"
+    assert friendly_display_name("ag_7788", "Assistant") == "Assistant"
+    assert friendly_display_name("Release Planning", "Untitled chat") == "Release Planning"
+}
+
+test "voice state machine enforces consent gate, playback interruption, draft-preserving dictation, turn-call, and chat-switch cancel" {
+    let vc = voice_simulated_new(["ship the native shell", "with zero regressions", "next turn command"])
+    assert vc.state is .Idle
+
+    // 1. Dictation without consent enters ConsentNeeded; deny returns to Idle.
+    assert voice_start_dictation(mut vc, "th_1") is .ConsentNeeded
+    voice_deny_consent(mut vc)
+    assert vc.state is .Idle
+
+    // 2. Start read-aloud playback, then start dictation -> stops playback and asks for consent; grant resumes Dictating.
+    assert voice_start_speaking(mut vc, "th_1", "Build is green on main.") is .Speaking
+    assert voice_start_dictation(mut vc, "th_1") is .ConsentNeeded
+    assert vc.speaking_text.is_empty()
+    assert voice_grant_consent(mut vc) is .Dictating
+
+    // 3. Simulated audio chunks accumulate and append to existing composer draft without wiping!
+    assert voice_sim_deliver_next(mut vc) is .Some(_)
+    assert voice_sim_deliver_next(mut vc) is .Some(_)
+    let merged = voice_finish_dictation(mut vc, "Draft:")
+    assert vc.state is .Idle
+    assert merged == "Draft: ship the native shell with zero regressions"
+
+    // 4. Switching chats cancels active dictation and stops playback.
+    assert voice_start_dictation(mut vc, "th_1") is .Dictating
+    voice_ingest_transcript(mut vc, "partial abandoned")
+    voice_on_chat_switch(mut vc, "th_2")
+    assert vc.state is .Idle
+    assert vc.partial_transcript.is_empty()
+    assert vc.active_thread_id == "th_2"
+
+    assert voice_start_speaking(mut vc, "th_2", "Reading reply aloud") is .Speaking
+    voice_on_chat_switch(mut vc, "th_3")
+    assert vc.state is .Idle
+    assert vc.speaking_text.is_empty()
+
+    // 5. Turn-call mode commits turns and cancels cleanly on chat switch.
+    assert voice_start_turn_call(mut vc, "th_3") is .TurnCallActive
+    assert voice_sim_deliver_next(mut vc) is .Some(_)
+    let call_draft = voice_turn_call_commit(mut vc, "Note:")
+    assert call_draft == "Note: next turn command"
+    assert vc.turn_call_turns == 1u64
+    voice_on_chat_switch(mut vc, "th_4")
+    assert vc.state is .Idle
+
+    // 6. Error & recovery + safe ReadAloud.swift argv builder.
+    voice_report_error(mut vc, "mic unavailable")
+    assert vc.state is .Error
+    voice_recover(mut vc)
+    assert vc.state is .Idle
+
+    let speak_args = voice_build_helper_args("speak", "session")
+    assert speak_args.len() == 2u64 && speak_args[0u64] == "--speak"
+    assert speak_args[1u64] == "session"
+    assert voice_build_helper_args("dictate", "session")[0u64] == "--dictate"
+    assert safe_prefix("x€y", 2u64) == "x"
+    assert safe_prefix("x€y", 4u64) == "x€"
+
+}
+
+test "stream reconnect backoff, Last-Event-ID resume, and deterministic retry-history resilience" {
+    let s = AppState {
+        cache: cache_new(6u64, 4096u64),
+    }
+    cache_put(mut s.cache, "th_live", 1, "rev-1", [make_msg("m1", "assistant", "initial")])
+    cache_set_draft(mut s.cache, "th_live", "keep my draft across disconnect")
+
+    // Receive initial connected events with IDs 100 and 101.
+    stream_on_reconnect(mut s.reconnect)
+    let chunk1 = "id: 100\nevent: pulse\ndata: {\"agents_active\":2,\"agents_total\":4,\"pending_approvals\":0}\n\nid: 101\nevent: run_delta\ndata: {\"run_id\":\"r1\",\"delta\":\"working\"}\n\n"
+    let _ = shell_apply_sse_chunk(mut s, chunk1)
+    assert s.reconnect.last_event_id == "101"
+    assert s.reconnect.events_received == 2u64
+
+    // Simulate 7 consecutive disconnects and verify exponential capped backoff + bounded retry history.
+    let expected: [i64; 7] = [500, 1000, 2000, 4000, 8000, 15000, 15000]
+    for i in 0u64..expected.len() {
+        let delay = stream_on_disconnect(mut s.reconnect, "eof_${i}")
+        assert delay == expected[i]
+    }
+    assert !s.reconnect.connected
+    assert s.reconnect.attempt == 7u64
+
+    // Reconnect request carries Last-Event-ID: 101 without CRLF injection.
+    let req = format_sse_request(7777u16, "/api/events", "tok", s.reconnect.last_event_id)
+    assert req.contains("Last-Event-ID: 101\r\n")
+    assert req.contains("Accept: text/event-stream\r\n")
+
+    // On reconnect, backoff resets, reconnect_count increments, cache marks entries stale, draft stays intact.
+    stream_on_reconnect(mut s.reconnect)
+    let _ = cache_mark_all_stale(mut s.cache)
+    assert s.reconnect.connected
+    assert s.reconnect.attempt == 0u64
+    assert s.reconnect.backoff_ms == 500
+    assert s.reconnect.reconnect_count == 1u64
+    assert cache_get(mut s.cache, "th_live").stale
+    assert cache_get_draft(s.cache, "th_live") == "keep my draft across disconnect"
+
+    // Replay missed invalidation event 102 after reconnect.
+    let chunk2 = "id: 102\nevent: invalidate\ndata: {\"topic\":\"thread:th_live\",\"rev\":2}\n\n"
+    assert shell_apply_sse_chunk(mut s, chunk2) == 1u64
+    assert s.reconnect.last_event_id == "102"
+    assert s.reconnect.retry_history.len() == 8u64
+}
+
+
+test "switching chats stops active audio, closes the drawer and isolates drafts and sends" {
+    let s = AppState { voice: voice_simulated_new(["test"]) }
+    s.threads = [ThreadSummary { id: "th_a", title: "First", agent_id: "ag_first" }]
+    let _ = shell_switch_thread(mut s, "th_a")
+    s.composer_draft = "Ask only the first agent"
+    let .Some(body) = chat_send_body(s) else { assert false; return }
+    assert body.contains("ag_first") && body.contains("th_a") && body.contains("\"async\":true")
+    shell_open_side_chat(mut s)
+    side_chat_set_draft(mut s.side_chat, "private note")
+    let _ = voice_start_speaking(mut s.voice, "th_a", "first")
+    let _ = shell_switch_thread(mut s, "th_b")
+    assert s.voice_cmd == "stop" && s.voice.state is .Idle
+    assert !s.side_chat.open && s.side_chat.want_save_draft
+    assert s.composer_draft.is_empty()
+    s.composer_draft = "Second"
+    assert chat_send_body(s) is .None
+    assert cache_get_draft(s.cache, "th_a") == "Ask only the first agent"
+}
+
+
+test "a pending approval can only be decided by the exact card that was displayed" {
+    let s = AppState {}
+    s.shell.approvals = [PendingApproval { id: "apr_1", title: "First" }]
+    assert approval_still_current(s, "apr_1")
+    s.shell.approvals = [PendingApproval { id: "apr_2", title: "Second" }]
+    assert !approval_still_current(s, "apr_1")
+    s.shell.approvals = [PendingApproval { id: "apr_/2", title: "Unsafe" }]
+    assert !approval_still_current(s, "apr_/2")
+}

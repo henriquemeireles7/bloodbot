@@ -1,0 +1,293 @@
+namespace bloodbot_desktop
+
+// Shell flow tests: 100-message reopen latency from the LRU cache, server-revision staleness,
+// side-chat request planning against the daemon's side-chat routes, simulated-audio dictation,
+// and headless light/dark UI states (layout, contrast, Cmd+K focus). No network, GPU, or mic.
+
+const REOPEN_BUDGET_US: i64 = 50000
+
+priv fn flow_msg(i: u64) -> CachedMessage {
+    let role = if i % 2u64 == 0u64 { "user" } else { "assistant" }
+    CachedMessage {
+        id: "m_${i}",
+        role: role,
+        content: "Message ${i}: a realistic paragraph of chat text so the cached transcript has weight.",
+        created_ms: 1700000000000 + i.to_i64(),
+    }
+}
+
+priv fn flow_transcript(n: u64) -> Vec<CachedMessage> {
+    let out: Vec<CachedMessage> = []
+    for i in 0u64..n { out.push(flow_msg(i)) }
+    out
+}
+
+priv fn flow_threads(big_updated_ms: i64) -> Vec<ThreadSummary> {
+    [
+        ThreadSummary { id: "th_big", title: "Launch plan", agent_name: "CEO", updated_ms: big_updated_ms },
+        ThreadSummary { id: "th_small", title: "Standup", agent_name: "Builder", updated_ms: 5 },
+    ]
+}
+
+priv fn pending_after_count(mut cmds: ui.Cmds<Msg>) -> u64 {
+    let n: u64 = 0u64
+    while cmds.pop() is .Some(eff) {
+        if eff is .After { .. } { n += 1u64 }
+    }
+    n
+}
+
+@tag("native")
+test "reopening a cached 100-message chat renders from the LRU cache within budget and syncs behind it" {
+    let s = AppState {}
+    let big = flow_transcript(100u64)
+    cache_put(mut s.cache, "th_big", 10, "rev-10", big.view_of())
+    cache_put(mut s.cache, "th_small", 5, "rev-5", flow_transcript(2u64).view_of())
+    assert shell_apply_threads(mut s, flow_threads(10)) == 0u64
+    assert !shell_switch_thread(mut s, "th_small")
+
+    let elapsed_us: i64 = provide { std.sys.Host } {
+        let t0 = std.sys.Clock.wall().ns
+        let needs_sync = shell_switch_thread(mut s, "th_big")
+        let us = (std.sys.Clock.wall().ns - t0) / 1000i64
+        assert !needs_sync
+        std.sys.Stdio.eprintln("BENCH reopen_100_msgs_us=${us} budget_us=${REOPEN_BUDGET_US}")
+        us
+    }
+    assert elapsed_us < REOPEN_BUDGET_US
+    assert s.active_messages.len() == 100u64
+    assert s.active_messages[99u64].id == "m_99"
+
+    // A fresh cached chat opens without a sync request.
+    let fresh = ui.Cmds.new<Msg>()
+    shell_open_thread(mut s, "th_small", mut fresh)
+    assert pending_after_count(mut fresh) == 0u64
+
+    // The server reports a newer revision: the chat is stale-marked, still painted from cache,
+    // and exactly one SyncActive is scheduled behind the first frame.
+    assert shell_apply_threads(mut s, flow_threads(11)) == 1u64
+    assert shell_apply_threads(mut s, flow_threads(11)) == 0u64
+    let behind = ui.Cmds.new<Msg>()
+    shell_open_thread(mut s, "th_big", mut behind)
+    assert s.active_messages.len() == 100u64
+    assert pending_after_count(mut behind) == 1u64
+}
+
+test "cache_note_server_revision only stale-marks cached chats the server has moved past" {
+    let c = cache_new(4u64, 65536u64)
+    cache_put(mut c, "th_a", 7, "rev-7", flow_transcript(3u64).view_of())
+    assert !cache_note_server_revision(mut c, "th_missing", 99)
+    assert !cache_note_server_revision(mut c, "th_a", 7)
+    assert !cache_note_server_revision(mut c, "th_a", 6)
+    assert cache_note_server_revision(mut c, "th_a", 8)
+    assert !cache_note_server_revision(mut c, "th_a", 9)
+    let look = cache_get(mut c, "th_a")
+    assert look.hit && look.stale && look.needs_refresh
+    assert look.messages.len() == 3u64
+    cache_put(mut c, "th_a", 9, "rev-9", flow_transcript(4u64).view_of())
+    assert !cache_get(mut c, "th_a").stale
+}
+
+test "side chat plans the daemon side-chat routes, resumes the newest chat, and never loses a draft" {
+    let d = SideChatDrawer {}
+    side_chat_open(mut d, "th 1", "msg/7", "Deploy is green")
+    let first = side_chat_take_requests(mut d)
+    assert first.len() == 2u64
+    assert first[0u64].op is .List && first[0u64].method == "GET"
+    assert first[0u64].path == "/api/threads/th%201/side-chats?anchor_message_id=msg%2F7"
+    assert first[1u64].op is .LoadDraft
+    assert first[1u64].path == "/api/threads/th%201/side-chat-draft?anchor_message_id=msg%2F7"
+    assert side_chat_take_requests(mut d).is_empty()
+
+    // Server list is newest-first: resume it and load its messages.
+    side_chat_apply_response(mut d, .List, .Some("[{\"id\":\"sc_2\",\"title\":\"Rollback?\"},{\"id\":\"sc_1\",\"title\":\"Old\"}]"))
+    assert d.active_id == "sc_2" && d.title == "Rollback?"
+    side_chat_apply_response(mut d, .LoadDraft, .Some("{\"content\":\"server draft\"}"))
+    assert d.draft == "server draft"
+    let load = side_chat_take_requests(mut d)
+    assert load.len() == 2u64 && load[0u64].op is .CheckReply && load[0u64].method == "GET"
+    assert load[1u64].op is .LoadMessages
+    assert load[1u64].path == "/api/side-chats/sc_2/messages"
+    side_chat_apply_response(mut d, .LoadMessages, .Some("[{\"role\":\"user\",\"content\":\"q\"},{\"role\":\"assistant\",\"content\":\"a\"}]"))
+    assert d.lines.len() == 2u64 && d.lines[1u64].role == "assistant"
+
+    // An existing side chat posts a message; a failed post restores the draft with an error.
+    side_chat_set_draft(mut d, "follow up")
+    assert side_chat_send(mut d)
+    let post = side_chat_take_requests(mut d)
+    assert post.len() == 1u64 && post[0u64].op is .Post && post[0u64].method == "POST"
+    assert post[0u64].path == "/api/side-chats/sc_2/messages"
+    assert post[0u64].body.contains("\"role\":\"user\"") && post[0u64].body.contains("follow up")
+    side_chat_apply_response(mut d, .Post, .None)
+    assert d.draft == "follow up" && d.in_flight.is_empty() && !d.error.is_empty()
+    assert side_chat_send(mut d)
+    let _ = side_chat_take_requests(mut d)
+    side_chat_apply_response(mut d, .Post, .Some("{\"role\":\"user\",\"content\":\"follow up\"}"))
+    assert d.lines.len() == 3u64 && d.error.is_empty()
+
+    // Closing persists the unsent draft through the draft route.
+    side_chat_set_draft(mut d, "unsent idea")
+    side_chat_close(mut d)
+    let save = side_chat_take_requests(mut d)
+    assert save.len() == 1u64 && save[0u64].op is .SaveDraft && save[0u64].method == "PUT"
+    assert save[0u64].path == "/api/threads/th%201/side-chat-draft"
+    assert save[0u64].body.contains("\"anchor_message_id\":\"msg/7\"") && save[0u64].body.contains("unsent idea")
+
+    // A thread-level side chat with no prior chat creates one via the thread route.
+    let fresh = SideChatDrawer {}
+    side_chat_open(mut fresh, "th_2", "", "Whole conversation")
+    let opened = side_chat_take_requests(mut fresh)
+    assert opened[0u64].path == "/api/threads/th_2/side-chats"
+    side_chat_apply_response(mut fresh, .List, .Some("[]"))
+    side_chat_set_draft(mut fresh, "why?")
+    assert side_chat_send(mut fresh)
+    let create = side_chat_take_requests(mut fresh)
+    assert create.len() == 1u64 && create[0u64].op is .Create
+    assert create[0u64].path == "/api/threads/th_2/side-chats"
+    assert create[0u64].body.contains("\"prompt\":\"why?\"")
+    side_chat_apply_response(mut fresh, .Create, .Some("{\"ok\":true,\"side_chat\":{\"id\":\"sc_9\",\"title\":\"why?\"},\"messages\":[{\"role\":\"user\",\"content\":\"why?\"}]}"))
+    assert fresh.active_id == "sc_9" && fresh.lines.len() == 1u64 && fresh.in_flight.is_empty()
+}
+
+test "side sends request one isolated reply and only poll after acknowledgement" {
+    let d = SideChatDrawer {}
+    side_chat_open(mut d, "th", "m", "Plan")
+    let _ = side_chat_take_requests(mut d)
+    side_chat_set_draft(mut d, "Why?")
+    assert side_chat_send(mut d)
+    let _ = side_chat_take_requests(mut d)
+    side_chat_apply_response(mut d, .Create, .Some("{\"side_chat\":{\"id\":\"sc1\"},\"messages\":[{\"id\":\"q1\",\"side_chat_id\":\"sc1\",\"role\":\"user\",\"content\":\"Why?\"}]}"))
+    let start = side_chat_take_requests(mut d)
+    assert start.len() == 1u64 && start[0u64].op is .StartReply && start[0u64].method == "POST"
+    assert start[0u64].path == "/api/side-chats/sc1/reply" && start[0u64].body.contains("\"message_id\":\"q1\"")
+    assert side_chat_take_requests(mut d).is_empty()
+    side_chat_apply_response(mut d, .StartReply, .Some("{\"id\":\"r1\"}"))
+    side_chat_set_draft(mut d, "Next")
+    assert !side_chat_send(mut d) && d.draft == "Next"
+    d.check_reply = true
+    let check = side_chat_take_requests(mut d)
+    assert check.len() == 1u64 && check[0u64].method == "GET" && check[0u64].op is .CheckReply
+    side_chat_apply_response(mut d, .CheckReply, .Some("{\"ok\":true,\"id\":\"\"}"))
+    let reload = side_chat_take_requests(mut d)
+    assert reload.len() == 1u64 && reload[0u64].op is .LoadMessages
+    assert side_chat_send(mut d)
+    let _ = side_chat_take_requests(mut d)
+    side_chat_apply_response(mut d, .Post, .Some("{\"id\":\"q2\",\"side_chat_id\":\"sc1\",\"role\":\"user\",\"content\":\"Next\"}"))
+    assert side_chat_take_requests(mut d).len() == 1u64
+    side_chat_apply_response(mut d, .StartReply, .None)
+    assert !d.waiting_reply && !d.error.is_empty() && d.draft.is_empty()
+    assert side_chat_take_requests(mut d).is_empty()
+}
+
+test "simulated dictation asks consent once, appends to the draft, and Escape stops read-aloud" {
+    let s = AppState { voice: voice_simulated_new(["ship it", "after review"]) }
+    let cmds = ui.Cmds.new<Msg>()
+    cache_put(mut s.cache, "th_v", 1, "rev-1", [
+        CachedMessage { id: "m1", role: "user", content: "status?" },
+        CachedMessage { id: "m2", role: "assistant", content: "All green." },
+    ])
+    shell_update(mut s, Msg.OpenThread { id: "th_v" }, mut cmds)
+    shell_update(mut s, Msg.ComposerDraft { text: "Plan:" }, mut cmds)
+
+    shell_update(mut s, Msg.StartDictation, mut cmds)
+    assert s.voice.state is .ConsentNeeded && s.voice_cmd.is_empty()
+    shell_update(mut s, Msg.GrantVoiceConsent, mut cmds)
+    assert s.voice.state is .Dictating && s.voice_cmd == "dictate"
+    shell_update(mut s, Msg.VoiceSimStep, mut cmds)
+    shell_update(mut s, Msg.VoiceSimStep, mut cmds)
+    shell_update(mut s, Msg.FinishDictation, mut cmds)
+    assert s.composer_draft == "Plan: ship it after review"
+    assert cache_get_draft(s.cache, "th_v") == "Plan: ship it after review"
+
+    s.voice_cmd = ""
+    shell_update(mut s, Msg.ReadAloud, mut cmds)
+    assert s.voice.state is .Speaking && s.voice_cmd == "speak"
+    assert s.voice.speaking_text == "All green."
+    shell_update(mut s, Msg.Escape, mut cmds)
+    assert s.voice.state is .Idle && s.voice_cmd == "stop"
+}
+
+priv fn flow_on(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    shell_update(mut s, msg, mut cmds)
+    cmds
+}
+
+priv fn flow_state(theme: ui.tokens.Theme) -> AppState {
+    let s = AppState { theme: theme, voice: voice_simulated_new(["hello"]) }
+    s.threads = flow_threads(10)
+    cache_put(mut s.cache, "th_big", 10, "rev-10", flow_transcript(12u64).view_of())
+    let _ = shell_switch_thread(mut s, "th_big")
+    s
+}
+
+priv fn low_contrast_count(w: ui.Scene<Msg>, theme: ui.tokens.Theme) -> u64 {
+    let found: Vec<ui.LayoutFinding> = []
+    ui.lint_contrast(w, ui.ContrastConfig { theme: theme }, mut found)
+    let n: u64 = 0u64
+    for f in found {
+        if f.rule == ui.LayoutRule.LowContrast { n += 1u64 }
+    }
+    n
+}
+
+priv fn has_rect(w: ui.Scene<Msg>, id: ui.Id) -> bool {
+    w.rect_of(id) is .Some(_)
+}
+
+priv fn verify_theme_states(theme: ui.tokens.Theme) {
+    let s = flow_state(theme)
+    let w = ui.Scene.open<Msg>(2048, 1280.0, 900.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let root = ui.key("root")
+    let main_col = root.child("workspace").child("main_col")
+
+    // Default: header, chats sidebar, conversation, footer; no palette.
+    let _ = w.step_with(s, mut sh, text, draw)
+    assert has_rect(w, root.child("hdr")) && has_rect(w, root.child("controls"))
+    assert has_rect(w, main_col.child("chat_main"))
+    assert !has_rect(w, palette_field_id())
+    assert low_contrast_count(w, theme) == 0u64
+
+    // Cmd+K opens the palette and focuses its query field; Ctrl+K closes it again.
+    w.input_with(mut s, .Key { key: .Char { ch: 'k' }, mods: ui.Mods { cmd: true } }, draw, flow_on)
+    let _ = w.step_with(s, mut sh, text, draw)
+    assert s.palette.open
+    assert has_rect(w, palette_field_id()) && has_rect(w, root.child("palette_card"))
+    assert w.focused() == palette_field_id()
+    assert low_contrast_count(w, theme) == 0u64
+    w.input_with(mut s, .Key { key: .Char { ch: 'k' }, mods: ui.Mods { ctrl: true } }, draw, flow_on)
+    let _ = w.step_with(s, mut sh, text, draw)
+    assert !s.palette.open
+
+    // /btw side chat drawer (Cmd+B) next to the conversation.
+    w.input_with(mut s, .Key { key: .Char { ch: 'b' }, mods: ui.Mods { cmd: true } }, draw, flow_on)
+    let _ = w.step_with(s, mut sh, text, draw)
+    assert s.side_chat.open && s.side_chat.anchor_message_id == "m_11"
+    assert has_rect(w, main_col.child("side_card"))
+    assert low_contrast_count(w, theme) == 0u64
+
+    // Microphone consent prompt.
+    ui.dispatch_with(mut w, mut s, Msg.StartDictation, draw, flow_on)
+    let _ = w.step_with(s, mut sh, text, draw)
+    assert s.voice.state is .ConsentNeeded
+    assert low_contrast_count(w, theme) == 0u64
+
+    // Activity sidebar.
+    ui.dispatch_with(mut w, mut s, Msg.ToggleSidebar, draw, flow_on)
+    let _ = w.step_with(s, mut sh, text, draw)
+    assert s.sidebar is .Activity
+    assert has_rect(w, root.child("workspace").child("activity_card"))
+    assert low_contrast_count(w, theme) == 0u64
+}
+
+@tag("native")
+test "headless verify renders dark shell states with clean layout, contrast, and Cmd+K focus" {
+    verify_theme_states(.Dark)
+}
+
+@tag("native")
+test "headless verify renders light shell states with clean layout, contrast, and Cmd+K focus" {
+    verify_theme_states(.Light)
+}

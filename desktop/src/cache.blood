@@ -1,0 +1,290 @@
+namespace bloodbot_desktop
+
+// Bounded conversation LRU cache with byte budget, revision/ETag tracking, content-free SSE
+// invalidation nudges, and unsent composer draft preservation. Reopening a cached chat renders
+// from memory immediately; the daemon refresh runs behind it only when the entry is stale.
+
+const DEFAULT_CACHE_MAX_THREADS: u64 = 24u64
+const DEFAULT_CACHE_MAX_BYTES: u64 = 2_097_152u64
+const MSG_OVERHEAD_BYTES: u64 = 48u64
+
+@derive(Eq, Show)
+pub struct CachedMessage {
+    pub id: str
+    pub role: str
+    pub content: str
+    pub created_ms: i64 = 0
+    pub pinned: bool = false
+}
+
+@derive(Eq, Show)
+pub struct CachedThreadEntry {
+    pub thread_id: str
+    pub revision: i64 = 0
+    pub etag: str = ""
+    pub stale: bool = false
+    pub byte_size: u64 = 0u64
+    pub last_used_seq: u64 = 0u64
+    pub messages: Vec<CachedMessage> = []
+}
+
+@derive(Eq, Show)
+pub struct ThreadDraft {
+    pub thread_id: str
+    pub text: str
+}
+
+@derive(Eq, Show)
+pub struct ThreadCacheStats {
+    pub hits: u64 = 0u64
+    pub misses: u64 = 0u64
+    pub evictions: u64 = 0u64
+    pub invalidations: u64 = 0u64
+    pub total_bytes: u64 = 0u64
+}
+
+pub struct ThreadCache {
+    pub max_threads: u64 = DEFAULT_CACHE_MAX_THREADS
+    pub max_bytes: u64 = DEFAULT_CACHE_MAX_BYTES
+    pub clock: u64 = 0u64
+    pub entries: Vec<CachedThreadEntry> = []
+    pub drafts: Vec<ThreadDraft> = []
+    pub stats: ThreadCacheStats = ThreadCacheStats {}
+}
+
+pub struct CacheLookup {
+    pub hit: bool = false
+    pub stale: bool = false
+    pub needs_refresh: bool = true
+    pub revision: i64 = 0
+    pub etag: str = ""
+    pub messages: Vec<CachedMessage> = []
+}
+
+/// Creates a bounded LRU thread cache with explicit thread-count and byte budgets.
+pub fn cache_new(max_threads: u64, max_bytes: u64) -> ThreadCache {
+    let cap_threads = if max_threads == 0u64 { 1u64 } else { max_threads }
+    let cap_bytes = if max_bytes < 128u64 { 128u64 } else { max_bytes }
+    ThreadCache {
+        max_threads: cap_threads,
+        max_bytes: cap_bytes,
+    }
+}
+
+priv fn measure_message_bytes(m: CachedMessage) -> u64 {
+    MSG_OVERHEAD_BYTES + m.id.len() + m.role.len() + m.content.len()
+}
+
+/// Estimates in-memory footprint in bytes for a transcript slice.
+pub fn cache_measure_messages(msgs: [CachedMessage]) -> u64 {
+    let total: u64 = 0u64
+    for m in msgs {
+        total += measure_message_bytes(m)
+    }
+    total
+}
+
+priv fn clone_messages(msgs: [CachedMessage]) -> Vec<CachedMessage> {
+    let out = Vec.with_capacity<CachedMessage>(msgs.len())
+    for m in msgs { out.push(m.clone()) }
+    out
+}
+
+priv fn find_entry_index(entries: [CachedThreadEntry], thread_id: str) -> Option<u64> {
+    for i in 0u64..entries.len() {
+        if entries[i].thread_id == thread_id { return .Some(i) }
+    }
+    .None
+}
+
+/// Poll metadata without cloning the active transcript just to discard it.
+pub fn cache_needs_sync(c: ThreadCache, thread_id: str) -> bool {
+    let .Some(idx) = find_entry_index(c.entries.view_of(), thread_id) else { return true }
+    c.entries[idx].stale
+}
+
+priv fn trim_messages_to_budget(msgs: [CachedMessage], budget: u64) -> (Vec<CachedMessage>, u64) {
+    let total = cache_measure_messages(msgs)
+    if total <= budget {
+        return (clone_messages(msgs), total)
+    }
+    let used: u64 = 0u64
+    let i = msgs.len()
+    while i > 0u64 {
+        let sz = measure_message_bytes(msgs[i - 1u64])
+        if used + sz > budget { break }
+        used += sz
+        i -= 1u64
+    }
+    (clone_messages(msgs[i..msgs.len()]), used)
+}
+
+priv fn find_lru_evict_index(entries: [CachedThreadEntry], protected_id: str) -> Option<u64> {
+    let found = false
+    let best_idx: u64 = 0u64
+    let best_seq: u64 = 0u64
+    for i in 0u64..entries.len() {
+        if entries[i].thread_id == protected_id { continue }
+        if !found || entries[i].last_used_seq < best_seq {
+            found = true
+            best_idx = i
+            best_seq = entries[i].last_used_seq
+        }
+    }
+    if found { .Some(best_idx) } else { .None }
+}
+
+priv fn enforce_cache_budget(mut c: ThreadCache, protected_id: str) {
+    while c.entries.len() > c.max_threads || c.stats.total_bytes > c.max_bytes {
+        let .Some(evict_idx) = find_lru_evict_index(c.entries.view_of(), protected_id) else {
+            break
+        }
+        c.stats.total_bytes -= c.entries[evict_idx].byte_size
+        let _gone = try c.entries.remove(evict_idx)
+        c.stats.evictions += 1u64
+    }
+}
+
+/// Inserts or refreshes a cached thread transcript, preserving unsent drafts and enforcing LRU budgets.
+pub fn cache_put(mut c: ThreadCache, thread_id: str, revision: i64, etag: str, msgs: [CachedMessage]) {
+    if thread_id.is_empty() { return }
+    c.clock += 1u64
+    let (bounded_msgs, used_bytes) = trim_messages_to_budget(msgs, c.max_bytes)
+    let entry = CachedThreadEntry {
+        thread_id: thread_id.clone(), revision: revision, etag: etag.clone(),
+        byte_size: used_bytes, last_used_seq: c.clock, messages: bounded_msgs,
+    }
+    if find_entry_index(c.entries.view_of(), thread_id) is .Some(idx) {
+        c.stats.total_bytes -= c.entries[idx].byte_size
+        c.entries[idx] = entry
+    } else {
+        c.entries.push(entry)
+    }
+    c.stats.total_bytes += used_bytes
+    enforce_cache_budget(mut c, thread_id)
+}
+
+/// Reads a thread transcript from the LRU cache immediately without HTTP wait.
+pub fn cache_get(mut c: ThreadCache, thread_id: str) -> CacheLookup {
+    if find_entry_index(c.entries.view_of(), thread_id) is .Some(idx) {
+        c.clock += 1u64
+        c.entries[idx].last_used_seq = c.clock
+        c.stats.hits += 1u64
+        let e = c.entries[idx]
+        return CacheLookup {
+            hit: true,
+            stale: e.stale,
+            needs_refresh: e.stale,
+            revision: e.revision,
+            etag: e.etag.clone(),
+            messages: clone_messages(e.messages.view_of()),
+        }
+    }
+    c.stats.misses += 1u64
+    CacheLookup {}
+}
+
+priv fn extract_nudge_thread_id(topic: str) -> str {
+    if topic.starts_with("thread:") { return topic[7u64..topic.len()].clone() }
+    if topic.starts_with("chat:") { return topic[5u64..topic.len()].clone() }
+    topic.clone()
+}
+
+/// Applies a content-free SSE invalidation nudge (`topic`, `rev`) to mark cached entries stale.
+/// Never drops cached messages or unsent composer drafts.
+pub fn cache_invalidate_nudge(mut c: ThreadCache, topic: str, rev: i64) -> bool {
+    let clean = topic.trim()
+    if clean.is_empty() { return false }
+    if clean == "all" || clean == "*" || clean == "threads" || clean == "reconnect" {
+        return cache_mark_all_stale(mut c)
+    }
+    let tid = extract_nudge_thread_id(clean)
+    if find_entry_index(c.entries.view_of(), tid) is .Some(idx) {
+        if rev <= 0 || rev > c.entries[idx].revision {
+            c.entries[idx].stale = true
+            c.stats.invalidations += 1u64
+            return true
+        }
+    }
+    false
+}
+
+/// Compares the daemon's thread `updated_ms` (from `/api/threads`) with the cached revision and
+/// marks the entry stale when the server copy is newer. Returns true when a refetch is needed.
+pub fn cache_note_server_revision(mut c: ThreadCache, thread_id: str, updated_ms: i64) -> bool {
+    let .Some(idx) = find_entry_index(c.entries.view_of(), thread_id) else { return false }
+    if updated_ms <= c.entries[idx].revision || c.entries[idx].stale { return false }
+    c.entries[idx].stale = true
+    c.stats.invalidations += 1u64
+    true
+}
+
+/// Marks all cached transcripts stale (used on window focus or SSE reconnect).
+pub fn cache_mark_all_stale(mut c: ThreadCache) -> bool {
+    let changed = false
+    for i in 0u64..c.entries.len() {
+        if !c.entries[i].stale {
+            c.entries[i].stale = true
+            c.stats.invalidations += 1u64
+            changed = true
+        }
+    }
+    changed
+}
+
+/// Saves an unsent composer draft for a thread (survives LRU evictions and stale refreshes).
+pub fn cache_set_draft(mut c: ThreadCache, thread_id: str, text: str) {
+    if thread_id.is_empty() { return }
+    for i in 0u64..c.drafts.len() {
+        if c.drafts[i].thread_id == thread_id {
+            c.drafts[i].text = text.clone()
+            return
+        }
+    }
+    if text.is_empty() { return }
+    c.drafts.push(ThreadDraft { thread_id: thread_id.clone(), text: text.clone() })
+}
+
+/// Retrieves the preserved unsent composer draft for a thread.
+pub fn cache_get_draft(c: ThreadCache, thread_id: str) -> str {
+    for d in c.drafts {
+        if d.thread_id == thread_id { return d.text.clone() }
+    }
+    ""
+}
+
+priv fn json_msg_str(cur: std.json.Cursor, key: str, fallback: str) -> str {
+    try { cur.str_or(key, fallback)? } catch { std.json.Bad { .. } => fallback.clone() }
+}
+
+priv fn json_msg_i64(cur: std.json.Cursor, key: str, fallback: i64) -> i64 {
+    try { cur.i64_or(key, fallback)? } catch { std.json.Bad { .. } => fallback }
+}
+
+priv fn json_msg_bool(cur: std.json.Cursor, key: str, fallback: bool) -> bool {
+    try { cur.bool_or(key, fallback)? } catch { std.json.Bad { .. } => fallback }
+}
+
+/// Decodes `/api/threads/<id>/messages` JSON array into cached transcript entries.
+pub fn parse_thread_messages_json(body: str) -> Vec<CachedMessage> {
+    let raw = std.bytes.of_str(body)
+    let cur = std.json.Cursor.new(raw.view_of())
+    let out: Vec<CachedMessage> = []
+    let _ok: bool = try {
+        if !(cur.kind()? is .Array) { return out }
+        while cur.next_elem()? is .Some(elem) {
+            let content = json_msg_str(elem, "content", "")
+            let id = json_msg_str(elem, "id", "")
+            if id.is_empty() && content.is_empty() { continue }
+            out.push(CachedMessage {
+                id: id,
+                role: json_msg_str(elem, "role", "assistant"),
+                content: content,
+                created_ms: json_msg_i64(elem, "created_ms", 0),
+                pinned: json_msg_bool(elem, "pinned", false),
+            })
+        }
+        true
+    } catch { std.json.Bad { .. } => false }
+    out
+}

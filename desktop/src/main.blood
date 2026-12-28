@@ -1,30 +1,10 @@
 namespace bloodbot_desktop
 
-// Native Blood GPU desktop shell for BloodBot Mission Control (127.0.0.1:${BLOODBOT_PORT|7777}).
+// Native Blood desktop shell for BloodBot Mission Control (127.0.0.1:${BLOODBOT_PORT|7777}).
+// This file owns the side effects: daemon HTTP, the optional macOS voice helper, and files.
+// State and update rules live in shell.blood, drawing in view.blood.
 
-const VERSION: str = "0.5.0"
-const DEFAULT_DAEMON_PORT: u16 = 7777u16
-const AUTO_SYNC_INTERVAL_MS: i64 = 3000
-
-@derive(Copy, Eq)
-pub enum Msg {
-    Refresh
-    Tick
-    ToggleAuto
-    ApproveTop
-    DenyTop
-    OpenWeb
-    ClearAlerts
-    Quit
-}
-
-pub struct AppState {
-    pub port: u16 = DEFAULT_DAEMON_PORT
-    pub shell: LiveShellState = LiveShellState {}
-    pub auto_refresh: bool = true
-    pub poll_count: i64 = 0
-    pub action_banner: str = ""
-}
+const SIDE_CHAT_MAX_ROUNDS: u64 = 4u64
 
 priv fn resolve_daemon_port() -> u16 needs { std.sys.Env } {
     let raw = (std.sys.Env.var("BLOODBOT_PORT") ?? "").trim().clone()
@@ -37,7 +17,22 @@ priv fn resolve_daemon_port() -> u16 needs { std.sys.Env } {
     if n == 0u64 || n > 65535u64 { DEFAULT_DAEMON_PORT } else { n.to_u16() }
 }
 
-priv fn http_request_body(method: str, port: u16, path: str, body: str) -> Option<str> needs { std.sys.Net, std.sys.Env } {
+priv fn resolve_voice_controller() -> VoiceController needs { std.sys.Env } {
+    let driver = (std.sys.Env.var("BLOODBOT_VOICE_DRIVER") ?? "").trim().clone()
+    if driver == "sim" || driver == "simulated" {
+        return voice_simulated_new(["Check release status", "and ship desktop shell"])
+    }
+    let helper = (std.sys.Env.var("BLOODBOT_VOICE_HELPER") ?? "bloodbot-voice").trim().clone()
+    let tmp = (std.sys.Env.var("TMPDIR") ?? "/tmp").trim().clone()
+    let dir = if tmp.is_empty() { "/tmp" } else { tmp }
+    voice_native_new(helper, dir)
+}
+
+priv fn resolve_theme() -> ui.tokens.Theme needs { std.sys.Env } {
+    if (std.sys.Env.var("BLOODBOT_THEME") ?? "").trim() == "light" { .Light } else { .Dark }
+}
+
+priv fn send_raw_http(port: u16, req_text: str) -> Option<str> needs { std.sys.Net } {
     let addr = std.sys.SocketAddr.V4 {
         ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 },
         port: port,
@@ -50,8 +45,7 @@ priv fn http_request_body(method: str, port: u16, path: str, body: str) -> Optio
     }
     defer std.sys.Net.close_quiet(move fd)
 
-    let tok = std.sys.Env.var("BLOODBOT_API_TOKEN") ?? ""
-    let req_bytes = std.bytes.of_str(format_http_request(method, port, path, tok, body))
+    let req_bytes = std.bytes.of_str(req_text)
     try {
         std.sys.Net.send(fd, req_bytes.view_of())?
     } catch {
@@ -60,11 +54,11 @@ priv fn http_request_body(method: str, port: u16, path: str, body: str) -> Optio
 
     let raw = std.bytes.Bytes.with_capacity(4096)
     loop {
-        if raw.len() >= 262_144u64 { break }
+        if raw.len() >= 4_194_304u64 { return .None }
         let n = try {
             std.sys.Net.recv_upto(fd, mut raw, 8192u64)?
         } catch {
-            std.sys.IoError { .. } => 0u64
+            std.sys.IoError { .. } => return .None
         }
         if n == 0u64 { break }
     }
@@ -81,8 +75,18 @@ priv fn http_request_body(method: str, port: u16, path: str, body: str) -> Optio
     .Some(text[body_start..text.len()].clone())
 }
 
+priv fn http_request_body(method: str, port: u16, path: str, body: str) -> Option<str> needs { std.sys.Net, std.sys.Env } {
+    let tok = std.sys.Env.var("BLOODBOT_API_TOKEN") ?? ""
+    send_raw_http(port, format_http_request(method, port, path, tok, body))
+}
+
 priv fn http_get_body(port: u16, path: str) -> Option<str> needs { std.sys.Net, std.sys.Env } {
     http_request_body("GET", port, path, "")
+}
+
+priv fn http_get_sse_chunk(port: u16, last_event_id: str) -> Option<str> needs { std.sys.Net, std.sys.Env } {
+    let tok = std.sys.Env.var("BLOODBOT_API_TOKEN") ?? ""
+    send_raw_http(port, format_sse_request(port, "/api/events", tok, last_event_id))
 }
 
 priv fn count_json_items(body: str) -> i64 {
@@ -104,38 +108,162 @@ priv fn fetch_active_runs_count(port: u16) -> i64 needs { std.sys.Net, std.sys.E
     0
 }
 
-priv fn load_shell_snapshot(port: u16, move prev_feed: Vec<LiveEventEntry>, move prev_alerts: Vec<DesktopAlert>) -> LiveShellState needs { std.sys.Net, std.sys.Env } {
-    let next = LiveShellState {
-        feed: move prev_feed,
-        unread_alerts: move prev_alerts,
+priv fn thread_updated_ms(threads: [ThreadSummary], thread_id: str) -> i64 {
+    for th in threads {
+        if th.id == thread_id { return th.updated_ms }
     }
-    let .Some(pulse_body) = http_get_body(port, "/api/pulse") else {
-        next.pulse = PulseSnapshot {
+    0
+}
+
+/// Fetches the active chat from the daemon when the cached copy is missing or stale. The
+/// cache revision is the thread's `updated_ms`, so the next thread-list poll can detect changes.
+priv fn sync_active_thread(mut s: AppState) needs { std.sys.Net, std.sys.Env } {
+    if s.active_thread_id.is_empty() { return }
+    if !cache_needs_sync(s.cache, s.active_thread_id) { return }
+    let path = "/api/threads/${url_component(s.active_thread_id)}/messages"
+    let .Some(body) = http_get_body(s.port, path) else { return }
+    let msgs = parse_thread_messages_json(body)
+    let rev = thread_updated_ms(s.threads.view_of(), s.active_thread_id)
+    cache_put(mut s.cache, s.active_thread_id, rev, "rev-${rev}", msgs.view_of())
+    s.active_messages = msgs
+}
+
+priv fn refresh_state(mut s: AppState) needs { std.sys.Net, std.sys.Env } {
+    let prev = s.shell
+    let .Some(pulse_body) = http_get_body(s.port, "/api/pulse") else {
+        let wait_ms = stream_on_disconnect(mut s.reconnect, "daemon_unreachable")
+        s.shell.pulse = PulseSnapshot {
             conn: .Offline,
-            status_line: "bloodbotd v${VERSION} offline on 127.0.0.1:${port} — run: bloodbot serve",
+            status_line: "bloodbotd offline on 127.0.0.1:${s.port} (retry ${wait_ms}ms)",
         }
-        return next
+        s.poll_count += 1
+        return
     }
-    let active_runs = fetch_active_runs_count(port)
-    next.pulse = parse_pulse_json(pulse_body, active_runs, VERSION, port)
-    if http_get_body(port, "/api/agents/status") is .Some(fleet_body) {
+    let was_offline = !s.reconnect.connected
+    stream_on_reconnect(mut s.reconnect)
+    if was_offline {
+        let _ = cache_mark_all_stale(mut s.cache)
+    }
+
+    let next = LiveShellState {
+        feed: move prev.feed.clone(),
+        unread_alerts: move prev.unread_alerts.clone(),
+    }
+    let active_runs = fetch_active_runs_count(s.port)
+    next.pulse = parse_pulse_json(pulse_body, active_runs, VERSION, s.port)
+    if http_get_body(s.port, "/api/agents/status") is .Some(fleet_body) {
         next.fleet = parse_fleet_status_json(fleet_body)
         next.pulse.open_waits = effective_open_waits(next)
     }
-    if http_get_body(port, "/api/approvals?status=pending") is .Some(apr_body) {
+    if http_get_body(s.port, "/api/approvals?status=pending") is .Some(apr_body) {
         next.approvals = parse_pending_approvals_json(apr_body)
     }
-    if http_get_body(port, "/api/events") is .Some(sse_body) {
-        for frame in parse_sse_chunk(sse_body) {
-            apply_live_event(mut next, frame)
+    if http_get_body(s.port, "/api/threads") is .Some(th_body) {
+        let _ = shell_apply_threads(mut s, parse_threads_json(th_body))
+        if s.active_thread_id.is_empty() && !s.threads.is_empty() {
+            let _ = shell_switch_thread(mut s, s.threads[0u64].id.clone())
         }
     }
-    next
+    let new_alerts = detect_new_alerts(prev, next)
+    append_unread_alerts(mut next.unread_alerts, new_alerts.view_of())
+    s.shell = next
+
+    if http_get_sse_chunk(s.port, s.reconnect.last_event_id) is .Some(sse_body) {
+        let _ = shell_apply_sse_chunk(mut s, sse_body)
+    }
+    sync_active_thread(mut s)
+    if s.side_chat.open && s.side_chat.waiting_reply { s.side_chat.check_reply = true }
+    if s.palette.open { shell_rebuild_palette(mut s) }
+    s.poll_count += 1
 }
 
-priv fn decide_top_approval(mut s: AppState, approve: bool) needs { std.sys.Net, std.sys.Env } {
-    if s.shell.approvals.is_empty() {
-        s.action_banner = "No pending approvals to decide"
+@derive(std.Json)
+priv struct NewThreadBody {
+    agent_id: str
+    title: str
+}
+
+priv fn new_chat_agent(s: AppState) -> str {
+    for th in s.threads {
+        if th.id == s.active_thread_id && !th.agent_id.is_empty() { return th.agent_id.clone() }
+    }
+    if !s.shell.fleet.agents.is_empty() { return s.shell.fleet.agents[0u64].id.clone() }
+    if !s.threads.is_empty() { return s.threads[0u64].agent_id.clone() }
+    ""
+}
+
+/// Creates a thread on the daemon (`POST /api/threads`) and opens it.
+priv fn create_chat(mut s: AppState, mut cmds: ui.Cmds<Msg>) needs { std.sys.Net, std.sys.Env } {
+    let agent = new_chat_agent(s)
+    if agent.is_empty() {
+        s.action_banner = "No agent available yet for a new chat"
+        return
+    }
+    let body = std.json.encode(NewThreadBody { agent_id: agent.clone(), title: "New chat" })
+    let .Some(resp) = http_request_body("POST", s.port, "/api/threads", body) else {
+        s.action_banner = "Could not create a chat (daemon unreachable)"
+        return
+    }
+    let created = parse_threads_json("[${resp}]")
+    if created.is_empty() { return }
+    let id = created[0u64].id.clone()
+    let next: Vec<ThreadSummary> = [created[0u64].clone()]
+    for old in s.threads { next.push(old.clone()) }
+    s.threads = next
+    shell_open_thread(mut s, id, mut cmds)
+    s.action_banner = "Started new chat"
+}
+
+/// Drains the side-chat drawer's pending daemon requests. Each response may queue a follow-up
+/// (list -> messages), so this runs a few bounded rounds.
+priv fn pump_side_chat(mut s: AppState) needs { std.sys.Net, std.sys.Env } {
+    for _round in 0u64..SIDE_CHAT_MAX_ROUNDS {
+        let reqs = side_chat_take_requests(mut s.side_chat)
+        if reqs.is_empty() { return }
+        for r in reqs {
+            let body = http_request_body(r.method, s.port, r.path, r.body)
+            side_chat_apply_response(mut s.side_chat, r.op, body)
+        }
+    }
+}
+
+/// Runs the helper action queued by the shell. A missing helper (Linux, or not built on macOS)
+/// becomes a visible voice error instead of a silent no-op.
+priv fn pump_voice(mut s: AppState) needs { std.sys.Fs, std.sys.Process } {
+    if s.voice_cmd.is_empty() {
+        if s.voice.driver is .NativeMacOS && s.voice.state is .Speaking {
+            let exists = try { std.sys.Fs.exists(s.voice.transcript_path)? } catch { std.sys.IoError { .. } => false }
+            if !exists { voice_stop_speaking(mut s.voice); s.voice.transcript_path = "" }
+        }
+        return
+    }
+    let action = s.voice_cmd.clone()
+    s.voice_cmd = ""
+    if !voice_dispatch_helper(mut s.voice, action) {
+        voice_report_error(mut s.voice, "Voice helper unavailable (macOS only: run desktop/build-voice.sh)")
+    }
+}
+
+/// Reads the latest transcript, then unlinks the session file to stop the helper.
+priv fn finish_dictation(mut s: AppState) needs { std.sys.Fs, std.sys.Process } {
+    if s.voice.driver is .NativeMacOS && s.voice.state is .Dictating {
+        let path = s.voice.transcript_path.clone()
+        if !path.is_empty() {
+            let text = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+            voice_ingest_transcript(mut s.voice, text)
+            stop_voice_helper(mut s.voice)
+            if text.trim().is_empty() {
+                voice_report_error(mut s.voice, "No speech received. Check microphone and on-device speech permissions.")
+                return
+            }
+        }
+    }
+    shell_finish_dictation(mut s)
+}
+
+priv fn decide_top_approval(mut s: AppState, id: str, approve: bool) needs { std.sys.Net, std.sys.Env } {
+    if !approval_still_current(s, id) {
+        s.action_banner = "Approval changed. Review the current request."
         return
     }
     let top = s.shell.approvals[0u64]
@@ -145,7 +273,7 @@ priv fn decide_top_approval(mut s: AppState, approve: bool) needs { std.sys.Net,
         s.action_banner = "${verb}: ${top.title}"
         refresh_state(mut s)
     } else {
-        s.action_banner = "Failed to send ${verb} for ${top.id}"
+        s.action_banner = "Failed to send ${verb}"
     }
 }
 
@@ -153,220 +281,57 @@ priv fn open_mission_control(port: u16) -> str needs { std.sys.Fs, std.sys.Proce
     let url = "http://127.0.0.1:${port}"
     let is_mac = try { std.sys.Fs.exists("/System/Library/CoreServices/SystemVersion.plist")? } catch { std.sys.IoError { .. } => false }
     let launcher = if is_mac { "open" } else { "xdg-open" }
-    let cmd = std.sys.argv_command([launcher, url.clone()])
-    let opts = std.sys.SpawnOptions {
-        stdin: std.sys.StdinMode.Null,
-        stdout: std.sys.Stream.Null,
-        stderr: std.sys.Stream.Null,
-        own_group: true,
-        reset_sigpipe: true,
-        detached: true,
-    }
-    let ok = try {
-        let child = std.sys.spawn_io(cmd, opts)?
-        match move std.sys.IoChild.detach(move child) {
-            .Ok(_) => true
-            .Err(std.sys.IoDetachError { child: c, .. }) => { std.sys.IoChild.abort(move c); false }
-        }
-    } catch { std.sys.IoError { .. } => false }
+    let ok = spawn_desktop_helper([launcher, url.clone()])
     if ok { "Opened ${url}" } else { "Open ${url} in your browser" }
 }
 
-priv fn refresh_state(mut s: AppState) needs { std.sys.Net, std.sys.Env } {
-    let prev = s.shell
-    let next = load_shell_snapshot(s.port, move prev.feed.clone(), move prev.unread_alerts.clone())
-    let new_alerts = detect_new_alerts(prev, next)
-    append_unread_alerts(mut next.unread_alerts, new_alerts.view_of())
-    s.shell = next
-    s.poll_count += 1
-}
-
-priv fn text_primary<Msg>(mut v: ui.View<Msg>, t: ui.Theme, size: f32, face: u8) -> ui.StyleId {
-    v.style(ui.Style.plain().with_font(ui.Font.sized(size, face)).with_color(t.text))
-}
-
-priv fn text_muted<Msg>(mut v: ui.View<Msg>, t: ui.Theme, size: f32) -> ui.StyleId {
-    v.style(ui.Style.plain().with_font(ui.Font.sized(size, ui.FACE_REGULAR)).with_color(t.muted))
-}
-
-priv fn stat_card(mut v: ui.View<Msg>, t: ui.Theme, key: str, label: str, value: str) {
-    let lbl_st = text_muted(mut v, t, 11.5)
-    let val_st = text_primary(mut v, t, 18.0, ui.FACE_SEMIBOLD)
-    ui.kit.card_toned(mut v, key, .Default, .Dark) { mut v =>
-        v.text("${key}_lbl", label, lbl_st)
-        v.text("${key}_val", value, val_st)
+priv fn send_chat(mut s: AppState) needs { std.sys.Net, std.sys.Env } {
+    let .Some(body) = chat_send_body(s) else {
+        s.action_banner = "Open a chat and enter a message first"
+        return
     }
-}
-
-priv fn draw_header(s: AppState, t: ui.Theme, mut v: ui.View<Msg>) {
-    let title_st = text_primary(mut v, t, 18.0, ui.FACE_SEMIBOLD)
-    let badge_total = dock_badge_count(s.shell)
-    let (conn_label, conn_tone) = match s.shell.pulse.conn {
-        ConnectionState.Connected => ("Live", ui.kit.BadgeTone.Ok)
-        ConnectionState.Connecting => ("Connecting", ui.kit.BadgeTone.Warn)
-        ConnectionState.Offline => ("Offline", ui.kit.BadgeTone.Danger)
+    let .Some(_) = http_request_body("POST", s.port, "/api/chat/send", body) else {
+        s.action_banner = "Delivery unconfirmed. Draft kept. Check the chat before retrying."
+        return
     }
-    let badge_tone: ui.kit.BadgeTone = if badge_total > 0 { .Accent } else { .Neutral }
-
-    v.row("hdr", ui.Box { gap: 10.0, align: .Center }) { mut v =>
-        v.text("brand", "BloodBot v${VERSION} Mission Control", title_st)
-        ui.kit.badge(mut v, "conn_badge", conn_label, conn_tone, .Dark)
-        ui.kit.badge(mut v, "dock_badge", "Dock Badge: ${badge_total}", badge_tone, .Dark)
-        ui.kit.button(mut v, "refresh", "Refresh", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, Msg.Refresh)
-        ui.kit.button(mut v, "open_web", "Open Mission Control", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, .Dark, Msg.OpenWeb)
-        ui.kit.button(mut v, "quit", "Quit", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, Msg.Quit)
-    }
+    s.composer_draft = ""
+    cache_set_draft(mut s.cache, s.active_thread_id, "")
+    let _ = cache_invalidate_nudge(mut s.cache, "thread:${s.active_thread_id}", 0)
+    s.action_banner = "Message sent"
+    sync_active_thread(mut s)
 }
 
-priv fn draw_kpis(s: AppState, t: ui.Theme, mut v: ui.View<Msg>) {
-    let p = s.shell.pulse
-    let waits = effective_open_waits(s.shell)
-    v.row("kpis", ui.Box { gap: 12.0 }) { mut v =>
-        stat_card(mut v, t, "kpi_agents", "Agents Active", "${p.agents_active} / ${p.agents_total}")
-        stat_card(mut v, t, "kpi_runs", "Active Runs", "${p.active_runs} running")
-        stat_card(mut v, t, "kpi_tasks", "Work Board", "${p.open_tasks} open · ${p.in_progress_tasks} active")
-        stat_card(mut v, t, "kpi_approvals", "Needs You", "${p.pending_approvals} pending")
-        stat_card(mut v, t, "kpi_waits", "Waits & Turns", "${waits} waits · ${p.total_turns} turns")
-    }
-}
-
-priv fn draw_approvals_bar(s: AppState, t: ui.Theme, mut v: ui.View<Msg>) {
-    let body_st = text_primary(mut v, t, 13.0, ui.FACE_MEDIUM)
-    let sub_st = text_muted(mut v, t, 12.0)
-    let count = s.shell.approvals.len()
-    ui.kit.card_titled(mut v, "approvals_card", "Pending Approvals (${count})", "Approve or deny queued actions directly from the native shell", .Elevated, .Dark) { mut v =>
-        if count == 0u64 {
-            v.text("apr_empty", "All clear — zero approvals waiting for founder input.", sub_st)
-        } else {
-            let top = s.shell.approvals[0u64]
-            let who = if top.agent_id.is_empty() { "fleet" } else { top.agent_id }
-            v.row("apr_top", ui.Box { gap: 10.0, align: .Center }) { mut v =>
-                ui.kit.badge(mut v, "apr_risk", top.risk, .Warn, .Dark)
-                v.text("apr_title", "${who}: ${top.title}", body_st)
-                ui.kit.button(mut v, "apr_ok", "Approve", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, .Dark, Msg.ApproveTop)
-                ui.kit.button(mut v, "apr_deny", "Deny", ui.kit.ButtonStyle { kind: .Danger, size: .Sm }, .Dark, Msg.DenyTop)
-            }
-            if count > 1u64 {
-                v.text("apr_more", "+ ${count - 1u64} more pending approval(s)", sub_st)
-            }
-        }
-    }
-}
-
-priv fn status_badge_tone(status: str) -> ui.kit.BadgeTone {
-    if status == "working" || status == "running" { return .Ok }
-    if status == "paused" { return .Warn }
-    .Neutral
-}
-
-priv fn draw_fleet_panel(s: AppState, t: ui.Theme, mut v: ui.View<Msg>) {
-    let f = s.shell.fleet
-    let row_st = text_primary(mut v, t, 12.5, ui.FACE_MEDIUM)
-    let meta_st = text_muted(mut v, t, 11.5)
-    let subtitle = "${f.working} working · ${f.idle} idle · ${f.paused} paused · ${f.queued_messages} queued · ${f.open_waits} waits"
-    ui.kit.card_titled(mut v, "fleet_card", "Live Fleet Status", subtitle, .Default, .Dark) { mut v =>
-        if f.agents.is_empty() {
-            v.text("fleet_empty", "No agent status rows yet (waiting for /api/agents/status).", meta_st)
-        } else {
-            let shown = std.num.min<u64>(f.agents.len(), 6u64)
-            for i in 0u64..shown {
-                let ag = f.agents[i]
-                let extra = "${ag.provider} · q=${ag.queued_messages} · waits=${ag.open_waits}"
-                v.row_at("ag", i, ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                    ui.kit.badge(mut v, "st", ag.status, status_badge_tone(ag.status), .Dark)
-                    v.text("name", ag.name, row_st)
-                    v.text("meta", extra, meta_st)
-                }
-            }
-        }
-    }
-}
-
-priv fn draw_stream_panel(s: AppState, t: ui.Theme, mut v: ui.View<Msg>) {
-    let row_st = text_primary(mut v, t, 12.0, ui.FACE_REGULAR)
-    let meta_st = text_muted(mut v, t, 11.5)
-    let alert_count = s.shell.unread_alerts.len()
-    ui.kit.card_titled(mut v, "stream_card", "Live SSE Feed & Native Alerts", "${s.shell.feed.len()} event(s) · ${alert_count} alert(s) · poll #${s.poll_count}", .Default, .Dark) { mut v =>
-        if alert_count > 0u64 {
-            let last_a = s.shell.unread_alerts[alert_count - 1u64]
-            v.row("alert_bar", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                ui.kit.badge(mut v, "alert_tag", last_a.title, .Accent, .Dark)
-                v.text("alert_body", last_a.body, row_st)
-                ui.kit.button(mut v, "clear_alerts", "Dismiss", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, Msg.ClearAlerts)
-            }
-        }
-        if s.shell.feed.is_empty() {
-            v.text("feed_empty", "Listening for pulse, run_delta, run_done, approval, and wait_woken events...", meta_st)
-        } else {
-            let start = if s.shell.feed.len() > 5u64 { s.shell.feed.len() - 5u64 } else { 0u64 }
-            for i in start..s.shell.feed.len() {
-                let ev = s.shell.feed[i]
-                v.row_at("ev", i, ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                    ui.kit.badge(mut v, "kind", ev.kind, .Link, .Dark)
-                    v.text("sum", ev.summary, row_st)
-                }
-            }
-        }
-    }
-}
-
-priv fn draw(s: AppState, mut v: ui.View<Msg>) {
-    let t = ui.Theme.dark()
-    let bg_st = v.style(ui.Style.plain().with_bg(t.bg).with_pad_all(18.0))
-    let meta_st = text_muted(mut v, t, 11.5)
-    let p = s.shell.pulse
-    let footer_note = if s.action_banner.is_empty() { p.status_line } else { "${s.action_banner}  ·  ${p.status_line}" }
-
-    v.col("root", ui.Box { gap: 14.0, style: bg_st }) { mut v =>
-        draw_header(s, t, mut v)
-        draw_kpis(s, t, mut v)
-        draw_approvals_bar(s, t, mut v)
-        v.row("panels", ui.Box { gap: 12.0 }) { mut v =>
-            draw_fleet_panel(s, t, mut v)
-            draw_stream_panel(s, t, mut v)
-        }
-        ui.kit.divider_h(mut v, "foot_div", .Dark)
-        v.row("controls", ui.Box { gap: 12.0, align: .Center }) { mut v =>
-            ui.kit.switch_compact(mut v, "auto_sw", "Live Auto-Sync", s.auto_refresh, Msg.ToggleAuto, .Dark)
-            v.text("status_line", footer_note, meta_st)
-        }
-    }
-}
-
-priv fn handle_msg(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Net, std.sys.Env, std.sys.Process } {
-    match move msg {
+priv fn handle_msg(mut s: AppState, msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Net, std.sys.Env, std.sys.Process } {
+    match msg {
         Msg.Refresh => refresh_state(mut s)
         Msg.Tick => {
-            if s.auto_refresh {
-                refresh_state(mut s)
-                cmds.after(std.time.millis(AUTO_SYNC_INTERVAL_MS), Msg.Tick)
-            }
+            s.tick_armed = false
+            if s.auto_refresh { refresh_state(mut s) }
         }
-        Msg.ToggleAuto => {
-            s.auto_refresh = !s.auto_refresh
-            if s.auto_refresh {
-                cmds.after(std.time.millis(AUTO_SYNC_INTERVAL_MS), Msg.Tick)
-            }
-        }
-        Msg.ApproveTop => decide_top_approval(mut s, true)
-        Msg.DenyTop => decide_top_approval(mut s, false)
+        Msg.SyncActive => sync_active_thread(mut s)
+        Msg.SendChat => send_chat(mut s)
+        Msg.NewChat => create_chat(mut s, mut cmds)
+        Msg.FinishDictation => finish_dictation(mut s)
+        Msg.DecideApproval { id, approve } => decide_top_approval(mut s, id, approve)
         Msg.OpenWeb => { s.action_banner = open_mission_control(s.port) }
-        Msg.ClearAlerts => { s.shell.unread_alerts = [] }
-        Msg.Quit => cmds.quit()
+        Msg.Quit => { stop_voice_helper(mut s.voice); cmds.quit() }
+        _ => shell_update(mut s, msg, mut cmds)
     }
+    pump_side_chat(mut s)
+    pump_voice(mut s)
+    shell_arm_tick(mut s, mut cmds)
 }
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Env, std.sys.Process } {
-    let port = resolve_daemon_port()
     let initial = AppState {
-        port: port,
-        shell: load_shell_snapshot(port, move [], move []),
-        auto_refresh: true,
-        poll_count: 1,
+        port: resolve_daemon_port(),
+        theme: resolve_theme(),
+        voice: resolve_voice_controller(),
     }
+    refresh_state(mut initial)
     provide { ui.WindowHost } {
         ui.app.run("BloodBot v${VERSION} Mission Control", 1120.0, 740.0, move initial, draw, { mut s, move msg, mut cmds =>
-            handle_msg(mut s, move msg, mut cmds)
+            handle_msg(mut s, msg, mut cmds)
         })
     }
 }

@@ -17,6 +17,33 @@ pub enum ConnectionState {
 pub struct SseFrame {
     pub event: str = "message"
     pub data: str = ""
+    pub id: str = ""
+}
+
+@derive(Eq, Show)
+pub struct SseInvalidation {
+    pub topic: str
+    pub rev: i64 = 0
+}
+
+@derive(Eq, Show)
+pub struct ThreadSummary {
+    pub id: str
+    pub title: str
+    pub agent_id: str = ""
+    pub agent_name: str = ""
+    pub updated_ms: i64 = 0
+    pub unread: i64 = 0
+}
+
+pub struct StreamReconnectState {
+    pub connected: bool = false
+    pub attempt: u64 = 0u64
+    pub last_event_id: str = ""
+    pub backoff_ms: i64 = 500
+    pub reconnect_count: u64 = 0u64
+    pub events_received: u64 = 0u64
+    pub retry_history: Vec<str> = []
 }
 
 @derive(Eq, Show)
@@ -134,7 +161,7 @@ priv fn push_sse_data(mut has_data: bool, mut first_data: str, mut multi_buf: st
     }
 }
 
-priv fn flush_sse_single(mut out: Vec<SseFrame>, ev_name: str, has_data: bool, first_data: str, is_multi: bool, mut multi_buf: std.text.Builder) {
+priv fn flush_sse_single(mut out: Vec<SseFrame>, ev_name: str, ev_id: str, has_data: bool, first_data: str, is_multi: bool, mut multi_buf: std.text.Builder) {
     if !has_data { return }
     let kind = if ev_name.is_empty() { "message" } else { ev_name.clone() }
     let payload = if is_multi {
@@ -144,15 +171,16 @@ priv fn flush_sse_single(mut out: Vec<SseFrame>, ev_name: str, has_data: bool, f
     } else {
         first_data.clone()
     }
-    out.push(SseFrame { event: kind, data: payload })
+    out.push(SseFrame { event: kind, data: payload, id: ev_id.clone() })
 }
 
-/// Parses an HTTP SSE chunk into structured `SseFrame { event, data }` frames
+/// Parses an HTTP SSE chunk into structured `SseFrame { event, data, id }` frames
 /// in a single linear pass over bytes (zero `.replace`/`.split` overhead).
 pub fn parse_sse_chunk(chunk: str) -> Vec<SseFrame> {
     let out: Vec<SseFrame> = []
     let n = chunk.len()
     let ev_name: str = ""
+    let ev_id: str = ""
     let has_data = false
     let first_data: str = ""
     let is_multi = false
@@ -167,16 +195,19 @@ pub fn parse_sse_chunk(chunk: str) -> Vec<SseFrame> {
         let line = chunk[pos..end]
         if line.is_empty() {
             if has_data {
-                flush_sse_single(mut out, ev_name, has_data, first_data, is_multi, mut multi_buf)
+                flush_sse_single(mut out, ev_name, ev_id, has_data, first_data, is_multi, mut multi_buf)
                 has_data = false
                 first_data = ""
                 is_multi = false
             }
             ev_name = ""
+            ev_id = ""
         } else if line.byte(0u64) == ':' {
             // Comment / heartbeat line; ignored per EventSource spec.
         } else if line.starts_with("event:") {
             ev_name = trim_after_colon(line, 6u64).trim().clone()
+        } else if line.starts_with("id:") {
+            ev_id = trim_after_colon(line, 3u64).trim().clone()
         } else if line.starts_with("data:") {
             push_sse_data(mut has_data, mut first_data, mut multi_buf, mut is_multi, move trim_after_colon(line, 5u64))
         }
@@ -188,7 +219,7 @@ pub fn parse_sse_chunk(chunk: str) -> Vec<SseFrame> {
         }
     }
     if has_data {
-        flush_sse_single(mut out, ev_name, has_data, first_data, is_multi, mut multi_buf)
+        flush_sse_single(mut out, ev_name, ev_id, has_data, first_data, is_multi, mut multi_buf)
     }
     out
 }
@@ -572,4 +603,137 @@ pub fn format_http_request(method: str, port: u16, path: str, token: str, body: 
         "Content-Type: application/json\r\nContent-Length: ${body.len()}\r\n"
     }
     "${clean_method} ${clean_path} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n${auth_hdr}${body_hdr}Connection: close\r\n\r\n${body}"
+}
+
+/// Builds a sanitized SSE request carrying `Last-Event-ID` for lossless reconnects.
+pub fn format_sse_request(port: u16, path: str, token: str, last_event_id: str) -> str {
+    let clean_path = strip_ctl(path).trim().clone()
+    let clean_tok = strip_ctl(token).trim().clone()
+    let clean_eid = strip_ctl(last_event_id).trim().clone()
+    let auth_hdr = if clean_tok.is_empty() { "" } else { "Authorization: Bearer ${clean_tok}\r\n" }
+    let eid_hdr = if clean_eid.is_empty() { "" } else { "Last-Event-ID: ${clean_eid}\r\n" }
+    "GET ${clean_path} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAccept: text/event-stream\r\n${auth_hdr}${eid_hdr}Connection: close\r\n\r\n"
+}
+
+priv fn looks_like_internal_id(s: str) -> bool {
+    let clean = s.trim()
+    if clean.is_empty() { return true }
+    clean.starts_with("ag_") || clean.starts_with("th_") || clean.starts_with("msg_")
+        || clean.starts_with("run_") || clean.starts_with("apr_") || clean.starts_with("w_")
+        || clean.starts_with("sc_") || clean.starts_with("pg_") || clean.starts_with("rt_")
+}
+
+/// Returns a clean user-facing label and never leaks raw internal IDs on screen.
+pub fn friendly_display_name(raw: str, fallback: str) -> str {
+    let clean = strip_ctl(raw).trim().clone()
+    if looks_like_internal_id(clean) { return fallback.clone() }
+    clean
+}
+
+/// Parses `/api/threads` JSON array into user-friendly `ThreadSummary` rows.
+pub fn parse_threads_json(body: str) -> Vec<ThreadSummary> {
+    let raw = std.bytes.of_str(body)
+    let cur = std.json.Cursor.new(raw.view_of())
+    let out: Vec<ThreadSummary> = []
+    let _ok: bool = try {
+        if !(cur.kind()? is .Array) { return out }
+        while cur.next_elem()? is .Some(elem) {
+            let id = json_str(elem, "id", "")
+            if id.is_empty() { continue }
+            let raw_title = json_str(elem, "title", "")
+            let agent_id = json_str(elem, "agent_id", "")
+            let raw_agent = json_str(elem, "agent_name", agent_id)
+            out.push(ThreadSummary {
+                id: id,
+                title: friendly_display_name(raw_title, "Untitled chat"),
+                agent_id: agent_id,
+                agent_name: friendly_display_name(raw_agent, "Assistant"),
+                updated_ms: json_i64(elem, "updated_ms", 0),
+                unread: clamp_nonneg(json_i64(elem, "unread", 0)),
+            })
+        }
+        true
+    } catch { std.json.Bad { .. } => false }
+    out
+}
+
+/// Decodes content-free SSE invalidation nudges (`invalidate`, `nudge`, `sync`)
+/// carrying `topic` (or `thread_id`) and monotonic `rev`.
+pub fn stream_parse_invalidation(frame: SseFrame) -> Option<SseInvalidation> {
+    if frame.event != "invalidate" && frame.event != "nudge" && frame.event != "sync" {
+        return .None
+    }
+    let raw = std.bytes.of_str(frame.data)
+    let cur = std.json.Cursor.new(raw.view_of())
+    let topic = json_str(cur, "topic", "")
+    let tid = json_str(cur, "thread_id", "")
+    let rev = clamp_nonneg(json_i64(cur, "rev", 0))
+    let resolved = if !topic.is_empty() {
+        topic
+    } else if !tid.is_empty() {
+        "thread:${tid}"
+    } else {
+        ""
+    }
+    if resolved.is_empty() { return .None }
+    .Some(SseInvalidation { topic: strip_ctl(resolved), rev: rev })
+}
+
+/// Exponential capped reconnect backoff (500ms -> 1s -> 2s -> 4s -> 8s -> 15s cap).
+pub fn stream_next_backoff_ms(attempt: u64) -> i64 {
+    if attempt == 0u64 { return 500 }
+    if attempt == 1u64 { return 1000 }
+    if attempt == 2u64 { return 2000 }
+    if attempt == 3u64 { return 4000 }
+    if attempt == 4u64 { return 8000 }
+    15000
+}
+
+priv fn push_retry_log(mut rs: StreamReconnectState, entry: str) {
+    rs.retry_history.push(entry.clone())
+    if rs.retry_history.len() > MAX_FEED_ITEMS {
+        let trimmed: Vec<str> = []
+        let start = rs.retry_history.len() - MAX_FEED_ITEMS
+        for i in start..rs.retry_history.len() {
+            trimmed.push(rs.retry_history[i].clone())
+        }
+        rs.retry_history = trimmed
+    }
+}
+
+/// Records an SSE disconnect and returns the next capped reconnect delay in milliseconds.
+pub fn stream_on_disconnect(mut rs: StreamReconnectState, reason: str) -> i64 {
+    rs.connected = false
+    let delay = stream_next_backoff_ms(rs.attempt)
+    rs.backoff_ms = delay
+    rs.attempt += 1u64
+    let clean = strip_ctl(reason)
+    push_retry_log(mut rs, "disconnect#${rs.attempt}:${clean}:wait=${delay}ms")
+    delay
+}
+
+/// Marks the SSE stream reconnected, resetting retry backoff while recording reconnect history.
+pub fn stream_on_reconnect(mut rs: StreamReconnectState) {
+    let was_down = !rs.connected && rs.attempt > 0u64
+    rs.connected = true
+    rs.attempt = 0u64
+    rs.backoff_ms = 500
+    if was_down {
+        rs.reconnect_count += 1u64
+        push_retry_log(mut rs, "reconnected#${rs.reconnect_count}:after=${rs.last_event_id}")
+    }
+}
+
+/// Applies an SSE frame with `Last-Event-ID` tracking and content-free invalidation extraction.
+pub fn stream_apply_frame(mut st: LiveShellState, mut rs: StreamReconnectState, frame: SseFrame) -> Option<SseInvalidation> {
+    rs.events_received += 1u64
+    if !frame.id.is_empty() {
+        rs.last_event_id = strip_ctl(frame.id)
+    }
+    if stream_parse_invalidation(frame) is .Some(inv) {
+        push_feed(mut st.feed, "invalidate", "${inv.topic} (rev ${inv.rev})")
+        return .Some(inv)
+    }
+    apply_live_event(mut st, frame)
+    .None
 }

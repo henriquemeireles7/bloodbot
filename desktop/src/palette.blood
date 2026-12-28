@@ -1,0 +1,354 @@
+namespace bloodbot_desktop
+
+// Cmd+K Command Palette: deterministic fuzzy/prefix matcher ranking chats, agents,
+// living pages, side chats, routines, quick actions, and settings, plus keyboard navigation state.
+
+const MAX_PALETTE_RESULTS: u64 = 8u64
+
+@derive(Copy, Eq, Show)
+pub enum PaletteKind {
+    Chat
+    Agent
+    LivingPage
+    SideChat
+    Routine
+    Action
+    Setting
+}
+
+@derive(Copy, Eq, Show)
+pub enum PaletteAction {
+    None
+    NewChat
+    ToggleActivity
+    StartSideChat
+    OpenApprovals
+    StartDictation
+    ReadAloud
+    OpenThread
+    SelectAgent
+    OpenPage
+    OpenSideChat
+    RunRoutine
+    ToggleTheme
+    ToggleLiveSync
+}
+
+@derive(Eq, Show)
+pub struct PaletteItem {
+    pub id: str
+    pub title: str
+    pub subtitle: str = ""
+    pub kind: PaletteKind
+    pub action: PaletteAction = .None
+    pub target_id: str = ""
+    pub priority: i64 = 0
+}
+
+@derive(Eq, Show)
+pub struct PaletteMatch {
+    pub item: PaletteItem
+    pub score: i64
+}
+
+pub struct PaletteState {
+    pub open: bool = false
+    pub query: str = ""
+    pub selected_idx: u64 = 0u64
+    pub catalog: Vec<PaletteItem> = []
+    pub results: Vec<PaletteMatch> = []
+}
+
+/// Human-friendly display label for a palette item kind (never exposes raw internal IDs).
+pub fn palette_kind_label(kind: PaletteKind) -> str {
+    match kind {
+        PaletteKind.Chat => "Chat"
+        PaletteKind.Agent => "Agent"
+        PaletteKind.LivingPage => "Page"
+        PaletteKind.SideChat => "Side chat"
+        PaletteKind.Routine => "Routine"
+        PaletteKind.Action => "Action"
+        PaletteKind.Setting => "Setting"
+    }
+}
+
+/// Standard quick actions always available in the Cmd+K palette.
+pub fn palette_builtin_actions() -> Vec<PaletteItem> {
+    [
+        PaletteItem {
+            id: "act_new_chat",
+            title: "New chat",
+            subtitle: "Start a fresh conversation",
+            kind: .Action,
+            action: .NewChat,
+            priority: 40,
+        },
+        PaletteItem {
+            id: "act_toggle_activity",
+            title: "Toggle Activity",
+            subtitle: "Switch sidebar between Chats and Activity",
+            kind: .Action,
+            action: .ToggleActivity,
+            priority: 35,
+        },
+        PaletteItem {
+            id: "act_side_chat",
+            title: "Start side chat /btw",
+            subtitle: "Open an anchored side chat without leaving this thread",
+            kind: .Action,
+            action: .StartSideChat,
+            priority: 30,
+        },
+        PaletteItem {
+            id: "act_approvals",
+            title: "Open Approvals",
+            subtitle: "Jump to pending approvals needing your decision",
+            kind: .Action,
+            action: .OpenApprovals,
+            priority: 25,
+        },
+        PaletteItem {
+            id: "act_dictation",
+            title: "Start dictation",
+            subtitle: "Speak to append into the composer draft",
+            kind: .Action,
+            action: .StartDictation,
+            priority: 20,
+        },
+        PaletteItem {
+            id: "act_read_aloud",
+            title: "Read reply aloud",
+            subtitle: "Speak the latest assistant reply with macOS voice",
+            kind: .Action,
+            action: .ReadAloud,
+            priority: 15,
+        },
+        PaletteItem {
+            id: "set_theme",
+            title: "Toggle light/dark theme",
+            subtitle: "Settings: appearance",
+            kind: .Setting,
+            action: .ToggleTheme,
+            priority: 10,
+        },
+        PaletteItem {
+            id: "set_live_sync",
+            title: "Toggle live sync",
+            subtitle: "Settings: background refresh from bloodbotd",
+            kind: .Setting,
+            action: .ToggleLiveSync,
+            priority: 8,
+        },
+    ]
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn is_word_sep(b: u8) -> bool {
+    b == 32u8 || b == 45u8 || b == 95u8 || b == 47u8 || b == 58u8 || b == 46u8
+}
+
+priv fn matches_at_ci(hay: str, start: u64, needle: str) -> bool {
+    if start + needle.len() > hay.len() { return false }
+    for i in 0u64..needle.len() {
+        if ascii_lower_byte(hay.byte(start + i)) != ascii_lower_byte(needle.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn find_word_boundary_ci(hay: str, needle: str) -> Option<u64> {
+    if needle.len() > hay.len() { return .None }
+    let limit = hay.len() - needle.len()
+    for pos in 1u64..(limit + 1u64) {
+        if is_word_sep(hay.byte(pos - 1u64)) && matches_at_ci(hay, pos, needle) {
+            return .Some(pos)
+        }
+    }
+    .None
+}
+
+priv fn find_substr_ci(hay: str, needle: str) -> Option<u64> {
+    if needle.len() > hay.len() { return .None }
+    let limit = hay.len() - needle.len()
+    for pos in 0u64..(limit + 1u64) {
+        if matches_at_ci(hay, pos, needle) { return .Some(pos) }
+    }
+    .None
+}
+
+priv fn score_subsequence_ci(hay: str, needle: str) -> i64 {
+    let qi: u64 = 0u64
+    let consec: i64 = 0
+    let gaps: i64 = 0
+    let prev_match: u64 = 0u64
+    let has_prev = false
+    for hi in 0u64..hay.len() {
+        if qi >= needle.len() { break }
+        if ascii_lower_byte(hay.byte(hi)) == ascii_lower_byte(needle.byte(qi)) {
+            if has_prev {
+                if hi == prev_match + 1u64 {
+                    consec += 1
+                } else {
+                    gaps += (hi - prev_match - 1u64).to_i64()
+                }
+            }
+            prev_match = hi
+            has_prev = true
+            qi += 1u64
+        }
+    }
+    if qi < needle.len() { return 0 }
+    let raw = 2000 + consec * 20 - gaps * 5
+    if raw < 100 { 100 } else { raw }
+}
+
+priv fn score_field_ci(hay: str, query: str) -> i64 {
+    if hay.is_empty() { return 0 }
+    if hay.len() == query.len() && matches_at_ci(hay, 0u64, query) {
+        return 10000
+    }
+    if matches_at_ci(hay, 0u64, query) {
+        let len_pen = (hay.len() - query.len()).to_i64()
+        let capped = if len_pen > 400 { 400 } else { len_pen }
+        return 8000 - capped
+    }
+    if find_word_boundary_ci(hay, query) is .Some(pos) {
+        let pen = pos.to_i64() * 4
+        let capped = if pen > 400 { 400 } else { pen }
+        return 6000 - capped
+    }
+    if find_substr_ci(hay, query) is .Some(pos) {
+        let pen = pos.to_i64() * 4
+        let capped = if pen > 400 { 400 } else { pen }
+        return 4000 - capped
+    }
+    score_subsequence_ci(hay, query)
+}
+
+/// Deterministic palette score: exact prefix > word boundary > substring > subsequence > subtitle.
+pub fn palette_score(query: str, title: str, subtitle: str, priority: i64) -> i64 {
+    let q = query.trim()
+    let bonus = if priority > 45 { 45 } else if priority < 0 { 0 } else { priority }
+    if q.is_empty() {
+        return 100 + bonus
+    }
+    let title_score = score_field_ci(title, q)
+    if title_score > 0 {
+        return title_score + bonus
+    }
+    let sub_score = score_field_ci(subtitle, q)
+    if sub_score > 0 {
+        return (sub_score / 5) + bonus
+    }
+    0
+}
+
+priv fn clone_palette_item(it: PaletteItem) -> PaletteItem {
+    PaletteItem {
+        id: it.id.clone(),
+        title: it.title.clone(),
+        subtitle: it.subtitle.clone(),
+        kind: it.kind,
+        action: it.action,
+        target_id: it.target_id.clone(),
+        priority: it.priority,
+    }
+}
+
+priv fn match_beats(a: PaletteMatch, b: PaletteMatch) -> bool {
+    if a.score != b.score { return a.score > b.score }
+    if a.item.title != b.item.title { return a.item.title < b.item.title }
+    a.item.id < b.item.id
+}
+
+priv fn insert_sorted_match(mut out: Vec<PaletteMatch>, move m: PaletteMatch) {
+    out.push(move m)
+    let i = out.len() - 1u64
+    while i > 0u64 {
+        if match_beats(out[i], out[i - 1u64]) {
+            let tmp = PaletteMatch { item: clone_palette_item(out[i - 1u64].item), score: out[i - 1u64].score }
+            out[i - 1u64] = PaletteMatch { item: clone_palette_item(out[i].item), score: out[i].score }
+            out[i] = tmp
+            i -= 1u64
+        } else {
+            break
+        }
+    }
+    if out.len() > MAX_PALETTE_RESULTS { let _drop = try out.remove(MAX_PALETTE_RESULTS) }
+}
+
+priv fn recompute_results(mut p: PaletteState) {
+    let ranked: Vec<PaletteMatch> = []
+    for item in p.catalog {
+        let sc = palette_score(p.query, item.title, item.subtitle, item.priority)
+        if sc > 0 {
+            insert_sorted_match(mut ranked, PaletteMatch { item: clone_palette_item(item), score: sc })
+        }
+    }
+    p.results = ranked
+    if p.results.is_empty() {
+        p.selected_idx = 0u64
+    } else if p.selected_idx >= p.results.len() {
+        p.selected_idx = 0u64
+    }
+}
+
+/// Replaces the palette's catalog and recomputes ranked matches while preserving open state.
+pub fn palette_set_catalog(mut p: PaletteState, catalog: [PaletteItem]) {
+    let copied = Vec.with_capacity<PaletteItem>(catalog.len())
+    for item in catalog { copied.push(item.clone()) }
+    p.catalog = copied
+    recompute_results(mut p)
+}
+
+/// Opens the Cmd+K palette with a clean query and top selection.
+pub fn palette_open(mut p: PaletteState) {
+    p.open = true
+    p.query = ""
+    p.selected_idx = 0u64
+    recompute_results(mut p)
+}
+
+/// Closes the Cmd+K palette and resets query and selection.
+pub fn palette_close(mut p: PaletteState) {
+    p.open = false
+    p.query = ""
+    p.selected_idx = 0u64
+}
+
+/// Updates the search query and re-ranks matches deterministically.
+pub fn palette_set_query(mut p: PaletteState, q: str) {
+    p.query = q.clone()
+    p.selected_idx = 0u64
+    recompute_results(mut p)
+}
+
+/// Moves palette selection down by one row (wrapping at end).
+pub fn palette_move_down(mut p: PaletteState) {
+    if p.results.is_empty() { return }
+    p.selected_idx = (p.selected_idx + 1u64) % p.results.len()
+}
+
+/// Moves palette selection up by one row (wrapping to last row).
+pub fn palette_move_up(mut p: PaletteState) {
+    if p.results.is_empty() { return }
+    if p.selected_idx == 0u64 {
+        p.selected_idx = p.results.len() - 1u64
+    } else {
+        p.selected_idx -= 1u64
+    }
+}
+
+/// Confirms the currently highlighted item and closes the palette.
+pub fn palette_confirm(mut p: PaletteState) -> Option<PaletteItem> {
+    if !p.open || p.results.is_empty() || p.selected_idx >= p.results.len() {
+        return .None
+    }
+    let chosen = clone_palette_item(p.results[p.selected_idx].item)
+    palette_close(mut p)
+    .Some(chosen)
+}

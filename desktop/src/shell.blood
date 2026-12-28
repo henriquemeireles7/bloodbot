@@ -1,0 +1,414 @@
+namespace bloodbot_desktop
+
+// Pure desktop shell state and update logic. Everything here is deterministic and network-free,
+// so headless tests drive it directly; main.blood owns HTTP, the voice helper process and files.
+// Side effects are requested through `ui.Cmds` (follow-up messages) or pending fields that
+// main.blood drains after every update (`side_chat` want_* flags, `voice_cmd`).
+
+const VERSION: str = "0.5.0"
+const DEFAULT_DAEMON_PORT: u16 = 7777u16
+const AUTO_SYNC_INTERVAL_MS: i64 = 3000
+
+@derive(Copy, Eq, Show)
+pub enum SidebarMode {
+    Chats
+    Activity
+}
+
+pub enum Msg {
+    Refresh
+    Tick
+    SyncActive
+    NewChat
+    OpenThread { id: str }
+    ComposerDraft { text: str }
+    SendChat
+    ToggleAuto
+    ToggleSidebar
+    ToggleTheme
+    TogglePalette
+    PaletteQuery { q: str }
+    PaletteUp
+    PaletteDown
+    PaletteConfirm
+    Escape
+    OpenSideChat
+    CloseSideChat
+    ToggleSideChat
+    SideDraft { text: str }
+    SendSideChat
+    ToggleModelPicker
+    StartDictation
+    FinishDictation
+    ReadAloud
+    StopVoice
+    ToggleTurnCall
+    GrantVoiceConsent
+    DenyVoiceConsent
+    VoiceSimStep
+    DecideApproval { id: str, approve: bool }
+    OpenWeb
+    ClearAlerts
+    Quit
+}
+
+pub struct AppState {
+    pub port: u16 = DEFAULT_DAEMON_PORT
+    pub theme: ui.tokens.Theme = .Dark
+    pub shell: LiveShellState = LiveShellState {}
+    pub reconnect: StreamReconnectState = StreamReconnectState {}
+    pub sidebar: SidebarMode = .Chats
+    pub threads: Vec<ThreadSummary> = []
+    pub active_thread_id: str = ""
+    pub active_messages: Vec<CachedMessage> = []
+    pub composer_draft: str = ""
+    pub show_model_picker: bool = false
+    pub cache: ThreadCache = cache_new(DEFAULT_CACHE_MAX_THREADS, DEFAULT_CACHE_MAX_BYTES)
+    pub palette: PaletteState = PaletteState {}
+    pub side_chat: SideChatDrawer = SideChatDrawer {}
+    pub voice: VoiceController = VoiceController { driver: .Simulated }
+    /// Pending helper action for main.blood: "speak", "dictate", "stop", or "" for none.
+    pub voice_cmd: str = ""
+    pub auto_refresh: bool = true
+    pub tick_armed: bool = false
+    pub poll_count: i64 = 0
+    pub action_banner: str = ""
+}
+
+/// Id of the Cmd+K query field (declared directly under the root column), used for focus.
+pub fn palette_field_id() -> ui.Id {
+    ui.key("root").child("pal_q")
+}
+
+/// Switches the active chat: saves the unsent composer draft, cancels dictation/read-aloud,
+/// renders the cached transcript immediately, and returns true when a daemon sync is needed.
+pub fn shell_switch_thread(mut s: AppState, thread_id: str) -> bool {
+    if !s.active_thread_id.is_empty() {
+        cache_set_draft(mut s.cache, s.active_thread_id, s.composer_draft)
+    }
+    if s.active_thread_id != thread_id {
+        if s.side_chat.open { side_chat_close(mut s.side_chat) }
+        if s.voice.state is .Dictating || s.voice.state is .Speaking { s.voice_cmd = "stop" }
+    }
+    voice_on_chat_switch(mut s.voice, thread_id)
+    s.active_thread_id = thread_id.clone()
+    s.composer_draft = cache_get_draft(s.cache, thread_id)
+    let hit = cache_get(mut s.cache, thread_id)
+    if hit.hit {
+        s.active_messages = hit.messages
+        return hit.needs_refresh
+    }
+    s.active_messages = []
+    true
+}
+
+/// Opens a chat and, when the cached copy is missing or stale, schedules the daemon sync for
+/// just after the next frame so the cached transcript paints first.
+pub fn shell_open_thread(mut s: AppState, thread_id: str, mut cmds: ui.Cmds<Msg>) {
+    s.sidebar = .Chats
+    if shell_switch_thread(mut s, thread_id) {
+        cmds.after(std.time.millis(1), Msg.SyncActive)
+    }
+}
+
+/// Applies the daemon thread list: stale-marks cached chats whose `updated_ms` moved on.
+pub fn shell_apply_threads(mut s: AppState, move threads: Vec<ThreadSummary>) -> u64 {
+    let stale: u64 = 0u64
+    for th in threads {
+        if cache_note_server_revision(mut s.cache, th.id, th.updated_ms) { stale += 1u64 }
+    }
+    s.threads = move threads
+    stale
+}
+
+/// Applies an incoming SSE chunk to live state, reconnect tracker, and LRU cache invalidations.
+pub fn shell_apply_sse_chunk(mut s: AppState, chunk: str) -> u64 {
+    let invalidations: u64 = 0u64
+    for frame in parse_sse_chunk(chunk) {
+        if stream_apply_frame(mut s.shell, mut s.reconnect, frame) is .Some(inv) {
+            if cache_invalidate_nudge(mut s.cache, inv.topic, inv.rev) {
+                invalidations += 1u64
+            }
+        }
+    }
+    invalidations
+}
+
+/// Rebuilds the Cmd+K catalog from quick actions, settings, chats, agents, and the side chat.
+pub fn shell_rebuild_palette(mut s: AppState) {
+    let items = palette_builtin_actions()
+    for th in s.threads {
+        items.push(PaletteItem {
+            id: "chat_${th.id}",
+            title: friendly_display_name(th.title, "Untitled chat"),
+            subtitle: friendly_display_name(th.agent_name, "Assistant"),
+            kind: .Chat,
+            action: .OpenThread,
+            target_id: th.id.clone(),
+            priority: 12,
+        })
+    }
+    for ag in s.shell.fleet.agents {
+        items.push(PaletteItem {
+            id: "agent_${ag.id}",
+            title: friendly_display_name(ag.name, "Assistant"),
+            subtitle: "${ag.status} · ${ag.provider}",
+            kind: .Agent,
+            action: .SelectAgent,
+            target_id: ag.id.clone(),
+            priority: 10,
+        })
+    }
+    if s.side_chat.thread_id == s.active_thread_id && !s.side_chat.title.is_empty() {
+        items.push(PaletteItem {
+            id: "side_${s.side_chat.active_id}",
+            title: "Side chat: ${s.side_chat.title}",
+            subtitle: "Resume /btw drawer",
+            kind: .SideChat,
+            action: .OpenSideChat,
+            target_id: s.side_chat.active_id.clone(),
+            priority: 18,
+        })
+    }
+    palette_set_catalog(mut s.palette, items.view_of())
+}
+
+/// Latest non-empty assistant reply in a transcript (read-aloud source).
+pub fn latest_assistant_reply(msgs: [CachedMessage]) -> str {
+    let i = msgs.len()
+    while i > 0u64 {
+        i -= 1u64
+        if msgs[i].role == "assistant" && !msgs[i].content.trim().is_empty() {
+            return msgs[i].content.clone()
+        }
+    }
+    ""
+}
+
+/// Opens the `/btw` drawer anchored to the latest message of the active chat. A chat without
+/// messages gets a thread-level side chat (empty anchor), which the server accepts.
+pub fn shell_open_side_chat(mut s: AppState) {
+    if s.active_thread_id.is_empty() {
+        s.action_banner = "Open a chat before starting a side chat"
+        return
+    }
+    if s.side_chat.open { return }
+    let (anchor_id, preview) = if s.active_messages.is_empty() {
+        ("", "Whole conversation")
+    } else {
+        let last = s.active_messages[s.active_messages.len() - 1u64]
+        let p = if last.content.len() > 48u64 { "${safe_prefix(last.content, 48u64)}..." } else { last.content.clone() }
+        (last.id.clone(), p)
+    }
+    side_chat_open(mut s.side_chat, s.active_thread_id, anchor_id, preview)
+    s.action_banner = "Side chat (/btw) opened"
+}
+
+priv fn start_read_aloud(mut s: AppState) {
+    if s.voice.state is .Dictating { s.voice_cmd = "stop" }
+    let reply = latest_assistant_reply(s.active_messages.view_of())
+    if voice_start_speaking(mut s.voice, s.active_thread_id.clone(), reply) is .Speaking {
+        s.voice_cmd = "speak"
+    }
+    s.action_banner = voice_state_label(s.voice.state)
+}
+
+priv fn start_dictation(mut s: AppState) {
+    if s.active_thread_id.is_empty() { s.action_banner = "Open a chat before dictating"; return }
+    if s.voice.state is .Speaking { s.voice_cmd = "stop" }
+    if voice_start_dictation(mut s.voice, s.active_thread_id.clone()) is .Dictating {
+        s.voice_cmd = "dictate"
+    }
+    s.action_banner = voice_state_label(s.voice.state)
+}
+
+/// Executes a confirmed Cmd+K palette item against shell state.
+pub fn shell_execute_palette_item(mut s: AppState, item: PaletteItem, mut cmds: ui.Cmds<Msg>) {
+    match item.action {
+        PaletteAction.NewChat => cmds.send(Msg.NewChat)
+        PaletteAction.ToggleActivity => {
+            s.sidebar = if s.sidebar is .Chats { .Activity } else { .Chats }
+        }
+        PaletteAction.StartSideChat | PaletteAction.OpenSideChat => shell_open_side_chat(mut s)
+        PaletteAction.OpenApprovals => {
+            s.sidebar = .Activity
+            s.action_banner = "Showing pending approvals"
+        }
+        PaletteAction.StartDictation => start_dictation(mut s)
+        PaletteAction.ReadAloud => start_read_aloud(mut s)
+        PaletteAction.OpenThread => shell_open_thread(mut s, item.target_id, mut cmds)
+        PaletteAction.ToggleTheme => {
+            s.theme = if s.theme is .Dark { .Light } else { .Dark }
+        }
+        PaletteAction.ToggleLiveSync => toggle_auto(mut s)
+        PaletteAction.SelectAgent => {
+            for th in s.threads {
+                if th.agent_id == item.target_id {
+                    let tid = th.id.clone()
+                    shell_open_thread(mut s, tid, mut cmds)
+                    return
+                }
+            }
+            s.action_banner = "No chat yet for ${item.title}"
+        }
+        PaletteAction.OpenPage | PaletteAction.RunRoutine | PaletteAction.None => {
+            s.action_banner = "Selected ${item.title}"
+        }
+    }
+}
+
+priv fn toggle_auto(mut s: AppState) {
+    s.auto_refresh = !s.auto_refresh
+}
+
+/// Keeps exactly one pending live-sync Tick while auto refresh is on (called after every update).
+pub fn shell_arm_tick(mut s: AppState, mut cmds: ui.Cmds<Msg>) {
+    if !s.auto_refresh || s.tick_armed { return }
+    s.tick_armed = true
+    let delay = if s.reconnect.connected { AUTO_SYNC_INTERVAL_MS } else { s.reconnect.backoff_ms }
+    cmds.after(std.time.millis(delay), Msg.Tick)
+}
+
+priv fn toggle_palette(mut s: AppState, mut cmds: ui.Cmds<Msg>) {
+    if s.palette.open {
+        palette_close(mut s.palette)
+        return
+    }
+    shell_rebuild_palette(mut s)
+    palette_open(mut s.palette)
+    cmds.focus(palette_field_id())
+}
+
+/// Escape closes the innermost surface: palette, then side chat, then voice activity.
+priv fn escape(mut s: AppState) {
+    if s.palette.open { palette_close(mut s.palette); return }
+    if s.side_chat.open { side_chat_close(mut s.side_chat); return }
+    match s.voice.state {
+        VoiceState.Speaking => { voice_stop_speaking(mut s.voice); s.voice_cmd = "stop" }
+        VoiceState.TurnCallActive => voice_end_turn_call(mut s.voice)
+        VoiceState.Dictating => { voice_recover(mut s.voice); s.voice_cmd = "stop" }
+        VoiceState.Error | VoiceState.ConsentNeeded => voice_recover(mut s.voice)
+        VoiceState.Idle => ()
+    }
+}
+
+priv fn update_voice(mut s: AppState, msg: Msg) {
+    match msg {
+        Msg.StartDictation => start_dictation(mut s)
+        Msg.ReadAloud => start_read_aloud(mut s)
+        Msg.StopVoice => {
+            voice_recover(mut s.voice)
+            s.voice_cmd = "stop"
+            s.action_banner = "Voice stopped"
+        }
+        Msg.ToggleTurnCall => {
+            if s.voice.state is .TurnCallActive {
+                voice_end_turn_call(mut s.voice)
+            } else {
+                let _ = voice_start_turn_call(mut s.voice, s.active_thread_id.clone())
+            }
+            s.action_banner = voice_state_label(s.voice.state)
+        }
+        Msg.GrantVoiceConsent => {
+            if voice_grant_consent(mut s.voice) is .Dictating { s.voice_cmd = "dictate" }
+            s.action_banner = voice_state_label(s.voice.state)
+        }
+        Msg.DenyVoiceConsent => {
+            voice_deny_consent(mut s.voice)
+            s.action_banner = "Microphone access declined"
+        }
+        Msg.VoiceSimStep => {
+            if voice_sim_deliver_next(mut s.voice) is .Some(chunk) {
+                if s.voice.state is .TurnCallActive {
+                    s.composer_draft = voice_turn_call_commit(mut s.voice, s.composer_draft)
+                }
+                s.action_banner = "Simulated audio: ${chunk}"
+            }
+        }
+        _ => ()
+    }
+}
+
+/// Finishes dictation: merges the transcript into the composer draft (never replacing it).
+pub fn shell_finish_dictation(mut s: AppState) {
+    s.composer_draft = voice_finish_dictation(mut s.voice, s.composer_draft)
+    cache_set_draft(mut s.cache, s.active_thread_id, s.composer_draft)
+    s.action_banner = "Appended dictation to draft"
+}
+
+/// Pure update for every UI-local message. Network messages (Refresh, Tick, SyncActive, NewChat,
+/// FinishDictation, approvals, OpenWeb, Quit) are handled by main.blood and ignored here.
+pub fn shell_update(mut s: AppState, msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match msg {
+        Msg.OpenThread { id } => shell_open_thread(mut s, id, mut cmds)
+        Msg.ComposerDraft { text } => {
+            s.composer_draft = text.clone()
+            cache_set_draft(mut s.cache, s.active_thread_id, s.composer_draft)
+        }
+        Msg.ToggleAuto => toggle_auto(mut s)
+        Msg.ToggleSidebar => { s.sidebar = if s.sidebar is .Chats { .Activity } else { .Chats } }
+        Msg.ToggleTheme => { s.theme = if s.theme is .Dark { .Light } else { .Dark } }
+        Msg.TogglePalette => toggle_palette(mut s, mut cmds)
+        Msg.PaletteQuery { q } => palette_set_query(mut s.palette, q)
+        Msg.PaletteUp => palette_move_up(mut s.palette)
+        Msg.PaletteDown => palette_move_down(mut s.palette)
+        Msg.PaletteConfirm => {
+            if palette_confirm(mut s.palette) is .Some(chosen) {
+                shell_execute_palette_item(mut s, chosen, mut cmds)
+            }
+        }
+        Msg.Escape => escape(mut s)
+        Msg.OpenSideChat => shell_open_side_chat(mut s)
+        Msg.CloseSideChat => side_chat_close(mut s.side_chat)
+        Msg.ToggleSideChat => {
+            if s.side_chat.open { side_chat_close(mut s.side_chat) } else { shell_open_side_chat(mut s) }
+        }
+        Msg.SideDraft { text } => side_chat_set_draft(mut s.side_chat, text)
+        Msg.SendSideChat => { let _ = side_chat_send(mut s.side_chat) }
+        Msg.ToggleModelPicker => { s.show_model_picker = !s.show_model_picker }
+        Msg.ClearAlerts => { s.shell.unread_alerts = [] }
+        Msg.FinishDictation => shell_finish_dictation(mut s)
+        _ => update_voice(mut s, msg)
+    }
+}
+
+
+/// A draft can only go to the agent that owns its visible thread.
+pub fn chat_send_body(s: AppState) -> Option<str> {
+    if s.composer_draft.trim().is_empty() || s.active_thread_id.is_empty() { return .None }
+    for th in s.threads {
+        if th.id != s.active_thread_id || th.agent_id.is_empty() { continue }
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("agent_id", th.agent_id)
+        w.field_str("thread_id", th.id)
+        w.field_str("prompt", s.composer_draft)
+        w.field_bool("async", true)
+        w.end_object()
+        return .Some(w.finish())
+    }
+    .None
+}
+
+
+/// A refresh can reorder pending cards between painting and handling a click.
+pub fn approval_still_current(s: AppState, id: str) -> bool {
+    if id.is_empty() || s.shell.approvals.is_empty() { return false }
+    if s.shell.approvals[0u64].id != id { return false }
+    let (path, _) = build_approval_decide_request(id, false, "")
+    path == "/api/approvals/${id}/decide"
+}
+
+pub fn active_agent_label(s: AppState) -> str {
+    for th in s.threads {
+        if th.id != s.active_thread_id { continue }
+        for ag in s.shell.fleet.agents {
+            if ag.id == th.agent_id {
+                let who = friendly_display_name(ag.name, "Assistant")
+                return "${who} · ${ag.provider}"
+            }
+        }
+        return friendly_display_name(th.agent_name, "Assistant")
+    }
+    "No chat selected"
+}
