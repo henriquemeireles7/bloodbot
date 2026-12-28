@@ -404,3 +404,28 @@ test "fleet_bundle HTTP routes handle checklist, export, import and block unsafe
         assert handle_fleet_bundle_route(mut dst_db, HttpRequest { method: "GET", path: "/api/other", query: "" }) is .None
     }
 }
+
+test "fleet_bundle: portable checks fail closed until the destination script is present" {
+    provide { std.sys.Host } {
+        let root = fbtest_mk_dir("bb_fb_gate")?
+        defer fbtest_rm_tree(root)
+        let aid = "agent-01-ceo"
+        let cmd = obp_script_command("/old/Agents/agent-01-ceo", "wake.sh")
+        let ref = fb_export_gate("/old", aid, cmd)
+        assert ref == "openbot-check:wake.sh"
+        assert fb_export_gate("/old", aid, "${cmd} || true") == "false"
+        assert fb_export_gate("/old", aid, "echo private") == "false"
+        assert fb_restore_gate(root, aid, "openbot-check:../outside") == "false"
+        assert fb_restore_gate(root, "../other", ref) == "false"
+        assert fb_restore_gate(root, aid, "board") == "board"
+        assert fb_restore_gate(root, aid, "true") == "false"
+        let restored = fb_restore_gate(root, aid, ref)
+        let scripts = "${root}/Agents/${aid}/scripts"
+        std.sys.Fs.make_dir_all(scripts)?
+        assert !run_shell_gate(restored)
+        std.sys.write_text("${scripts}/wake.sh", "echo '{\"wakeAgent\":false}'\n")?
+        assert !run_shell_gate(restored)
+        std.sys.write_text("${scripts}/wake.sh", "echo '{\"wakeAgent\":true}'\n")?
+        assert run_shell_gate(restored)
+    }
+}

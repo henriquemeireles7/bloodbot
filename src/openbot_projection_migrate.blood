@@ -427,9 +427,13 @@ priv fn obp_gate_cmd(openbot_dir: str, agent_id: str, script: str) -> Result<str
     let file = std.path.join(scripts, name)
     let regular = try { std.sys.Fs.lstat(file)?.kind is .File } catch { std.sys.IoError { .. } => false }
     if !regular || !mig_path_within_resolved(mig_resolve_root(openbot_dir), scripts) || !mig_path_within_resolved(mig_resolve_root(scripts), file) { return .Err("check script not found") }
+    .Ok(obp_script_command(ws, name))
+}
+
+priv fn obp_script_command(ws: str, name: str) -> str {
     let runner = if name.ends_with(".py") { "python3 " } else if name.ends_with(".sh") { "sh " } else { "./" }
     let target = obp_sh_quote("scripts/${name}")
-    .Ok("cd ${obp_sh_quote(ws)} && ${runner}${target}")
+    "cd ${obp_sh_quote(ws)} && ${runner}${target}"
 }
 
 priv struct ObpRoutineRow {

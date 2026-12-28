@@ -104,17 +104,47 @@ priv fn fb_export_mcp_one(s: McpServerConfig, raw_root: str, real_root: str, mut
     }
 }
 
-priv fn fb_export_routines(routines: [Routine], mut report: FleetBundleReport) -> Vec<Routine> {
+// Only the generated OpenBot command has a portable equivalent. Never
+// replace a required check with the empty (unconditional wake) gate.
+priv fn fb_script_name_ok(name: str) -> bool {
+    if name.is_empty() || name.len() > 255u64 || name.starts_with("-") || name.contains("..") { return false }
+    if name.contains("/") || name.contains("\\") || name.contains("'") || fb_has_ctrl(name) { return false }
+    !mig_is_forbidden_path(name) && !mig_looks_secret_text("", name)
+}
+
+priv fn fb_export_gate(root: str, aid: str, gate: str) -> str {
+    if gate.is_empty() || gate == "board" { return gate.clone() }
+    let parts = gate.split("'scripts/")
+    if parts.len() != 2u64 || !gate.ends_with("'") { return "false" }
+    let suffix = parts[1u64].clone()
+    if suffix.len() < 2u64 { return "false" }
+    let name = suffix[0u64..suffix.len() - 1u64].clone()
+    if !fb_script_name_ok(name) { return "false" }
+    let ws = std.path.join(std.path.join(root, "Agents"), aid)
+    if gate != obp_script_command(ws, name) { return "false" }
+    "openbot-check:${name}"
+}
+
+priv fn fb_restore_gate(root: str, aid: str, gate: str) -> str {
+    if gate.is_empty() || gate == "board" { return gate.clone() }
+    if !aid.starts_with("agent-") || !fb_script_name_ok(aid) { return "false" }
+    let name = try { gate.strip_prefix("openbot-check:")? } catch { std.NotFound { .. } => return "false" }
+    if !fb_script_name_ok(name) { return "false" }
+    let ws = std.path.join(std.path.join(root, "Agents"), aid)
+    obp_script_command(ws, name)
+}
+
+priv fn fb_export_routines(routines: [Routine], root: str, mut report: FleetBundleReport) -> Vec<Routine> {
     let out: Vec<Routine> = []
     for r in routines {
         let copy = r.clone()
         let (prompt_clean, r1) = fb_sanitize_text(r.prompt)
         if r1 { report.skipped_sensitive += 1i64 }
         copy.prompt = if mig_looks_secret_text("", prompt_clean) { "" } else { prompt_clean }
-        if !r.gate_cmd.is_empty() && mig_looks_secret_text("gate_cmd", r.gate_cmd) {
-            copy.gate_cmd = ""
+        copy.gate_cmd = fb_export_gate(root, r.agent_id, r.gate_cmd)
+        if copy.gate_cmd == "false" {
             report.skipped_sensitive += 1i64
-            report.notes.push("stripped secret-like gate_cmd on routine ${r.name}")
+            report.notes.push("local gate withheld, routine blocked until reviewed")
         }
         copy.last_run_ms = 0i64
         copy.last_status = "never"
@@ -175,7 +205,7 @@ pub fn export_fleet_bundle(
     let db_chans = try { list_channels(mut db)? } catch { e => return .Err("failed to list channels: ${bsqlite.error_text(e)}") }
     let channels = fb_export_channels(db_chans.view_of(), mut report)
     let db_rts = try { list_routines(mut db)? } catch { e => return .Err("failed to list routines: ${bsqlite.error_text(e)}") }
-    let routines = fb_export_routines(db_rts.view_of(), mut report)
+    let routines = fb_export_routines(db_rts.view_of(), raw_root, mut report)
     let db_mcps = try { list_mcp_servers(mut db, false)? } catch { e => return .Err("failed to list mcp servers: ${bsqlite.error_text(e)}") }
     let mcp_servers: Vec<FleetBundleMcp> = []
     for m in db_mcps { mcp_servers.push(fb_export_mcp_one(m, raw_root, real_root, mut report)) }
@@ -289,6 +319,9 @@ priv fn fb_apply_db_payload(
     for r in payload.routines {
         let rt = r.clone()
         rt.enabled = false
+        rt.gate_cmd = fb_restore_gate(target_root, rt.agent_id, r.gate_cmd)
+        if rt.gate_cmd == "false" { report.notes.push("local check required before enabling routine") }
+        if r.gate_cmd.starts_with("openbot-check:") { report.notes.push("install reviewed check script before enabling routine") }
         if rt.created_ms <= 0i64 { rt.created_ms = ts }
         upsert_routine(mut db, rt)?
         report.routines += 1i64
