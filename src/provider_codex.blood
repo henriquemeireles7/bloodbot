@@ -173,3 +173,32 @@ priv fn codex_in_chatgpt_app(home: str) -> str needs { std.sys.Fs } {
     if !home.is_empty() && path_exists("${home}/Applications/${rel}") { return "${home}/Applications/${rel}" }
     ""
 }
+
+priv fn codex_join_text_array(arr_cur: std.json.Cursor) -> str fails { std.json.Bad } {
+    let parts: Vec<str> = []
+    let arr = arr_cur
+    while arr.next_elem()? is .Some(el) {
+        let txt = if el.kind()? is .Str { el.as_str()? } else { el.str_or("text", "")? }
+        if !txt.is_empty() { parts.push(txt) }
+    }
+    std.text.join(parts, "\n")
+}
+
+/// Extracts text from a Codex `reasoning` item (`text`, `summary`, or `content`).
+pub fn codex_reasoning_text(item: std.json.Cursor) -> str fails { std.json.Bad } {
+    let direct = item.str_or("text", "")?
+    if !direct.is_empty() { return direct }
+    if item.opt_field("summary")? is .Some(sum) {
+        let s = codex_join_text_array(sum)?
+        if !s.is_empty() { return s }
+    }
+    if item.opt_field("content")? is .Some(ct) { return codex_join_text_array(ct)? }
+    ""
+}
+
+pub fn live_codex_reasoning(mut sink: LiveSink, item: std.json.Cursor) fails { std.json.Bad } {
+    let txt = codex_reasoning_text(item)?
+    if txt.is_empty() { return }
+    let lead = if sink.thinking_chunks > 0 { "\n\n" } else { "" }
+    live_thinking(mut sink, "${lead}${txt}")
+}

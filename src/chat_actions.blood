@@ -1,0 +1,411 @@
+namespace bloodbot
+
+// Chat actions: message pinning, thread compaction (preserving pinned
+// messages), editable/cancellable steer queue, and non-blocking SSE run
+// streaming with `?after=` and `Last-Event-ID` resume.
+
+const CA_MSG_PIN_COLS: str = "id, thread_id, agent_id, role, content, tool_calls_json, trace_id, created_ms, pinned"
+const CA_DEFAULT_KEEP_MSGS: i64 = 4i64
+const CA_COMPACT_MAX_LINES: u64 = 24u64
+const CA_COMPACT_MAX_BYTES: u64 = 2400u64
+
+@derive(std.Json, Eq, Show)
+pub struct PinMessagePayload {
+    pub ok: bool = true
+    pub id: str = ""
+    pub pinned: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CompactThreadPayload {
+    pub ok: bool = true
+    pub thread_id: str = ""
+    pub compacted_count: i64 = 0
+    pub kept_count: i64 = 0
+    pub summary: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SteerQueueItem {
+    pub seq: i64 = 0
+    pub id: str = ""
+    pub content: str = ""
+    pub ts_ms: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SteerPatchPayload {
+    pub ok: bool = true
+    pub run_id: str = ""
+    pub seq: i64 = 0
+    pub content: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SteerDeletePayload {
+    pub ok: bool = true
+    pub deleted: bool = true
+    pub run_id: str = ""
+    pub seq: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct RunSseDonePayload {
+    pub run_id: str = ""
+    pub thread_id: str = ""
+    pub status: str = ""
+    pub trace_id: str = ""
+    pub error_msg: str = ""
+    pub last_seq: i64 = 0
+}
+
+// ---------------------------------------------------------------------------
+// Message Pinning (idempotent bb_messages.pinned column migration)
+// ---------------------------------------------------------------------------
+
+pub fn ensure_chat_message_pin_col(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query("PRAGMA table_info(bb_messages)")?
+    for row in rs.rows {
+        if row_str(row, 1u64) == "pinned" { return }
+    }
+    let _ = db.exec("ALTER TABLE bb_messages ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0")?
+}
+
+priv fn ca_decode_message(row: bsqlite.OutRow) -> Message {
+    let msg = store_decode_message(row)
+    msg.pinned = row_bool(row, 8u64)
+    msg
+}
+
+pub fn chat_messages_with_pins(mut db: bsqlite.Database, thread_id: str) -> Vec<Message> needs { std.sys.Fs } fails { bsqlite.Error } {
+    ensure_chat_message_pin_col(mut db)?
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(thread_id)]
+    let rs = db.query_params("SELECT ${CA_MSG_PIN_COLS} FROM bb_messages WHERE thread_id = ? ORDER BY created_ms ASC, rowid ASC", params)?
+    let out: Vec<Message> = []
+    for row in rs.rows { out.push(ca_decode_message(row)) }
+    out
+}
+
+pub fn list_pinned_messages(mut db: bsqlite.Database, thread_id: str) -> Vec<Message> needs { std.sys.Fs } fails { bsqlite.Error } {
+    ensure_chat_message_pin_col(mut db)?
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(thread_id)]
+    let rs = db.query_params("SELECT ${CA_MSG_PIN_COLS} FROM bb_messages WHERE thread_id = ? AND pinned = 1 ORDER BY created_ms ASC, rowid ASC", params)?
+    let out: Vec<Message> = []
+    for row in rs.rows { out.push(ca_decode_message(row)) }
+    out
+}
+
+pub fn set_message_pinned(
+    mut db: bsqlite.Database, msg_id: str, pinned_opt: Option<bool>,
+) -> Result<PinMessagePayload, str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    ensure_chat_message_pin_col(mut db)?
+    let q_params: Vec<bsqlite.OwnedVal> = [sql_text(msg_id)]
+    let rs = db.query_params("SELECT pinned FROM bb_messages WHERE id = ? LIMIT 1", q_params)?
+    if rs.rows.is_empty() { return .Err("Message not found: ${msg_id}") }
+    let cur = row_bool(rs.rows[0u64], 0u64)
+    let target = match pinned_opt { .Some(v) => v, .None => !cur }
+    let u_params: Vec<bsqlite.OwnedVal> = [sql_bool(target), sql_text(msg_id)]
+    let _ = db_exec_params_retry(mut db, "UPDATE bb_messages SET pinned = ? WHERE id = ?", u_params.view_of())?
+    .Ok(PinMessagePayload { ok: true, id: msg_id.clone(), pinned: target })
+}
+
+priv fn ca_opt_bool(body: str, key: str) -> Option<bool> {
+    if body.trim().is_empty() { return .None }
+    let raw: [u8] = body
+    try {
+        let .Some(v) = std.json.Cursor.new(raw).opt_field(key)? else { return .None }
+        if v.kind()? is .Bool { .Some(v.as_bool()?) } else { .None }
+    } catch { std.json.Bad { .. } => .None }
+}
+
+// ---------------------------------------------------------------------------
+// Thread Compaction (preserves pinned messages and clears provider session_id)
+// ---------------------------------------------------------------------------
+
+priv fn ca_collapse_ws(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let prev_ws = false
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == '\n' || b == '\r' || b == '\t' || b == ' ' {
+            if !prev_ws && !out.is_empty() { out.push_byte(' '); prev_ws = true }
+        } else {
+            out.push_byte(b)
+            prev_ws = false
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out).trim()
+}
+
+priv fn ca_build_compact_summary(msgs: [Message]) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("[Compacted context] Summarized ${msgs.len()} earlier messages:\n")
+    let shown: u64 = 0u64
+    for m in msgs {
+        if shown >= CA_COMPACT_MAX_LINES || out.len() >= CA_COMPACT_MAX_BYTES { break }
+        let safe = clot.lib.redact.redact(ca_collapse_ws(m.content))
+        let snip = truncate_preview(safe, 160u64)
+        out.push_str("- ${m.role}: ${snip}\n")
+        shown += 1u64
+    }
+    if shown < msgs.len() {
+        out.push_str("... (+${msgs.len() - shown} more messages omitted)\n")
+    }
+    std.bytes.Bytes.into_str_lossy(move out).trim()
+}
+
+priv fn ca_compact_tx(
+    mut db: bsqlite.Database, thread_id: str, agent_id: str,
+    ids: [str], summary: str, summary_id: str, summary_ms: i64, now: i64,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.transaction_immediate(|mut tx: bsqlite.Database| {
+        for mid in ids {
+            let dp: Vec<bsqlite.OwnedVal> = [sql_text(mid)]
+            let _ = tx.exec_params("DELETE FROM bb_messages WHERE id = ?", dp)?
+        }
+        let ins: Vec<bsqlite.OwnedVal> = [
+            sql_text(summary_id), sql_text(thread_id), sql_text(agent_id),
+            sql_text("system"), sql_text(summary), sql_text("[]"),
+            sql_text(""), sql_int(summary_ms), sql_bool(false),
+        ]
+        let _ = tx.exec_params("INSERT INTO bb_messages (${CA_MSG_PIN_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", ins)?
+        let up: Vec<bsqlite.OwnedVal> = [sql_int(now), sql_text(thread_id)]
+        let _ = tx.exec_params("UPDATE bb_threads SET provider_session_id = '', updated_ms = ? WHERE id = ?", up)?
+    })?
+}
+
+pub fn compact_thread(
+    mut db: bsqlite.Database, thread_id: str, keep_latest: i64, now: i64,
+) -> Result<CompactThreadPayload, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let .Some(th) = get_thread(mut db, thread_id)? else { return .Err("Thread not found: ${thread_id}") }
+    let keep = if keep_latest <= 0i64 { CA_DEFAULT_KEEP_MSGS } else { keep_latest }
+    let msgs = chat_messages_with_pins(mut db, thread_id)?
+    let total = msgs.len().to_i64()
+    if total <= keep {
+        return .Ok(CompactThreadPayload { ok: true, thread_id: thread_id.clone(), compacted_count: 0, kept_count: total, summary: "" })
+    }
+    let cut = (total - keep).to_u64()
+    let to_compact: Vec<Message> = []
+    let del_ids: Vec<str> = []
+    for i in 0u64..cut {
+        if !msgs[i].pinned {
+            del_ids.push(msgs[i].id.clone())
+            to_compact.push(msgs[i].clone())
+        }
+    }
+    if to_compact.is_empty() {
+        return .Ok(CompactThreadPayload { ok: true, thread_id: thread_id.clone(), compacted_count: 0, kept_count: total, summary: "" })
+    }
+    let summary = ca_build_compact_summary(to_compact.view_of())
+    let tail_ms = msgs[cut].created_ms
+    let summary_ms = if tail_ms > 1i64 { tail_ms - 1i64 } else { 0i64 }
+    ca_compact_tx(mut db, thread_id, th.agent_id, del_ids.view_of(), summary, make_id("msg"), summary_ms, now)?
+    let compacted = to_compact.len().to_i64()
+    .Ok(CompactThreadPayload {
+        ok: true, thread_id: thread_id.clone(), compacted_count: compacted,
+        kept_count: total - compacted, summary: summary,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Editable / Cancellable Steer Queue
+// ---------------------------------------------------------------------------
+
+priv fn ca_run_thread_id(mut db: bsqlite.Database, run_id: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    match get_active_run(mut db, run_id)? {
+        .Some(r) => r.thread_id
+        .None => ""
+    }
+}
+
+pub fn list_run_steers(mut db: bsqlite.Database, run_id: str) -> Vec<SteerQueueItem> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let tid = ca_run_thread_id(mut db, run_id)?
+    let rs = if tid.is_empty() {
+        let params: Vec<bsqlite.OwnedVal> = [sql_text(run_id)]
+        db.query_params("SELECT rowid, id, content, created_ms FROM bb_steer_queue WHERE delivered = 0 AND run_id = ? ORDER BY created_ms ASC, rowid ASC", params)?
+    } else {
+        let params: Vec<bsqlite.OwnedVal> = [sql_text(run_id), sql_text(tid)]
+        db.query_params("SELECT rowid, id, content, created_ms FROM bb_steer_queue WHERE delivered = 0 AND (run_id = ? OR (run_id = '' AND thread_id = ?)) ORDER BY created_ms ASC, rowid ASC", params)?
+    }
+    let out: Vec<SteerQueueItem> = []
+    for row in rs.rows {
+        out.push(SteerQueueItem {
+            seq: row_i64(row, 0u64),
+            id: row_str(row, 1u64),
+            content: row_str(row, 2u64),
+            ts_ms: row_i64(row, 3u64),
+        })
+    }
+    out
+}
+
+pub fn update_run_steer(
+    mut db: bsqlite.Database, run_id: str, seq: i64, content: str,
+) -> Result<SteerPatchPayload, str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let trimmed = content.trim()
+    if trimmed.is_empty() { return .Err("content is required") }
+    if seq <= 0i64 { return .Err("invalid steer seq") }
+    let tid = ca_run_thread_id(mut db, run_id)?
+    let n = if tid.is_empty() {
+        let params: Vec<bsqlite.OwnedVal> = [sql_text(trimmed), sql_int(seq), sql_text(run_id)]
+        db_exec_params_retry(mut db, "UPDATE bb_steer_queue SET content = ? WHERE rowid = ? AND delivered = 0 AND run_id = ?", params.view_of())?
+    } else {
+        let params: Vec<bsqlite.OwnedVal> = [sql_text(trimmed), sql_int(seq), sql_text(run_id), sql_text(tid)]
+        db_exec_params_retry(mut db, "UPDATE bb_steer_queue SET content = ? WHERE rowid = ? AND delivered = 0 AND (run_id = ? OR (run_id = '' AND thread_id = ?))", params.view_of())?
+    }
+    if n <= 0i64 { return .Err("Pending steer not found: ${run_id}#${seq}") }
+    .Ok(SteerPatchPayload { ok: true, run_id: run_id.clone(), seq: seq, content: trimmed })
+}
+
+pub fn delete_run_steer(
+    mut db: bsqlite.Database, run_id: str, seq: i64,
+) -> Result<SteerDeletePayload, str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if seq <= 0i64 { return .Err("invalid steer seq") }
+    let tid = ca_run_thread_id(mut db, run_id)?
+    let n = if tid.is_empty() {
+        let params: Vec<bsqlite.OwnedVal> = [sql_int(seq), sql_text(run_id)]
+        db_exec_params_retry(mut db, "DELETE FROM bb_steer_queue WHERE rowid = ? AND delivered = 0 AND run_id = ?", params.view_of())?
+    } else {
+        let params: Vec<bsqlite.OwnedVal> = [sql_int(seq), sql_text(run_id), sql_text(tid)]
+        db_exec_params_retry(mut db, "DELETE FROM bb_steer_queue WHERE rowid = ? AND delivered = 0 AND (run_id = ? OR (run_id = '' AND thread_id = ?))", params.view_of())?
+    }
+    if n <= 0i64 { return .Err("Pending steer not found: ${run_id}#${seq}") }
+    .Ok(SteerDeletePayload { ok: true, deleted: true, run_id: run_id.clone(), seq: seq })
+}
+
+// ---------------------------------------------------------------------------
+// True Non-Blocking SSE Chat Run Stream
+// ---------------------------------------------------------------------------
+
+pub fn chat_run_is_terminal(status: str) -> bool {
+    status == "completed" || status == "done" || status == "failed"
+        || status == "error" || status == "stopped" || status == "cancelled"
+}
+
+pub fn chat_sse_after_seq(query: str, last_event_id: str) -> i64 {
+    let q_val = srv_parse_i64_or(query_param(query, "after"), 0i64)
+    let h_val = srv_parse_i64_or(last_event_id, 0i64)
+    let best = if h_val > q_val { h_val } else { q_val }
+    if best < 0i64 { 0i64 } else { best }
+}
+
+pub fn build_run_sse_response(run: ActiveRun, after_seq: i64) -> HttpResponse needs { std.sys.Fs } {
+    let evs = read_stream_events(run.stream_path, after_seq)
+    let terminal = chat_run_is_terminal(run.status)
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    if !terminal { out.push_str("retry: 250\n") }
+    let last_seq = after_seq
+    let saw_done = false
+    for ev in evs {
+        if ev.seq > last_seq { last_seq = ev.seq }
+        if ev.kind == "done" { saw_done = true }
+        let frame = bloodkit.http.encode_sse_event(ev.kind, std.json.encode(ev), std.text.show(ev.seq))
+        out.push_str(frame)
+    }
+    if terminal && !saw_done {
+        let done_pay = RunSseDonePayload {
+            run_id: run.id.clone(), thread_id: run.thread_id.clone(),
+            status: run.status.clone(), trace_id: run.trace_id.clone(),
+            error_msg: run.error_msg.clone(), last_seq: last_seq,
+        }
+        out.push_str(bloodkit.http.encode_sse_event("done", std.json.encode(done_pay), ""))
+    } else if !terminal && evs.is_empty() {
+        out.push_str(": keepalive\n\n")
+    }
+    HttpResponse {
+        status: 200u16,
+        status_text: "OK",
+        content_type: "text/event-stream; charset=utf-8",
+        body: std.bytes.Bytes.into_str_lossy(move out),
+        is_sse: true,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HTTP Route Parsing & Dispatch
+// ---------------------------------------------------------------------------
+
+priv fn ca_parse_run_steer_seq(path: str, prefix: str) -> Option<(str, i64)> {
+    let .Some(rest) = strip_prefix_opt(path, prefix) else { return .None }
+    let marker = "/steers/"
+    let pos: u64 = try { rest.find(marker)? } catch { std.NotFound { .. } => return .None }
+    let run_id = rest[0u64..pos].clone()
+    let seq_str = rest[(pos + marker.len())..rest.len()].clone()
+    if run_id.is_empty() || run_id.contains("/") || seq_str.is_empty() || seq_str.contains("/") { return .None }
+    let seq = srv_parse_i64_or(seq_str, -1i64)
+    .Some((run_id, seq))
+}
+
+priv fn ca_match_run_steer_seq(path: str) -> Option<(str, i64)> {
+    if ca_parse_run_steer_seq(path, "/api/chat/runs/") is .Some(p) { return .Some(p) }
+    ca_parse_run_steer_seq(path, "/api/runs/")
+}
+
+priv fn ca_match_seg_either(path: str, p1: str, p2: str, suffix: str) -> Option<str> {
+    if seg_between(path, p1, suffix) is .Some(v) { return .Some(v) }
+    seg_between(path, p2, suffix)
+}
+
+priv fn ca_handle_get(mut db: bsqlite.Database, req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if ca_match_seg_either(req.path, "/api/chat/threads/", "/api/threads/", "/pins") is .Some(tid) {
+        return .Some(ok_json(list_pinned_messages(mut db, tid)?))
+    }
+    if seg_between(req.path, "/api/chat/threads/", "/messages") is .Some(tid) {
+        return .Some(ok_json(chat_messages_with_pins(mut db, tid)?))
+    }
+    if ca_match_seg_either(req.path, "/api/chat/runs/", "/api/runs/", "/steers") is .Some(rid) {
+        return .Some(ok_json(list_run_steers(mut db, rid)?))
+    }
+    if ca_match_seg_either(req.path, "/api/chat/runs/", "/api/runs/", "/sse") is .Some(rid) {
+        let .Some(run) = get_active_run(mut db, rid)? else { return .Some(http_error(404u16, "Run not found: ${rid}")) }
+        let after = chat_sse_after_seq(req.query, req.last_event_id)
+        return .Some(build_run_sse_response(run, after))
+    }
+    .None
+}
+
+priv fn ca_handle_post(mut db: bsqlite.Database, req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    if ca_match_seg_either(req.path, "/api/chat/messages/", "/api/messages/", "/pin") is .Some(mid) {
+        return match set_message_pinned(mut db, mid, ca_opt_bool(req.body, "pinned"))? {
+            .Ok(pay) => .Some(ok_json(pay))
+            .Err(msg) => .Some(http_error(404u16, msg))
+        }
+    }
+    if ca_match_seg_either(req.path, "/api/chat/threads/", "/api/threads/", "/compact") is .Some(tid) {
+        let keep = json_i64(req.body, "keep", CA_DEFAULT_KEEP_MSGS)
+        return match compact_thread(mut db, tid, keep, now_ms())? {
+            .Ok(pay) => .Some(ok_json(pay))
+            .Err(msg) => .Some(http_error(404u16, msg))
+        }
+    }
+    .None
+}
+
+priv fn ca_handle_steer_mutate(mut db: bsqlite.Database, req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let .Some((rid, seq)) = ca_match_run_steer_seq(req.path) else { return .None }
+    if seq <= 0i64 { return .Some(http_error(400u16, "Invalid steer seq")) }
+    if req.method == "PATCH" {
+        let content = json_str(req.body, "content", "")
+        if content.trim().is_empty() { return .Some(http_error(400u16, "content is required")) }
+        return match update_run_steer(mut db, rid, seq, content)? {
+            .Ok(pay) => .Some(ok_json(pay))
+            .Err(msg) => .Some(http_error(404u16, msg))
+        }
+    }
+    if req.method == "DELETE" {
+        return match delete_run_steer(mut db, rid, seq)? {
+            .Ok(pay) => .Some(ok_json(pay))
+            .Err(msg) => .Some(http_error(404u16, msg))
+        }
+    }
+    .None
+}
+
+pub fn handle_chat_actions_route(
+    mut db: bsqlite.Database, req: HttpRequest,
+) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    if req.method == "GET" { return ca_handle_get(mut db, req)? }
+    if req.method == "POST" { return ca_handle_post(mut db, req)? }
+    if req.method == "PATCH" || req.method == "DELETE" { return ca_handle_steer_mutate(mut db, req)? }
+    .None
+}

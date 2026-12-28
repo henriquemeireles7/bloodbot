@@ -28,6 +28,10 @@ priv fn acp_is_text_update(kind: str) -> bool {
     kind == "agent_message_chunk" || kind == "agent_message"
 }
 
+priv fn acp_is_thought_update(kind: str) -> bool {
+    kind == "agent_thought_chunk" || kind == "agent_thought" || kind == "thought"
+}
+
 priv fn acp_is_tool_update(kind: str) -> bool {
     kind == "tool_call" || kind == "tool_call_update"
 }
@@ -64,6 +68,12 @@ priv fn acp_live_tool(mut sink: LiveSink, kind: str, upd: std.json.Cursor) needs
     }
 }
 
+priv fn acp_live_plan(mut sink: LiveSink, upd: std.json.Cursor) needs { std.sys.Fs, std.sys.Clock } fails { std.json.Bad } {
+    let .Some(entries) = upd.opt_field("entries")? else { return }
+    let raw_arr = std.text.from_utf8_lossy(entries.raw()?)
+    live_steps(mut sink, raw_arr)
+}
+
 priv fn acp_live_update_inner(mut sink: LiveSink, line_bytes: [u8]) needs { std.sys.Fs, std.sys.Clock } fails { std.json.Bad } {
     let c = std.json.Cursor.new(line_bytes)
     if c.str_or("method", "")? != "session/update" { return }
@@ -72,10 +82,12 @@ priv fn acp_live_update_inner(mut sink: LiveSink, line_bytes: [u8]) needs { std.
     let kind = upd.str_or("sessionUpdate", "")?
     if acp_is_text_update(kind) {
         let txt = acp_update_text(upd)?
-        if !txt.is_empty() {
-            live_delta(mut sink, txt)
-            live_flush(mut sink)
-        }
+        if !txt.is_empty() { live_delta(mut sink, txt); live_flush(mut sink) }
+    } else if acp_is_thought_update(kind) {
+        let th = acp_update_text(upd)?
+        if !th.is_empty() { live_thinking(mut sink, th); live_flush(mut sink) }
+    } else if kind == "plan" {
+        acp_live_plan(mut sink, upd)?
     } else if acp_is_tool_update(kind) {
         acp_live_tool(mut sink, kind, upd)?
     }
@@ -113,7 +125,13 @@ priv fn acp_handle_update(mut sink: LiveSink, update: clot.lib.acp.Update, line:
                 live_flush(mut sink)
             }
         }
-        .ToolCall { .. } | .ToolUpdate { .. } | .Other { .. } => {
+        .Thought { text } => {
+            if !text.is_empty() {
+                live_thinking(mut sink, text)
+                live_flush(mut sink)
+            }
+        }
+        .ToolCall { .. } | .ToolUpdate { .. } | .Plan { .. } | .Other { .. } => {
             let lb: [u8] = line
             acp_live_line(mut sink, lb)
         }

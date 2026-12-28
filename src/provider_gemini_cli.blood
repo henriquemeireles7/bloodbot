@@ -121,14 +121,40 @@ pub fn parse_gemini_cli_json(raw: str) -> ProviderTurnResult {
     res
 }
 
-// Live chat events: reply deltas and tool cards while the turn runs.
+priv fn gemini_thought_field(c: std.json.Cursor) -> (bool, str) fails { std.json.Bad } {
+    if c.opt_field("thought")? is .Some(v) {
+        let k = v.kind()?
+        if k is .Bool { return (v.as_bool()?, "") }
+        if k is .Str { return (false, v.as_str()?) }
+    }
+    if c.opt_field("thinking")? is .Some(v) {
+        if v.kind()? is .Str { return (false, v.as_str()?) }
+    }
+    (false, "")
+}
+
+priv fn live_gemini_message(mut sink: LiveSink, c: std.json.Cursor) fails { std.json.Bad } {
+    if c.str_or("role", "")? != "assistant" { return }
+    let (is_thought, inline_th) = gemini_thought_field(c)?
+    if !inline_th.is_empty() { live_thinking(mut sink, inline_th) }
+    let content = c.str_or("content", "")?
+    if is_thought {
+        live_thinking(mut sink, content)
+    } else {
+        live_delta(mut sink, content)
+    }
+}
+
+// Live chat events: thinking chunks, reply deltas and tool cards while the turn runs.
 priv fn live_gemini_line(mut sink: LiveSink, line: str) needs { std.sys.Fs, std.sys.Clock } fails { std.json.Bad } {
     let c = std.json.Cursor.new(line)
     let t = c.str_or("type", "")?
-    if t == "message" {
-        if c.str_or("role", "")? == "assistant" { live_delta(mut sink, c.str_or("content", "")?) }
+    if t == "thought" || t == "thinking" {
+        let th = first_nonempty(c.str_or("content", "")?, first_nonempty(c.str_or("text", "")?, c.str_or("thought", "")?))
+        if !th.is_empty() { live_thinking(mut sink, th) }
         return
     }
+    if t == "message" { live_gemini_message(mut sink, c)?; return }
     let id = c.str_or("tool_id", "")?
     if t == "tool_use" {
         let name = c.str_or("tool_name", "tool")?

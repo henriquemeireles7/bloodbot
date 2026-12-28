@@ -20,6 +20,10 @@ pub struct LiveSink {
     pub known_len: u64 = 0u64
     // Reply text read but not yet written; one read step's deltas become one event.
     pub pending: std.bytes.Bytes = std.bytes.Bytes.new()
+    // Thinking text read but not yet written; coalesced like pending reply deltas.
+    pub pending_thinking: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub thinking_chunks: i64 = 0
+    pub thinking_streamed_in_msg: bool = false
 }
 
 // The meta payload of a tool_start / tool_done event.
@@ -32,9 +36,23 @@ pub struct LiveTool {
     pub status: str = ""
 }
 
+// One checklist item inside a `steps` live stream event.
+@derive(std.Json, Eq, Show)
+pub struct LiveStep {
+    pub title: str = ""
+    pub status: str = "pending"
+}
+
 pub fn live_off() -> LiveSink { LiveSink {} }
 
 pub fn live_active(sink: LiveSink) -> bool { !sink.path.is_empty() }
+
+// Queues thinking text; live_flush writes it as one thinking event before deltas.
+pub fn live_thinking(mut sink: LiveSink, text: str) {
+    if sink.path.is_empty() || text.is_empty() { return }
+    sink.pending_thinking.push_str(text)
+    sink.thinking_chunks += 1
+}
 
 // Queues reply text; live_flush writes it as one delta event.
 pub fn live_delta(mut sink: LiveSink, text: str) {
@@ -44,10 +62,66 @@ pub fn live_delta(mut sink: LiveSink, text: str) {
 }
 
 pub fn live_flush(mut sink: LiveSink) needs { std.sys.Fs, std.sys.Clock } {
+    if !sink.pending_thinking.is_empty() {
+        let th = std.text.from_utf8_lossy(sink.pending_thinking.view_of())
+        sink.pending_thinking.clear()
+        live_write(mut sink, "thinking", th, "")
+    }
     if sink.pending.is_empty() { return }
     let txt = std.text.from_utf8_lossy(sink.pending.view_of())
     sink.pending.clear()
     live_write(mut sink, "delta", txt, "")
+}
+
+pub fn live_norm_step_status(raw: str) -> str {
+    let s = std.text.ascii_lower_str(raw.trim())
+    match s {
+        "completed" | "done" | "ok" => "completed"
+        "in_progress" | "running" | "active" | "doing" => "in_progress"
+        "failed" | "error" => "failed"
+        "cancelled" | "canceled" | "skipped" => "cancelled"
+        _ => "pending"
+    }
+}
+
+priv fn live_parse_step_elem(el: std.json.Cursor) -> Option<LiveStep> fails { std.json.Bad } {
+    let t1 = el.str_or("title", "")?
+    let t2 = if !t1.is_empty() { t1 } else { el.str_or("content", "")? }
+    let title = t2.trim()
+    if title.is_empty() { return .None }
+    let status = live_norm_step_status(el.str_or("status", "pending")?)
+    .Some(LiveStep { title: truncate_preview(title, 240u64), status: status })
+}
+
+pub fn live_parse_steps_json(steps_json: str) -> Vec<LiveStep> {
+    let out: Vec<LiveStep> = []
+    let trimmed = steps_json.trim()
+    if !trimmed.starts_with("[") { return out }
+    let _ok: bool = try {
+        let arr = std.json.Cursor.new(trimmed)
+        while arr.next_elem()? is .Some(el) {
+            if live_parse_step_elem(el)? is .Some(step) { out.push(step) }
+        }
+        true
+    } catch { std.json.Bad { .. } => false }
+    out
+}
+
+priv fn live_steps_summary(steps: [LiveStep]) -> str {
+    let done: i64 = 0
+    for s in steps {
+        if s.status == "completed" { done += 1 }
+    }
+    "${done}/${steps.len()}"
+}
+
+// Emits a validated `steps` checklist event (`meta` holds JSON array of {title, status}).
+pub fn live_steps(mut sink: LiveSink, steps_json: str) needs { std.sys.Fs, std.sys.Clock } {
+    if sink.path.is_empty() || steps_json.trim().is_empty() { return }
+    let steps = live_parse_steps_json(steps_json)
+    if steps.is_empty() { return }
+    let summary = live_steps_summary(steps.view_of())
+    live_emit(mut sink, "steps", summary, std.json.encode(steps))
 }
 
 // Writes one event, after any queued text so the order stays right.
@@ -84,12 +158,24 @@ priv fn live_redact_tool_json(meta: str) -> Option<str> {
     }))
 }
 
+priv fn live_redact_steps_json(meta: str) -> Option<str> {
+    let steps = try { std.json.decode<Vec<LiveStep>>(meta)? } catch { std.json.Bad { .. } => return .None }
+    let safe: Vec<LiveStep> = []
+    for s in steps {
+        safe.push(LiveStep { title: live_redact(s.title), status: s.status })
+    }
+    .Some(std.json.encode(safe))
+}
+
 priv fn live_redact_meta(kind: str, meta: str) -> str {
     if meta.is_empty() { return "" }
     // Fast path: 1 scan skips JSON decode + 3x redact + re-encode when clean.
     if !clot.lib.redact.has_secret(meta) { return meta.clone() }
     if (kind == "tool_start" || kind == "tool_done") && meta.starts_with("{") {
         if live_redact_tool_json(meta) is .Some(safe) { return safe }
+    }
+    if kind == "steps" && meta.starts_with("[") {
+        if live_redact_steps_json(meta) is .Some(safe) { return safe }
     }
     live_redact(meta)
 }
@@ -152,32 +238,67 @@ priv fn live_tool_meta(id: str, name: str, input: str, output: str, status: str)
 // Claude Code stream-json (with --include-partial-messages)
 // ---------------------------------------------------------------------------
 
+priv fn live_claude_block_start(mut sink: LiveSink, ev: std.json.Cursor) fails { std.json.Bad } {
+    let .Some(blk) = ev.opt_field("content_block")? else { return }
+    let bt = blk.str_or("type", "")?
+    if bt == "text" && sink.deltas > 0 { live_delta(mut sink, "\n\n") }
+    else if bt == "thinking" && sink.thinking_chunks > 0 { live_thinking(mut sink, "\n\n") }
+}
+
 priv fn live_claude_partial(mut sink: LiveSink, c: std.json.Cursor) needs { std.sys.Fs, std.sys.Clock } fails { std.json.Bad } {
     let .Some(ev) = c.opt_field("event")? else { return }
     let et = ev.str_or("type", "")?
-    if et == "content_block_start" {
-        // A new text block after earlier text: keep the paragraphs apart.
-        let .Some(blk) = ev.opt_field("content_block")? else { return }
-        if blk.str_or("type", "")? == "text" && sink.deltas > 0 { live_delta(mut sink, "\n\n") }
-        return
-    }
+    if et == "content_block_start" { live_claude_block_start(mut sink, ev)?; return }
     if et != "content_block_delta" { return }
     let .Some(d) = ev.opt_field("delta")? else { return }
-    if d.str_or("type", "")? != "text_delta" { return }
-    let txt = d.str_or("text", "")?
-    live_delta(mut sink, txt)
+    let dt = d.str_or("type", "")?
+    if dt == "text_delta" { live_delta(mut sink, d.str_or("text", "")?) }
+    else if dt == "thinking_delta" {
+        let th = d.str_or("thinking", "")?
+        if !th.is_empty() {
+            sink.thinking_streamed_in_msg = true
+            live_thinking(mut sink, th)
+        }
+    }
+}
+
+priv fn live_steps_array_from_input(inp: std.json.Cursor) -> Option<std.json.Cursor> fails { std.json.Bad } {
+    if inp.opt_field("todos")? is .Some(a) { return .Some(a) }
+    if inp.opt_field("steps")? is .Some(a) { return .Some(a) }
+    if inp.opt_field("entries")? is .Some(a) { return .Some(a) }
+    inp.opt_field("items")?
+}
+
+priv fn live_claude_steps_from_tool(mut sink: LiveSink, tname: str, blk: std.json.Cursor) needs { std.sys.Fs, std.sys.Clock } fails { std.json.Bad } {
+    if tname != "TodoWrite" && tname != "update_steps" { return }
+    let .Some(inp) = blk.opt_field("input")? else { return }
+    let .Some(arr_cur) = live_steps_array_from_input(inp)? else { return }
+    let raw_arr = std.text.from_utf8_lossy(arr_cur.raw()?)
+    live_steps(mut sink, raw_arr)
+}
+
+priv fn live_claude_assistant_blk(mut sink: LiveSink, blk: std.json.Cursor) needs { std.sys.Fs, std.sys.Clock } fails { std.json.Bad } {
+    let bt = blk.str_or("type", "")?
+    if bt == "thinking" {
+        if !sink.thinking_streamed_in_msg {
+            let th = first_nonempty(blk.str_or("thinking", "")?, blk.str_or("text", "")?)
+            if !th.is_empty() { live_thinking(mut sink, th) }
+        }
+        return
+    }
+    if bt != "tool_use" { return }
+    let tname = blk.str_or("name", "tool")?
+    let meta = live_tool_meta(blk.str_or("id", "")?, tname, opt_field_preview(blk, "input", true)?, "", "running")
+    live_emit(mut sink, "tool_start", tname, meta)
+    live_claude_steps_from_tool(mut sink, tname, blk)?
 }
 
 priv fn live_claude_tool_uses(mut sink: LiveSink, c: std.json.Cursor) needs { std.sys.Fs, std.sys.Clock } fails { std.json.Bad } {
     let .Some(msg) = c.opt_field("message")? else { return }
     let .Some(content_cur) = msg.opt_field("content")? else { return }
     let arr = content_cur
-    while arr.next_elem()? is .Some(blk) {
-        if blk.str_or("type", "")? != "tool_use" { continue }
-        let tname = blk.str_or("name", "tool")?
-        let meta = live_tool_meta(blk.str_or("id", "")?, tname, opt_field_preview(blk, "input", true)?, "", "running")
-        live_emit(mut sink, "tool_start", tname, meta)
-    }
+    while arr.next_elem()? is .Some(blk) { live_claude_assistant_blk(mut sink, blk)? }
+    sink.thinking_streamed_in_msg = false
 }
 
 priv fn live_claude_tool_results(mut sink: LiveSink, c: std.json.Cursor) needs { std.sys.Fs, std.sys.Clock } fails { std.json.Bad } {
@@ -215,6 +336,10 @@ priv fn live_codex_is_tool(itype: str) -> bool {
 
 priv fn live_codex_item(mut sink: LiveSink, item: std.json.Cursor, done: bool) needs { std.sys.Fs, std.sys.Clock } fails { std.json.Bad } {
     let itype = item.str_or("type", "")?
+    if done && itype == "reasoning" {
+        live_codex_reasoning(mut sink, item)?
+        return
+    }
     if done && (itype == "agent_message" || itype == "message") {
         let parts: Vec<str> = []
         codex_message_item(mut parts, item)?

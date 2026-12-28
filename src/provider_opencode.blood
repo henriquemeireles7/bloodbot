@@ -198,12 +198,28 @@ priv fn live_opencode_tool(mut sink: LiveSink, part: std.json.Cursor) needs { st
     live_emit(mut sink, "tool_done", status, live_tool_meta(id, name, inp, outp, status))
 }
 
+priv fn opencode_reasoning_text(cur: std.json.Cursor) -> str fails { std.json.Bad } {
+    first_nonempty(cur.str_or("text", "")?, first_nonempty(cur.str_or("reasoning", "")?, cur.str_or("thought", "")?))
+}
+
 priv fn live_opencode_line(mut sink: LiveSink, line: str) needs { std.sys.Fs, std.sys.Clock } fails { std.json.Bad } {
     let c = std.json.Cursor.new(line)
     let ev = c.str_or("type", "")?
-    if ev != "text" && ev != "tool_use" { return }
-    let .Some(part) = c.opt_field("part")? else { return }
+    let is_reason_ev = ev == "reasoning" || ev == "thought"
+    if ev != "text" && ev != "tool_use" && !is_reason_ev { return }
+    let part_opt = c.opt_field("part")?
+    if part_opt is .None {
+        if is_reason_ev { live_thinking(mut sink, opencode_reasoning_text(c)?) }
+        return
+    }
+    let .Some(part) = part_opt else { return }
     if ev == "tool_use" { return live_opencode_tool(mut sink, part)? }
+    let ptype = part.str_or("type", "")?
+    if is_reason_ev || ptype == "reasoning" || ptype == "thought" {
+        let th = opencode_reasoning_text(part)?
+        if !th.is_empty() { live_thinking(mut sink, if sink.thinking_chunks > 0 { "\n${th}" } else { th }) }
+        return
+    }
     let txt = part.str_or("text", "")?
     if txt.is_empty() { return }
     live_delta(mut sink, if sink.deltas > 0 { "\n${txt}" } else { txt })

@@ -216,3 +216,112 @@ test "worker redacts secrets before persisting error_msg in bb_active_runs and e
         assert evs[0u64].text.contains("[REDACTED:openai-key]")
     }
 }
+
+test "claude live stream extracts thinking deltas, non-duplicate assistant thinking, and TodoWrite/update_steps checklists" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/bloodbot_ltest_${make_id("dir")}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer wtest_cleanup_tree(dir)
+        let sink = ltest_sink(dir)
+
+        // Coalesced thinking_delta flushes before delta; matching assistant thinking block is not duplicated.
+        live_map_line(mut sink, "claude", r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"Step 1: "}}}"#)
+        live_map_line(mut sink, "claude", r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"inspect code"}}}"#)
+        live_map_line(mut sink, "claude", r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Working on it."}}}"#)
+        live_flush(mut sink)
+
+        live_map_line(mut sink, "claude", r#"{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"Step 1: inspect code"},{"type":"tool_use","id":"tu_todo","name":"TodoWrite","input":{"todos":[{"content":"Read files","status":"completed"},{"content":"Write patch","status":"in_progress"}]}}]}}"#)
+        // A second assistant message without prior thinking_delta extracts its thinking block and update_steps tool.
+        live_map_line(mut sink, "claude", r#"{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"Next verify tests"},{"type":"tool_use","id":"tu_upd","name":"update_steps","input":{"steps":[{"title":"Run tests","status":"running"}]}}]}}"#)
+        live_flush(mut sink)
+
+        let evs = read_stream_events(sink.path, 0)
+        assert ltest_kinds(sink.path) == "thinking,delta,tool_start,steps,thinking,tool_start,steps"
+        assert evs[0u64].text == "Step 1: inspect code"
+        assert evs[1u64].text == "Working on it."
+        assert evs[3u64].kind == "steps" && evs[3u64].text == "1/2"
+        let s1 = std.json.decode<Vec<LiveStep>>(evs[3u64].meta)?
+        assert s1.len() == 2u64 && s1[0u64].title == "Read files" && s1[0u64].status == "completed"
+        assert s1[1u64].title == "Write patch" && s1[1u64].status == "in_progress"
+        assert evs[4u64].kind == "thinking" && evs[4u64].text == "Next verify tests"
+        let s2 = std.json.decode<Vec<LiveStep>>(evs[6u64].meta)?
+        assert s2.len() == 1u64 && s2[0u64].title == "Run tests" && s2[0u64].status == "in_progress"
+    }
+}
+
+test "codex, gemini, opencode, and acp live streams extract thinking blocks and acp plan steps" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/bloodbot_ltest_${make_id("dir")}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer wtest_cleanup_tree(dir)
+
+        // Codex reasoning item (text + summary)
+        let s_cx = LiveSink { path: "${dir}/codex.jsonl", run_id: "r_cx", thread_id: "t_cx" }
+        live_map_line(mut s_cx, "codex", r#"{"type":"item.completed","item":{"id":"rs1","type":"reasoning","text":"Checking repo layout"}}"#)
+        live_map_line(mut s_cx, "codex", r#"{"type":"item.completed","item":{"id":"rs2","type":"reasoning","summary":[{"type":"summary_text","text":"Running tests"}]}}"#)
+        live_map_line(mut s_cx, "codex", r#"{"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"All good."}}"#)
+        live_flush(mut s_cx)
+        assert ltest_kinds(s_cx.path) == "thinking,delta"
+        let ev_cx = read_stream_events(s_cx.path, 0)
+        assert ev_cx[0u64].text == "Checking repo layout\n\nRunning tests"
+        assert ev_cx[1u64].text == "All good."
+
+        // Gemini CLI thought / thinking chunks and message.thought=true
+        let s_gm = LiveSink { path: "${dir}/gemini.jsonl", run_id: "r_gm", thread_id: "t_gm" }
+        live_map_line(mut s_gm, "gemini", r#"{"type":"thought","content":"Scanning dir " }"#)
+        live_map_line(mut s_gm, "gemini", r#"{"type":"message","role":"assistant","thought":true,"content":"and files."}"#)
+        live_map_line(mut s_gm, "gemini", r#"{"type":"message","role":"assistant","content":"Done."}"#)
+        live_flush(mut s_gm)
+        assert ltest_kinds(s_gm.path) == "thinking,delta"
+        let ev_gm = read_stream_events(s_gm.path, 0)
+        assert ev_gm[0u64].text == "Scanning dir and files."
+        assert ev_gm[1u64].text == "Done."
+
+        // OpenCode reasoning & thought parts
+        let s_oc = LiveSink { path: "${dir}/opencode.jsonl", run_id: "r_oc", thread_id: "t_oc" }
+        live_map_line(mut s_oc, "opencode", r#"{"type":"reasoning","sessionID":"ses_1","part":{"type":"reasoning","text":"Think A"}}"#)
+        live_map_line(mut s_oc, "opencode", r#"{"type":"text","sessionID":"ses_1","part":{"type":"thought","text":"Think B"}}"#)
+        live_map_line(mut s_oc, "opencode", r#"{"type":"text","sessionID":"ses_1","part":{"type":"text","text":"Reply"}}"#)
+        live_flush(mut s_oc)
+        assert ltest_kinds(s_oc.path) == "thinking,delta"
+        let ev_oc = read_stream_events(s_oc.path, 0)
+        assert ev_oc[0u64].text == "Think A\nThink B"
+        assert ev_oc[1u64].text == "Reply"
+
+        // ACP agent_thought_chunk + plan entries through acp_drain_for_id
+        let s_acp = LiveSink { path: "${dir}/acp.jsonl", run_id: "r_acp", thread_id: "t_acp" }
+        let framer = clot.lib.acp.Framer.new(.Lines)
+        let client = clot.lib.acp.Client.new()
+        let replies: Vec<str> = []
+        let captured = std.bytes.Bytes.new()
+        let l1 = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Evaluating options"}}}}"#
+        let l2 = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"plan","entries":[{"content":"Audit code","status":"completed"},{"content":"Ship fix","status":"in_progress"}]}}}"#
+        let l3 = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Shipped!"}}}}"#
+        framer.push(std.bytes.of_str("${l1}\n${l2}\n${l3}\n").view_of())
+        let servers: Vec<str> = []
+        let _ = acp_drain_for_id(mut framer, mut client, 99, servers.view_of(), mut replies, mut captured, mut s_acp)
+        assert ltest_kinds(s_acp.path) == "thinking,steps,delta"
+        let ev_acp = read_stream_events(s_acp.path, 0)
+        assert ev_acp[0u64].text == "Evaluating options"
+        let st_acp = std.json.decode<Vec<LiveStep>>(ev_acp[1u64].meta)?
+        assert st_acp.len() == 2u64 && st_acp[0u64].title == "Audit code" && st_acp[0u64].status == "completed"
+        assert st_acp[1u64].title == "Ship fix" && st_acp[1u64].status == "in_progress"
+        assert ev_acp[2u64].text == "Shipped!"
+    }
+}
+
+test "live_steps redacts secrets inside step titles while keeping valid JSON" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/bloodbot_ltest_${make_id("dir")}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer wtest_cleanup_tree(dir)
+        let sink = ltest_sink(dir)
+        let pat = "${"ghp_"}1234567890abcdefghij1234567890"
+        live_steps(mut sink, "[{\"title\":\"Use token ${pat}\",\"status\":\"in_progress\"}]")
+        let evs = read_stream_events(sink.path, 0)
+        assert evs.len() == 1u64 && evs[0u64].kind == "steps"
+        let dec = std.json.decode<Vec<LiveStep>>(evs[0u64].meta)?
+        assert dec.len() == 1u64
+        assert !dec[0u64].title.contains(pat) && dec[0u64].title.contains("[REDACTED:github-token]")
+    }
+}

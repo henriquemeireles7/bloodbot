@@ -1,0 +1,235 @@
+namespace bloodbot
+
+// Tests for chat actions: message pinning, thread compaction (preserving
+// pinned messages), editable/cancellable steer queue, and non-blocking SSE
+// chat run streaming with `?after=` and `Last-Event-ID` resume.
+
+priv fn catest_msg(id: str, tid: str, role: str, content: str, ts: i64) -> Message {
+    Message { id: id.clone(), thread_id: tid.clone(), agent_id: "ag_ca", role: role.clone(), content: content.clone(), created_ms: ts }
+}
+
+test "message pinning: idempotent migration, explicit set, toggle, pins list, and thread messages" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        init_schema(mut db)?
+
+        // Idempotent column ensure works repeatedly.
+        ensure_chat_message_pin_col(mut db)?
+        ensure_chat_message_pin_col(mut db)?
+
+        create_thread(mut db, Thread { id: "th_pin", agent_id: "ag_ca", title: "Pin chat", created_ms: 100, updated_ms: 100 })?
+        add_message(mut db, catest_msg("m_1", "th_pin", "user", "First note", 1000))?
+        add_message(mut db, catest_msg("m_2", "th_pin", "assistant", "Key answer", 2000))?
+        add_message(mut db, catest_msg("m_3", "th_pin", "user", "Follow up", 3000))?
+
+        // Explicit pin = true
+        let r1 = route_api(mut db, HttpRequest { method: "POST", path: "/api/chat/messages/m_2/pin", query: "", body: "{\"pinned\":true}" }, ":memory:", ".")
+        assert r1.status == 200u16
+        let p1 = std.json.decode<PinMessagePayload>(r1.body)?
+        assert p1.ok && p1.id == "m_2" && p1.pinned
+
+        // Omitted `pinned` toggles false -> true on m_1
+        let r2 = route_api(mut db, HttpRequest { method: "POST", path: "/api/chat/messages/m_1/pin", query: "", body: "{}" }, ":memory:", ".")
+        assert r2.status == 200u16
+        let p2 = std.json.decode<PinMessagePayload>(r2.body)?
+        assert p2.ok && p2.id == "m_1" && p2.pinned
+
+        // GET /api/chat/threads/<id>/pins returns pinned ordered by created_ms ASC
+        let r_pins = route_api(mut db, HttpRequest { method: "GET", path: "/api/chat/threads/th_pin/pins", query: "" }, ":memory:", ".")
+        assert r_pins.status == 200u16
+        let pins = std.json.decode<Vec<Message>>(r_pins.body)?
+        assert pins.len() == 2u64
+        assert pins[0u64].id == "m_1" && pins[0u64].pinned
+        assert pins[1u64].id == "m_2" && pins[1u64].pinned
+
+        // Both /api/threads/<id>/messages and /api/chat/threads/<id>/messages expose accurate pinned flags
+        let r_m1 = route_api(mut db, HttpRequest { method: "GET", path: "/api/threads/th_pin/messages", query: "" }, ":memory:", ".")
+        assert r_m1.status == 200u16
+        let ms1 = std.json.decode<Vec<Message>>(r_m1.body)?
+        assert ms1.len() == 3u64
+        assert ms1[0u64].pinned && ms1[1u64].pinned && !ms1[2u64].pinned
+
+        let r_m2 = route_api(mut db, HttpRequest { method: "GET", path: "/api/chat/threads/th_pin/messages", query: "" }, ":memory:", ".")
+        assert r_m2.status == 200u16
+        assert r_m2.body == r_m1.body
+
+        // Toggle back to unpinned and verify 404 on unknown message
+        let r_unpin = route_api(mut db, HttpRequest { method: "POST", path: "/api/chat/messages/m_1/pin", query: "", body: "" }, ":memory:", ".")
+        assert r_unpin.status == 200u16
+        let p_unpin = std.json.decode<PinMessagePayload>(r_unpin.body)?
+        assert !p_unpin.pinned
+        assert list_pinned_messages(mut db, "th_pin")?.len() == 1u64
+
+        let r_404 = route_api(mut db, HttpRequest { method: "POST", path: "/api/chat/messages/m_missing/pin", query: "", body: "{\"pinned\":true}" }, ":memory:", ".")
+        assert r_404.status == 404u16
+    }
+}
+
+test "thread compaction preserves pinned messages, summarizes older rows, redacts secrets, and clears session_id" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        init_schema(mut db)?
+
+        create_thread(mut db, Thread {
+            id: "th_cmp", agent_id: "ag_ca", title: "Long chat",
+            provider_session_id: "sess_old_123", created_ms: 100, updated_ms: 100,
+        })?
+
+        // Small thread (<= keep=4) does nothing.
+        add_message(mut db, catest_msg("c1", "th_cmp", "user", "Early prompt one", 1000))?
+        add_message(mut db, catest_msg("c2", "th_cmp", "assistant", "Pinned decision: use WAL mode", 2000))?
+        let r_noop = route_api(mut db, HttpRequest { method: "POST", path: "/api/chat/threads/th_cmp/compact", query: "", body: "{}" }, ":memory:", ".")
+        assert r_noop.status == 200u16
+        let noop = std.json.decode<CompactThreadPayload>(r_noop.body)?
+        assert noop.ok && noop.compacted_count == 0 && noop.kept_count == 2 && noop.summary.is_empty()
+
+        // Add more messages, pin c2, include a secret in an unpinned old message c3.
+        let fake_pat = "${"ghp_"}1234567890abcdefghij1234567890"
+        add_message(mut db, catest_msg("c3", "th_cmp", "user", "Old leaked token ${fake_pat}", 3000))?
+        add_message(mut db, catest_msg("c4", "th_cmp", "assistant", "Keep recent 1", 4000))?
+        add_message(mut db, catest_msg("c5", "th_cmp", "user", "Keep recent 2", 5000))?
+        add_message(mut db, catest_msg("c6", "th_cmp", "assistant", "Keep recent 3", 6000))?
+        add_message(mut db, catest_msg("c7", "th_cmp", "user", "Keep recent 4", 7000))?
+        let _pin = set_message_pinned(mut db, "c2", .Some(true))?
+
+        let r_cmp = route_api(mut db, HttpRequest { method: "POST", path: "/api/chat/threads/th_cmp/compact", query: "", body: "{}" }, ":memory:", ".")
+        assert r_cmp.status == 200u16
+        let cp = std.json.decode<CompactThreadPayload>(r_cmp.body)?
+        assert cp.ok && cp.thread_id == "th_cmp"
+        assert cp.compacted_count == 2 && cp.kept_count == 5
+        assert cp.summary.starts_with("[Compacted context]")
+        assert cp.summary.contains("Early prompt one")
+        assert !cp.summary.contains(fake_pat) && cp.summary.contains("[REDACTED:github-token]")
+
+        // Provider session_id cleared so next turn starts cleanly with compacted context.
+        let .Some(th_after) = get_thread(mut db, "th_cmp")? else { assert false; return }
+        assert th_after.provider_session_id.is_empty()
+
+        // Check remaining rows: pinned c2 + system summary + latest 4 (c4..c7) = 6 rows.
+        let after_msgs = chat_messages_with_pins(mut db, "th_cmp")?
+        assert after_msgs.len() == 6u64
+        assert after_msgs[0u64].id == "c2" && after_msgs[0u64].pinned
+        assert after_msgs[1u64].role == "system" && after_msgs[1u64].content.starts_with("[Compacted context]")
+        assert after_msgs[2u64].id == "c4"
+        assert after_msgs[5u64].id == "c7"
+
+        // Nonexistent thread -> 404
+        let r_404 = route_api(mut db, HttpRequest { method: "POST", path: "/api/chat/threads/th_none/compact", query: "", body: "{}" }, ":memory:", ".")
+        assert r_404.status == 404u16
+    }
+}
+
+test "steer queue supports list, edit (PATCH), cancel (DELETE), and delivers edited steers" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        init_schema(mut db)?
+
+        create_active_run(mut db, ActiveRun {
+            id: "run_stq", thread_id: "th_stq", agent_id: "ag_ca",
+            status: "running", prompt: "go", started_ms: 100, updated_ms: 100,
+        })?
+
+        // Enqueue 1 delivered steer and 2 pending steers
+        enqueue_steer(mut db, SteerMessage { id: "str_done", run_id: "run_stq", thread_id: "th_stq", content: "already sent", delivered: true, created_ms: 100 })?
+        enqueue_steer(mut db, SteerMessage { id: "str_1", run_id: "run_stq", thread_id: "th_stq", content: "first queued", delivered: false, created_ms: 200 })?
+        enqueue_steer(mut db, SteerMessage { id: "str_2", run_id: "run_stq", thread_id: "th_stq", content: "second queued", delivered: false, created_ms: 300 })?
+
+        let r_list = route_api(mut db, HttpRequest { method: "GET", path: "/api/chat/runs/run_stq/steers", query: "" }, ":memory:", ".")
+        assert r_list.status == 200u16
+        let items = std.json.decode<Vec<SteerQueueItem>>(r_list.body)?
+        assert items.len() == 2u64
+        assert items[0u64].content == "first queued" && items[0u64].ts_ms == 200
+        assert items[1u64].content == "second queued" && items[1u64].ts_ms == 300
+        let seq1 = items[0u64].seq
+        let seq2 = items[1u64].seq
+
+        // Edit first steer via PATCH
+        let r_patch = route_api(mut db, HttpRequest { method: "PATCH", path: "/api/chat/runs/run_stq/steers/${seq1}", query: "", body: "{\"content\":\"updated first\"}" }, ":memory:", ".")
+        assert r_patch.status == 200u16
+        let patched = std.json.decode<SteerPatchPayload>(r_patch.body)?
+        assert patched.ok && patched.seq == seq1 && patched.content == "updated first"
+
+        // Empty content -> 400, bad seq -> 400
+        assert route_api(mut db, HttpRequest { method: "PATCH", path: "/api/chat/runs/run_stq/steers/${seq1}", query: "", body: "{\"content\":\"  \"}" }, ":memory:", ".").status == 400u16
+        assert route_api(mut db, HttpRequest { method: "PATCH", path: "/api/chat/runs/run_stq/steers/abc", query: "", body: "{\"content\":\"x\"}" }, ":memory:", ".").status == 400u16
+
+        // Cancel second steer via DELETE
+        let r_del = route_api(mut db, HttpRequest { method: "DELETE", path: "/api/chat/runs/run_stq/steers/${seq2}", query: "" }, ":memory:", ".")
+        assert r_del.status == 200u16
+        let deleted = std.json.decode<SteerDeletePayload>(r_del.body)?
+        assert deleted.ok && deleted.deleted && deleted.seq == seq2
+
+        // Deleting again -> 404
+        assert route_api(mut db, HttpRequest { method: "DELETE", path: "/api/chat/runs/run_stq/steers/${seq2}", query: "" }, ":memory:", ".").status == 404u16
+
+        // Worker pop sees only the surviving edited steer!
+        let popped = pop_pending_steers(mut db, "run_stq", "th_stq")?
+        assert popped.len() == 1u64
+        assert popped[0u64].content == "updated first"
+        assert list_run_steers(mut db, "run_stq")?.is_empty()
+    }
+}
+
+test "run SSE endpoint streams events with ?after=, Last-Event-ID resume, retry=250 while running, and done on terminal" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/bloodbot_sse_test_${make_id("d")}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer wtest_cleanup_tree(dir)
+        let stream_path = "${dir}/run_sse.jsonl"
+
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        init_schema(mut db)?
+
+        create_active_run(mut db, ActiveRun {
+            id: "run_sse_1", thread_id: "th_sse", agent_id: "ag_ca",
+            status: "running", stream_path: stream_path.clone(), prompt: "hi", started_ms: 100, updated_ms: 100,
+        })?
+
+        // Empty stream while running emits retry: 250 + keepalive comment
+        let r_empty = route_api(mut db, HttpRequest { method: "GET", path: "/api/chat/runs/run_sse_1/sse", query: "" }, ":memory:", ".")
+        assert r_empty.status == 200u16 && r_empty.is_sse
+        assert r_empty.content_type == "text/event-stream; charset=utf-8"
+        assert r_empty.body.starts_with("retry: 250\n")
+        assert r_empty.body.contains(": keepalive")
+
+        // Write thinking, steps, and delta events
+        append_stream_event(stream_path, StreamEvent { seq: 1, run_id: "run_sse_1", thread_id: "th_sse", kind: "thinking", text: "planning", ts_ms: 101 })
+        append_stream_event(stream_path, StreamEvent { seq: 2, run_id: "run_sse_1", thread_id: "th_sse", kind: "steps", text: "1/2", meta: "[{\"title\":\"Check\",\"status\":\"completed\"}]", ts_ms: 102 })
+        append_stream_event(stream_path, StreamEvent { seq: 3, run_id: "run_sse_1", thread_id: "th_sse", kind: "delta", text: "Hello", ts_ms: 103 })
+
+        // Full stream from ?after=0
+        let r_all = route_api(mut db, HttpRequest { method: "GET", path: "/api/chat/runs/run_sse_1/sse", query: "after=0" }, ":memory:", ".")
+        assert r_all.status == 200u16 && r_all.is_sse
+        assert r_all.body.starts_with("retry: 250\n")
+        assert r_all.body.contains("id: 1\nevent: thinking\ndata: ")
+        assert r_all.body.contains("id: 2\nevent: steps\ndata: ")
+        assert r_all.body.contains("id: 3\nevent: delta\ndata: ")
+        assert !r_all.body.contains("event: done\n")
+
+        // Resume via Last-Event-ID header (even when ?after=0 is still in the EventSource URL)
+        let raw_http = "GET /api/chat/runs/run_sse_1/sse?after=0 HTTP/1.1\r\nHost: 127.0.0.1:7777\r\nLast-Event-ID: 2\r\n\r\n"
+        let .Some(parsed_req) = parse_http_request(raw_http) else { assert false; return }
+        assert parsed_req.last_event_id == "2"
+        assert srv_extract_last_event_id("GET /api/chat/runs/run_sse_1/sse HTTP/1.1\r\nHost: localhost\r\nLast-Event-ID: 2") == "2"
+
+        let r_res = route_api(mut db, parsed_req, ":memory:", ".")
+        assert r_res.status == 200u16 && r_res.is_sse
+        assert !r_res.body.contains("id: 1\n") && !r_res.body.contains("id: 2\n")
+        assert r_res.body.contains("id: 3\nevent: delta\ndata: ")
+
+        // Terminal run omits retry: 250 and emits event: done
+        update_active_run_state(mut db, "run_sse_1", "completed", "tr_sse", "Hello", "", 200, 200)?
+        let r_done = route_api(mut db, HttpRequest { method: "GET", path: "/api/chat/runs/run_sse_1/sse", query: "", last_event_id: "3" }, ":memory:", ".")
+        assert r_done.status == 200u16 && r_done.is_sse
+        assert !r_done.body.contains("retry:")
+        assert r_done.body.contains("event: done\ndata: ")
+        assert r_done.body.contains("\"status\":\"completed\"") && r_done.body.contains("\"last_seq\":3")
+
+        // Missing run -> 404
+        assert route_api(mut db, HttpRequest { method: "GET", path: "/api/chat/runs/run_nope/sse", query: "" }, ":memory:", ".").status == 404u16
+    }
+}

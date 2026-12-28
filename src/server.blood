@@ -13,6 +13,7 @@ pub struct HttpRequest {
     pub referer_header: str = ""
     pub fetch_site: str = ""
     pub if_none_match: str = ""
+    pub last_event_id: str = ""
     pub freewill_sig: str = ""
     pub webhook_secret: str = ""
     pub webhook_sig: str = ""
@@ -165,6 +166,7 @@ pub fn parse_http_request(raw: str) -> Option<HttpRequest> {
         .Err(_) => .None
         .Ok(r) => {
             let inm = bloodkit.http.get_header(r, "if-none-match")
+            let last_ev = bloodkit.http.get_header(r, "last-event-id")
             let fw_sig = bloodkit.http.get_header(r, "x-freewill-signature")
             let wh_sec = bloodkit.http.get_header(r, "x-webhook-secret")
             let wh_sig = bloodkit.http.get_header(r, "x-bloodbot-signature")
@@ -176,7 +178,7 @@ pub fn parse_http_request(raw: str) -> Option<HttpRequest> {
                 method: r.method, path: r.path, query: r.query,
                 auth_header: r.auth_header, host_header: r.host,
                 origin_header: r.origin, referer_header: r.referer, fetch_site: r.fetch_site,
-                if_none_match: inm, freewill_sig: fw_sig,
+                if_none_match: inm, last_event_id: last_ev, freewill_sig: fw_sig,
                 webhook_secret: wh_sec, webhook_sig: wh_sig,
                 cookie_header: cookie, forwarded_proto: fproto, forwarded_for: ffor,
                 accept_gzip: !ae.is_empty() && accepts_gzip(ae),
@@ -213,7 +215,20 @@ priv enum ReadReqOutcome {
     Closed
 }
 
-priv fn finish_http_request(buf: std.bytes.Bytes, have_headers: bool, hdr_end: u64, move meta: HeaderMeta) -> ReadReqOutcome {
+priv fn srv_extract_last_event_id(hdr_block: str) -> str {
+    for raw_line in hdr_block.lines() {
+        let line = raw_line.trim()
+        let colon_opt: Option<u64> = try { .Some(line.find(":")?) } catch { std.NotFound { .. } => .None }
+        if colon_opt is .Some(colon) {
+            if ascii_lower_str(line[0u64..colon].trim()) == "last-event-id" {
+                return line[(colon + 1u64)..line.len()].trim()
+            }
+        }
+    }
+    ""
+}
+
+priv fn finish_http_request(buf: std.bytes.Bytes, have_headers: bool, hdr_end: u64, move meta: HeaderMeta, move last_event_id: str) -> ReadReqOutcome {
     if buf.is_empty() { return .Closed }
     if !have_headers || buf.len() < hdr_end + meta.clen { return .Err(http_error(400u16, "Malformed HTTP request")) }
     let body = if meta.clen > 0u64 { std.text.from_utf8_lossy(buf.view_of()[hdr_end..(hdr_end + meta.clen)]) } else { "" }
@@ -222,7 +237,7 @@ priv fn finish_http_request(buf: std.bytes.Bytes, have_headers: bool, hdr_end: u
         method: meta.method, path: meta.path, query: meta.query,
         auth_header: meta.auth, host_header: meta.host,
         origin_header: meta.origin, referer_header: meta.referer, fetch_site: meta.fetch_site,
-        if_none_match: meta.if_none_match, freewill_sig: meta.freewill_sig,
+        if_none_match: meta.if_none_match, last_event_id: move last_event_id, freewill_sig: meta.freewill_sig,
         webhook_secret: meta.webhook_secret, webhook_sig: meta.webhook_sig,
         cookie_header: meta.cookie, forwarded_proto: meta.forwarded_proto, forwarded_for: meta.forwarded_for,
         accept_gzip: meta.accept_gzip,
@@ -235,6 +250,7 @@ priv fn read_http_request(fd: std.os.Fd, cache: ServerCache) -> ReadReqOutcome n
     let buf = std.bytes.Bytes.with_capacity(4096)
     let hdr_end: u64 = 0u64
     let meta = HeaderMeta {}
+    let last_event_id = ""
     let have_headers = false
     let max_total = MAX_HTTP_HEADER_BYTES + MAX_HTTP_BODY_BYTES
     loop {
@@ -248,12 +264,13 @@ priv fn read_http_request(fd: std.os.Fd, cache: ServerCache) -> ReadReqOutcome n
                 have_headers = true
                 hdr_end = pos + 4u64
                 let hdr_block = std.text.from_utf8_lossy(buf.view_of()[0u64..pos])
+                last_event_id = srv_extract_last_event_id(hdr_block)
                 meta = match validate_http_head(fd, hdr_block, buf.len(), hdr_end, cache) { .Ok(m) => m, .Err(e) => return .Err(e) }
             } else if buf.len() >= MAX_HTTP_HEADER_BYTES { return .Err(http_error(400u16, "HTTP headers too large")) }
         }
         if have_headers && buf.len() >= hdr_end + meta.clen { break }
     }
-    finish_http_request(buf, have_headers, hdr_end, move meta)
+    finish_http_request(buf, have_headers, hdr_end, move meta, move last_event_id)
 }
 
 // ---------------------------------------------------------------------------
@@ -426,7 +443,7 @@ priv fn handle_agents_chat_route(
     if req.method == "GET" && req.path == "/api/threads" { return .Some(ok_json(list_threads(mut db, query_param(req.query, "agent_id"))?)) }
     if req.method == "POST" && req.path == "/api/threads" { return .Some(srv_post_thread(mut db, req)?) }
     if req.method == "GET" {
-        if seg_between(req.path, "/api/threads/", "/messages") is .Some(tid) { return .Some(ok_json(list_messages(mut db, tid)?)) }
+        if seg_between(req.path, "/api/threads/", "/messages") is .Some(tid) { return .Some(ok_json(chat_messages_with_pins(mut db, tid)?)) }
         if req.path == "/api/messages/search" { return .Some(ok_json(search_messages(mut db, query_param(req.query, "q"), srv_parse_i64_or(query_param(req.query, "limit"), 50))?)) }
     }
     if req.method == "POST" && req.path == "/api/chat/send" { return .Some(srv_chat_send(mut db, req, db_path, discover_skill_headers(repo_dir).view_of())?) }
@@ -611,6 +628,7 @@ priv fn route_api_inner(
         return ok_json(list_traces(mut db, query_param(req.query, "trace_id"), query_param(req.query, "agent_id"), srv_parse_i64_or(query_param(req.query, "limit"), 200))?)
     }
     match move handle_providers_route(req) { .Some(r) => return r, .None => {} }
+    match move handle_chat_actions_route(mut db, req)? { .Some(r) => return r, .None => {} }
     match move handle_agents_chat_route(mut db, req, db_path, repo_dir)? { .Some(r) => return r, .None => {} }
     match move handle_board_route(mut db, req)? { .Some(r) => return r, .None => {} }
     match move handle_data_ops_route(mut db, req, db_path, repo_dir)? { .Some(r) => return r, .None => {} }
