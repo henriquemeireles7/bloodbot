@@ -129,6 +129,39 @@ pub fn mime_for_name(name: str) -> str {
     }
 }
 
+const ATT_SNIFF_BYTES: u64 = 4100u64
+
+// Magic-byte sniff via clot.lib.filetype first, then normalized MIME via
+// clot.lib.mime.media_type, then extension fallback for plain text formats.
+pub fn detect_attachment_mime(bytes: [u8], filename: str, declared_mime: str) -> str {
+    if clot.lib.filetype.detect(bytes) is .Some(kind) {
+        if !kind.mime.is_empty() { return kind.mime }
+    }
+    let norm = clot.lib.mime.media_type(declared_mime)
+    if !norm.is_empty() && norm != "application/octet-stream" { return norm }
+    mime_for_name(filename)
+}
+
+priv fn att_read_head(path: str, max: u64) -> Vec<u8> needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let total = std.sys.Fs.size(fd)?
+        let want = if total > max { max } else { total }
+        if want == 0u64 { return [] }
+        let buf = std.bytes.Bytes.with_capacity(want)
+        let at: u64 = 0u64
+        while at < want {
+            let got = std.sys.Fs.read_at(fd, at, want - at, mut buf)?
+            if got == 0u64 { break }
+            at = at + got
+        }
+        std.bytes.Bytes.into_vec(move buf)
+    } catch {
+        std.sys.IoError { .. } => []
+    }
+}
+
 priv fn att_secret_dir(low_full: str) -> bool {
     low_full.starts_with("/proc/") || low_full.starts_with("/sys/")
         || low_full.contains("/.ssh/") || low_full.contains("/.gnupg/")
@@ -198,8 +231,10 @@ pub fn attach_agent_file(
         std.sys.IoError { .. } => .Err("${p}: copy failed")
     }
     if copied is .Err(msg) { return .Err(msg) }
+    let head = att_read_head(real_p, ATT_SNIFF_BYTES)
+    let detected_mime = detect_attachment_mime(head.view_of(), safe_name, "")
     let att = Attachment {
-        id: id, thread_id: thread_id.clone(), filename: safe_name.clone(), mime_type: mime_for_name(safe_name),
+        id: id, thread_id: thread_id.clone(), filename: safe_name.clone(), mime_type: detected_mime,
         size_bytes: size.to_i64(), storage_path: dest, created_ms: now_ms(),
     }
     create_attachment(mut db, att)?

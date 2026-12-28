@@ -153,3 +153,40 @@ test "uploads decode fast when clean and still accept wrapped or unpadded base64
     assert s04_base64_decode("a!b=") is .Err(_)
     assert s04_base64_decode("aGk=aGk=") is .Err(_)
 }
+
+
+test "clot.lib filetype and mime sniffing beats spoofed extensions and normalizes headers" {
+    let png_bytes: Vec<u8> = [0x89u8, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00]
+    assert detect_attachment_mime(png_bytes.view_of(), "notes.txt", "text/plain") == "image/png"
+    let pdf_bytes: Vec<u8> = [0x25u8, 0x50, 0x44, 0x46, 0x2D, 0x31, 0x2E, 0x37]
+    assert detect_attachment_mime(pdf_bytes.view_of(), "fake.png", "image/png") == "application/pdf"
+    let plain = std.bytes.of_str("a,b,c\n1,2,3\n")
+    assert detect_attachment_mime(plain.view_of(), "data.bin", "Text/CSV; charset=utf-8") == "text/csv"
+    assert detect_attachment_mime(plain.view_of(), "report.md", "application/octet-stream") == "text/markdown"
+    assert s04_safe_content_type("IMAGE/PNG; name=shot.png") == "image/png"
+    assert s04_safe_content_type("Text/Plain; charset=ISO-8859-1") == "text/plain; charset=utf-8"
+    assert s04_safe_content_type("text/html; charset=utf-8") == "application/octet-stream"
+    assert s04_safe_content_type("image/svg+xml") == "application/octet-stream"
+}
+
+test "base64 upload and agent file attach store sniffed magic-byte MIME types" {
+    provide { std.sys.Host } {
+        let base = "/tmp/bloodbot_atest_${make_id("m")}"
+        std.sys.Fs.make_dir_all(base)?
+        defer atest_rm_tree(base)
+        let db = open_store("${base}/a.db")?
+        defer bsqlite.Database.close(move db)
+
+        // Base64 of 8-byte PNG header disguised as spoof.html with text/html MIME
+        let up = save_base64_attachment(mut db, base, "th_1", "spoof.html", "text/html", "iVBORw0KGgo=")?
+        assert up is .Ok(a) && a.mime_type == "image/png"
+
+        let src_dir = "/tmp/bloodbot_asrc_${make_id("s")}"
+        std.sys.Fs.make_dir_all(src_dir)?
+        defer atest_rm_tree(src_dir)
+        let src_pdf = "${src_dir}/disguised.txt"
+        std.sys.Fs.write(src_pdf, [0x25u8, 0x50, 0x44, 0x46, 0x2D, 0x31, 0x2E, 0x34])?
+        let ag = attach_agent_file(mut db, base, "th_1", src_pdf)?
+        assert ag is .Ok(a2) && a2.mime_type == "application/pdf"
+    }
+}

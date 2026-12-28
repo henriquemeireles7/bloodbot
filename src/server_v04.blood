@@ -93,13 +93,12 @@ priv fn s04_token_hint(tok: str) -> str {
 }
 
 priv fn s04_safe_content_type(mime: str) -> str {
-    let m = mime.trim()
+    let m = clot.lib.mime.media_type(mime)
     if m == "image/png" || m == "image/jpeg" || m == "image/webp" || m == "image/gif" {
-        return m.clone()
+        return m
     }
-    if m == "text/plain" || m == "text/plain; charset=utf-8" { return "text/plain; charset=utf-8" }
-    if m == "text/csv" || m == "text/markdown" { return "text/plain; charset=utf-8" }
-    if m == "application/json" || m == "application/pdf" { return m.clone() }
+    if m == "text/plain" || m == "text/csv" || m == "text/markdown" { return "text/plain; charset=utf-8" }
+    if m == "application/json" || m == "application/pdf" { return m }
     "application/octet-stream"
 }
 
@@ -241,7 +240,7 @@ pub fn save_base64_attachment(
     }
     if write_ok is .Err(msg) { return .Err(msg) }
 
-    let final_mime = if mime_type.trim().is_empty() { "application/octet-stream" } else { mime_type.trim() }
+    let final_mime = detect_attachment_mime(bytes.view_of(), safe_name, mime_type)
     let att = Attachment {
         id: id,
         thread_id: thread_id.clone(),
