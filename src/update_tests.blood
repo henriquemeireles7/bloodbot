@@ -46,3 +46,34 @@ test "update restarts only the service that runs this binary" {
     assert(service_runs_bin("ExecStart=/var/x/bloodbot serve", "/private/var/x/bloodbot"))
     assert(!service_runs_bin(plist, ""))
 }
+
+test "update hashes and stages the binary natively, matching the shell fallback" {
+    provide { std.sys.Host } {
+        let seed = std.sys.Fs.temp_seed("upd_native")
+        let dir = "/tmp/bloodbot_upd_native_${seed.0}_${seed.1}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let src = std.path.join(dir, "bloodbot")
+        std.sys.Fs.write_atomic(src, "#!/bin/sh\necho bloodbot 9.9.9\n")?
+        // Known vector: sha256 of the 3-byte file "abc".
+        let abc = std.path.join(dir, "abc")
+        std.sys.Fs.write_atomic(abc, "abc")?
+        assert file_sha256_native(abc) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        assert file_sha256_native(src) == file_sha256_shell(src)
+        assert file_sha256_native(std.path.join(dir, "missing")) == ""
+
+        let staged = std.path.join(dir, "bloodbot.new")
+        assert stage_executable(src, staged)
+        assert file_sha256_native(staged) == file_sha256_native(src)
+        let st = std.sys.Fs.stat(staged)?
+        assert (st.mode & 0o777u16) == 0o755u16
+        assert !stage_executable(std.path.join(dir, "missing"), std.path.join(dir, "x"))
+
+        let moved = std.path.join(dir, "bloodbot.moved")
+        assert move_executable(staged, moved)
+        assert file_sha256_native(moved) == file_sha256_native(src)
+        let stm = std.sys.Fs.stat(moved)?
+        assert (stm.mode & 0o777u16) == 0o755u16
+        assert !move_executable(std.path.join(dir, "missing"), std.path.join(dir, "y"))
+    }
+}

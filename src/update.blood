@@ -80,11 +80,77 @@ pub fn sums_lookup(sums: str, asset: str) -> str {
     ""
 }
 
-priv fn file_sha256(path: str) -> str needs { std.sys.Process } {
+// TEMP(bloodbot:cl-305e): shell hash and file ops, reachable only with
+// BLOODBOT_UPDATE_SHELL=1 for one release; delete with its follow-up card.
+priv fn file_sha256_shell(path: str) -> str needs { std.sys.Process } {
     let r = svc_run(["shasum", "-a", "256", path.clone()])
     let out = if r.ok { r.out.clone() } else { svc_run(["sha256sum", path.clone()]).out }
     let parts = out.split_whitespace()
     if parts.is_empty() { "" } else { parts[0u64].clone() }
+}
+
+pub fn update_shell_requested() -> bool needs { std.sys.Env } {
+    (std.sys.Env.var("BLOODBOT_UPDATE_SHELL") ?? "").trim() == "1"
+}
+
+/// Lowercase hex SHA-256 of a file via std.crypto, or "" when unreadable.
+pub fn file_sha256_native(path: str) -> str needs { std.sys.Fs } {
+    let bs = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return "" }
+    std.enc.hex_str(std.crypto.sha256(bs.view_of()))
+}
+
+priv fn file_sha256(path: str, shell: bool) -> str needs { std.sys.Fs, std.sys.Process } {
+    if shell { file_sha256_shell(path) } else { file_sha256_native(path) }
+}
+
+/// Write `src` to `dst` as a 0755 executable without spawning cp/chmod.
+pub fn stage_executable(src: str, dst: str) -> bool needs { std.sys.Fs } {
+    try {
+        let bs = std.sys.Fs.read(src)?
+        if bs.is_empty() { return false }
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(dst), std.sys.OpenHow.ReadWriteCreateTrunc, 0o755u32)?
+        let _m = try std.sys.set_file_mode(fd, 0o755u32)
+        let w = try std.sys.Fs.write_all(fd, bs.view_of())
+        std.sys.Fs.close_quiet(move fd)
+        w is .Ok(_)
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Move `src` to `dst` as a 0755 executable in O(1) via rename when on the
+/// same filesystem, falling back to `stage_executable` across mounts.
+pub fn move_executable(src: str, dst: str) -> bool needs { std.sys.Fs } {
+    let non_empty = match try std.sys.Fs.stat(src) {
+        .Ok(st) => st.len > 0u64
+        .Err(_) => return false
+    }
+    if !non_empty { return false }
+    let renamed = try { std.sys.Fs.rename(src, dst)?; true } catch { std.sys.IoError { .. } => false }
+    if renamed {
+        match move try std.sys.Fs.open(dst, std.sys.OpenHow.Read) {
+            .Ok(fd) => {
+                let _m = try std.sys.set_file_mode(fd, 0o755u32)
+                std.sys.Fs.close_quiet(move fd)
+                return true
+            }
+            .Err(_) => return false
+        }
+    }
+    stage_executable(src, dst)
+}
+
+priv fn stage_executable_with(src: str, dst: str, shell: bool) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if !shell { return move_executable(src, dst) }
+    svc_run(["cp", "--", src.clone(), dst.clone()]).ok && svc_run(["chmod", "755", "--", dst.clone()]).ok
+}
+
+priv fn replace_file(from: str, to: str, shell: bool) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if shell { return svc_run(["mv", "-f", "--", from.clone(), to.clone()]).ok }
+    try { std.sys.Fs.rename(from, to)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn clear_dir(dir: str, shell: bool) needs { std.sys.Fs, std.sys.Process } {
+    if shell { svc_run(["rm", "-rf", "--", dir.clone()]); return }
+    let _r = try std.sys.Fs.remove_tree(dir)
 }
 
 priv fn read_small(path: str) -> str needs { std.sys.Fs } {
@@ -193,9 +259,11 @@ pub fn cmd_update(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.
         write_stdout("bloodbot ${tag} is available (you have ${VERSION}): ${asset}\nRun `bloodbot update` to install it.\n")
         return 0u8
     }
+    let shell = update_shell_requested()
     let dir = std.path.join(default_data_dir(), "cache/update-${std.sys.Process.pid()}")
-    svc_run(["rm", "-rf", "--", dir.clone()])
+    clear_dir(dir, shell)
     try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => { write_stderr("update: cannot create staging dir ${dir}"); return 1u8 } }
+    defer { clear_dir(dir, shell) }
     let _m = try std.sys.Fs.create_dir_mode(dir, 0o700u32)
     let tgz = std.path.join(dir, asset)
     let sums_path = std.path.join(dir, "SHA256SUMS")
@@ -203,7 +271,7 @@ pub fn cmd_update(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.
     let dl = download_release(tag, asset, dir)
     if !dl.ok { write_stderr("update: download failed: ${dl.out}"); return 1u8 }
     let want = sums_lookup(read_small(sums_path), asset)
-    let got = file_sha256(tgz)
+    let got = file_sha256(tgz, shell)
     if want.is_empty() || want != got {
         write_stderr("update: checksum mismatch for ${asset} (want ${want}, got ${got}); nothing changed")
         return 1u8
@@ -214,12 +282,12 @@ pub fn cmd_update(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.
     }
     let self_bin = wrk_self_bin("")
     let staged = "${self_bin}.new.${std.sys.Process.pid()}"
-    if !svc_run(["cp", "--", fresh.clone(), staged.clone()]).ok || !svc_run(["chmod", "755", "--", staged.clone()]).ok {
+    if !stage_executable_with(fresh, staged, shell) {
         write_stderr("update: cannot write next to ${self_bin}; reinstall with install.sh")
         return 1u8
     }
     if is_macos() { svc_run(["codesign", "--force", "--sign", "-", staged.clone()]) }
-    if !svc_run(["mv", "-f", "--", staged.clone(), self_bin.clone()]).ok { write_stderr("update: could not replace ${self_bin}"); return 1u8 }
+    if !replace_file(staged, self_bin, shell) { write_stderr("update: could not replace ${self_bin}"); return 1u8 }
     write_stdout("Updated ${self_bin}: ${VERSION} -> ${fresh_ver}\n")
     let svc = svc_file(is_macos())
     if path_exists(svc) && !service_runs_bin(read_small(svc), self_bin) {
