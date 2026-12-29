@@ -1,5 +1,5 @@
-const CACHE_NAME = 'bloodbot-shell-v091';
-const SHELL_ASSETS = ['/', '/tokens.css', '/layout.css', '/views.css', '/chat_extras.css', '/providers_ui.css', '/rakazo_ux.css', '/cutover_ui.css', '/chrome.js', '/inspector.js', '/ux.js', '/history.js', '/auth.js', '/app.js', '/chat_extras.js', '/blocks.js', '/library.js', '/agents.js', '/settings.js', '/skills.js', '/outputs.js', '/providers_ui.js', '/rakazo_ux.js', '/cutover_ui.js', '/onboard.js', '/notify.js', '/manifest.webmanifest'];
+const CACHE_NAME = 'bloodbot-shell-v092';
+const SHELL_ASSETS = ['/', '/tokens.css', '/layout.css', '/views.css', '/chat_extras.css', '/providers_ui.css', '/rakazo_ux.css', '/cutover_ui.css', '/mission_tabs.css', '/chrome.js', '/inspector.js', '/ux.js', '/history.js', '/auth.js', '/app.js', '/chat_extras.js', '/blocks.js', '/library.js', '/agents.js', '/settings.js', '/skills.js', '/outputs.js', '/providers_ui.js', '/rakazo_ux.js', '/cutover_ui.js', '/mission_board.js', '/mission_team.js', '/onboard.js', '/notify.js', '/manifest.webmanifest'];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(

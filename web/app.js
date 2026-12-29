@@ -117,7 +117,7 @@ function go(tab) {
   document.querySelectorAll('.nav button').forEach((b) => b.classList.toggle('on', b.dataset.tab === tab));
   document.querySelectorAll('.view').forEach((v) => v.classList.toggle('on', v.id === 'v-' + tab));
   if (typeof uiSyncShellMode === 'function') uiSyncShellMode(tab);
-  const loaders = { mission: loadMission, chat: loadChatTab, channels: loadChannelsTab, agents: loadAgents, board: loadBoard, usage: loadUsage, dashboards: loadDashboards, sites: loadSites, traces: loadTraces, library: loadLibrary, tables: loadTables, skills: loadSkills, routines: loadRoutinesTab, vault: loadVaultTab };
+  const loaders = { mission: loadMission, chat: loadChatTab, channels: loadChannelsTab, agents: loadAgents, board: () => (window.mbLoadBoard ? window.mbLoadBoard() : loadBoard()), team: () => window.mtLoadTeam?.(), usage: loadUsage, dashboards: loadDashboards, sites: loadSites, traces: loadTraces, library: loadLibrary, tables: loadTables, skills: loadSkills, routines: loadRoutinesTab, vault: loadVaultTab };
   if (loaders[tab]) loaders[tab]();
 }
 document.querySelectorAll('.nav button').forEach((b) => { b.onclick = () => go(b.dataset.tab); });

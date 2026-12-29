@@ -2,7 +2,7 @@
 // UI without the repo folder. Run after editing anything in web/:
 //   bun tools/gen-web-assets.ts
 // `blood test` fails when the generated file and web/ disagree.
-const ASSETS = ["index.html", "tokens.css", "layout.css", "views.css", "chat_extras.css", "providers_ui.css", "chrome.js", "inspector.js", "ux.js", "history.js", "auth.js", "app.js", "chat_extras.js", "blocks.js", "library.js", "agents.js", "settings.js", "skills.js", "outputs.js", "providers_ui.js", "onboard.js", "notify.js", "rakazo_ux.css", "rakazo_ux.js", "cutover_ui.css", "cutover_ui.js", "sw.js", "manifest.webmanifest"];
+const ASSETS = ["index.html", "tokens.css", "layout.css", "views.css", "chat_extras.css", "providers_ui.css", "chrome.js", "inspector.js", "ux.js", "history.js", "auth.js", "app.js", "chat_extras.js", "blocks.js", "library.js", "agents.js", "settings.js", "skills.js", "outputs.js", "providers_ui.js", "onboard.js", "notify.js", "rakazo_ux.css", "rakazo_ux.js", "cutover_ui.css", "cutover_ui.js", "mission_tabs.css", "mission_board.js", "mission_team.js", "sw.js", "manifest.webmanifest"];
 const root = new URL("..", import.meta.url).pathname;
 
 function lit(s: string): string {

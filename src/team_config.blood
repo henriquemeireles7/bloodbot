@@ -1,0 +1,71 @@
+namespace bloodbot
+
+// ---------------------------------------------------------------------------
+// getzenyOS Team Hierarchy & Routing Config (/api/team GET & PUT)
+// Stored as one validated JSON document in bb_settings so both the UI and
+// any AI agent via HTTP/CLI can read or update routing rules in 1 call.
+// ---------------------------------------------------------------------------
+
+priv const TEAM_SETTING_KEY: str = "getzenyos_team_config"
+priv const TEAM_JSON_MAX_BYTES: u64 = 262_144u64
+
+pub fn team_default_json() -> str {
+    r##"{"version":1,"opus_fallback_enabled":true,"fallback_model":"opus-5.5","fallback_note":"Fallback to Opus 5.5 while Mac-Henry signs in","orchestrator":[{"id":"superadmin","name":"Superadmin","role":"Founder Control","model":"opus-5.5","scope":"Approvals, capital, priority overrides"},{"id":"value","name":"Value","role":"Product & Infra Pillar Lead","model":"opus-5.5","scope":"Repos, flagship apps, craft & reliability"},{"id":"margins","name":"Margins","role":"Efficiency & Ops Pillar Lead","model":"neon-4","scope":"8 margin sub-goals: tokens, speed, cost, load"},{"id":"distribution","name":"Distribution","role":"Growth & Revenue Pillar Lead","model":"sonnet-5.6","scope":"Niches, organic loops, paid acquisition, funnels"}],"pillars":{"value":{"label":"Value","repos":["clot","bloodkit","bloodbot","bloodspine","bloodui","bloodflows","bloodserver","openvein","hollyblood","freewill","decidy","getzeny"]},"distribution":{"label":"Distribution","niches":["consumer-apps","creator-tools","dev-infra-oss","personal-brands","organic-seo-social","paid-acquisition"]},"margins":{"label":"Margins","sub_goals":["Token & prompt cache efficiency","Active-active compute load balancing","Async clot merge-queue throughput","First-pass non-slop craft (zero rework)","150 GB disk & worktree hygiene","Shared infra reuse (bloodui & bloodflows)","Automated live verification & QA","Unit economics & SaaS elimination"]}},"machines":[{"id":"mac-henry","name":"Mac-Henry","role":"Local burst + macOS verification","status":"signing-in","active_slots":0,"max_slots":6,"models":["astra-6.3","opus-5.5"],"notes":"Opus 5.5 fallback active while signing in"},{"id":"cloud-vps","name":"Cloud VPS","role":"Dedicated parallel build & worker pool","status":"online","active_slots":2,"max_slots":8,"models":["opus-5.5","neon-4","sonnet-5.6"],"notes":"Heavy blood check/test & parallel workers"},{"id":"openbot-main","name":"OpenBot Server","role":"Control plane + SQLite + SSE board","status":"online","active_slots":1,"max_slots":4,"models":["neon-4","opus-5.5"],"notes":"Mission control, board state & routing"}],"routing_rules":[{"pillar":"value","task_kind":"feature","primary_model":"astra-6.3","fallback_model":"opus-5.5","preferred_node":"mac-henry","max_tokens":120000,"max_loc":500},{"pillar":"value","task_kind":"bug","primary_model":"opus-5.5","fallback_model":"sonnet-5.6","preferred_node":"cloud-vps","max_tokens":80000,"max_loc":300},{"pillar":"value","task_kind":"refactor","primary_model":"astra-6.3","fallback_model":"opus-5.5","preferred_node":"cloud-vps","max_tokens":120000,"max_loc":500},{"pillar":"margins","task_kind":"ops","primary_model":"neon-4","fallback_model":"opus-5.5","preferred_node":"openbot-main","max_tokens":60000,"max_loc":250},{"pillar":"margins","task_kind":"audit","primary_model":"opus-5.5","fallback_model":"neon-4","preferred_node":"cloud-vps","max_tokens":100000,"max_loc":400},{"pillar":"distribution","task_kind":"growth","primary_model":"sonnet-5.6","fallback_model":"opus-5.5","preferred_node":"cloud-vps","max_tokens":80000,"max_loc":300},{"pillar":"orchestrator","task_kind":"plan","primary_model":"opus-5.5","fallback_model":"neon-4","preferred_node":"openbot-main","max_tokens":80000,"max_loc":200}]}"##
+}
+
+/// Validates that `raw` is a single well-formed JSON object within size limits.
+pub fn team_validate_json(raw: str) -> Result<str, str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .Err("team config JSON body is required") }
+    if trimmed.len() > TEAM_JSON_MAX_BYTES { return .Err("team config exceeds 256 KB limit") }
+    if !trimmed.starts_with("{") || !trimmed.ends_with("}") {
+        return .Err("team config must be a JSON object")
+    }
+    let valid: bool = try {
+        let c = std.json.Cursor.new(trimmed)
+        if !(c.kind()? is .Object) { return .Err("team config must be a JSON object") }
+        let span = c.raw()?
+        span.len() == trimmed.len()
+    } catch { std.json.Bad { .. } => false }
+    if !valid { return .Err("invalid JSON in team config") }
+    .Ok(trimmed)
+}
+
+pub fn team_get_json(mut db: bsqlite.Database) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    ensure_settings_table(mut db)?
+    let stored = get_setting(mut db, TEAM_SETTING_KEY)?
+    if stored.trim().is_empty() { team_default_json() } else { stored }
+}
+
+pub fn team_put_json(mut db: bsqlite.Database, raw: str, ts: i64) -> Result<str, str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let clean = match team_validate_json(raw) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    ensure_settings_table(mut db)?
+    set_setting(mut db, TEAM_SETTING_KEY, clean, ts)?
+    .Ok(clean)
+}
+
+pub fn handle_team_route(
+    mut db: bsqlite.Database, req: HttpRequest,
+) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if req.path != "/api/team" { return .None }
+    if req.method == "GET" {
+        return .Some(http_json(200u16, "OK", team_get_json(mut db)?))
+    }
+    if req.method == "PUT" {
+        return match team_put_json(mut db, req.body, now_ms())? {
+            .Ok(saved) => .Some(http_json(200u16, "OK", saved))
+            .Err(msg) => .Some(http_error(400u16, msg))
+        }
+    }
+    .None
+}
+
+pub fn handle_mission_route(
+    mut db: bsqlite.Database, req: HttpRequest,
+) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    if handle_kanban_board_route(mut db, req)? is .Some(r) { return .Some(r) }
+    handle_team_route(mut db, req)?
+}

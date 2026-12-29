@@ -14,6 +14,7 @@
 <link rel="stylesheet" href="/providers_ui.css">
 <link rel="stylesheet" href="/rakazo_ux.css">
 <link rel="stylesheet" href="/cutover_ui.css">
+<link rel="stylesheet" href="/mission_tabs.css">
 <script>try{const t=localStorage.getItem('bb_theme');if(t==='light'||t==='dark')document.documentElement.dataset.theme=t;}catch{}</script>
 </head>
 <body>
@@ -548,12 +549,8 @@
         <div class="card"><h3><span>Providers &amp; Toolchain</span><span class="muted mono" id="m-db"></span></h3><div class="row" id="m-providers"></div></div>
       </section>
 
-      <section class="view" id="v-board">
-        <div class="view-hdr"><h2>Work Board</h2><button class="sm" onclick="go('chat')">← Back to Agents</button></div>
-        <div class="card"><div class="row sp"><div class="pillbtn" id="b-filters"><button class="on sm" onclick="setBoardFilter('',this)">All</button><button class="sm" onclick="setBoardFilter('open',this)">Open</button><button class="sm" onclick="setBoardFilter('in_progress',this)">In Progress</button><button class="sm" onclick="setBoardFilter('done',this)">Done</button></div><div class="row"><input id="b-q" placeholder="Search tasks…" style="width:180px" onkeydown="if(event.key==='Enter')searchBoard()"><button class="sm" onclick="searchBoard()">Search</button><button class="sm pri" onclick="el('b-open-card').style.display=el('b-open-card').style.display==='none'?'flex':'none'">+ Open Task</button></div></div></div>
-        <div class="card" id="b-open-card" style="display:none"><h3>Open New Task</h3><div class="grid g3"><input id="bt-title" placeholder="Task title *"><input id="bt-owner" placeholder="Owner"><input id="bt-proj" placeholder="Project" value="default"><input id="bt-tags" placeholder="Tags CSV" value="always,code"><input id="bt-prio" type="number" value="50"><input id="bt-parent" placeholder="Parent id"><input id="bt-why" placeholder="Why" style="grid-column:1/-1"><input id="bt-proof" placeholder="Proof plan" style="grid-column:1/-1"></div><div class="row"><button class="pri" onclick="openTask()">Create Task</button></div></div>
-        <div class="col" id="b-list"></div>
-      </section>
+      <section class="view" id="v-board"></section>
+      <section class="view" id="v-team"></section>
 
       <section class="view" id="v-channels">
         <div class="view-hdr"><h2>Channels</h2><button class="sm" onclick="go('chat')">← Back to Agents</button></div>
@@ -792,6 +789,8 @@
 <script src="/providers_ui.js"></script>
 <script src="/rakazo_ux.js"></script>
 <script src="/cutover_ui.js"></script>
+<script src="/mission_board.js"></script>
+<script src="/mission_team.js"></script>
 <script src="/onboard.js"></script>
 <script src="/notify.js"></script>
 <script>if('serviceWorker' in navigator){window.addEventListener('load',()=>{setTimeout(()=>navigator.serviceWorker.register('/sw.js').catch(()=>{}),2500);});}</script>

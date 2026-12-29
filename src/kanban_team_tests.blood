@@ -1,0 +1,180 @@
+namespace bloodbot
+
+// Tests for getzenyOS 5-column Kanban board, auto-split budget warnings,
+// atomic stateless-worker claims, SSE `board_updated` stream, and `/api/team` GET/PUT.
+
+priv fn kt_req(method: str, path: str, query: str, body: str) -> HttpRequest {
+    HttpRequest { method: method.clone(), path: path.clone(), query: query.clone(), body: body.clone() }
+}
+
+test "kanban board supports 5 columns, auto-split warnings, filters, and stats" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        init_schema(mut db)?
+
+        // 1. Create a normal card within budget
+        let r1 = route_api(
+            mut db,
+            kt_req("POST", "/api/board/cards", "", r#"{"id":"crd_a","title":"Add 5-col board","pillar":"value","repo":"bloodbot","task_kind":"feature","model":"astra-6.3","worker_node":"mac-henry","est_tokens":45000,"est_cost_cents":60,"est_loc":220,"context_pack":"src/board.blood"}"#),
+            ":memory:",
+            ".",
+        )
+        assert r1.status == 200u16
+        let c1 = std.json.decode<BoardCard>(r1.body)?
+        assert c1.id == "crd_a" && c1.status == "to-do" && c1.pillar == "value" && c1.model == "astra-6.3"
+        assert !c1.needs_split && c1.split_warning.is_empty() && c1.suggested_chunks == 1i64
+
+        // 2. Create an oversized card (>120k tokens and >500 LOC) -> auto-split warning attached
+        let r2 = route_api(
+            mut db,
+            kt_req("POST", "/api/board/cards", "", r#"{"id":"crd_big","title":"Huge monolith rewrite","pillar":"margins","repo":"getzeny","model":"opus-5.5","est_tokens":260000,"est_cost_cents":420,"est_loc":1100,"parent_id":"crd_root"}"#),
+            ":memory:",
+            ".",
+        )
+        assert r2.status == 200u16
+        let c2 = std.json.decode<BoardCard>(r2.body)?
+        assert c2.needs_split && c2.suggested_chunks == 3i64 && c2.split_warning.contains("Auto-split recommended")
+        assert c2.parent_id == "crd_root"
+
+        // 3. Reject invalid status, pillar, model, or missing title
+        assert route_api(mut db, kt_req("POST", "/api/board/cards", "", r#"{"title":""}"#), ":memory:", ".").status == 400u16
+        assert route_api(mut db, kt_req("POST", "/api/board/cards", "", r#"{"title":"Bad st","status":"shipped"}"#), ":memory:", ".").status == 400u16
+        assert route_api(mut db, kt_req("POST", "/api/board/cards", "", r#"{"title":"Bad pil","pillar":"sales"}"#), ":memory:", ".").status == 400u16
+        assert route_api(mut db, kt_req("POST", "/api/board/cards", "", r#"{"title":"Bad mod","model":"gpt-2"}"#), ":memory:", ".").status == 400u16
+
+        // 4. Filter by pillar and model
+        let f_res = route_api(mut db, kt_req("GET", "/api/board/cards", "pillar=margins&model=opus-5.5", ""), ":memory:", ".")
+        assert f_res.status == 200u16
+        let filtered = std.json.decode<Vec<BoardCard>>(f_res.body)?
+        assert filtered.len() == 1u64 && filtered[0u64].id == "crd_big"
+
+        // 5. Stats aggregate counts, token/cost totals, and split warnings
+        let s_res = route_api(mut db, kt_req("GET", "/api/board/stats", "", ""), ":memory:", ".")
+        assert s_res.status == 200u16
+        let st = std.json.decode<BoardCardStats>(s_res.body)?
+        assert st.total == 2i64 && st.todo == 2i64 && st.value == 1i64 && st.margins == 1i64
+        assert st.est_tokens_total == 305_000i64 && st.est_cost_cents_total == 480i64 && st.split_warnings == 1i64
+        assert st.digest.starts_with("\"bd-")
+    }
+}
+
+test "kanban atomic claim allows only one worker and PATCH transitions through all 5 states" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        init_schema(mut db)?
+
+        let _ = route_api(mut db, kt_req("POST", "/api/board/cards", "", r#"{"id":"crd_race","title":"Atomic job","pillar":"value","repo":"bloodbot","model":"astra-6.3"}"#), ":memory:", ".")
+
+        // First stateless worker claims atomically -> 200 claimed=true
+        let w1 = route_api(
+            mut db,
+            kt_req("POST", "/api/board/cards/crd_race/claim", "", r#"{"worker_node":"cloud-vps","worker_id":"worker-1","model":"opus-5.5"}"#),
+            ":memory:",
+            ".",
+        )
+        assert w1.status == 200u16
+        let p1 = std.json.decode<BoardClaimPayload>(w1.body)?
+        assert p1.ok && p1.claimed
+        assert p1.card is .Some(card1) && card1.status == "working" && card1.worker_node == "cloud-vps" && card1.worker_id == "worker-1" && card1.model == "opus-5.5"
+
+        // Second racing worker gets 409 Conflict, claimed=false, card untouched
+        let w2 = route_api(
+            mut db,
+            kt_req("POST", "/api/board/cards/crd_race/claim", "", r#"{"worker_node":"mac-henry","worker_id":"worker-2"}"#),
+            ":memory:",
+            ".",
+        )
+        assert w2.status == 409u16
+        let p2 = std.json.decode<BoardClaimPayload>(w2.body)?
+        assert !p2.claimed && p2.card is .Some(card2) && card2.worker_id == "worker-1"
+
+        // Missing card returns 404
+        assert route_api(mut db, kt_req("POST", "/api/board/cards/crd_missing/claim", "", r#"{"worker_node":"cloud-vps"}"#), ":memory:", ".").status == 404u16
+
+        // PATCH transitions: working -> improving -> blocked -> to-do -> done + actuals + append_log
+        let p_imp = route_api(mut db, kt_req("PATCH", "/api/board/cards/crd_race", "", r#"{"status":"improving","actual_tokens":31000,"actual_loc":140,"append_log":"speed round 1"}"#), ":memory:", ".")
+        assert p_imp.status == 200u16
+        let c_imp = std.json.decode<BoardCard>(p_imp.body)?
+        assert c_imp.status == "improving" && c_imp.actual_tokens == 31_000i64 && c_imp.actual_loc == 140i64 && c_imp.log_text == "speed round 1"
+
+        // Stats reports live active node count while improving
+        let st_mid = std.json.decode<BoardCardStats>(route_api(mut db, kt_req("GET", "/api/board/stats", "", ""), ":memory:", ".").body)?
+        assert st_mid.improving == 1i64 && st_mid.by_node.len() == 1u64 && st_mid.by_node[0u64].worker_node == "cloud-vps" && st_mid.by_node[0u64].active == 1i64
+
+        let p_blk = route_api(mut db, kt_req("PATCH", "/api/board/cards/crd_race", "", r#"{"status":"blocked","append_log":"waiting on key"}"#), ":memory:", ".")
+        assert p_blk.status == 200u16
+        let c_blk = std.json.decode<BoardCard>(p_blk.body)?
+        assert c_blk.status == "blocked" && c_blk.log_text == "speed round 1\nwaiting on key"
+
+        let p_done = route_api(mut db, kt_req("PATCH", "/api/board/cards/crd_race", "", r#"{"status":"done","actual_tokens":38000}"#), ":memory:", ".")
+        assert p_done.status == 200u16
+        let c_done = std.json.decode<BoardCard>(p_done.body)?
+        assert c_done.status == "done" && c_done.actual_tokens == 38_000i64
+
+        // Invalid status on PATCH fails closed with 400
+        assert route_api(mut db, kt_req("PATCH", "/api/board/cards/crd_race", "", r#"{"status":"bogus"}"#), ":memory:", ".").status == 400u16
+    }
+}
+
+test "kanban SSE stream emits board_updated on changes and unchanged heartbeat on matching ETag" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        init_schema(mut db)?
+
+        let _ = route_api(mut db, kt_req("POST", "/api/board/cards", "", r#"{"id":"crd_sse1","title":"Watch SSE","pillar":"orchestrator","model":"neon-4"}"#), ":memory:", ".")
+
+        let sse1 = route_api(mut db, kt_req("GET", "/api/board/stream", "", ""), ":memory:", ".")
+        assert sse1.status == 200u16 && sse1.is_sse
+        assert sse1.body.contains("event: board_updated")
+        assert sse1.body.contains("crd_sse1")
+        assert !sse1.etag.is_empty()
+
+        // Same ETag -> lightweight unchanged heartbeat
+        let req_same = HttpRequest { method: "GET", path: "/api/board/stream", query: "", if_none_match: sse1.etag.clone() }
+        let sse2 = route_api(mut db, req_same, ":memory:", ".")
+        assert sse2.status == 200u16 && sse2.is_sse
+        assert sse2.body.contains(": unchanged ")
+        assert !sse2.body.contains("event: board_updated")
+
+        // Mutating the card busts the digest -> immediate fresh board_updated event
+        let _ = route_api(mut db, kt_req("POST", "/api/board/cards/crd_sse1/claim", "", r#"{"worker_node":"openbot-main"}"#), ":memory:", ".")
+        let req_after = HttpRequest { method: "GET", path: "/api/board/stream", query: "", if_none_match: sse1.etag.clone() }
+        let sse3 = route_api(mut db, req_after, ":memory:", ".")
+        assert sse3.status == 200u16 && sse3.body.contains("event: board_updated")
+        assert sse3.body.contains("\"action\":\"claimed\"") && sse3.etag != sse1.etag
+
+        // Global /api/events stream also carries board_updated alongside pulse
+        let evs = route_api(mut db, kt_req("GET", "/api/events", "", ""), ":memory:", ".")
+        assert evs.status == 200u16 && evs.body.contains("event: pulse") && evs.body.contains("event: board_updated")
+    }
+}
+
+test "team hierarchy and routing config supports GET default and validated PUT round-trip" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        init_schema(mut db)?
+
+        // 1. Default GET returns 3-tier getzenyOS hierarchy + Opus 5.5 fallback toggle
+        let g1 = route_api(mut db, kt_req("GET", "/api/team", "", ""), ":memory:", ".")
+        assert g1.status == 200u16
+        assert g1.body.contains("\"Superadmin\"") && g1.body.contains("\"Mac-Henry\"") && g1.body.contains("\"Cloud VPS\"")
+        assert g1.body.contains("\"opus_fallback_enabled\":true") && g1.body.contains("\"astra-6.3\"")
+
+        // 2. Reject invalid JSON / non-object bodies with 400
+        assert route_api(mut db, kt_req("PUT", "/api/team", "", ""), ":memory:", ".").status == 400u16
+        assert route_api(mut db, kt_req("PUT", "/api/team", "", "[1,2,3]"), ":memory:", ".").status == 400u16
+        assert route_api(mut db, kt_req("PUT", "/api/team", "", "{bad json"), ":memory:", ".").status == 400u16
+
+        // 3. Valid PUT persists and round-trips cleanly on subsequent GET
+        let updated = r#"{"version":2,"opus_fallback_enabled":false,"fallback_model":"opus-5.5","machines":[{"id":"mac-henry","status":"online","max_slots":6}]}"#
+        let p1 = route_api(mut db, kt_req("PUT", "/api/team", "", updated), ":memory:", ".")
+        assert p1.status == 200u16 && p1.body.contains("\"opus_fallback_enabled\":false")
+
+        let g2 = route_api(mut db, kt_req("GET", "/api/team", "", ""), ":memory:", ".")
+        assert g2.status == 200u16 && g2.body == updated
+    }
+}

@@ -1,0 +1,619 @@
+namespace bloodbot
+
+// ---------------------------------------------------------------------------
+// getzenyOS 5-Column Real-Time Kanban Board (bb_board_cards)
+// Columns: to-do | working | improving | blocked | done
+// ---------------------------------------------------------------------------
+
+pub const KB_SPLIT_MAX_TOKENS: i64 = 120_000i64
+pub const KB_SPLIT_MAX_LOC: i64 = 500i64
+priv const KB_LAST_EVENT_KEY: str = "board_last_event"
+
+priv const KB_CARD_COLS: str = "id, parent_id, title, description, status, pillar, repo, task_kind, model, worker_node, worker_id, priority, est_tokens, est_cost_cents, est_loc, actual_tokens, actual_loc, context_pack, log_text, split_warning, created_at, updated_at"
+
+@derive(std.Json, Eq, Show)
+pub struct BoardCard {
+    pub id: str
+    pub parent_id: str = ""
+    pub title: str
+    pub description: str = ""
+    pub status: str = "to-do"
+    pub pillar: str = "value"
+    pub repo: str = ""
+    pub task_kind: str = "feature"
+    pub model: str = "opus-5.5"
+    pub worker_node: str = ""
+    pub worker_id: str = ""
+    pub priority: i64 = 50
+    pub est_tokens: i64 = 0
+    pub est_cost_cents: i64 = 0
+    pub est_loc: i64 = 0
+    pub actual_tokens: i64 = 0
+    pub actual_loc: i64 = 0
+    pub context_pack: str = ""
+    pub log_text: str = ""
+    pub needs_split: bool = false
+    pub split_warning: str = ""
+    pub suggested_chunks: i64 = 1
+    pub created_at: i64 = 0
+    pub updated_at: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct NodeSlotCount {
+    pub worker_node: str
+    pub working: i64 = 0
+    pub improving: i64 = 0
+    pub blocked: i64 = 0
+    pub active: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BoardCardStats {
+    pub total: i64 = 0
+    pub todo: i64 = 0
+    pub working: i64 = 0
+    pub improving: i64 = 0
+    pub blocked: i64 = 0
+    pub done: i64 = 0
+    pub value: i64 = 0
+    pub margins: i64 = 0
+    pub distribution: i64 = 0
+    pub orchestrator: i64 = 0
+    pub est_tokens_total: i64 = 0
+    pub actual_tokens_total: i64 = 0
+    pub est_cost_cents_total: i64 = 0
+    pub est_loc_total: i64 = 0
+    pub actual_loc_total: i64 = 0
+    pub split_warnings: i64 = 0
+    pub by_node: Vec<NodeSlotCount> = []
+    pub digest: str = ""
+    pub updated_at: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BoardClaimPayload {
+    pub ok: bool
+    pub claimed: bool
+    pub error: str = ""
+    pub card: Option<BoardCard> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BoardLastEvent {
+    pub action: str = ""
+    pub card_id: str = ""
+    pub status: str = ""
+    pub ts: i64 = 0
+}
+
+pub fn ensure_kanban_board_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if schema_objects_present(mut db, "name IN ('bb_board_cards', 'idx_bb_board_cards_status', 'idx_bb_board_cards_pillar', 'idx_bb_board_cards_parent')", 4i64) {
+        return
+    }
+    let _ = db.exec("""
+        CREATE TABLE IF NOT EXISTS bb_board_cards (
+            id TEXT PRIMARY KEY,
+            parent_id TEXT NOT NULL DEFAULT '',
+            title TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'to-do',
+            pillar TEXT NOT NULL DEFAULT 'value',
+            repo TEXT NOT NULL DEFAULT '',
+            task_kind TEXT NOT NULL DEFAULT 'feature',
+            model TEXT NOT NULL DEFAULT 'opus-5.5',
+            worker_node TEXT NOT NULL DEFAULT '',
+            worker_id TEXT NOT NULL DEFAULT '',
+            priority INTEGER NOT NULL DEFAULT 50,
+            est_tokens INTEGER NOT NULL DEFAULT 0,
+            est_cost_cents INTEGER NOT NULL DEFAULT 0,
+            est_loc INTEGER NOT NULL DEFAULT 0,
+            actual_tokens INTEGER NOT NULL DEFAULT 0,
+            actual_loc INTEGER NOT NULL DEFAULT 0,
+            context_pack TEXT NOT NULL DEFAULT '',
+            log_text TEXT NOT NULL DEFAULT '',
+            split_warning TEXT NOT NULL DEFAULT '',
+            created_at INTEGER NOT NULL DEFAULT 0,
+            updated_at INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_bb_board_cards_status ON bb_board_cards(status, priority DESC, updated_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_bb_board_cards_pillar ON bb_board_cards(pillar, status);
+        CREATE INDEX IF NOT EXISTS idx_bb_board_cards_parent ON bb_board_cards(parent_id);
+    """)?
+}
+
+// ---------------------------------------------------------------------------
+// Validation & Auto-Split Budget Check (>120k tokens or >500 LOC)
+// ---------------------------------------------------------------------------
+
+pub fn kb_norm_status(raw: str) -> Result<str, str> {
+    let s = std.text.ascii_lower_str(raw.trim())
+    if s.is_empty() { return .Ok("to-do") }
+    match s {
+        "to-do" | "todo" => .Ok("to-do")
+        "working" => .Ok("working")
+        "improving" => .Ok("improving")
+        "blocked" => .Ok("blocked")
+        "done" => .Ok("done")
+        _ => .Err("invalid status '${raw}': must be to-do, working, improving, blocked, or done")
+    }
+}
+
+pub fn kb_norm_pillar(raw: str) -> Result<str, str> {
+    let s = std.text.ascii_lower_str(raw.trim())
+    if s.is_empty() { return .Ok("value") }
+    match s {
+        "value" | "margins" | "distribution" | "orchestrator" => .Ok(s)
+        _ => .Err("invalid pillar '${raw}': must be value, margins, distribution, or orchestrator")
+    }
+}
+
+pub fn kb_norm_model(raw: str) -> Result<str, str> {
+    let s = std.text.ascii_lower_str(raw.trim())
+    if s.is_empty() { return .Ok("opus-5.5") }
+    match s {
+        "opus-5.5" | "astra-6.3" | "neon-4" | "sonnet-5.6" => .Ok(s)
+        _ => .Err("invalid model '${raw}': must be opus-5.5, astra-6.3, neon-4, or sonnet-5.6")
+    }
+}
+
+priv fn kb_clamp_nonneg(v: i64) -> i64 { if v < 0i64 { 0i64 } else { v } }
+
+priv fn kb_ceil_div(num: i64, den: i64) -> i64 {
+    if num <= 0i64 || den <= 0i64 { return 1i64 }
+    (num + den - 1i64) / den
+}
+
+pub fn kb_compute_split(est_tokens: i64, est_loc: i64) -> (bool, str, i64) {
+    let tok_over = est_tokens > KB_SPLIT_MAX_TOKENS
+    let loc_over = est_loc > KB_SPLIT_MAX_LOC
+    if !tok_over && !loc_over { return (false, "", 1i64) }
+    let t_chunks = kb_ceil_div(est_tokens, KB_SPLIT_MAX_TOKENS)
+    let l_chunks = kb_ceil_div(est_loc, KB_SPLIT_MAX_LOC)
+    let chunks = if t_chunks > l_chunks { t_chunks } else { l_chunks }
+    let msg = if tok_over && loc_over {
+        "Auto-split recommended: ${est_tokens} est tokens (>120k) and ${est_loc} est LOC (>500). Split into ~${chunks} child cards via parent_id."
+    } else if tok_over {
+        "Auto-split recommended: ${est_tokens} est tokens exceeds 120k single-turn budget. Split into ~${chunks} child cards via parent_id."
+    } else {
+        "Auto-split recommended: ${est_loc} est LOC exceeds 500-LOC atomic diff cap. Split into ~${chunks} child cards via parent_id."
+    }
+    (true, msg, chunks)
+}
+
+priv fn kb_apply_split(mut c: BoardCard) {
+    c.est_tokens = kb_clamp_nonneg(c.est_tokens)
+    c.est_cost_cents = kb_clamp_nonneg(c.est_cost_cents)
+    c.est_loc = kb_clamp_nonneg(c.est_loc)
+    c.actual_tokens = kb_clamp_nonneg(c.actual_tokens)
+    c.actual_loc = kb_clamp_nonneg(c.actual_loc)
+    let (needs, warn, chunks) = kb_compute_split(c.est_tokens, c.est_loc)
+    c.needs_split = needs
+    c.split_warning = warn
+    c.suggested_chunks = chunks
+}
+
+priv fn kb_decode_card(row: bsqlite.OutRow) -> BoardCard {
+    let est_tok = row_i64(row, 12u64)
+    let est_loc = row_i64(row, 14u64)
+    let (needs, computed_warn, chunks) = kb_compute_split(est_tok, est_loc)
+    let stored_warn = row_str(row, 19u64)
+    BoardCard {
+        id: row_str(row, 0u64),
+        parent_id: row_str(row, 1u64),
+        title: row_str(row, 2u64),
+        description: row_str(row, 3u64),
+        status: row_str(row, 4u64),
+        pillar: row_str(row, 5u64),
+        repo: row_str(row, 6u64),
+        task_kind: row_str(row, 7u64),
+        model: row_str(row, 8u64),
+        worker_node: row_str(row, 9u64),
+        worker_id: row_str(row, 10u64),
+        priority: row_i64(row, 11u64),
+        est_tokens: est_tok,
+        est_cost_cents: row_i64(row, 13u64),
+        est_loc: est_loc,
+        actual_tokens: row_i64(row, 15u64),
+        actual_loc: row_i64(row, 16u64),
+        context_pack: row_str(row, 17u64),
+        log_text: row_str(row, 18u64),
+        needs_split: needs,
+        split_warning: if stored_warn.is_empty() { computed_warn } else { stored_warn },
+        suggested_chunks: chunks,
+        created_at: row_i64(row, 20u64),
+        updated_at: row_i64(row, 21u64),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Event Recording & Persistence
+// ---------------------------------------------------------------------------
+
+pub fn kanban_record_event(mut db: bsqlite.Database, action: str, card_id: str, status: str, ts: i64) needs { std.sys.Fs } {
+    let ev = BoardLastEvent { action: action.clone(), card_id: card_id.clone(), status: status.clone(), ts: ts }
+    let _ok = try set_setting(mut db, KB_LAST_EVENT_KEY, std.json.encode(ev), ts)
+}
+
+pub fn kanban_last_event(mut db: bsqlite.Database) -> BoardLastEvent needs { std.sys.Fs } {
+    let raw = try { get_setting(mut db, KB_LAST_EVENT_KEY)? } catch { _ => "" }
+    if raw.is_empty() { return BoardLastEvent {} }
+    try { std.json.decode<BoardLastEvent>(raw)? } catch { std.json.Bad { .. } => BoardLastEvent {} }
+}
+
+priv fn kb_card_params(c: BoardCard) -> Vec<bsqlite.OwnedVal> {
+    [
+        sql_text(c.id), sql_text(c.parent_id), sql_text(c.title), sql_text(c.description),
+        sql_text(c.status), sql_text(c.pillar), sql_text(c.repo), sql_text(c.task_kind),
+        sql_text(c.model), sql_text(c.worker_node), sql_text(c.worker_id), sql_int(c.priority),
+        sql_int(c.est_tokens), sql_int(c.est_cost_cents), sql_int(c.est_loc),
+        sql_int(c.actual_tokens), sql_int(c.actual_loc), sql_text(c.context_pack),
+        sql_text(c.log_text), sql_text(c.split_warning), sql_int(c.created_at), sql_int(c.updated_at),
+    ]
+}
+
+pub fn kanban_create_card(mut db: bsqlite.Database, move raw_card: BoardCard, ts: i64) -> Result<BoardCard, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    ensure_kanban_board_schema(mut db)?
+    let card = move raw_card
+    if card.title.trim().is_empty() { return .Err("title is required") }
+    card.title = card.title.trim()
+    card.status = match kb_norm_status(card.status) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    card.pillar = match kb_norm_pillar(card.pillar) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    card.model = match kb_norm_model(card.model) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if card.task_kind.trim().is_empty() { card.task_kind = "feature" } else { card.task_kind = card.task_kind.trim() }
+    card.repo = card.repo.trim()
+    card.worker_node = card.worker_node.trim()
+    card.worker_id = card.worker_id.trim()
+    if card.id.trim().is_empty() { card.id = make_id("crd") } else { card.id = card.id.trim() }
+    if card.created_at <= 0i64 { card.created_at = ts }
+    card.updated_at = ts
+    kb_apply_split(mut card)
+
+    let sql = "INSERT INTO bb_board_cards (${KB_CARD_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET parent_id=excluded.parent_id, title=excluded.title, description=excluded.description, status=excluded.status, pillar=excluded.pillar, repo=excluded.repo, task_kind=excluded.task_kind, model=excluded.model, worker_node=excluded.worker_node, worker_id=excluded.worker_id, priority=excluded.priority, est_tokens=excluded.est_tokens, est_cost_cents=excluded.est_cost_cents, est_loc=excluded.est_loc, actual_tokens=excluded.actual_tokens, actual_loc=excluded.actual_loc, context_pack=excluded.context_pack, log_text=excluded.log_text, split_warning=excluded.split_warning, updated_at=excluded.updated_at"
+    let _ = db.exec_params(sql, kb_card_params(card.clone()))?
+    kanban_record_event(mut db, "created", card.id, card.status, ts)
+    .Ok(card)
+}
+
+pub fn kanban_get_card(mut db: bsqlite.Database, id: str) -> Option<BoardCard> needs { std.sys.Fs } fails { bsqlite.Error } {
+    ensure_kanban_board_schema(mut db)?
+    let rs = db.query_params("SELECT ${KB_CARD_COLS} FROM bb_board_cards WHERE id = ? LIMIT 1", [sql_text(id)])?
+    if rs.rows.is_empty() { return .None }
+    .Some(kb_decode_card(rs.rows[0u64]))
+}
+
+priv fn kb_card_matches(c: BoardCard, status: str, pillar: str, repo: str, model: str, node: str, parent_id: str, q_low: str) -> bool {
+    if !status.is_empty() && status != "all" && c.status != status { return false }
+    if !pillar.is_empty() && pillar != "all" && c.pillar != pillar { return false }
+    if !repo.is_empty() && std.text.ascii_lower_str(c.repo) != std.text.ascii_lower_str(repo) { return false }
+    if !model.is_empty() && c.model != model { return false }
+    if !node.is_empty() && std.text.ascii_lower_str(c.worker_node) != std.text.ascii_lower_str(node) { return false }
+    if !parent_id.is_empty() && c.parent_id != parent_id { return false }
+    if q_low.is_empty() { return true }
+    std.text.ascii_lower_str(c.title).contains(q_low)
+        || std.text.ascii_lower_str(c.repo).contains(q_low)
+        || std.text.ascii_lower_str(c.description).contains(q_low)
+        || std.text.ascii_lower_str(c.id).contains(q_low)
+        || std.text.ascii_lower_str(c.worker_node).contains(q_low)
+}
+
+pub fn kanban_list_cards(
+    mut db: bsqlite.Database, status: str, pillar: str, repo: str, model: str, worker_node: str, parent_id: str, q: str,
+) -> Vec<BoardCard> needs { std.sys.Fs } fails { bsqlite.Error } {
+    ensure_kanban_board_schema(mut db)?
+    let rs = db.query("SELECT ${KB_CARD_COLS} FROM bb_board_cards ORDER BY priority DESC, updated_at DESC, created_at DESC")? // clot-ok: compile-time const column list (KB_CARD_COLS)
+    let q_low = std.text.ascii_lower_str(q.trim())
+    let out: Vec<BoardCard> = []
+    for row in rs.rows {
+        let c = kb_decode_card(row)
+        if kb_card_matches(c, status.trim(), pillar.trim(), repo.trim(), model.trim(), worker_node.trim(), parent_id.trim(), q_low) {
+            out.push(c)
+        }
+    }
+    out
+}
+
+/// Atomic claim by a stateless worker: only transitions `to-do` -> `working`.
+pub fn kanban_claim_card(
+    mut db: bsqlite.Database, id: str, worker_node: str, worker_id: str, model: str, ts: i64,
+) -> BoardClaimPayload needs { std.sys.Fs } fails { bsqlite.Error } {
+    ensure_kanban_board_schema(mut db)?
+    let clean_model = if model.trim().is_empty() { "" } else {
+        match kb_norm_model(model) {
+            .Ok(m) => m
+            .Err(e) => return BoardClaimPayload { ok: false, claimed: false, error: e }
+        }
+    }
+    let clean_node = worker_node.trim()
+    let clean_wid = if worker_id.trim().is_empty() { if clean_node.is_empty() { "worker" } else { clean_node.clone() } } else { worker_id.trim() }
+    let own_tx = !db.is_in_transaction() && (try { let _ = db.exec("BEGIN IMMEDIATE")?; true } catch { _ => false })
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(clean_node), sql_text(clean_node),
+        sql_text(clean_wid),
+        sql_text(clean_model), sql_text(clean_model),
+        sql_int(ts), sql_text(id),
+    ]
+    let res = try db.exec_params(
+        "UPDATE bb_board_cards SET status = 'working', worker_node = CASE WHEN ? != '' THEN ? ELSE worker_node END, worker_id = ?, model = CASE WHEN ? != '' THEN ? ELSE model END, updated_at = ? WHERE id = ? AND status = 'to-do'",
+        params,
+    )
+    if own_tx { let _end = try db.exec(if res.is_ok() { "COMMIT" } else { "ROLLBACK" }) }
+    let changed = res?
+    if changed > 0i64 {
+        kanban_record_event(mut db, "claimed", id, "working", ts)
+        return BoardClaimPayload { ok: true, claimed: true, card: kanban_get_card(mut db, id)? }
+    }
+    let cur = kanban_get_card(mut db, id)?
+    if cur.is_none() {
+        return BoardClaimPayload { ok: false, claimed: false, error: "card not found" }
+    }
+    BoardClaimPayload { ok: false, claimed: false, error: "card already claimed or not in to-do", card: cur }
+}
+
+priv fn kb_apply_patch_str(mut card: BoardCard, k: str, s: str) -> Result<(), str> {
+    match k {
+        "title" => { if !s.trim().is_empty() { card.title = s.trim() } }
+        "description" => card.description = s.clone()
+        "status" => card.status = kb_norm_status(s)?
+        "pillar" => card.pillar = kb_norm_pillar(s)?
+        "repo" => card.repo = s.trim()
+        "task_kind" => { if !s.trim().is_empty() { card.task_kind = s.trim() } }
+        "model" => card.model = kb_norm_model(s)?
+        "worker_node" => card.worker_node = s.trim()
+        "worker_id" => card.worker_id = s.trim()
+        "context_pack" => card.context_pack = s.clone()
+        "parent_id" => card.parent_id = s.trim()
+        "log_text" => card.log_text = s.clone()
+        "append_log" => {
+            if !s.trim().is_empty() {
+                card.log_text = if card.log_text.is_empty() { s.clone() } else { "${card.log_text}\n${s}" }
+            }
+        }
+        _ => {}
+    }
+    .Ok(())
+}
+
+priv fn kb_apply_patch_i64(mut card: BoardCard, k: str, n: i64) {
+    match k {
+        "priority" => card.priority = n
+        "est_tokens" => card.est_tokens = kb_clamp_nonneg(n)
+        "est_cost_cents" => card.est_cost_cents = kb_clamp_nonneg(n)
+        "est_loc" => card.est_loc = kb_clamp_nonneg(n)
+        "actual_tokens" => card.actual_tokens = kb_clamp_nonneg(n)
+        "actual_loc" => card.actual_loc = kb_clamp_nonneg(n)
+        _ => {}
+    }
+}
+
+priv fn kb_patch_from_json(mut card: BoardCard, body: str) -> Result<(), str> {
+    if body.trim().is_empty() { return .Ok(()) }
+    let raw: [u8] = body
+    let it = std.json.Cursor.new(raw)
+    let err_msg = ""
+    let ok: bool = try {
+        while it.next_field()? is .Some(f) {
+            let k = std.text.from_utf8_lossy(f.key_raw)
+            let kind = f.value.kind()?
+            if kind is .Str {
+                match kb_apply_patch_str(mut card, k, f.value.as_str()?) {
+                    .Ok(()) => {}
+                    .Err(e) => { err_msg = e; return .Err(err_msg) }
+                }
+            } else if kind is .Number {
+                kb_apply_patch_i64(mut card, k, f.value.as_i64()?)
+            }
+        }
+        true
+    } catch { std.json.Bad { .. } => false }
+    if !ok { return .Err("invalid JSON body") }
+    .Ok(())
+}
+
+pub fn kanban_patch_card(mut db: bsqlite.Database, id: str, body: str, ts: i64) -> Result<Option<BoardCard>, str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    ensure_kanban_board_schema(mut db)?
+    let .Some(card) = kanban_get_card(mut db, id)? else { return .Ok(.None) }
+    match kb_patch_from_json(mut card, body) {
+        .Ok(()) => {}
+        .Err(e) => return .Err(e)
+    }
+    card.updated_at = ts
+    kb_apply_split(mut card)
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(card.parent_id), sql_text(card.title), sql_text(card.description),
+        sql_text(card.status), sql_text(card.pillar), sql_text(card.repo),
+        sql_text(card.task_kind), sql_text(card.model), sql_text(card.worker_node),
+        sql_text(card.worker_id), sql_int(card.priority), sql_int(card.est_tokens),
+        sql_int(card.est_cost_cents), sql_int(card.est_loc), sql_int(card.actual_tokens),
+        sql_int(card.actual_loc), sql_text(card.context_pack), sql_text(card.log_text),
+        sql_text(card.split_warning), sql_int(card.updated_at), sql_text(card.id),
+    ]
+    let _ = db.exec_params(
+        "UPDATE bb_board_cards SET parent_id=?, title=?, description=?, status=?, pillar=?, repo=?, task_kind=?, model=?, worker_node=?, worker_id=?, priority=?, est_tokens=?, est_cost_cents=?, est_loc=?, actual_tokens=?, actual_loc=?, context_pack=?, log_text=?, split_warning=?, updated_at=? WHERE id=?",
+        params,
+    )?
+    kanban_record_event(mut db, "updated", card.id, card.status, ts)
+    .Ok(.Some(card))
+}
+
+pub fn kanban_delete_card(mut db: bsqlite.Database, id: str, ts: i64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    ensure_kanban_board_schema(mut db)?
+    let n = db.exec_params("DELETE FROM bb_board_cards WHERE id = ?", [sql_text(id)])?
+    if n > 0i64 { kanban_record_event(mut db, "deleted", id, "deleted", ts) }
+    n > 0i64
+}
+
+priv fn kb_bump_node(mut nodes: Vec<NodeSlotCount>, node_name: str, status: str) {
+    let key = if node_name.trim().is_empty() { "unassigned" } else { node_name.trim() }
+    let idx: Option<u64> = .None
+    for i in 0u64..nodes.len() {
+        if nodes[i].worker_node == key { idx = .Some(i); break }
+    }
+    let pos = match idx {
+        .Some(i) => i
+        .None => {
+            nodes.push(NodeSlotCount { worker_node: key })
+            nodes.len() - 1u64
+        }
+    }
+    if status == "working" { nodes[pos].working += 1i64; nodes[pos].active += 1i64 }
+    else if status == "improving" { nodes[pos].improving += 1i64; nodes[pos].active += 1i64 }
+    else if status == "blocked" { nodes[pos].blocked += 1i64 }
+}
+
+pub fn kanban_stats_from_cards(cards: [BoardCard]) -> BoardCardStats {
+    let st = BoardCardStats { total: cards.len().to_i64() }
+    for c in cards {
+        match c.status {
+            "to-do" => st.todo += 1i64
+            "working" => st.working += 1i64
+            "improving" => st.improving += 1i64
+            "blocked" => st.blocked += 1i64
+            "done" => st.done += 1i64
+            _ => {}
+        }
+        match c.pillar {
+            "value" => st.value += 1i64
+            "margins" => st.margins += 1i64
+            "distribution" => st.distribution += 1i64
+            "orchestrator" => st.orchestrator += 1i64
+            _ => {}
+        }
+        st.est_tokens_total += c.est_tokens
+        st.actual_tokens_total += c.actual_tokens
+        st.est_cost_cents_total += c.est_cost_cents
+        st.est_loc_total += c.est_loc
+        st.actual_loc_total += c.actual_loc
+        if c.needs_split { st.split_warnings += 1i64 }
+        if c.updated_at > st.updated_at { st.updated_at = c.updated_at }
+        if c.status == "working" || c.status == "improving" || c.status == "blocked" {
+            kb_bump_node(mut st.by_node, c.worker_node, c.status)
+        }
+    }
+    st.digest = board_cards_digest(cards)
+    st
+}
+
+pub fn kanban_stats(mut db: bsqlite.Database) -> BoardCardStats needs { std.sys.Fs } fails { bsqlite.Error } {
+    let cards = kanban_list_cards(mut db, "", "", "", "", "", "", "")?
+    kanban_stats_from_cards(cards.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// HTTP Route Handler: /api/board/cards, /api/board/stats, /api/board/stream
+// ---------------------------------------------------------------------------
+
+priv fn kb_parse_create_req(body: str) -> BoardCard {
+    BoardCard {
+        id: json_str(body, "id", ""),
+        parent_id: json_str(body, "parent_id", ""),
+        title: json_str(body, "title", ""),
+        description: json_str(body, "description", ""),
+        status: json_str(body, "status", "to-do"),
+        pillar: json_str(body, "pillar", "value"),
+        repo: json_str(body, "repo", ""),
+        task_kind: json_str(body, "task_kind", "feature"),
+        model: json_str(body, "model", "opus-5.5"),
+        worker_node: json_str(body, "worker_node", ""),
+        worker_id: json_str(body, "worker_id", ""),
+        priority: json_i64(body, "priority", 50i64),
+        est_tokens: json_i64(body, "est_tokens", 0i64),
+        est_cost_cents: json_i64(body, "est_cost_cents", 0i64),
+        est_loc: json_i64(body, "est_loc", 0i64),
+        actual_tokens: json_i64(body, "actual_tokens", 0i64),
+        actual_loc: json_i64(body, "actual_loc", 0i64),
+        context_pack: json_str(body, "context_pack", ""),
+        log_text: json_str(body, "log_text", ""),
+    }
+}
+
+priv fn kb_handle_get(mut db: bsqlite.Database, req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if req.path == "/api/board/cards" {
+        let cards = kanban_list_cards(
+            mut db,
+            query_param(req.query, "status"),
+            query_param(req.query, "pillar"),
+            query_param(req.query, "repo"),
+            query_param(req.query, "model"),
+            query_param(req.query, "worker_node"),
+            query_param(req.query, "parent_id"),
+            query_param(req.query, "q"),
+        )?
+        return .Some(ok_json(cards))
+    }
+    if req.path == "/api/board/stats" {
+        return .Some(ok_json(kanban_stats(mut db)?))
+    }
+    if req.path == "/api/board/stream" {
+        let cards = kanban_list_cards(mut db, "", "", "", "", "", "", "")?
+        let stats = kanban_stats_from_cards(cards.view_of())
+        let ev = kanban_last_event(mut db)
+        return .Some(board_cards_sse_response(
+            cards.view_of(), stats, ev, req.if_none_match, query_param(req.query, "since"), req.last_event_id,
+        ))
+    }
+    if seg_after(req.path, "/api/board/cards/") is .Some(cid) {
+        return match kanban_get_card(mut db, cid)? {
+            .Some(c) => .Some(ok_json(c))
+            .None => .Some(http_error(404u16, "Card not found"))
+        }
+    }
+    .None
+}
+
+priv fn kb_handle_mutate(mut db: bsqlite.Database, req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let ts = now_ms()
+    if req.method == "POST" && req.path == "/api/board/cards" {
+        let card = kb_parse_create_req(req.body)
+        return match kanban_create_card(mut db, move card, ts)? {
+            .Ok(saved) => .Some(ok_json(saved))
+            .Err(msg) => .Some(http_error(400u16, msg))
+        }
+    }
+    if req.method == "POST" {
+        if seg_between(req.path, "/api/board/cards/", "/claim") is .Some(cid) {
+            let res = kanban_claim_card(
+                mut db, cid,
+                json_str(req.body, "worker_node", ""),
+                json_str(req.body, "worker_id", json_str(req.body, "owner", "")),
+                json_str(req.body, "model", ""),
+                ts,
+            )?
+            if res.claimed { return .Some(ok_json(res)) }
+            let code = if res.error == "card not found" { 404u16 } else if res.error.starts_with("invalid ") { 400u16 } else { 409u16 }
+            return .Some(http_json(code, bloodkit.http.status_reason(code), std.json.encode(res)))
+        }
+    }
+    if req.method == "PATCH" {
+        if seg_after(req.path, "/api/board/cards/") is .Some(cid) {
+            return match kanban_patch_card(mut db, cid, req.body, ts)? {
+                .Ok(.Some(updated)) => .Some(ok_json(updated))
+                .Ok(.None) => .Some(http_error(404u16, "Card not found"))
+                .Err(msg) => .Some(http_error(400u16, msg))
+            }
+        }
+    }
+    if req.method == "DELETE" {
+        if seg_after(req.path, "/api/board/cards/") is .Some(cid) {
+            return .Some(ok_json(DeletePayload { ok: true, deleted: kanban_delete_card(mut db, cid, ts)? }))
+        }
+    }
+    .None
+}
+
+pub fn handle_kanban_board_route(
+    mut db: bsqlite.Database, req: HttpRequest,
+) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    if !req.path.starts_with("/api/board/") { return .None }
+    if req.method == "GET" { return kb_handle_get(mut db, req)? }
+    kb_handle_mutate(mut db, req)?
+}
+
+/// Registers the 3-tab Mission Control assets without pushing server_static.blood over 800 lines.
+priv fn load_mission_static_assets(mut out: Vec<StaticAsset>, repo_dir: str, has_web: bool) needs { std.sys.Fs } {
+    let js = "application/javascript; charset=utf-8"
+    let css = "text/css; charset=utf-8"
+    out.push(static_asset_raw("/mission_tabs.css", css, load_asset_body(repo_dir, has_web, "web/mission_tabs.css", "")))
+    out.push(static_asset_raw("/mission_board.js", js, load_asset_body(repo_dir, has_web, "web/mission_board.js", "")))
+    out.push(static_asset_raw("/mission_team.js", js, load_asset_body(repo_dir, has_web, "web/mission_team.js", "")))
+}

@@ -9,8 +9,8 @@ namespace bloodbot
 // WAL writer lock (CREATE ... IF NOT EXISTS does, even when it is a no-op).
 
 // Objects that must all exist before a DB may skip init_schema_body at v7.
-priv const STORE_V7_GUARD_NAMES: str = "'bb_side_chat_drafts', 'bb_browser_guard', 'bb_routine_scripts', 'bb_living_page_notes', 'idx_bb_approval_rules_space_scope', 'idx_bb_memory_archive_topic', 'bb_run_leases', 'bb_mcp_oauth_states', 'idx_bb_login_meta_dom_prof', 'bb_channel_wakes', 'bb_channel_lead', 'bb_usage_roll_provider', 'bb_usage_roll_agent', 'bb_usage_dirty', 'bb_usage_roll_bi', 'bb_usage_roll_ai', 'bb_usage_roll_ad', 'bb_usage_roll_au', 'bb_usage_roll_bu'"
-priv const STORE_V7_GUARD_COUNT: i64 = 19i64
+priv const STORE_V7_GUARD_NAMES: str = "'bb_side_chat_drafts', 'bb_browser_guard', 'bb_routine_scripts', 'bb_living_page_notes', 'idx_bb_approval_rules_space_scope', 'idx_bb_memory_archive_topic', 'bb_run_leases', 'bb_mcp_oauth_states', 'idx_bb_login_meta_dom_prof', 'bb_channel_wakes', 'bb_channel_lead', 'bb_usage_roll_provider', 'bb_usage_roll_agent', 'bb_usage_dirty', 'bb_usage_roll_bi', 'bb_usage_roll_ai', 'bb_usage_roll_ad', 'bb_usage_roll_au', 'bb_usage_roll_bu', 'bb_board_cards'"
+priv const STORE_V7_GUARD_COUNT: i64 = 20i64
 
 // Read-only probe: true when COUNT(*) of sqlite_master rows matching
 // `where_sql` reaches `want`. Any error means "not sure", so the caller
@@ -37,5 +37,6 @@ priv fn init_schema_v7(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bs
     ensure_channel_meta_table(mut db)?
     ensure_channel_wakes_table(mut db)?
     ensure_channel_lead_table(mut db)?
+    ensure_kanban_board_schema(mut db)?
     init_usage_rollups(mut db)?
 }

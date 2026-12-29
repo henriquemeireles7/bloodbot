@@ -458,6 +458,7 @@ priv fn handle_agents_chat_route(
 priv fn handle_board_route(
     mut db: bsqlite.Database, req: HttpRequest,
 ) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    if handle_mission_route(mut db, req)? is .Some(r) { return .Some(r) }
     if req.method == "GET" && req.path == "/api/board" {
         return .Some(ok_json(board_list(mut db, query_param(req.query, "status"), query_param(req.query, "owner"), query_param(req.query, "tag"))?))
     }
@@ -646,7 +647,7 @@ priv fn route_api_inner(
     if req.method == "GET" && req.path == "/api/health" { return ok_json(HealthPayload { ok: true, version: VERSION, ts: now_ms() }) }
     if req.method == "GET" && req.path == "/api/doctor" { return ok_json(build_doctor_report(mut db, db_path, repo_dir)) }
     if req.method == "GET" && req.path == "/api/pulse" { return ok_json(build_pulse(mut db, now_ms())?) }
-    if req.method == "GET" && req.path == "/api/events" { return http_sse("pulse", std.json.encode(build_pulse(mut db, now_ms())?)) }
+    if req.method == "GET" && req.path == "/api/events" { return srv_events_sse(mut db, std.json.encode(build_pulse(mut db, now_ms())?)) }
     if req.method == "GET" && req.path == "/api/usage" { return ok_json(UsagePayload { summary: summarize_usage(mut db)?, events: list_usage(mut db, 100)? }) }
     match move handle_rivals_route(mut db, req, db_path, repo_dir)? { .Some(r) => return r, .None => {} }
     match move handle_providers_with_db(mut db, req) { .Some(r) => return r, .None => {} }

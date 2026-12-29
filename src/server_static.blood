@@ -127,6 +127,7 @@ priv fn load_static_assets(repo_dir: str) -> Vec<StaticAsset> needs { std.sys.Fs
     out.push(static_asset_raw("/rakazo_ux.js", js, load_asset_body(repo_dir, has_web, "web/rakazo_ux.js", "")))
     out.push(static_asset_raw("/cutover_ui.css", css, load_asset_body(repo_dir, has_web, "web/cutover_ui.css", "")))
     out.push(static_asset_raw("/cutover_ui.js", js, load_asset_body(repo_dir, has_web, "web/cutover_ui.js", "")))
+    load_mission_static_assets(mut out, repo_dir, has_web)
     out.push(static_asset_raw("/sw.js", js, load_asset_body(repo_dir, has_web, "web/sw.js", "")))
     out.push(static_asset_raw("/manifest.webmanifest", "application/manifest+json; charset=utf-8", load_asset_body(repo_dir, has_web, "web/manifest.webmanifest", "")))
     out
@@ -745,14 +746,14 @@ priv fn srv_cached_get_ext(mut db: bsqlite.Database, mut cache: ServerCache, req
     if req.path == "/api/events" {
         let now = now_ms()
         if !cache.pulse_json.is_empty() && (now - cache.pulse_at_ms) <= 1_500 {
-            return .Some(srv_page_pulse(cache.pulse_json.clone(), db_path))
+            return .Some(srv_page_pulse_with_board(mut db, cache.pulse_json.clone(), db_path))
         }
         let pulse_req = HttpRequest { method: "GET", path: "/api/pulse", query: "" }
         let out = route_api(mut db, pulse_req, db_path, repo_dir)
         if out.status == 200u16 {
             cache.pulse_json = out.body.clone()
             cache.pulse_at_ms = now
-            return .Some(srv_page_pulse(out.body, db_path))
+            return .Some(srv_page_pulse_with_board(mut db, out.body, db_path))
         }
         return .Some(out)
     }

@@ -3,7 +3,7 @@ namespace bloodbot
 // Fails when web/ changed but `bun tools/gen-web-assets.ts` was not re-run.
 test "baked web assets match web/ on disk" {
     provide { std.sys.Host } {
-        let names: Vec<str> = ["index.html", "tokens.css", "layout.css", "views.css", "chat_extras.css", "providers_ui.css", "chrome.js", "inspector.js", "ux.js", "history.js", "auth.js", "app.js", "chat_extras.js", "blocks.js", "library.js", "agents.js", "settings.js", "skills.js", "outputs.js", "providers_ui.js", "onboard.js", "notify.js", "rakazo_ux.css", "rakazo_ux.js", "cutover_ui.css", "cutover_ui.js", "sw.js", "manifest.webmanifest"]
+        let names: Vec<str> = ["index.html", "tokens.css", "layout.css", "views.css", "chat_extras.css", "providers_ui.css", "chrome.js", "inspector.js", "ux.js", "history.js", "auth.js", "app.js", "chat_extras.js", "blocks.js", "library.js", "agents.js", "settings.js", "skills.js", "outputs.js", "providers_ui.js", "onboard.js", "notify.js", "rakazo_ux.css", "rakazo_ux.js", "cutover_ui.css", "cutover_ui.js", "mission_tabs.css", "mission_board.js", "mission_team.js", "sw.js", "manifest.webmanifest"]
         for n in names {
             let rel = "web/${n}"
             let disk = try { std.sys.Fs.read_text(rel)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
@@ -279,4 +279,23 @@ test "providers, onboarding, and chat extras parity modules are baked and wired"
     assert pui.contains("/api/providers/accounts") && pui.contains("/api/providers/direct")
     assert pui.contains("/api/templates/apply") && pui.contains("puiSyncAllProviderSelects")
     assert pui_css.contains(".pui-diag")
+}
+
+test "getzenyOS 3-tab mission control, 5-column SSE board, and team routing assets are baked and wired" {
+    let index = embedded_web_asset("web/index.html")
+    let mb = embedded_web_asset("web/mission_board.js")
+    let mt = embedded_web_asset("web/mission_team.js")
+    let mcss = embedded_web_asset("web/mission_tabs.css")
+    let sw = embedded_web_asset("web/sw.js")
+
+    assert index.contains("id=\"v-board\"") && index.contains("id=\"v-team\"")
+    assert index.contains("href=\"/mission_tabs.css\"")
+    assert index.contains("<script src=\"/mission_board.js\"></script>")
+    assert index.contains("<script src=\"/mission_team.js\"></script>")
+    assert sw.contains("'/mission_tabs.css'") && sw.contains("'/mission_board.js'") && sw.contains("'/mission_team.js'")
+
+    assert mb.contains("/api/board/cards") && mb.contains("/api/board/stats") && mb.contains("/api/board/stream")
+    assert mb.contains("'board_updated'") && mb.contains("'to-do'") && mb.contains("'improving'") && mb.contains("'blocked'")
+    assert mt.contains("/api/team") && mt.contains("opus_fallback_enabled") && mt.contains("mtToggleFallback")
+    assert mcss.contains(".mc-tabs") && mcss.contains(".kb-board") && mcss.contains(".tm-tier")
 }

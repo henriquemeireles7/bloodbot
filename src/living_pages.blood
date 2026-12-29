@@ -694,6 +694,22 @@ pub fn handle_living_pages_route(
     .None
 }
 
+// Appends the live `board_updated` summary event onto an SSE response.
+priv fn srv_append_board_sse(mut db: bsqlite.Database, mut res: HttpResponse) needs { std.sys.Fs } {
+    let stats_opt: Option<BoardCardStats> = try { .Some(kanban_stats(mut db)?) } catch { _ => .None }
+    if stats_opt is .Some(st) {
+        let ev = kanban_last_event(mut db)
+        let b_sse = board_updated_summary_sse(st, ev)
+        res.body = "${res.body}${b_sse}"
+    }
+}
+
+priv fn srv_events_sse(mut db: bsqlite.Database, pulse_data: str) -> HttpResponse needs { std.sys.Fs } {
+    let res = http_sse("pulse", pulse_data)
+    srv_append_board_sse(mut db, mut res)
+    res
+}
+
 // Piggyback an opaque change hint on the existing authenticated pulse.
 // Include the WAL to catch worker writes before their next checkpoint.
 priv fn srv_page_pulse(data: str, db_path: str) -> HttpResponse needs { std.sys.Fs } {
@@ -704,5 +720,12 @@ priv fn srv_page_pulse(data: str, db_path: str) -> HttpResponse needs { std.sys.
     let marker = remote_sha256_hex("${file}/${wal}")
     let hint = bloodkit.http.encode_sse_event("page_version", marker, "")
     res.body = "${res.body}${hint}"
+    res
+}
+
+// Same as srv_page_pulse, plus the live `board_updated` summary event.
+priv fn srv_page_pulse_with_board(mut db: bsqlite.Database, data: str, db_path: str) -> HttpResponse needs { std.sys.Fs } {
+    let res = srv_page_pulse(data, db_path)
+    srv_append_board_sse(mut db, mut res)
     res
 }
