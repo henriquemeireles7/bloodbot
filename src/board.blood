@@ -92,7 +92,11 @@ pub fn board_open(mut db: bsqlite.Database, task: BoardTask) -> BoardTask needs 
         sql_int(task.updated_ms),
         sql_int(task.closed_ms),
     ]
-    let _ = db.exec_params(sql, params)?
+    let own_tx = !db.is_in_transaction() && (try { let _ = db.exec("BEGIN IMMEDIATE")?; true } catch { _ => false })
+    let res = try db.exec_params(sql, params)
+    if res.is_ok() { fts_tri_sync_quiet(mut db, "board") }
+    if own_tx { let _end = try db.exec(if res.is_ok() { "COMMIT" } else { "ROLLBACK" }) }
+    let _ = res?
     task.clone()
 }
 
@@ -102,8 +106,11 @@ pub fn board_claim(mut db: bsqlite.Database, task_id: str, owner: str, ts: i64) 
         sql_int(ts),
         sql_text(task_id),
     ]
-    let n = db.exec_params("UPDATE bb_board_tasks SET owner = ?, status = 'in_progress', updated_ms = ? WHERE id = ? AND status != 'done'", params)?
-    n > 0i64
+    let own_tx = !db.is_in_transaction() && (try { let _ = db.exec("BEGIN IMMEDIATE")?; true } catch { _ => false })
+    let res = try db.exec_params("UPDATE bb_board_tasks SET owner = ?, status = 'in_progress', updated_ms = ? WHERE id = ? AND status != 'done'", params)
+    if res is .Ok(n) && n > 0i64 { fts_tri_sync_quiet(mut db, "board") }
+    if own_tx { let _end = try db.exec(if res.is_ok() { "COMMIT" } else { "ROLLBACK" }) }
+    res? > 0i64
 }
 
 pub fn board_next_claim(mut db: bsqlite.Database, owner: str, ts: i64) -> Option<BoardTask> needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -134,8 +141,14 @@ pub fn board_done(mut db: bsqlite.Database, task_id: str, result: str, proof_ref
         sql_int(ts),
         sql_text(task_id),
     ]
-    let n = db.exec_params("UPDATE bb_board_tasks SET status = 'done', result = ?, proof_ref = ?, what_changed = ?, unchecked = ?, lesson = ?, speed_note = ?, updated_ms = ?, closed_ms = ? WHERE id = ?", params)?
-    .Ok(n > 0i64)
+    let own_tx = !db.is_in_transaction() && (try { let _ = db.exec("BEGIN IMMEDIATE")?; true } catch { _ => false })
+    let res = try db.exec_params("UPDATE bb_board_tasks SET status = 'done', result = ?, proof_ref = ?, what_changed = ?, unchecked = ?, lesson = ?, speed_note = ?, updated_ms = ?, closed_ms = ? WHERE id = ?", params)
+    if res is .Ok(n) && n > 0i64 { fts_tri_sync_quiet(mut db, "board") }
+    if own_tx { let _end = try db.exec(if res.is_ok() { "COMMIT" } else { "ROLLBACK" }) }
+    match res {
+        .Ok(n) => .Ok(n > 0i64)
+        .Err(e) => fail e
+    }
 }
 
 pub fn board_list(mut db: bsqlite.Database, status: str, owner: str, tag: str) -> Vec<BoardTask> needs { std.sys.Fs } fails { bsqlite.Error } {

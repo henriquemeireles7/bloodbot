@@ -1,62 +1,18 @@
 namespace bloodbot
 
-// FTS5 full-text search indexes for bb_memories and bb_board_tasks, plus
-// covering indexes and trigger-maintained bb_fleet_activity for O(agents)
-// /api/agents/status (zero full-table scans).
+// Sound ASCII 3-gram FTS5 search indexes for bb_memories and bb_board_tasks
+// (implementation in src/store_fts_trigram.blood), plus covering indexes and
+// trigger-maintained bb_fleet_activity for O(agents) /api/agents/status.
 
 priv const STORE_MEMORY_M_COLS: str = "m.id, m.agent_id, m.scope, m.inclusion, m.label, m.content, m.created_ms, m.updated_ms"
 priv const BOARD_TASK_T_COLS: str = "t.id, t.parent_id, t.title, t.project, t.owner, t.kind, t.status, t.tags_csv, t.priority, t.why, t.proof_plan, t.result, t.proof_ref, t.what_changed, t.unchecked, t.lesson, t.speed_note, t.created_ms, t.updated_ms, t.closed_ms"
 
 priv fn init_memories_fts(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let existed = db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bb_memories_fts' LIMIT 1")?
-    if bloodkit.sqlite.fts5_create_table(mut db, "bb_memories_fts", ["label", "content"], "bb_memories", "rowid") is .Err(_) {
-        fail bsqlite.Error.Io
-    }
-    let triggers = """
-        CREATE TRIGGER IF NOT EXISTS bb_memories_ai AFTER INSERT ON bb_memories BEGIN
-            INSERT INTO bb_memories_fts(rowid, label, content) VALUES (new.rowid, new.label, new.content);
-        END;
-        CREATE TRIGGER IF NOT EXISTS bb_memories_ad AFTER DELETE ON bb_memories BEGIN
-            INSERT INTO bb_memories_fts(bb_memories_fts, rowid, label, content) VALUES('delete', old.rowid, old.label, old.content);
-        END;
-        CREATE TRIGGER IF NOT EXISTS bb_memories_au AFTER UPDATE ON bb_memories BEGIN
-            INSERT INTO bb_memories_fts(bb_memories_fts, rowid, label, content) VALUES('delete', old.rowid, old.label, old.content);
-            INSERT INTO bb_memories_fts(rowid, label, content) VALUES (new.rowid, new.label, new.content);
-        END;
-    """
-    let _ = db.exec(triggers)?
-    if existed.rows.is_empty() {
-        let has_rows = db.query("SELECT 1 FROM bb_memories LIMIT 1")?
-        if !has_rows.rows.is_empty() {
-            let _ = db.exec("INSERT INTO bb_memories_fts(rowid, label, content) SELECT rowid, label, content FROM bb_memories")?
-        }
-    }
+    init_memories_tri_fts(mut db)?
 }
 
 priv fn init_board_tasks_fts(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let existed = db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bb_board_tasks_fts' LIMIT 1")?
-    if bloodkit.sqlite.fts5_create_table(mut db, "bb_board_tasks_fts", ["id", "title", "why", "result", "lesson", "tags_csv"], "bb_board_tasks", "rowid") is .Err(_) {
-        fail bsqlite.Error.Io
-    }
-    let triggers = """
-        CREATE TRIGGER IF NOT EXISTS bb_board_tasks_ai AFTER INSERT ON bb_board_tasks BEGIN
-            INSERT INTO bb_board_tasks_fts(rowid, id, title, why, result, lesson, tags_csv) VALUES (new.rowid, new.id, new.title, new.why, new.result, new.lesson, new.tags_csv);
-        END;
-        CREATE TRIGGER IF NOT EXISTS bb_board_tasks_ad AFTER DELETE ON bb_board_tasks BEGIN
-            INSERT INTO bb_board_tasks_fts(bb_board_tasks_fts, rowid, id, title, why, result, lesson, tags_csv) VALUES('delete', old.rowid, old.id, old.title, old.why, old.result, old.lesson, old.tags_csv);
-        END;
-        CREATE TRIGGER IF NOT EXISTS bb_board_tasks_au AFTER UPDATE ON bb_board_tasks BEGIN
-            INSERT INTO bb_board_tasks_fts(bb_board_tasks_fts, rowid, id, title, why, result, lesson, tags_csv) VALUES('delete', old.rowid, old.id, old.title, old.why, old.result, old.lesson, old.tags_csv);
-            INSERT INTO bb_board_tasks_fts(rowid, id, title, why, result, lesson, tags_csv) VALUES (new.rowid, new.id, new.title, new.why, new.result, new.lesson, new.tags_csv);
-        END;
-    """
-    let _ = db.exec(triggers)?
-    if existed.rows.is_empty() {
-        let has_rows = db.query("SELECT 1 FROM bb_board_tasks LIMIT 1")?
-        if !has_rows.rows.is_empty() {
-            let _ = db.exec("INSERT INTO bb_board_tasks_fts(rowid, id, title, why, result, lesson, tags_csv) SELECT rowid, id, title, why, result, lesson, tags_csv FROM bb_board_tasks")?
-        }
-    }
+    init_board_tasks_tri_fts(mut db)?
 }
 
 priv fn ensure_fleet_status_indexes(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -171,22 +127,25 @@ priv fn fa_recompute_dirty(mut db: bsqlite.Database, src: str, key_val: str) -> 
 priv fn store_search_memories_rows(mut db: bsqlite.Database, agent_id: str, query: str, limit: i64) -> bsqlite.RowSet needs { std.sys.Fs } fails { bsqlite.Error } {
     let lim = if limit <= 0i64 { 50i64 } else { limit }
     let pat = "%${query}%"
-    let fts_q = th_fts_query(query)
-    if !fts_q.is_empty() {
+    let codes = tri_extract_query_codes(query)
+    if !codes.is_empty() && tri_can_use(mut db, "mem") {
+        let tri_q = tri_plan_match_codes(mut db, "mem", codes.view_of())
+        if !tri_q.is_empty() {
         let fts_res = if agent_id.is_empty() {
-            let params: Vec<bsqlite.OwnedVal> = [sql_text(fts_q), sql_text(pat), sql_text(pat), sql_int(lim)]
+            let params: Vec<bsqlite.OwnedVal> = [sql_text(tri_q), sql_text(pat), sql_text(pat), sql_int(lim)]
             try db.query_params(
-                "SELECT ${STORE_MEMORY_M_COLS} FROM bb_memories_fts f JOIN bb_memories m ON m.rowid = f.rowid WHERE bb_memories_fts MATCH ? AND (m.label LIKE ? OR m.content LIKE ?) ORDER BY m.updated_ms DESC LIMIT ?",
+                "SELECT ${STORE_MEMORY_M_COLS} FROM bb_memories_tri_fts f JOIN bb_memories m ON m.rowid = f.rowid WHERE bb_memories_tri_fts MATCH ? AND (m.label LIKE ? OR m.content LIKE ?) ORDER BY m.updated_ms DESC LIMIT ?",
                 params,
             )
         } else {
-            let params: Vec<bsqlite.OwnedVal> = [sql_text(fts_q), sql_text(agent_id), sql_text(pat), sql_text(pat), sql_int(lim)]
+            let params: Vec<bsqlite.OwnedVal> = [sql_text(tri_q), sql_text(agent_id), sql_text(pat), sql_text(pat), sql_int(lim)]
             try db.query_params(
-                "SELECT ${STORE_MEMORY_M_COLS} FROM bb_memories_fts f JOIN bb_memories m ON m.rowid = f.rowid WHERE bb_memories_fts MATCH ? AND (m.agent_id = ? OR m.scope = 'shared') AND (m.label LIKE ? OR m.content LIKE ?) ORDER BY m.updated_ms DESC LIMIT ?",
+                "SELECT ${STORE_MEMORY_M_COLS} FROM bb_memories_tri_fts f JOIN bb_memories m ON m.rowid = f.rowid WHERE bb_memories_tri_fts MATCH ? AND (m.agent_id = ? OR m.scope = 'shared') AND (m.label LIKE ? OR m.content LIKE ?) ORDER BY m.updated_ms DESC LIMIT ?",
                 params,
             )
         }
-        if fts_res is .Ok(rows) { return rows }
+            if fts_res is .Ok(rows) { return rows }
+        }
     }
     if agent_id.is_empty() {
         let params: Vec<bsqlite.OwnedVal> = [sql_text(pat), sql_text(pat), sql_int(lim)]
@@ -199,17 +158,20 @@ priv fn store_search_memories_rows(mut db: bsqlite.Database, agent_id: str, quer
 priv fn board_search_rows(mut db: bsqlite.Database, query: str, limit: i64) -> bsqlite.RowSet needs { std.sys.Fs } fails { bsqlite.Error } {
     let lim = if limit <= 0i64 { 50i64 } else { limit }
     let pat = "%${query}%"
-    let fts_q = th_fts_query(query)
-    if !fts_q.is_empty() {
+    let codes = tri_extract_query_codes(query)
+    if !codes.is_empty() && tri_can_use(mut db, "board") {
+        let tri_q = tri_plan_match_codes(mut db, "board", codes.view_of())
+        if !tri_q.is_empty() {
         let fts_params: Vec<bsqlite.OwnedVal> = [
-            sql_text(fts_q), sql_text(pat), sql_text(pat), sql_text(pat),
+            sql_text(tri_q), sql_text(pat), sql_text(pat), sql_text(pat),
             sql_text(pat), sql_text(pat), sql_text(pat), sql_int(lim),
         ]
         let fts_res = try db.query_params(
-            "SELECT ${BOARD_TASK_T_COLS} FROM bb_board_tasks_fts f JOIN bb_board_tasks t ON t.rowid = f.rowid WHERE bb_board_tasks_fts MATCH ? AND (t.title LIKE ? OR t.why LIKE ? OR t.result LIKE ? OR t.lesson LIKE ? OR t.tags_csv LIKE ? OR t.id LIKE ?) ORDER BY t.updated_ms DESC LIMIT ?",
+            "SELECT ${BOARD_TASK_T_COLS} FROM bb_board_tasks_tri_fts f JOIN bb_board_tasks t ON t.rowid = f.rowid WHERE bb_board_tasks_tri_fts MATCH ? AND (t.title LIKE ? OR t.why LIKE ? OR t.result LIKE ? OR t.lesson LIKE ? OR t.tags_csv LIKE ? OR t.id LIKE ?) ORDER BY t.updated_ms DESC LIMIT ?",
             fts_params,
         )
-        if fts_res is .Ok(rows) { return rows }
+            if fts_res is .Ok(rows) { return rows }
+        }
     }
     let params: Vec<bsqlite.OwnedVal> = [
         sql_text(pat), sql_text(pat), sql_text(pat), sql_text(pat),

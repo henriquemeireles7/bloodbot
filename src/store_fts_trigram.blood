@@ -1,0 +1,590 @@
+namespace bloodbot
+
+// Sound ASCII 3-gram FTS5 inverted index for bb_memories and bb_board_tasks.
+//
+// Correctness invariant (zero false negatives for SQLite `LIKE '%query%'`):
+// SQLite LIKE folds only ASCII A-Z <-> a-z; `%` and `_` are wildcards; all
+// non-ASCII bytes match exact UTF-8 codepoints. Therefore, any contiguous run
+// of >= 3 ASCII alphanumeric bytes [a-zA-Z0-9] in `query` MUST appear verbatim
+// (case-insensitively) inside some contiguous ASCII alphanumeric run of any
+// matching column value. Indexing all distinct 3-grams of [a-z0-9] runs per row
+// guarantees 100% candidate recall, while the outer SQLite `LIKE` + scope +
+// `ORDER BY updated_ms DESC LIMIT ?` guarantees exact pre-change row identity,
+// wildcard semantics, Unicode matching, agent visibility, and ordering.
+//
+// Query planner (zero impact on correctness; only orders/prunes FTS5 terms or
+// chooses the recency-indexed LIKE path when every trigram is a heavy hitter):
+// `bb_fts_heavy` records heavy-hitter trigrams (df >= TRI_HEAVY_STORE_MIN)
+// counted during backfill. Queries sort trigrams rarest-first (avoiding
+// left-to-right common-term materialization in bsqlite FTS5) and route
+// all-heavy queries to `idx_bb_*_updated` recency-ordered LIKE early-exit.
+
+priv const TRI_SPACE: u64 = 46_656u64
+priv const TRI_BITS_LEN: u64 = 5_832u64
+priv const TRI_MAX_PER_ROW: u64 = 4_096u64
+priv const TRI_MAX_QUERY_TERMS: u64 = 12u64
+priv const TRI_MAX_MATCH_TERMS: u64 = 3u64
+priv const TRI_HEAVY_STORE_MIN: u32 = 256u32
+priv const TRI_HEAVY_SKIP_DF: i64 = 1_024i64
+priv const TRI_HEAVY_ALL_FALLBACK_DF: i64 = 4_096i64
+priv const TRI_BACKFILL_BATCH: i64 = 2_000i64
+priv const TRI_DIRTY_BATCH: i64 = 512i64
+
+priv struct TriScratch {
+    seen: Vec<u8> = [],
+    dirty: Vec<u32> = [],
+    out: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+priv fn tri_scratch_new() -> TriScratch {
+    let seen = Vec.with_capacity<u8>(TRI_BITS_LEN)
+    let i = 0u64
+    while i < TRI_BITS_LEN {
+        seen.push(0u8)
+        i += 1u64
+    }
+    TriScratch { seen: move seen, dirty: Vec.with_capacity<u32>(128u64), out: std.bytes.Bytes.with_capacity(512u64) }
+}
+
+@inline
+priv fn tri_char_code(b: u8) -> i32 {
+    if b >= '0' && b <= '9' { return (b - '0').to_i32() }
+    if b >= 'a' && b <= 'z' { return (b - 'a').to_i32() + 10i32 }
+    if b >= 'A' && b <= 'Z' { return (b - 'A').to_i32() + 10i32 }
+    -1i32
+}
+
+@inline
+priv fn tri_code_byte(c: u32) -> u8 {
+    if c < 10u32 { '0' + c.to_u8() } else { 'a' + (c - 10u32).to_u8() }
+}
+
+priv fn tri_code_to_str(code: u32) -> str {
+    let c2 = code % 36u32
+    let rem = code / 36u32
+    let c1 = rem % 36u32
+    let c0 = rem / 36u32
+    let b = std.bytes.Bytes.with_capacity(3u64)
+    b.push_byte(tri_code_byte(c0))
+    b.push_byte(tri_code_byte(c1))
+    b.push_byte(tri_code_byte(c2))
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+priv fn tri_scratch_reset(mut sc: TriScratch) {
+    for code in sc.dirty.view_of() {
+        sc.seen[(code >> 3u32).to_u64()] = 0u8
+    }
+    sc.dirty.clear()
+    sc.out.clear()
+}
+
+// Extract distinct lowercase ASCII [a-z0-9] 3-grams across `texts`.
+// Returns `(grams_text, overflowed)` and leaves `sc.dirty` populated until the
+// next reset so callers (e.g. backfill) can accumulate df counts in O(k).
+priv fn tri_extract_row_keep(mut sc: TriScratch, texts: [str]) -> (str, bool) {
+    tri_scratch_reset(mut sc)
+    for text in texts {
+        let bs: [u8] = text
+        let n = bs.len
+        let i = 0u64
+        let run = 0u64
+        let p2 = 0u32
+        let p1 = 0u32
+        while i < n {
+            let c = tri_char_code(bs[i])
+            i += 1u64
+            if c < 0i32 {
+                run = 0u64
+                continue
+            }
+            let cu = c.to_u32()
+            run += 1u64
+            if run >= 3u64 {
+                let code = (p2 * 36u32 + p1) * 36u32 + cu
+                let byte_idx = (code >> 3u32).to_u64()
+                let bit = 1u8 << (code & 7u32).to_u8()
+                if (sc.seen[byte_idx] & bit) == 0u8 {
+                    if sc.dirty.len() >= TRI_MAX_PER_ROW {
+                        tri_scratch_reset(mut sc)
+                        return ("", true)
+                    }
+                    sc.seen[byte_idx] = sc.seen[byte_idx] | bit
+                    sc.dirty.push(code)
+                    if !sc.out.is_empty() { sc.out.push_byte(' ') }
+                    sc.out.push_byte(tri_code_byte(p2))
+                    sc.out.push_byte(tri_code_byte(p1))
+                    sc.out.push_byte(tri_code_byte(cu))
+                }
+            }
+            p2 = p1
+            p1 = cu
+        }
+    }
+    (std.text.from_utf8_lossy(sc.out.view_of()), false)
+}
+
+priv fn tri_extract_row(mut sc: TriScratch, texts: [str]) -> (str, bool) {
+    let (res, ov) = tri_extract_row_keep(mut sc, texts)
+    tri_scratch_reset(mut sc)
+    (res, ov)
+}
+
+priv fn tri_push_query_code(mut used: Vec<u32>, bs: [u8], pos: u64) {
+    if used.len() >= TRI_MAX_QUERY_TERMS { return }
+    let c0 = tri_char_code(bs[pos]).to_u32()
+    let c1 = tri_char_code(bs[pos + 1u64]).to_u32()
+    let c2 = tri_char_code(bs[pos + 2u64]).to_u32()
+    let code = (c0 * 36u32 + c1) * 36u32 + c2
+    for prev in used.view_of() {
+        if prev == code { return }
+    }
+    used.push(code)
+}
+
+priv fn tri_extract_query_codes(raw: str) -> Vec<u32> {
+    let bs: [u8] = raw
+    let n = bs.len
+    if n < 3u64 { return [] }
+    let used = Vec.with_capacity<u32>(TRI_MAX_QUERY_TERMS)
+    let i = 0u64
+    while i < n && used.len() < TRI_MAX_QUERY_TERMS {
+        while i < n && tri_char_code(bs[i]) < 0i32 { i += 1u64 }
+        let start = i
+        while i < n && tri_char_code(bs[i]) >= 0i32 { i += 1u64 }
+        let rlen = i - start
+        if rlen >= 3u64 {
+            let pos = start
+            while pos + 3u64 <= i && used.len() < TRI_MAX_QUERY_TERMS {
+                tri_push_query_code(mut used, bs, pos)
+                pos += 3u64
+            }
+            if (rlen % 3u64) != 0u64 && used.len() < TRI_MAX_QUERY_TERMS {
+                tri_push_query_code(mut used, bs, i - 3u64)
+            }
+        }
+    }
+    used
+}
+
+priv fn tri_format_codes(codes: [u32]) -> str {
+    if codes.len == 0u64 { return "" }
+    let out = std.bytes.Bytes.with_capacity(codes.len * 6u64)
+    let i = 0u64
+    while i < codes.len {
+        if i > 0u64 { out.push_byte(' ') }
+        let code = codes[i]
+        let c2 = code % 36u32
+        let rem = code / 36u32
+        let c1 = rem % 36u32
+        let c0 = rem / 36u32
+        out.push_byte('"')
+        out.push_byte(tri_code_byte(c0))
+        out.push_byte(tri_code_byte(c1))
+        out.push_byte(tri_code_byte(c2))
+        out.push_byte('"')
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn tri_load_heavy_dfs(mut db: bsqlite.Database, tbl: str, codes: [u32]) -> Vec<i64> needs { std.sys.Fs } {
+    let n = codes.len
+    let dfs: Vec<i64> = Vec.with_capacity(n)
+    let grams: Vec<str> = Vec.with_capacity(n)
+    let sql = std.text.Builder.new()
+    sql.push_str("SELECT gram, df FROM bb_fts_heavy WHERE tbl = ? AND gram IN (")
+    let params: Vec<bsqlite.OwnedVal> = Vec.with_capacity(n + 1u64)
+    params.push(sql_text(tbl))
+    let i = 0u64
+    while i < n {
+        if i > 0u64 { sql.push_str(",") }
+        sql.push_str("?")
+        let g = tri_code_to_str(codes[i])
+        params.push(sql_text(g.clone()))
+        grams.push(g)
+        dfs.push(0i64)
+        i += 1u64
+    }
+    sql.push_str(")")
+    let .Ok(rs) = try db.query_params(sql.to_str(), params) else { return dfs }
+    for row in rs.rows {
+        let g = row_str(row, 0u64)
+        let d = row_i64(row, 1u64)
+        let j = 0u64
+        while j < n {
+            if grams[j] == g { dfs[j] = d; break }
+            j += 1u64
+        }
+    }
+    dfs
+}
+
+priv fn tri_sort_by_df(dfs: [i64]) -> Vec<u64> {
+    let n = dfs.len
+    let order: Vec<u64> = Vec.with_capacity(n)
+    let i = 0u64
+    while i < n { order.push(i); i += 1u64 }
+    let a = 1u64
+    while a < n {
+        let key = order[a]
+        let key_df = dfs[key]
+        let b = a
+        while b > 0u64 && dfs[order[b - 1u64]] > key_df {
+            order[b] = order[b - 1u64]
+            b -= 1u64
+        }
+        order[b] = key
+        a += 1u64
+    }
+    order
+}
+
+// Select rarest trigrams using bb_fts_heavy so bsqlite FTS5 evaluates rare
+// terms first, drops redundant heavy terms, and returns "" (recency-indexed
+// LIKE fallback) when every query trigram is a heavy hitter (>= 4096 rows).
+priv fn tri_plan_match_codes(mut db: bsqlite.Database, tbl: str, codes: [u32]) -> str needs { std.sys.Fs } {
+    if codes.len == 0u64 { return "" }
+    let dfs = tri_load_heavy_dfs(mut db, tbl, codes)
+    let order = tri_sort_by_df(dfs.view_of())
+    if dfs[order[0u64]] >= TRI_HEAVY_ALL_FALLBACK_DF { return "" }
+    let picked: Vec<u32> = Vec.with_capacity(TRI_MAX_MATCH_TERMS)
+    let rarest_is_rare = dfs[order[0u64]] < TRI_HEAVY_SKIP_DF
+    for idx in order.view_of() {
+        if picked.len() >= TRI_MAX_MATCH_TERMS { break }
+        if !picked.is_empty() && rarest_is_rare && dfs[idx] >= TRI_HEAVY_SKIP_DF { break }
+        picked.push(codes[idx])
+    }
+    tri_format_codes(picked.view_of())
+}
+
+priv fn tri_ensure_meta(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("""
+        CREATE INDEX IF NOT EXISTS idx_bb_memories_updated ON bb_memories(updated_ms DESC);
+        CREATE INDEX IF NOT EXISTS idx_bb_board_tasks_updated ON bb_board_tasks(updated_ms DESC);
+        CREATE TABLE IF NOT EXISTS bb_fts_dirty (
+            seq INTEGER PRIMARY KEY,
+            tbl TEXT NOT NULL,
+            rid INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_bb_fts_dirty_tbl ON bb_fts_dirty(tbl, seq);
+        CREATE TABLE IF NOT EXISTS bb_fts_state (
+            tbl TEXT PRIMARY KEY,
+            ready INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS bb_fts_overflow (
+            tbl TEXT NOT NULL,
+            rid INTEGER NOT NULL,
+            PRIMARY KEY (tbl, rid)
+        );
+        CREATE TABLE IF NOT EXISTS bb_fts_heavy (
+            tbl TEXT NOT NULL,
+            gram TEXT NOT NULL,
+            df INTEGER NOT NULL,
+            PRIMARY KEY (tbl, gram)
+        );
+    """)?
+}
+
+priv fn tri_is_ready(mut db: bsqlite.Database, tbl: str) -> bool needs { std.sys.Fs } {
+    let rs = try db.query_params("SELECT ready FROM bb_fts_state WHERE tbl = ?", [sql_text(tbl)])
+    rs is .Ok(r) && !r.rows.is_empty() && row_i64(r.rows[0u64], 0u64) == 1i64
+}
+
+priv fn tri_state_probe(mut db: bsqlite.Database, tbl: str) -> (i64, i64, i64) needs { std.sys.Fs } {
+    let rs = try db.query_params(
+        "SELECT COALESCE((SELECT ready FROM bb_fts_state WHERE tbl = ?), 0), EXISTS(SELECT 1 FROM bb_fts_dirty WHERE tbl = ?), EXISTS(SELECT 1 FROM bb_fts_overflow WHERE tbl = ?)",
+        [sql_text(tbl), sql_text(tbl), sql_text(tbl)],
+    )
+    if rs is .Ok(r) && !r.rows.is_empty() {
+        return (row_i64(r.rows[0u64], 0u64), row_i64(r.rows[0u64], 1u64), row_i64(r.rows[0u64], 2u64))
+    }
+    (0i64, 0i64, 0i64)
+}
+
+priv fn tri_put_indexed(
+    mut db: bsqlite.Database,
+    mut ins_st: bsqlite.Statement,
+    tbl: str,
+    rid: i64,
+    grams: str,
+    overflowed: bool,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if overflowed {
+        let _ = db.exec_params("INSERT OR REPLACE INTO bb_fts_overflow(tbl, rid) VALUES (?, ?)", [sql_text(tbl), sql_int(rid)])?
+        return
+    }
+    if grams.is_empty() { return }
+    ins_st.reset(mut db)?
+    ins_st.bind(1u32, sql_int(rid))?
+    ins_st.bind(2u32, sql_text(grams))?
+    let _ = ins_st.step(mut db)?
+}
+
+priv fn tri_df_new() -> Vec<u32> {
+    let v = Vec.with_capacity<u32>(TRI_SPACE)
+    let i = 0u64
+    while i < TRI_SPACE {
+        v.push(0u32)
+        i += 1u64
+    }
+    v
+}
+
+priv fn tri_flush_heavy(mut db: bsqlite.Database, tbl: str, df: [u32]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params("DELETE FROM bb_fts_heavy WHERE tbl = ?", [sql_text(tbl)])?
+    let ins = db.prepare("INSERT INTO bb_fts_heavy(tbl, gram, df) VALUES (?1, ?2, ?3)")?
+    defer bloodkit.sqlite.finish_statement_quiet(move ins, mut db)
+    let i = 0u64
+    while i < df.len {
+        let cnt = df[i]
+        if cnt >= TRI_HEAVY_STORE_MIN {
+            ins.reset(mut db)?
+            ins.bind(1u32, sql_text(tbl))?
+            ins.bind(2u32, sql_text(tri_code_to_str(i.to_u32())))?
+            ins.bind(3u32, sql_int(cnt.to_i64()))?
+            let _ = ins.step(mut db)?
+        }
+        i += 1u64
+    }
+}
+
+priv fn tri_backfill_row(
+    mut db: bsqlite.Database,
+    mut ins_st: bsqlite.Statement,
+    mut sc: TriScratch,
+    mut df: Vec<u32>,
+    tbl: str,
+    rid: i64,
+    cols: [str],
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let (grams, ov) = tri_extract_row_keep(mut sc, cols)
+    if !ov {
+        for code in sc.dirty.view_of() {
+            let idx = code.to_u64()
+            df[idx] = df[idx] + 1u32
+        }
+    }
+    tri_scratch_reset(mut sc)
+    tri_put_indexed(mut db, mut ins_st, tbl, rid, grams, ov)?
+}
+
+priv fn tri_backfill_memories(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sc = tri_scratch_new()
+    let df = tri_df_new()
+    let ins_st = db.prepare("INSERT INTO bb_memories_tri_fts(rowid, grams) VALUES (?1, ?2)")?
+    defer bloodkit.sqlite.finish_statement_quiet(move ins_st, mut db)
+    let last_rid = 0i64
+    let first = true
+    while true {
+        let rs = if first {
+            db.query_params("SELECT rowid, label, content FROM bb_memories ORDER BY rowid ASC LIMIT ?", [sql_int(TRI_BACKFILL_BATCH)])?
+        } else {
+            db.query_params("SELECT rowid, label, content FROM bb_memories WHERE rowid > ? ORDER BY rowid ASC LIMIT ?", [sql_int(last_rid), sql_int(TRI_BACKFILL_BATCH)])?
+        }
+        first = false
+        if rs.rows.is_empty() { break }
+        for row in rs.rows {
+            let rid = row_i64(row, 0u64)
+            let cols: Vec<str> = [row_str(row, 1u64), row_str(row, 2u64)]
+            tri_backfill_row(mut db, mut ins_st, mut sc, mut df, "mem", rid, cols.view_of())?
+            last_rid = rid
+        }
+        if rs.rows.len().to_i64() < TRI_BACKFILL_BATCH { break }
+    }
+    tri_flush_heavy(mut db, "mem", df.view_of())?
+}
+
+priv fn tri_backfill_board(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sc = tri_scratch_new()
+    let df = tri_df_new()
+    let ins_st = db.prepare("INSERT INTO bb_board_tasks_tri_fts(rowid, grams) VALUES (?1, ?2)")?
+    defer bloodkit.sqlite.finish_statement_quiet(move ins_st, mut db)
+    let last_rid = 0i64
+    let first = true
+    while true {
+        let rs = if first {
+            db.query_params("SELECT rowid, id, title, why, result, lesson, tags_csv FROM bb_board_tasks ORDER BY rowid ASC LIMIT ?", [sql_int(TRI_BACKFILL_BATCH)])?
+        } else {
+            db.query_params("SELECT rowid, id, title, why, result, lesson, tags_csv FROM bb_board_tasks WHERE rowid > ? ORDER BY rowid ASC LIMIT ?", [sql_int(last_rid), sql_int(TRI_BACKFILL_BATCH)])?
+        }
+        first = false
+        if rs.rows.is_empty() { break }
+        for row in rs.rows {
+            let rid = row_i64(row, 0u64)
+            let cols: Vec<str> = [
+                row_str(row, 1u64), row_str(row, 2u64), row_str(row, 3u64),
+                row_str(row, 4u64), row_str(row, 5u64), row_str(row, 6u64),
+            ]
+            tri_backfill_row(mut db, mut ins_st, mut sc, mut df, "board", rid, cols.view_of())?
+            last_rid = rid
+        }
+        if rs.rows.len().to_i64() < TRI_BACKFILL_BATCH { break }
+    }
+    tri_flush_heavy(mut db, "board", df.view_of())?
+}
+
+priv fn tri_unique_rids(rs: bsqlite.RowSet) -> (i64, Vec<i64>) {
+    let max_seq = 0i64
+    let rids: Vec<i64> = Vec.with_capacity(rs.rows.len())
+    for row in rs.rows {
+        let seq = row_i64(row, 0u64)
+        let rid = row_i64(row, 1u64)
+        if seq > max_seq { max_seq = seq }
+        let dup = false
+        for prev in rids.view_of() {
+            if prev == rid { dup = true; break }
+        }
+        if !dup { rids.push(rid) }
+    }
+    (max_seq, rids)
+}
+
+priv fn tri_sync_mem_batch(mut db: bsqlite.Database, rids: [i64], max_seq: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sc = tri_scratch_new()
+    let del_st = db.prepare("DELETE FROM bb_memories_tri_fts WHERE rowid = ?1")?
+    defer bloodkit.sqlite.finish_statement_quiet(move del_st, mut db)
+    let ins_st = db.prepare("INSERT INTO bb_memories_tri_fts(rowid, grams) VALUES (?1, ?2)")?
+    defer bloodkit.sqlite.finish_statement_quiet(move ins_st, mut db)
+    for rid in rids {
+        del_st.reset(mut db)?
+        del_st.bind(1u32, sql_int(rid))?
+        let _ = del_st.step(mut db)?
+        let _ = db.exec_params("DELETE FROM bb_fts_overflow WHERE tbl = 'mem' AND rid = ?", [sql_int(rid)])?
+        let rs = db.query_params("SELECT label, content FROM bb_memories WHERE rowid = ?", [sql_int(rid)])?
+        if !rs.rows.is_empty() {
+            let cols: Vec<str> = [row_str(rs.rows[0u64], 0u64), row_str(rs.rows[0u64], 1u64)]
+            let (grams, ov) = tri_extract_row(mut sc, cols.view_of())
+            tri_put_indexed(mut db, mut ins_st, "mem", rid, grams, ov)?
+        }
+    }
+    let _ = db.exec_params("DELETE FROM bb_fts_dirty WHERE tbl = 'mem' AND seq <= ?", [sql_int(max_seq)])?
+}
+
+priv fn tri_sync_board_batch(mut db: bsqlite.Database, rids: [i64], max_seq: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sc = tri_scratch_new()
+    let del_st = db.prepare("DELETE FROM bb_board_tasks_tri_fts WHERE rowid = ?1")?
+    defer bloodkit.sqlite.finish_statement_quiet(move del_st, mut db)
+    let ins_st = db.prepare("INSERT INTO bb_board_tasks_tri_fts(rowid, grams) VALUES (?1, ?2)")?
+    defer bloodkit.sqlite.finish_statement_quiet(move ins_st, mut db)
+    for rid in rids {
+        del_st.reset(mut db)?
+        del_st.bind(1u32, sql_int(rid))?
+        let _ = del_st.step(mut db)?
+        let _ = db.exec_params("DELETE FROM bb_fts_overflow WHERE tbl = 'board' AND rid = ?", [sql_int(rid)])?
+        let rs = db.query_params("SELECT id, title, why, result, lesson, tags_csv FROM bb_board_tasks WHERE rowid = ?", [sql_int(rid)])?
+        if !rs.rows.is_empty() {
+            let r = rs.rows[0u64]
+            let cols: Vec<str> = [
+                row_str(r, 0u64), row_str(r, 1u64), row_str(r, 2u64),
+                row_str(r, 3u64), row_str(r, 4u64), row_str(r, 5u64),
+            ]
+            let (grams, ov) = tri_extract_row(mut sc, cols.view_of())
+            tri_put_indexed(mut db, mut ins_st, "board", rid, grams, ov)?
+        }
+    }
+    let _ = db.exec_params("DELETE FROM bb_fts_dirty WHERE tbl = 'board' AND seq <= ?", [sql_int(max_seq)])?
+}
+
+priv fn fts_tri_sync_dirty(mut db: bsqlite.Database, tbl: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    while true {
+        let rs = db.query_params("SELECT seq, rid FROM bb_fts_dirty WHERE tbl = ? ORDER BY seq ASC LIMIT ?", [sql_text(tbl), sql_int(TRI_DIRTY_BATCH)])?
+        if rs.rows.is_empty() { break }
+        let (max_seq, rids) = tri_unique_rids(rs)
+        let own_tx = !db.is_in_transaction()
+        if own_tx { let _ = db.exec("BEGIN IMMEDIATE")? }
+        let res = if tbl == "mem" {
+            try tri_sync_mem_batch(mut db, rids.view_of(), max_seq)
+        } else {
+            try tri_sync_board_batch(mut db, rids.view_of(), max_seq)
+        }
+        if own_tx { let _end = try db.exec(if res.is_ok() { "COMMIT" } else { "ROLLBACK" }) }
+        res?
+    }
+}
+
+priv fn fts_tri_sync_quiet(mut db: bsqlite.Database, tbl: str) needs { std.sys.Fs } {
+    let _ = try fts_tri_sync_dirty(mut db, tbl)
+}
+
+priv fn init_memories_tri_fts(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    tri_ensure_meta(mut db)?
+    let _ = db.exec("""
+        DROP TRIGGER IF EXISTS bb_memories_ai;
+        DROP TRIGGER IF EXISTS bb_memories_ad;
+        DROP TRIGGER IF EXISTS bb_memories_au;
+        DROP TABLE IF EXISTS bb_memories_fts;
+    """)?
+    let existed = db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bb_memories_tri_fts' LIMIT 1")?
+    let need_rebuild = existed.rows.is_empty() || !tri_is_ready(mut db, "mem")
+    if need_rebuild {
+        let _ = db.exec("DROP TABLE IF EXISTS bb_memories_tri_fts")?
+        let _ = db.exec("CREATE VIRTUAL TABLE bb_memories_tri_fts USING fts5(grams)")?
+        let _ = db.exec("DELETE FROM bb_fts_dirty WHERE tbl = 'mem'; DELETE FROM bb_fts_overflow WHERE tbl = 'mem'; INSERT OR REPLACE INTO bb_fts_state(tbl, ready) VALUES ('mem', 0)")?
+    }
+    let _ = db.exec("""
+        CREATE TRIGGER IF NOT EXISTS bb_memories_tri_ai AFTER INSERT ON bb_memories BEGIN
+            INSERT INTO bb_fts_dirty(tbl, rid) VALUES ('mem', new.rowid);
+        END;
+        CREATE TRIGGER IF NOT EXISTS bb_memories_tri_ad AFTER DELETE ON bb_memories BEGIN
+            INSERT INTO bb_fts_dirty(tbl, rid) VALUES ('mem', old.rowid);
+        END;
+        CREATE TRIGGER IF NOT EXISTS bb_memories_tri_au AFTER UPDATE ON bb_memories BEGIN
+            INSERT INTO bb_fts_dirty(tbl, rid) VALUES ('mem', old.rowid);
+            INSERT INTO bb_fts_dirty(tbl, rid) VALUES ('mem', new.rowid);
+        END;
+    """)?
+    if need_rebuild {
+        tri_backfill_memories(mut db)?
+        let _ = db.exec("INSERT OR REPLACE INTO bb_fts_state(tbl, ready) VALUES ('mem', 1)")?
+    } else {
+        fts_tri_sync_dirty(mut db, "mem")?
+    }
+}
+
+priv fn init_board_tasks_tri_fts(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    tri_ensure_meta(mut db)?
+    let _ = db.exec("""
+        DROP TRIGGER IF EXISTS bb_board_tasks_ai;
+        DROP TRIGGER IF EXISTS bb_board_tasks_ad;
+        DROP TRIGGER IF EXISTS bb_board_tasks_au;
+        DROP TABLE IF EXISTS bb_board_tasks_fts;
+    """)?
+    let existed = db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bb_board_tasks_tri_fts' LIMIT 1")?
+    let need_rebuild = existed.rows.is_empty() || !tri_is_ready(mut db, "board")
+    if need_rebuild {
+        let _ = db.exec("DROP TABLE IF EXISTS bb_board_tasks_tri_fts")?
+        let _ = db.exec("CREATE VIRTUAL TABLE bb_board_tasks_tri_fts USING fts5(grams)")?
+        let _ = db.exec("DELETE FROM bb_fts_dirty WHERE tbl = 'board'; DELETE FROM bb_fts_overflow WHERE tbl = 'board'; INSERT OR REPLACE INTO bb_fts_state(tbl, ready) VALUES ('board', 0)")?
+    }
+    let _ = db.exec("""
+        CREATE TRIGGER IF NOT EXISTS bb_board_tasks_tri_ai AFTER INSERT ON bb_board_tasks BEGIN
+            INSERT INTO bb_fts_dirty(tbl, rid) VALUES ('board', new.rowid);
+        END;
+        CREATE TRIGGER IF NOT EXISTS bb_board_tasks_tri_ad AFTER DELETE ON bb_board_tasks BEGIN
+            INSERT INTO bb_fts_dirty(tbl, rid) VALUES ('board', old.rowid);
+        END;
+        CREATE TRIGGER IF NOT EXISTS bb_board_tasks_tri_au AFTER UPDATE ON bb_board_tasks BEGIN
+            INSERT INTO bb_fts_dirty(tbl, rid) VALUES ('board', old.rowid);
+            INSERT INTO bb_fts_dirty(tbl, rid) VALUES ('board', new.rowid);
+        END;
+    """)?
+    if need_rebuild {
+        tri_backfill_board(mut db)?
+        let _ = db.exec("INSERT OR REPLACE INTO bb_fts_state(tbl, ready) VALUES ('board', 1)")?
+    } else {
+        fts_tri_sync_dirty(mut db, "board")?
+    }
+}
+
+priv fn tri_can_use(mut db: bsqlite.Database, tbl: str) -> bool needs { std.sys.Fs } {
+    let (ready, has_dirty, has_overflow) = tri_state_probe(mut db, tbl)
+    if ready != 1i64 || has_overflow != 0i64 { return false }
+    if has_dirty != 0i64 {
+        if (try fts_tri_sync_dirty(mut db, tbl)) is .Err(_) { return false }
+        let (r2, d2, o2) = tri_state_probe(mut db, tbl)
+        if r2 != 1i64 || d2 != 0i64 || o2 != 0i64 { return false }
+    }
+    true
+}
+

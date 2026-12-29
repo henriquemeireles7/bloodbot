@@ -1,0 +1,220 @@
+namespace bloodbot
+
+// cl-262a: exact parity regression suite for memory and board substring search
+// against the pre-cl-ae63 LIKE oracle in isolated bsqlite.
+
+priv fn oracle_mem_ids(mut db: bsqlite.Database, agent_id: str, query: str, limit: i64) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let lim = if limit <= 0i64 { 50i64 } else { limit }
+    let pat = "%${query}%"
+    let rs = if agent_id.is_empty() {
+        db.query_params("SELECT id FROM bb_memories WHERE label LIKE ? OR content LIKE ? ORDER BY updated_ms DESC LIMIT ?", [sql_text(pat), sql_text(pat), sql_int(lim)])?
+    } else {
+        db.query_params("SELECT id FROM bb_memories WHERE (agent_id = ? OR scope = 'shared') AND (label LIKE ? OR content LIKE ?) ORDER BY updated_ms DESC LIMIT ?", [sql_text(agent_id), sql_text(pat), sql_text(pat), sql_int(lim)])?
+    }
+    let out: Vec<str> = []
+    for row in rs.rows { out.push(row_str(row, 0u64)) }
+    out
+}
+
+priv fn oracle_board_ids(mut db: bsqlite.Database, query: str, limit: i64) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let lim = if limit <= 0i64 { 50i64 } else { limit }
+    let pat = "%${query}%"
+    let rs = db.query_params(
+        "SELECT id FROM bb_board_tasks WHERE title LIKE ? OR why LIKE ? OR result LIKE ? OR lesson LIKE ? OR tags_csv LIKE ? OR id LIKE ? ORDER BY updated_ms DESC LIMIT ?",
+        [sql_text(pat), sql_text(pat), sql_text(pat), sql_text(pat), sql_text(pat), sql_text(pat), sql_int(lim)],
+    )?
+    let out: Vec<str> = []
+    for row in rs.rows { out.push(row_str(row, 0u64)) }
+    out
+}
+
+priv fn mem_ids(rows: Vec<Memory>) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in rows { out.push(m.id.clone()) }
+    out
+}
+
+priv fn board_ids(rows: Vec<BoardTask>) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in rows { out.push(t.id.clone()) }
+    out
+}
+
+priv fn assert_mem_parity(mut db: bsqlite.Database, agent_id: str, query: str, limit: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let exp = oracle_mem_ids(mut db, agent_id, query, limit)?
+    let got = mem_ids(search_memories(mut db, agent_id, query, limit)?)
+    assert got == exp
+}
+
+priv fn assert_board_parity(mut db: bsqlite.Database, query: str, limit: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let exp = oracle_board_ids(mut db, query, limit)?
+    let got = board_ids(board_search(mut db, query, limit)?)
+    assert got == exp
+}
+
+test "cl-262a: substring flow, scope exclusion, limits 1 and 50, wildcards, Unicode, ties" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+
+        // Core repro: workflow, flow chart, overflow in recency order
+        add_memory(mut db, Memory { id: "m_wf", agent_id: "ag1", scope: "agent", label: "l1", content: "workflow", created_ms: 100, updated_ms: 100 })?
+        add_memory(mut db, Memory { id: "m_fc", agent_id: "ag1", scope: "agent", label: "l2", content: "flow chart", created_ms: 200, updated_ms: 200 })?
+        add_memory(mut db, Memory { id: "m_ov", agent_id: "ag1", scope: "agent", label: "l3", content: "overflow", created_ms: 300, updated_ms: 300 })?
+        // Newer private row for another agent (must stay excluded for ag1 even at limit=1)
+        add_memory(mut db, Memory { id: "m_priv_ag2", agent_id: "ag2", scope: "agent", label: "secret_flow", content: "private overflow workflow", created_ms: 900, updated_ms: 900 })?
+        // Shared row from ag2 (must be included for ag1)
+        add_memory(mut db, Memory { id: "m_sh_ag2", agent_id: "ag2", scope: "shared", label: "reflowed_lbl", content: "shared body", created_ms: 250, updated_ms: 250 })?
+        // Trigram false-positive trap: contains "flo" and "low" but NOT "flow"
+        add_memory(mut db, Memory { id: "m_trap", agent_id: "ag1", scope: "agent", label: "floor plan", content: "below deck", created_ms: 950, updated_ms: 950 })?
+        // Wildcard, case, Unicode, and punctuation rows
+        add_memory(mut db, Memory { id: "m_wc1", agent_id: "ag1", scope: "agent", label: "flowXchart", content: "workflow_backend", created_ms: 400, updated_ms: 400 })?
+        add_memory(mut db, Memory { id: "m_wc2", agent_id: "ag1", scope: "agent", label: "axb", content: "FLOW_CHART upper", created_ms: 410, updated_ms: 410 })?
+        add_memory(mut db, Memory { id: "m_uni1", agent_id: "ag1", scope: "agent", label: "caféflow", content: "über_workflow 東京 привет 🚀", created_ms: 420, updated_ms: 420 })?
+        add_memory(mut db, Memory { id: "m_uni2", agent_id: "ag1", scope: "agent", label: "CAFÉ", content: "--- punct only", created_ms: 430, updated_ms: 430 })?
+        // Equal updated_ms ties
+        add_memory(mut db, Memory { id: "m_tie1", agent_id: "ag1", scope: "agent", label: "tie", content: "subflow alpha", created_ms: 500, updated_ms: 500 })?
+        add_memory(mut db, Memory { id: "m_tie2", agent_id: "ag1", scope: "agent", label: "tie", content: "subflow beta", created_ms: 500, updated_ms: 500 })?
+        add_memory(mut db, Memory { id: "m_tie3", agent_id: "ag1", scope: "agent", label: "tie", content: "subflow gamma", created_ms: 500, updated_ms: 500 })?
+
+        // Verify exact 3-row core repro first on ag1 + flow (plus shared/wildcard/uni/ties, excluding m_priv_ag2 and m_trap)
+        let ag1_flow = mem_ids(search_memories(mut db, "ag1", "flow", 50i64)?)
+        for id in ag1_flow.view_of() {
+            assert id != "m_priv_ag2" && id != "m_trap"
+        }
+        let ag1_flow_1 = mem_ids(search_memories(mut db, "ag1", "flow", 1i64)?)
+        assert ag1_flow_1.len() == 1u64 && ag1_flow_1[0u64] != "m_priv_ag2" && ag1_flow_1[0u64] != "m_trap"
+
+        let queries: Vec<str> = [
+            "flow", "FLOW", "Flow", "ow", "w", "",
+            "flow_chart", "flow%end", "a_b", "%", "___",
+            "café", "CAFÉ", "caféflow", "über", "東京", "привет", "🚀",
+            "---", "subflow", "\" OR NOT * ^ :", "nonexistent_zqx_999",
+        ]
+        for q in queries.view_of() {
+            for ag in ["ag1", "ag2", "ag3", ""] {
+                for lim in [1i64, 50i64, 0i64] {
+                    assert_mem_parity(mut db, ag, q, lim)?
+                }
+            }
+        }
+
+        // Board tasks across all 6 searchable columns (id, title, why, result, lesson, tags_csv)
+        let _ = board_open(mut db, BoardTask { id: "b_wf", title: "workflow", created_ms: 100, updated_ms: 100 })?
+        let _ = board_open(mut db, BoardTask { id: "b_fc", title: "flow chart", created_ms: 200, updated_ms: 200 })?
+        let _ = board_open(mut db, BoardTask { id: "b_ov", title: "overflow", created_ms: 300, updated_ms: 300 })?
+        let _ = board_open(mut db, BoardTask { id: "b_trap", title: "floor", why: "below", created_ms: 950, updated_ms: 950 })?
+        let _ = board_open(mut db, BoardTask { id: "b_cols", title: "misc", why: "reflowed why", result: "workflow_backend", lesson: "caféflow lesson", tags_csv: "flowXchart,東京", created_ms: 400, updated_ms: 400 })?
+        let _ = board_open(mut db, BoardTask { id: "b_flow_id", title: "plain", why: "CAFÉ", result: "axb", lesson: "---", tags_csv: "привет,🚀", created_ms: 450, updated_ms: 450 })?
+        let _ = board_open(mut db, BoardTask { id: "b_tie1", title: "subflow one", created_ms: 500, updated_ms: 500 })?
+        let _ = board_open(mut db, BoardTask { id: "b_tie2", title: "subflow two", created_ms: 500, updated_ms: 500 })?
+
+        let b_flow = board_ids(board_search(mut db, "flow", 50i64)?)
+        assert b_flow.len() >= 5u64
+        for id in b_flow.view_of() { assert id != "b_trap" }
+
+        for q in queries.view_of() {
+            for lim in [1i64, 50i64, 0i64] {
+                assert_board_parity(mut db, q, lim)?
+            }
+        }
+        assert_board_parity(mut db, "b_flow_id", 50i64)?
+        assert_board_parity(mut db, "flow_id", 50i64)?
+    }
+}
+
+test "cl-262a: updates, deletes, raw SQL writes, missing FTS fallback, v5 upgrade, and overflow" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bb-cl262a")?
+        let db_path = "${dir.path()}/parity.db"
+        defer std.test.TempDir.close_quiet(move dir)
+
+        {
+            let db = open_store(db_path)?
+            defer bsqlite.Database.close(move db)
+
+            add_memory(mut db, Memory { id: "m1", agent_id: "ag1", scope: "agent", label: "a", content: "workflow", created_ms: 10, updated_ms: 10 })?
+            add_memory(mut db, Memory { id: "m2", agent_id: "ag1", scope: "agent", label: "b", content: "flow chart", created_ms: 20, updated_ms: 20 })?
+            add_memory(mut db, Memory { id: "m3", agent_id: "ag1", scope: "agent", label: "c", content: "overflow", created_ms: 30, updated_ms: 30 })?
+            assert mem_ids(search_memories(mut db, "ag1", "flow", 50i64)?) == ["m3", "m2", "m1"]
+            assert mem_ids(search_memories(mut db, "ag1", "flow", 1i64)?) == ["m3"]
+
+            // Raw SQL INSERT / UPDATE / DELETE / INSERT OR REPLACE (trigger dirty sync)
+            let _ = db.exec("INSERT INTO bb_memories (id, agent_id, scope, inclusion, label, content, created_ms, updated_ms) VALUES ('m4', 'ag1', 'agent', 'searchable', 'raw', 'inflow data', 40, 40)")?
+            assert_mem_parity(mut db, "ag1", "flow", 50i64)?
+            assert mem_ids(search_memories(mut db, "ag1", "flow", 50i64)?) == ["m4", "m3", "m2", "m1"]
+
+            let _ = db.exec("UPDATE bb_memories SET content = 'unrelated', updated_ms = 50 WHERE id = 'm2'")?
+            assert_mem_parity(mut db, "ag1", "flow", 50i64)?
+            assert mem_ids(search_memories(mut db, "ag1", "flow", 50i64)?) == ["m4", "m3", "m1"]
+
+            let _ = db.exec("INSERT OR REPLACE INTO bb_memories (id, agent_id, scope, inclusion, label, content, created_ms, updated_ms) VALUES ('m1', 'ag1', 'agent', 'searchable', 'rep', 'replaces workflow with airflow', 60, 60)")?
+            assert_mem_parity(mut db, "ag1", "flow", 50i64)?
+            assert mem_ids(search_memories(mut db, "ag1", "flow", 50i64)?) == ["m1", "m4", "m3"]
+
+            let _ = db.exec("DELETE FROM bb_memories WHERE id = 'm4'")?
+            assert_mem_parity(mut db, "ag1", "flow", 50i64)?
+            assert mem_ids(search_memories(mut db, "ag1", "flow", 50i64)?) == ["m1", "m3"]
+
+            // Board updates via API and raw SQL
+            let _ = board_open(mut db, BoardTask { id: "t1", title: "workflow", created_ms: 10, updated_ms: 10 })?
+            let _ = board_open(mut db, BoardTask { id: "t2", title: "flow chart", created_ms: 20, updated_ms: 20 })?
+            let _ = board_open(mut db, BoardTask { id: "t3", title: "overflow", created_ms: 30, updated_ms: 30 })?
+            assert board_ids(board_search(mut db, "flow", 50i64)?) == ["t3", "t2", "t1"]
+            let _ = board_done(mut db, "t1", "cashflow fixed", "sha1", "", "outflow lesson", "", "", 70)?
+            assert_board_parity(mut db, "cashflow", 50i64)?
+            assert_board_parity(mut db, "flow", 50i64)?
+            let _ = db.exec("DELETE FROM bb_board_tasks WHERE id = 't2'")?
+            assert_board_parity(mut db, "flow", 50i64)?
+
+            // Missing FTS virtual tables mid-session: graceful LIKE fallback with exact parity
+            let _ = db.exec("DROP TABLE bb_memories_tri_fts; DROP TABLE bb_board_tasks_tri_fts")?
+            assert_mem_parity(mut db, "ag1", "flow", 50i64)?
+            assert_mem_parity(mut db, "ag1", "flow", 1i64)?
+            assert_board_parity(mut db, "flow", 50i64)?
+            assert_board_parity(mut db, "flow", 1i64)?
+
+            // Also simulate old v5/v7 DB having word-level bb_memories_fts/bb_board_tasks_fts
+            let _ = db.exec("CREATE VIRTUAL TABLE bb_memories_fts USING fts5(label, content); CREATE VIRTUAL TABLE bb_board_tasks_fts USING fts5(id, title)")?
+        }
+
+        // Reopen with open_store -> repairs missing trigram FTS, drops legacy FTS, backfills cleanly
+        {
+            let db2 = open_store(db_path)?
+            defer bsqlite.Database.close(move db2)
+            assert tri_can_use(mut db2, "mem")
+            assert tri_can_use(mut db2, "board")
+            let old = db2.query("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('bb_memories_fts', 'bb_board_tasks_fts')")?
+            assert !old.rows.is_empty() && row_i64(old.rows[0u64], 0u64) == 0i64
+            assert_mem_parity(mut db2, "ag1", "flow", 50i64)?
+            assert_board_parity(mut db2, "flow", 50i64)?
+
+            // Overflow row (> 4096 distinct trigrams) falls back cleanly and recovers after delete
+            let big = std.bytes.Bytes.with_capacity(22_000u64)
+            let a = 0u32
+            while a < 18u32 {
+                let b = 0u32
+                while b < 16u32 {
+                    let c = 0u32
+                    while c < 16u32 {
+                        big.push_byte(tri_code_byte(a + 10u32))
+                        big.push_byte(tri_code_byte(b + 10u32))
+                        big.push_byte(tri_code_byte(c + 10u32))
+                        big.push_byte(' ')
+                        c += 1u32
+                    }
+                    b += 1u32
+                }
+                a += 1u32
+            }
+            big.push_str("needle_overflow_xyz")
+            add_memory(mut db2, Memory { id: "m_big", agent_id: "ag1", scope: "agent", label: "big", content: std.bytes.Bytes.into_str_lossy(move big), created_ms: 99, updated_ms: 99 })?
+            assert !tri_can_use(mut db2, "mem")
+            assert_mem_parity(mut db2, "ag1", "needle_overflow_xyz", 50i64)?
+            assert mem_ids(search_memories(mut db2, "ag1", "needle_overflow_xyz", 50i64)?) == ["m_big"]
+            assert delete_memory(mut db2, "m_big")?
+            assert tri_can_use(mut db2, "mem")
+            assert_mem_parity(mut db2, "ag1", "flow", 50i64)?
+        }
+    }
+}

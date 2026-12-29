@@ -12,8 +12,8 @@ priv fn store_user_version(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs }
 }
 
 priv fn store_has_fast_guard(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rs = db.query("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('bb_reactions', 'bb_crm_wake_events', 'bb_reactive_wakes', 'bb_routine_runs', 'idx_bb_active_runs_started', 'idx_bb_mailbox_status', 'bb_memories_fts', 'bb_board_tasks_fts', 'bb_fleet_activity', 'idx_bb_tasks_owner_nc_upd', 'idx_bb_mailbox_to_nc_cre', 'idx_bb_routine_runs_outcome_rtn', 'idx_bb_msg_deliv_created')")?
-    !rs.rows.is_empty() && row_i64(rs.rows[0u64], 0u64) >= 13i64 && store_has_v7_objects(mut db)
+    let rs = db.query("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('bb_reactions', 'bb_crm_wake_events', 'bb_reactive_wakes', 'bb_routine_runs', 'idx_bb_active_runs_started', 'idx_bb_mailbox_status', 'bb_memories_tri_fts', 'bb_board_tasks_tri_fts', 'bb_fts_dirty', 'bb_fts_state', 'bb_fts_overflow', 'bb_fts_heavy', 'bb_fleet_activity', 'idx_bb_tasks_owner_nc_upd', 'idx_bb_mailbox_to_nc_cre', 'idx_bb_routine_runs_outcome_rtn', 'idx_bb_msg_deliv_created')")?
+    !rs.rows.is_empty() && row_i64(rs.rows[0u64], 0u64) >= 17i64 && store_has_v7_objects(mut db)
 }
 
 priv fn open_store_migrate(db_path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
@@ -52,8 +52,8 @@ pub fn open_store_ro(db_path: str) -> bsqlite.Database needs { std.sys.Fs, std.s
                     return db
                 }
                 if ver == 0i64 {
-                    let probe = try db.query("SELECT COUNT(*) FROM sqlite_master WHERE (type = 'table' AND name IN ('bb_reactions', 'bb_waits', 'bb_reactive_wakes', 'bb_routine_runs', 'bb_dashboards', 'bb_sites', 'bb_agent_skills', 'bb_agent_tasks', 'bb_crm_wake_events', 'bb_messages_fts', 'bb_memories_fts', 'bb_board_tasks_fts', 'bb_fleet_activity')) OR (type = 'index' AND name IN ('idx_bb_active_runs_started', 'idx_bb_mailbox_status', 'idx_bb_tasks_owner_nc_upd', 'idx_bb_mailbox_to_nc_cre', 'idx_bb_routine_runs_outcome_rtn', 'idx_bb_msg_deliv_created')) OR (type = 'table' AND name = 'bb_agents' AND sql LIKE '%extra_json%')")
-                    if probe is .Ok(rs) && !rs.rows.is_empty() && row_i64(rs.rows[0u64], 0u64) >= 20i64 && store_has_v7_objects(mut db) {
+                    let probe = try db.query("SELECT COUNT(*) FROM sqlite_master WHERE (type = 'table' AND name IN ('bb_reactions', 'bb_waits', 'bb_reactive_wakes', 'bb_routine_runs', 'bb_dashboards', 'bb_sites', 'bb_agent_skills', 'bb_agent_tasks', 'bb_crm_wake_events', 'bb_messages_fts', 'bb_memories_tri_fts', 'bb_board_tasks_tri_fts', 'bb_fts_dirty', 'bb_fts_state', 'bb_fts_overflow', 'bb_fts_heavy', 'bb_fleet_activity')) OR (type = 'index' AND name IN ('idx_bb_active_runs_started', 'idx_bb_mailbox_status', 'idx_bb_tasks_owner_nc_upd', 'idx_bb_mailbox_to_nc_cre', 'idx_bb_routine_runs_outcome_rtn', 'idx_bb_msg_deliv_created')) OR (type = 'table' AND name = 'bb_agents' AND sql LIKE '%extra_json%')")
+                    if probe is .Ok(rs) && !rs.rows.is_empty() && row_i64(rs.rows[0u64], 0u64) >= 24i64 && store_has_v7_objects(mut db) {
                         return db
                     }
                 }
@@ -102,8 +102,8 @@ priv fn init_schema_tx(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bs
 
 pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
     if store_user_version(mut db)? >= STORE_SCHEMA_VERSION && store_has_fast_guard(mut db)? { return }
-    let probe = db.query("SELECT COUNT(*) FROM sqlite_master WHERE (type = 'table' AND name IN ('bb_reactions', 'bb_library', 'bb_library_folders', 'bb_sections', 'bb_settings', 'bb_waits', 'bb_reactive_wakes', 'bb_routine_runs', 'bb_dashboards', 'bb_sites', 'bb_agent_skills', 'bb_agent_tasks', 'bb_crm_wake_events', 'bb_messages_fts', 'bb_memories_fts', 'bb_board_tasks_fts', 'bb_fleet_activity')) OR (type = 'index' AND name IN ('idx_bb_active_runs_started', 'idx_bb_mailbox_status', 'idx_bb_tasks_owner_nc_upd', 'idx_bb_mailbox_to_nc_cre', 'idx_bb_routine_runs_outcome_rtn', 'idx_bb_msg_deliv_created')) OR (type = 'table' AND name = 'bb_agents' AND sql LIKE '%extra_json%')")?
-    if !probe.rows.is_empty() && row_i64(probe.rows[0u64], 0u64) >= 24i64 && store_has_v7_objects(mut db) {
+    let probe = db.query("SELECT COUNT(*) FROM sqlite_master WHERE (type = 'table' AND name IN ('bb_reactions', 'bb_library', 'bb_library_folders', 'bb_sections', 'bb_settings', 'bb_waits', 'bb_reactive_wakes', 'bb_routine_runs', 'bb_dashboards', 'bb_sites', 'bb_agent_skills', 'bb_agent_tasks', 'bb_crm_wake_events', 'bb_messages_fts', 'bb_memories_tri_fts', 'bb_board_tasks_tri_fts', 'bb_fts_dirty', 'bb_fts_state', 'bb_fts_overflow', 'bb_fts_heavy', 'bb_fleet_activity')) OR (type = 'index' AND name IN ('idx_bb_active_runs_started', 'idx_bb_mailbox_status', 'idx_bb_tasks_owner_nc_upd', 'idx_bb_mailbox_to_nc_cre', 'idx_bb_routine_runs_outcome_rtn', 'idx_bb_msg_deliv_created')) OR (type = 'table' AND name = 'bb_agents' AND sql LIKE '%extra_json%')")?
+    if !probe.rows.is_empty() && row_i64(probe.rows[0u64], 0u64) >= 28i64 && store_has_v7_objects(mut db) {
         let _v = try db.exec("PRAGMA user_version = ${STORE_SCHEMA_VERSION}")
         return
     }
@@ -536,7 +536,11 @@ pub fn add_memory(mut db: bsqlite.Database, m: Memory) needs { std.sys.Fs } fail
         sql_text(m.id), sql_text(m.agent_id), sql_text(m.scope), sql_text(m.inclusion),
         sql_text(m.label), sql_text(m.content), sql_int(m.created_ms), sql_int(m.updated_ms),
     ]
-    let _ = db.exec_params(sql, params)?
+    let own_tx = !db.is_in_transaction() && (try { let _ = db.exec("BEGIN IMMEDIATE")?; true } catch { _ => false })
+    let res = try db.exec_params(sql, params)
+    if res.is_ok() { fts_tri_sync_quiet(mut db, "mem") }
+    if own_tx { let _end = try db.exec(if res.is_ok() { "COMMIT" } else { "ROLLBACK" }) }
+    let _ = res?
 }
 
 pub fn list_memories(mut db: bsqlite.Database, agent_id: str) -> Vec<Memory> needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -560,8 +564,11 @@ pub fn search_memories(mut db: bsqlite.Database, agent_id: str, query: str, limi
 
 pub fn delete_memory(mut db: bsqlite.Database, id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
     let params: Vec<bsqlite.OwnedVal> = [sql_text(id)]
-    let n = db.exec_params("DELETE FROM bb_memories WHERE id = ?", params)?
-    n > 0i64
+    let own_tx = !db.is_in_transaction() && (try { let _ = db.exec("BEGIN IMMEDIATE")?; true } catch { _ => false })
+    let res = try db.exec_params("DELETE FROM bb_memories WHERE id = ?", params)
+    if res is .Ok(n) && n > 0i64 { fts_tri_sync_quiet(mut db, "mem") }
+    if own_tx { let _end = try db.exec(if res.is_ok() { "COMMIT" } else { "ROLLBACK" }) }
+    res? > 0i64
 }
 
 // ---------------------------------------------------------------------------

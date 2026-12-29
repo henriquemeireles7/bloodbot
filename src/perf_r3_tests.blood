@@ -133,7 +133,7 @@ test "r3: FTS5 memories and board search stay synced, backfill on v4->v5 upgrade
             assert board_search(mut db, "---", 10)?.len() == 1u64
 
             // Simulate v4 DB missing new FTS tables & covering indexes -> upgrade backfills cleanly
-            let _ = db.exec("DROP TABLE bb_memories_fts; DROP TABLE bb_board_tasks_fts; DROP TABLE bb_fleet_activity; DROP INDEX idx_bb_tasks_owner_nc_upd; PRAGMA user_version = 4")?
+            let _ = db.exec("DROP TABLE bb_memories_tri_fts; DROP TABLE bb_board_tasks_tri_fts; DROP TABLE bb_fts_dirty; DROP TABLE bb_fts_state; DROP TABLE bb_fts_overflow; DROP TABLE bb_fleet_activity; DROP INDEX idx_bb_tasks_owner_nc_upd; PRAGMA user_version = 4")?
         }
 
         let db2 = open_store(db_path)?
