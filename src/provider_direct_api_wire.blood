@@ -10,7 +10,6 @@ pub struct DirectApiToolCall {
     pub arguments: str = ""
 }
 
-@derive(std.Json, Eq, Show)
 pub struct DirectApiStreamAcc {
     pub text: str = ""
     pub thinking: str = ""
@@ -22,6 +21,37 @@ pub struct DirectApiStreamAcc {
     pub tool_calls: Vec<DirectApiToolCall> = []
     pub error: str = ""
     pub cur_tool_idx: i64 = -1
+    priv text_buf: std.text.Builder = std.text.Builder.new()
+    priv thinking_buf: std.text.Builder = std.text.Builder.new()
+    priv tool_name_bufs: Vec<std.text.Builder> = []
+    priv tool_arg_bufs: Vec<std.text.Builder> = []
+}
+
+priv fn da_flush_builder(mut dst: str, mut buf: std.text.Builder) {
+    if buf.is_empty() { return }
+    let tail = buf.finish()
+    buf = std.text.Builder.new()
+    if dst.is_empty() {
+        dst = tail
+    } else {
+        let b = std.text.Builder.with_capacity(dst.len() + tail.len())
+        b.push_str(dst)
+        b.push_str(tail)
+        dst = b.finish()
+    }
+}
+
+pub fn direct_api_acc_flush(mut acc: DirectApiStreamAcc) {
+    da_flush_builder(mut acc.text, mut acc.text_buf)
+    da_flush_builder(mut acc.thinking, mut acc.thinking_buf)
+    let n_names = std.num.min(acc.tool_calls.len(), acc.tool_name_bufs.len())
+    for i in 0u64..n_names {
+        da_flush_builder(mut acc.tool_calls[i].name, mut acc.tool_name_bufs[i])
+    }
+    let n_args = std.num.min(acc.tool_calls.len(), acc.tool_arg_bufs.len())
+    for i in 0u64..n_args {
+        da_flush_builder(mut acc.tool_calls[i].arguments, mut acc.tool_arg_bufs[i])
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -102,6 +132,12 @@ priv fn da_openai_ensure_tool(mut acc: DirectApiStreamAcc, idx: u64) {
     while acc.tool_calls.len() <= idx {
         acc.tool_calls.push(DirectApiToolCall {})
     }
+    while acc.tool_name_bufs.len() < acc.tool_calls.len() {
+        acc.tool_name_bufs.push(std.text.Builder.new())
+    }
+    while acc.tool_arg_bufs.len() < acc.tool_calls.len() {
+        acc.tool_arg_bufs.push(std.text.Builder.new())
+    }
 }
 
 priv fn da_openai_tool_item(mut acc: DirectApiStreamAcc, tc: std.json.Cursor, fallback_idx: u64) fails { std.json.Bad } {
@@ -113,20 +149,20 @@ priv fn da_openai_tool_item(mut acc: DirectApiStreamAcc, tc: std.json.Cursor, fa
     if tc.opt_field("function")? is .Some(f) {
         let nm = f.str_or("name", "")?
         let ag = f.str_or("arguments", "")?
-        if !nm.is_empty() { acc.tool_calls[idx].name = "${acc.tool_calls[idx].name}${nm}" }
-        if !ag.is_empty() { acc.tool_calls[idx].arguments = "${acc.tool_calls[idx].arguments}${ag}" }
+        if !nm.is_empty() { acc.tool_name_bufs[idx].push_str(nm) }
+        if !ag.is_empty() { acc.tool_arg_bufs[idx].push_str(ag) }
     }
 }
 
 priv fn da_openai_apply_delta(mut acc: DirectApiStreamAcc, mut sink: LiveSink, d: std.json.Cursor) needs { std.sys.Fs, std.sys.Clock } fails { std.json.Bad } {
     let reason = first_nonempty(d.str_or("reasoning_content", "")?, d.str_or("reasoning", "")?)
     if !reason.is_empty() {
-        acc.thinking = "${acc.thinking}${reason}"
+        acc.thinking_buf.push_str(reason)
         live_emit(mut sink, "thinking", reason, "")
     }
     let txt = d.str_or("content", "")?
     if !txt.is_empty() {
-        acc.text = "${acc.text}${txt}"
+        acc.text_buf.push_str(txt)
         live_delta(mut sink, txt)
     }
     if d.opt_field("tool_calls")? is .Some(tcs) {
@@ -145,6 +181,7 @@ priv fn da_openai_chunk_inner(payload: str, mut acc: DirectApiStreamAcc, mut sin
     if !m.is_empty() { acc.model = m }
     if c.opt_field("error")? is .Some(e) {
         acc.error = e.str_or("message", "provider returned error")?
+        direct_api_acc_flush(mut acc)
         return
     }
     if c.opt_field("usage")? is .Some(u) { da_openai_usage(mut acc, u)? }
@@ -152,17 +189,21 @@ priv fn da_openai_chunk_inner(payload: str, mut acc: DirectApiStreamAcc, mut sin
     let arr = choices
     let .Some(ch0) = arr.next_elem()? else { return }
     let fr = ch0.str_or("finish_reason", "")?
-    if !fr.is_empty() { acc.finish_reason = fr }
+    let has_fr = !fr.is_empty()
+    if has_fr { acc.finish_reason = fr }
     if ch0.opt_field("delta")? is .Some(d) {
         da_openai_apply_delta(mut acc, mut sink, d)?
+        if has_fr { direct_api_acc_flush(mut acc) }
     } else if ch0.opt_field("message")? is .Some(msg) {
         da_openai_apply_delta(mut acc, mut sink, msg)?
+        direct_api_acc_flush(mut acc)
     }
 }
 
 pub fn parse_openai_sse_chunk(line: str, mut acc: DirectApiStreamAcc, mut sink: LiveSink) needs { std.sys.Fs, std.sys.Clock } {
     let payload = da_strip_sse_data(line)
-    if payload.is_empty() || payload == "[DONE]" || !payload.starts_with("{") { return }
+    if payload == "[DONE]" { direct_api_acc_flush(mut acc); return }
+    if payload.is_empty() || !payload.starts_with("{") { return }
     let _ok = try { da_openai_chunk_inner(payload, mut acc, mut sink)?; true } catch { std.json.Bad { .. } => false }
 }
 
@@ -184,7 +225,9 @@ priv fn da_anth_block_start(mut acc: DirectApiStreamAcc, c: std.json.Cursor) fai
     let id = blk.str_or("id", "")?
     let name = blk.str_or("name", "tool")?
     acc.tool_calls.push(DirectApiToolCall { id: id, name: name, arguments: "" })
-    acc.cur_tool_idx = (acc.tool_calls.len() - 1u64).to_i64()
+    let idx = acc.tool_calls.len() - 1u64
+    da_openai_ensure_tool(mut acc, idx)
+    acc.cur_tool_idx = idx.to_i64()
 }
 
 priv fn da_anth_block_delta(mut acc: DirectApiStreamAcc, mut sink: LiveSink, c: std.json.Cursor) needs { std.sys.Fs, std.sys.Clock } fails { std.json.Bad } {
@@ -192,15 +235,16 @@ priv fn da_anth_block_delta(mut acc: DirectApiStreamAcc, mut sink: LiveSink, c: 
     let dt = d.str_or("type", "")?
     if dt == "text_delta" {
         let txt = d.str_or("text", "")?
-        if !txt.is_empty() { acc.text = "${acc.text}${txt}"; live_delta(mut sink, txt) }
+        if !txt.is_empty() { acc.text_buf.push_str(txt); live_delta(mut sink, txt) }
     } else if dt == "thinking_delta" {
         let th = d.str_or("thinking", "")?
-        if !th.is_empty() { acc.thinking = "${acc.thinking}${th}"; live_emit(mut sink, "thinking", th, "") }
+        if !th.is_empty() { acc.thinking_buf.push_str(th); live_emit(mut sink, "thinking", th, "") }
     } else if dt == "input_json_delta" && acc.cur_tool_idx >= 0i64 {
         let idx = acc.cur_tool_idx.to_u64()
         let part = d.str_or("partial_json", "")?
         if idx < acc.tool_calls.len() && !part.is_empty() {
-            acc.tool_calls[idx].arguments = "${acc.tool_calls[idx].arguments}${part}"
+            da_openai_ensure_tool(mut acc, idx)
+            acc.tool_arg_bufs[idx].push_str(part)
         }
     }
 }
@@ -224,11 +268,13 @@ priv fn da_anth_chunk_inner(event_name: str, payload: str, mut acc: DirectApiStr
     if ev == "message_start" { da_anth_msg_start(mut acc, c)? }
     else if ev == "content_block_start" { da_anth_block_start(mut acc, c)? }
     else if ev == "content_block_delta" { da_anth_block_delta(mut acc, mut sink, c)? }
-    else if ev == "content_block_stop" { acc.cur_tool_idx = -1 }
-    else if ev == "message_delta" { da_anth_msg_delta(mut acc, c)? }
+    else if ev == "content_block_stop" { acc.cur_tool_idx = -1; direct_api_acc_flush(mut acc) }
+    else if ev == "message_delta" { da_anth_msg_delta(mut acc, c)?; direct_api_acc_flush(mut acc) }
+    else if ev == "message_stop" { direct_api_acc_flush(mut acc) }
     else if ev == "error" {
         if c.opt_field("error")? is .Some(e) { acc.error = e.str_or("message", "anthropic error")? }
         else { acc.error = c.str_or("message", "anthropic error")? }
+        direct_api_acc_flush(mut acc)
     }
 }
 

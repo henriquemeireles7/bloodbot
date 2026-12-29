@@ -4,7 +4,7 @@ namespace bloodbot
 // Store Opening & Schema Initialization (all system tables prefixed bb_)
 // ---------------------------------------------------------------------------
 
-priv const STORE_SCHEMA_VERSION: i64 = 7i64
+priv const STORE_SCHEMA_VERSION: i64 = 8i64
 
 priv fn store_user_version(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
     let rs = db.query("PRAGMA user_version")?
@@ -12,8 +12,8 @@ priv fn store_user_version(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs }
 }
 
 priv fn store_has_fast_guard(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rs = db.query("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('bb_reactions', 'bb_crm_wake_events', 'bb_reactive_wakes', 'bb_routine_runs', 'idx_bb_active_runs_started', 'idx_bb_mailbox_status', 'bb_memories_tri_fts', 'bb_board_tasks_tri_fts', 'bb_fts_dirty', 'bb_fts_state', 'bb_fts_overflow', 'bb_fts_heavy', 'bb_fleet_activity', 'idx_bb_tasks_owner_nc_upd', 'idx_bb_mailbox_to_nc_cre', 'idx_bb_routine_runs_outcome_rtn', 'idx_bb_msg_deliv_created')")?
-    !rs.rows.is_empty() && row_i64(rs.rows[0u64], 0u64) >= 17i64 && store_has_v7_objects(mut db)
+    let rs = db.query("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('bb_reactions', 'bb_crm_wake_events', 'bb_reactive_wakes', 'bb_routine_runs', 'idx_bb_active_runs_started', 'idx_bb_mailbox_status', 'bb_memories_tri_fts', 'bb_board_tasks_tri_fts', 'bb_fts_dirty', 'bb_fts_state', 'bb_fts_overflow', 'bb_fts_heavy', 'bb_fleet_activity', 'idx_bb_tasks_owner_nc_upd', 'idx_bb_mailbox_to_nc_cre', 'idx_bb_routine_runs_outcome_rtn', 'idx_bb_msg_deliv_created', 'idx_bb_tasks_status_prio_upd', 'idx_bb_tasks_status_owner_prio', 'idx_bb_steer_thread', 'idx_bb_traces_dur_started', 'idx_bb_traces_agent_dur_started')")?
+    !rs.rows.is_empty() && row_i64(rs.rows[0u64], 0u64) >= 22i64 && store_has_v7_objects(mut db)
 }
 
 priv fn open_store_migrate(db_path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
@@ -52,8 +52,8 @@ pub fn open_store_ro(db_path: str) -> bsqlite.Database needs { std.sys.Fs, std.s
                     return db
                 }
                 if ver == 0i64 {
-                    let probe = try db.query("SELECT COUNT(*) FROM sqlite_master WHERE (type = 'table' AND name IN ('bb_reactions', 'bb_waits', 'bb_reactive_wakes', 'bb_routine_runs', 'bb_dashboards', 'bb_sites', 'bb_agent_skills', 'bb_agent_tasks', 'bb_crm_wake_events', 'bb_messages_fts', 'bb_memories_tri_fts', 'bb_board_tasks_tri_fts', 'bb_fts_dirty', 'bb_fts_state', 'bb_fts_overflow', 'bb_fts_heavy', 'bb_fleet_activity')) OR (type = 'index' AND name IN ('idx_bb_active_runs_started', 'idx_bb_mailbox_status', 'idx_bb_tasks_owner_nc_upd', 'idx_bb_mailbox_to_nc_cre', 'idx_bb_routine_runs_outcome_rtn', 'idx_bb_msg_deliv_created')) OR (type = 'table' AND name = 'bb_agents' AND sql LIKE '%extra_json%')")
-                    if probe is .Ok(rs) && !rs.rows.is_empty() && row_i64(rs.rows[0u64], 0u64) >= 24i64 && store_has_v7_objects(mut db) {
+                    let probe = try db.query("SELECT COUNT(*) FROM sqlite_master WHERE (type = 'table' AND name IN ('bb_reactions', 'bb_waits', 'bb_reactive_wakes', 'bb_routine_runs', 'bb_dashboards', 'bb_sites', 'bb_agent_skills', 'bb_agent_tasks', 'bb_crm_wake_events', 'bb_messages_fts', 'bb_memories_tri_fts', 'bb_board_tasks_tri_fts', 'bb_fts_dirty', 'bb_fts_state', 'bb_fts_overflow', 'bb_fts_heavy', 'bb_fleet_activity')) OR (type = 'index' AND name IN ('idx_bb_active_runs_started', 'idx_bb_mailbox_status', 'idx_bb_tasks_owner_nc_upd', 'idx_bb_mailbox_to_nc_cre', 'idx_bb_routine_runs_outcome_rtn', 'idx_bb_msg_deliv_created', 'idx_bb_tasks_status_prio_upd', 'idx_bb_tasks_status_owner_prio', 'idx_bb_steer_thread', 'idx_bb_traces_dur_started', 'idx_bb_traces_agent_dur_started')) OR (type = 'table' AND name = 'bb_agents' AND sql LIKE '%extra_json%')")
+                    if probe is .Ok(rs) && !rs.rows.is_empty() && row_i64(rs.rows[0u64], 0u64) >= 29i64 && store_has_v7_objects(mut db) {
                         return db
                     }
                 }
@@ -102,8 +102,8 @@ priv fn init_schema_tx(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bs
 
 pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
     if store_user_version(mut db)? >= STORE_SCHEMA_VERSION && store_has_fast_guard(mut db)? { return }
-    let probe = db.query("SELECT COUNT(*) FROM sqlite_master WHERE (type = 'table' AND name IN ('bb_reactions', 'bb_library', 'bb_library_folders', 'bb_sections', 'bb_settings', 'bb_waits', 'bb_reactive_wakes', 'bb_routine_runs', 'bb_dashboards', 'bb_sites', 'bb_agent_skills', 'bb_agent_tasks', 'bb_crm_wake_events', 'bb_messages_fts', 'bb_memories_tri_fts', 'bb_board_tasks_tri_fts', 'bb_fts_dirty', 'bb_fts_state', 'bb_fts_overflow', 'bb_fts_heavy', 'bb_fleet_activity')) OR (type = 'index' AND name IN ('idx_bb_active_runs_started', 'idx_bb_mailbox_status', 'idx_bb_tasks_owner_nc_upd', 'idx_bb_mailbox_to_nc_cre', 'idx_bb_routine_runs_outcome_rtn', 'idx_bb_msg_deliv_created')) OR (type = 'table' AND name = 'bb_agents' AND sql LIKE '%extra_json%')")?
-    if !probe.rows.is_empty() && row_i64(probe.rows[0u64], 0u64) >= 28i64 && store_has_v7_objects(mut db) {
+    let probe = db.query("SELECT COUNT(*) FROM sqlite_master WHERE (type = 'table' AND name IN ('bb_reactions', 'bb_library', 'bb_library_folders', 'bb_sections', 'bb_settings', 'bb_waits', 'bb_reactive_wakes', 'bb_routine_runs', 'bb_dashboards', 'bb_sites', 'bb_agent_skills', 'bb_agent_tasks', 'bb_crm_wake_events', 'bb_messages_fts', 'bb_memories_tri_fts', 'bb_board_tasks_tri_fts', 'bb_fts_dirty', 'bb_fts_state', 'bb_fts_overflow', 'bb_fts_heavy', 'bb_fleet_activity')) OR (type = 'index' AND name IN ('idx_bb_active_runs_started', 'idx_bb_mailbox_status', 'idx_bb_tasks_owner_nc_upd', 'idx_bb_mailbox_to_nc_cre', 'idx_bb_routine_runs_outcome_rtn', 'idx_bb_msg_deliv_created', 'idx_bb_tasks_status_prio_upd', 'idx_bb_tasks_status_owner_prio', 'idx_bb_steer_thread', 'idx_bb_traces_dur_started', 'idx_bb_traces_agent_dur_started')) OR (type = 'table' AND name = 'bb_agents' AND sql LIKE '%extra_json%')")?
+    if !probe.rows.is_empty() && row_i64(probe.rows[0u64], 0u64) >= 33i64 && store_has_v7_objects(mut db) {
         let _v = try db.exec("PRAGMA user_version = ${STORE_SCHEMA_VERSION}")
         return
     }
@@ -169,6 +169,8 @@ priv fn init_schema_body(mut db: bsqlite.Database) needs { std.sys.Fs } fails { 
         );
         CREATE INDEX IF NOT EXISTS idx_bb_traces_trace ON bb_trace_spans(trace_id, started_ms);
         CREATE INDEX IF NOT EXISTS idx_bb_traces_agent ON bb_trace_spans(agent_id, started_ms);
+        CREATE INDEX IF NOT EXISTS idx_bb_traces_dur_started ON bb_trace_spans(duration_ms DESC, started_ms DESC, id DESC);
+        CREATE INDEX IF NOT EXISTS idx_bb_traces_agent_dur_started ON bb_trace_spans(agent_id, duration_ms DESC, started_ms DESC, id DESC);
 
         CREATE TABLE IF NOT EXISTS bb_board_tasks (
             id TEXT PRIMARY KEY, parent_id TEXT NOT NULL DEFAULT '', title TEXT NOT NULL,
@@ -185,6 +187,8 @@ priv fn init_schema_body(mut db: bsqlite.Database) needs { std.sys.Fs } fails { 
         CREATE INDEX IF NOT EXISTS idx_bb_tasks_status ON bb_board_tasks(status, priority, created_ms);
         CREATE INDEX IF NOT EXISTS idx_bb_tasks_owner ON bb_board_tasks(owner, status);
         CREATE INDEX IF NOT EXISTS idx_bb_tasks_parent ON bb_board_tasks(parent_id);
+        CREATE INDEX IF NOT EXISTS idx_bb_tasks_status_prio_upd ON bb_board_tasks(status, priority DESC, updated_ms DESC);
+        CREATE INDEX IF NOT EXISTS idx_bb_tasks_status_owner_prio ON bb_board_tasks(status, owner, priority DESC, created_ms ASC);
 
         CREATE TABLE IF NOT EXISTS bb_board_outcomes (
             id TEXT PRIMARY KEY, task_id TEXT NOT NULL, metric_name TEXT NOT NULL,
@@ -234,6 +238,7 @@ priv fn init_schema_body(mut db: bsqlite.Database) needs { std.sys.Fs } fails { 
             content TEXT NOT NULL, delivered INTEGER NOT NULL DEFAULT 0, created_ms INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS idx_bb_steer_pending ON bb_steer_queue(delivered, run_id, thread_id, created_ms);
+        CREATE INDEX IF NOT EXISTS idx_bb_steer_thread ON bb_steer_queue(thread_id);
         CREATE TABLE IF NOT EXISTS bb_attachments (
             id TEXT PRIMARY KEY, thread_id TEXT NOT NULL DEFAULT '', filename TEXT NOT NULL,
             mime_type TEXT NOT NULL DEFAULT 'application/octet-stream', size_bytes INTEGER NOT NULL DEFAULT 0,

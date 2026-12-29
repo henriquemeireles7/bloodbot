@@ -1,0 +1,222 @@
+namespace bloodbot
+
+// Round-14 10WH regression & parity tests (cl-8b2e):
+// 1. Schema v8 additive indexes, v7->v8 upgrade, fast-guard repair, lock-free RO open.
+// 2. O(T) DirectApiStreamAcc Builder parity (OpenAI, Anthropic, multi-chunk, non-SSE fallback).
+// 3. Indexed board_gate, board_next_claim (with tie-break parity), and build_pulse (clean + dirty rollup fallback).
+// 4. Rowid-based delete_thread cascade + FTS5 + sibling isolation parity.
+// 5. Indexed query_traces_filtered(..., slowest: true) tie-break parity.
+
+priv fn r14_count(mut db: bsqlite.Database, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query(sql)? // clot-ok: test helper with static SQL literals
+    if rs.rows.is_empty() { 0i64 } else { row_i64(rs.rows[0u64], 0u64) }
+}
+
+test "r14: schema v8 creates 5 additive indexes, upgrades v7 DBs, and repairs fast-guard" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bb-r14-schema")?
+        let db_path = "${dir.path()}/r14.db"
+        defer std.test.TempDir.close_quiet(move dir)
+        let idx_sql = "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name IN ('idx_bb_tasks_status_prio_upd', 'idx_bb_tasks_status_owner_prio', 'idx_bb_steer_thread', 'idx_bb_traces_dur_started', 'idx_bb_traces_agent_dur_started')"
+        {
+            let db = open_store(db_path)?
+            defer bsqlite.Database.close(move db)
+            assert store_user_version(mut db)? == STORE_SCHEMA_VERSION && STORE_SCHEMA_VERSION == 8i64
+            assert r14_count(mut db, idx_sql)? == 5i64
+            // Simulate a v7 DB missing all 5 v8 indexes
+            let _ = db.exec("DROP INDEX idx_bb_tasks_status_prio_upd; DROP INDEX idx_bb_tasks_status_owner_prio; DROP INDEX idx_bb_steer_thread; DROP INDEX idx_bb_traces_dur_started; DROP INDEX idx_bb_traces_agent_dur_started; PRAGMA user_version = 7")?
+            assert r14_count(mut db, idx_sql)? == 0i64
+        }
+        {
+            let db_ro = open_store_ro(db_path)?
+            defer bsqlite.Database.close(move db_ro)
+            assert store_user_version(mut db_ro)? == 8i64
+            assert r14_count(mut db_ro, idx_sql)? == 5i64
+            // Drop one index on v8 DB -> fast-guard must detect and repair
+            let _ = db_ro.exec("DROP INDEX idx_bb_steer_thread")?
+        }
+        {
+            let db = open_store(db_path)?
+            defer bsqlite.Database.close(move db)
+            assert r14_count(mut db, idx_sql)? == 5i64
+            // Under an active WAL writer lock, open_store_ro on a complete v8 DB never blocks on DDL
+            let _ = db.exec("BEGIN IMMEDIATE")?
+            let _ = db.exec("INSERT OR REPLACE INTO bb_settings (key, value) VALUES ('r14_lock', '1')")?
+            {
+                let ro = open_store_ro(db_path)?
+                defer bsqlite.Database.close(move ro)
+                assert store_user_version(mut ro)? == 8i64
+            }
+            let _ = db.exec("ROLLBACK")?
+        }
+    }
+}
+
+test "r14: SSE Builder accumulation matches exact strings for OpenAI, Anthropic, and non-SSE fallback" {
+    provide { std.sys.Host } {
+        let sink = live_off()
+
+        // 1. OpenAI: 120 content chunks + thinking + split tool name & arguments + [DONE]
+        let oacc = DirectApiStreamAcc {}
+        let want_text = std.text.Builder.new()
+        let want_args = std.text.Builder.new()
+        parse_openai_sse_chunk(r#"data: {"model":"gpt-r14","choices":[{"delta":{"reasoning_content":"Step 1. "}}]}"#, mut oacc, mut sink)
+        parse_openai_sse_chunk(r#"data: {"choices":[{"delta":{"reasoning_content":"Step 2."}}]}"#, mut oacc, mut sink)
+        for i in 0i64..120i64 {
+            let piece = "tok_${i}_"
+            want_text.push_str(piece)
+            parse_openai_sse_chunk("data: {\"choices\":[{\"delta\":{\"content\":\"${piece}\"}}]}", mut oacc, mut sink)
+        }
+        parse_openai_sse_chunk(r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"tc_9","function":{"name":"rem","arguments":"{\"a\":"}}]}}]}"#, mut oacc, mut sink)
+        want_args.push_str("{\"a\":")
+        for i in 0i64..40i64 {
+            let p = "${i}"
+            want_args.push_str(p)
+            parse_openai_sse_chunk("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"${p}\"}}]}}]}", mut oacc, mut sink)
+        }
+        parse_openai_sse_chunk(r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"ember","arguments":"}"}}]}}]}"#, mut oacc, mut sink)
+        want_args.push_str("}")
+        parse_openai_sse_chunk("data: [DONE]", mut oacc, mut sink)
+        // Idempotent second flush must not duplicate or clear
+        direct_api_acc_flush(mut oacc)
+        assert oacc.model == "gpt-r14"
+        assert oacc.thinking == "Step 1. Step 2."
+        assert oacc.text == want_text.finish()
+        assert oacc.tool_calls.len() == 1u64
+        assert oacc.tool_calls[0u64].id == "tc_9" && oacc.tool_calls[0u64].name == "remember"
+        assert oacc.tool_calls[0u64].arguments == want_args.finish()
+
+        // 2. Anthropic: multi-chunk thinking + text + 120 input_json_delta chunks + stop + flush
+        let aacc = DirectApiStreamAcc {}
+        let want_anth = std.text.Builder.new()
+        parse_anthropic_sse_chunk("content_block_delta", r#"data: {"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"A"}}"#, mut aacc, mut sink)
+        parse_anthropic_sse_chunk("content_block_delta", r#"data: {"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"B"}}"#, mut aacc, mut sink)
+        parse_anthropic_sse_chunk("content_block_delta", r#"data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"Hi "}}"#, mut aacc, mut sink)
+        parse_anthropic_sse_chunk("content_block_delta", r#"data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"there"}}"#, mut aacc, mut sink)
+        parse_anthropic_sse_chunk("content_block_start", r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tu_1","name":"query_data","input":{}}}"#, mut aacc, mut sink)
+        for i in 0i64..120i64 {
+            let p = "k${i},"
+            want_anth.push_str(p)
+            parse_anthropic_sse_chunk("content_block_delta", "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"${p}\"}}", mut aacc, mut sink)
+        }
+        parse_anthropic_sse_chunk("content_block_stop", r#"data: {"type":"content_block_stop","index":0}"#, mut aacc, mut sink)
+        assert aacc.thinking == "AB" && aacc.text == "Hi there"
+        assert aacc.tool_calls.len() == 1u64 && aacc.tool_calls[0u64].arguments == want_anth.finish()
+
+        // 3. Non-SSE Anthropic multi-block fallback
+        let fb = DirectApiStreamAcc {}
+        da_parse_non_sse_fallback("anthropic", r#"{"content":[{"type":"text","text":"One "},{"type":"text","text":"Two"}]}"#, mut fb, mut sink)
+        assert fb.text == "One Two"
+    }
+}
+
+test "r14: board_gate, board_next_claim tie-break, and build_pulse parity (clean and dirty rollups)" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        upsert_agent(mut db, Agent { id: "ag_1", name: "Builder", provider: "claude", paused: false })?
+        upsert_agent(mut db, Agent { id: "ag_2", name: "Paused", provider: "claude", paused: true })?
+
+        // Tie-break test for board_next_claim: identical (priority=90, created_ms=1000)
+        // owned inserted first (smaller rowid) vs unowned inserted second (larger rowid)
+        let _ = board_open(mut db, BoardTask { id: "tk_done", title: "Done", owner: "builder", status: "done", priority: 100, created_ms: 100, updated_ms: 100 })?
+        let _ = board_open(mut db, BoardTask { id: "tk_tie_own", title: "Owned tie", owner: "builder", status: "open", priority: 90, created_ms: 1000, updated_ms: 2000 })?
+        let _ = board_open(mut db, BoardTask { id: "tk_tie_free", title: "Free tie", owner: "", status: "open", priority: 90, created_ms: 1000, updated_ms: 2000 })?
+        let _ = board_open(mut db, BoardTask { id: "tk_other", title: "Other", owner: "ops", status: "open", priority: 99, created_ms: 500, updated_ms: 2500 })?
+        let _ = board_open(mut db, BoardTask { id: "tk_ip_tie", title: "IP tie", owner: "builder", status: "in_progress", priority: 90, created_ms: 900, updated_ms: 2000 })?
+
+        // board_gate counts match
+        let g_all = board_gate(mut db, "")?
+        assert g_all.0 && g_all.1 == "pending 4 task(s)"
+        let g_bld = board_gate(mut db, "builder")?
+        assert g_bld.0 && g_bld.1 == "pending 2 task(s)"
+        let g_none = board_gate(mut db, "ghost")?
+        assert !g_none.0 && g_none.1 == "idle"
+
+        // Record usage (clean rollup path)
+        record_usage(mut db, UsageEvent { id: "u1", agent_id: "ag_1", thread_id: "t", provider: "claude", input_tokens: 100, output_tokens: 50, turns: 2, created_ms: 1000 })?
+        let p_clean = build_pulse(mut db, 5000i64)?
+        assert p_clean.open_tasks == 3i64 && p_clean.in_progress_tasks == 1i64 && p_clean.done_tasks == 1i64
+        assert p_clean.total_turns == 2i64 && p_clean.total_tokens == 150i64
+        assert p_clean.active_tasks.len() == 4u64
+        // Exact tie order: tk_other (99), then priority 90 updated_ms 2000 in rowid ASC: tk_tie_own, tk_tie_free, tk_ip_tie
+        assert p_clean.active_tasks[0u64].id == "tk_other"
+        assert p_clean.active_tasks[1u64].id == "tk_tie_own"
+        assert p_clean.active_tasks[2u64].id == "tk_tie_free"
+        assert p_clean.active_tasks[3u64].id == "tk_ip_tie"
+
+        // Dirty usage rollup fallback path must return identical sums
+        let _ = db.exec("INSERT INTO bb_usage_events (id, agent_id, thread_id, provider, input_tokens, output_tokens, turns) VALUES ('u2', 'ag_new', 't', 'newprov', 40, 10, 3)")?
+        assert !usage_roll_clean(mut db)
+        let p_dirty = build_pulse(mut db, 5000i64)?
+        assert p_dirty.total_turns == 5i64 && p_dirty.total_tokens == 200i64
+
+        // board_next_claim picks tk_tie_own (smaller rowid on tie), then tk_tie_free, then None
+        let c1 = board_next_claim(mut db, "builder", 6000i64)?
+        assert c1 is .Some(t1) && t1.id == "tk_tie_own" && t1.status == "in_progress"
+        let c2 = board_next_claim(mut db, "builder", 6001i64)?
+        assert c2 is .Some(t2) && t2.id == "tk_tie_free" && t2.owner == "builder"
+        let c3 = board_next_claim(mut db, "builder", 6002i64)?
+        assert c3 is .None
+    }
+}
+
+test "r14: rowid delete_thread cascades all child tables + FTS5 without touching sibling threads" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+
+        create_thread(mut db, Thread { id: "th_keep", agent_id: "ag_1", title: "Keep", created_ms: 100, updated_ms: 100 })?
+        create_thread(mut db, Thread { id: "th_del0", agent_id: "ag_1", title: "Del0", created_ms: 101, updated_ms: 101 })?
+        create_thread(mut db, Thread { id: "th_del5", agent_id: "ag_1", title: "Del5", created_ms: 102, updated_ms: 102 })?
+
+        add_message(mut db, Message { id: "m_keep", thread_id: "th_keep", agent_id: "ag_1", role: "user", content: "keep_needle_alpha", created_ms: 100 })?
+        add_message(mut db, Message { id: "m_d0", thread_id: "th_del0", agent_id: "ag_1", role: "user", content: "del0_needle_beta", created_ms: 101 })?
+        add_message(mut db, Message { id: "m_d5", thread_id: "th_del5", agent_id: "ag_1", role: "user", content: "del5_needle_gamma", created_ms: 102 })?
+
+        enqueue_steer(mut db, SteerMessage { id: "st_keep", run_id: "r1", thread_id: "th_keep", content: "keep", created_ms: 100 })?
+        enqueue_steer(mut db, SteerMessage { id: "st_d5", run_id: "r1", thread_id: "th_del5", content: "gone", created_ms: 102 })?
+
+        create_attachment(mut db, Attachment { id: "att_keep", thread_id: "th_keep", filename: "k.txt", created_ms: 100 })?
+        create_attachment(mut db, Attachment { id: "att_d5", thread_id: "th_del5", filename: "d.txt", created_ms: 102 })?
+        let _ = db.exec("INSERT INTO bb_library (attachment_id, folder, updated_ms) VALUES ('att_keep', 'f1', 100), ('att_d5', 'f1', 102)")?
+        assert set_reaction(mut db, "m_keep", REACT_BY_USER, "👍", 100)?.is_ok()
+        assert set_reaction(mut db, "m_d5", REACT_BY_USER, "🔥", 102)?.is_ok()
+
+        assert delete_thread(mut db, "th_del0")?
+        assert !delete_thread(mut db, "th_del0")?
+        assert delete_thread(mut db, "th_del5")?
+        assert !delete_thread(mut db, "th_missing")?
+
+        assert r14_count(mut db, "SELECT COUNT(*) FROM bb_threads")? == 1i64
+        assert r14_count(mut db, "SELECT COUNT(*) FROM bb_messages")? == 1i64
+        assert r14_count(mut db, "SELECT COUNT(*) FROM bb_steer_queue")? == 1i64
+        assert r14_count(mut db, "SELECT COUNT(*) FROM bb_attachments")? == 1i64
+        assert r14_count(mut db, "SELECT COUNT(*) FROM bb_library")? == 1i64
+        assert r14_count(mut db, "SELECT COUNT(*) FROM bb_reactions")? == 1i64
+        assert r14_count(mut db, "SELECT COUNT(*) FROM bb_messages_fts WHERE bb_messages_fts MATCH 'keep_needle_alpha'")? == 1i64
+        assert r14_count(mut db, "SELECT COUNT(*) FROM bb_messages_fts WHERE bb_messages_fts MATCH 'del0_needle_beta'")? == 0i64
+        assert r14_count(mut db, "SELECT COUNT(*) FROM bb_messages_fts WHERE bb_messages_fts MATCH 'del5_needle_gamma'")? == 0i64
+    }
+}
+
+test "r14: slowest trace indexes preserve exact (duration_ms DESC, started_ms DESC, id DESC) ordering" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        let spans: Vec<TraceSpan> = [
+            TraceSpan { id: "sp_a", trace_id: "tr1", agent_id: "ag_1", kind: "tool", name: "bash", started_ms: 1000, ended_ms: 1500, duration_ms: 500 },
+            TraceSpan { id: "sp_b", trace_id: "tr1", agent_id: "ag_1", kind: "tool", name: "bash", started_ms: 1000, ended_ms: 1500, duration_ms: 500 },
+            TraceSpan { id: "sp_c", trace_id: "tr2", agent_id: "ag_2", kind: "tool", name: "read", started_ms: 2000, ended_ms: 2500, duration_ms: 500 },
+            TraceSpan { id: "sp_d", trace_id: "tr2", agent_id: "ag_1", kind: "tool", name: "read", started_ms: 900, ended_ms: 1800, duration_ms: 900 },
+        ]
+        for s in spans { record_trace_span(mut db, s)? }
+        let all_s = query_traces_filtered(mut db, "", "", "", true, 10i64)?
+        assert all_s.len() == 4u64
+        assert all_s[0u64].id == "sp_d" && all_s[1u64].id == "sp_c" && all_s[2u64].id == "sp_b" && all_s[3u64].id == "sp_a"
+
+        let ag1_s = query_traces_filtered(mut db, "", "ag_1", "", true, 10i64)?
+        assert ag1_s.len() == 3u64
+        assert ag1_s[0u64].id == "sp_d" && ag1_s[1u64].id == "sp_b" && ag1_s[2u64].id == "sp_a"
+    }
+}

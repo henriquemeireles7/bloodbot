@@ -232,20 +232,63 @@ pub fn rename_thread(mut db: bsqlite.Database, thread_id: str, title: str, updat
     n > 0i64
 }
 
+priv fn runs_select_rowids(mut tx: bsqlite.Database, sel_sql: str, key: str) -> Vec<i64> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = tx.query_params(sel_sql, [sql_text(key)])? // clot-ok: sel_sql is always a compile-time literal in delete_thread
+    let out: Vec<i64> = Vec.with_capacity(rs.rows.len())
+    for row in rs.rows { out.push(row_i64(row, 0u64)) }
+    out
+}
+
+priv fn runs_delete_by_rowids(mut tx: bsqlite.Database, del_sql: str, rowids: [i64], guard: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if rowids.len == 0u64 { return }
+    let st = tx.prepare(del_sql)? // clot-ok: del_sql is always a compile-time literal in delete_thread
+    defer bloodkit.sqlite.finish_statement_quiet(move st, mut tx)
+    for rid in rowids {
+        st.reset(mut tx)?
+        st.bind(1u32, sql_int(rid))?
+        st.bind(2u32, sql_text(guard))?
+        let _ = st.step(mut tx)?
+    }
+}
+
+priv fn runs_delete_thread_attachments(mut tx: bsqlite.Database, thread_id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let att_rs = tx.query_params("SELECT id, rowid FROM bb_attachments WHERE thread_id = ?", [sql_text(thread_id)])?
+    if att_rs.rows.is_empty() { return }
+    let att_rids: Vec<i64> = Vec.with_capacity(att_rs.rows.len())
+    let lib_hits: Vec<(i64, str)> = []
+    for row in att_rs.rows {
+        let aid = row_str(row, 0u64)
+        att_rids.push(row_i64(row, 1u64))
+        let lrs = tx.query_params("SELECT rowid FROM bb_library WHERE attachment_id = ?", [sql_text(aid)])?
+        for lrow in lrs.rows {
+            lib_hits.push((row_i64(lrow, 0u64), aid.clone()))
+        }
+    }
+    if !lib_hits.is_empty() {
+        let lib_st = tx.prepare("DELETE FROM bb_library WHERE rowid = ?1 AND attachment_id = ?2")?
+        defer bloodkit.sqlite.finish_statement_quiet(move lib_st, mut tx)
+        for (lrid, aid) in lib_hits {
+            lib_st.reset(mut tx)?
+            lib_st.bind(1u32, sql_int(lrid))?
+            lib_st.bind(2u32, sql_text(aid))?
+            let _ = lib_st.step(mut tx)?
+        }
+    }
+    runs_delete_by_rowids(mut tx, "DELETE FROM bb_attachments WHERE rowid = ?1 AND thread_id = ?2", att_rids.view_of(), thread_id)?
+}
+
 pub fn delete_thread(mut db: bsqlite.Database, thread_id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
     db.transaction_immediate(|mut tx: bsqlite.Database| -> bool {
-        let p_msg: Vec<bsqlite.OwnedVal> = [sql_text(thread_id)]
-        let _ = tx.exec_params("DELETE FROM bb_messages WHERE thread_id = ?", p_msg)?
-        let p_steer: Vec<bsqlite.OwnedVal> = [sql_text(thread_id)]
-        let _ = tx.exec_params("DELETE FROM bb_steer_queue WHERE thread_id = ?", p_steer)?
-        let p_lib: Vec<bsqlite.OwnedVal> = [sql_text(thread_id)]
-        let _ = tx.exec_params("DELETE FROM bb_library WHERE attachment_id IN (SELECT id FROM bb_attachments WHERE thread_id = ?)", p_lib)?
-        let p_att: Vec<bsqlite.OwnedVal> = [sql_text(thread_id)]
-        let _ = tx.exec_params("DELETE FROM bb_attachments WHERE thread_id = ?", p_att)?
-        let p_react: Vec<bsqlite.OwnedVal> = [sql_text(thread_id)]
-        let _ = tx.exec_params("DELETE FROM bb_reactions WHERE thread_id = ?", p_react)?
-        let p_th: Vec<bsqlite.OwnedVal> = [sql_text(thread_id)]
-        let n = tx.exec_params("DELETE FROM bb_threads WHERE id = ?", p_th)?
+        let msg_rids = runs_select_rowids(mut tx, "SELECT rowid FROM bb_messages WHERE thread_id = ?", thread_id)?
+        runs_delete_by_rowids(mut tx, "DELETE FROM bb_messages WHERE rowid = ?1 AND thread_id = ?2", msg_rids.view_of(), thread_id)?
+        let steer_rids = runs_select_rowids(mut tx, "SELECT rowid FROM bb_steer_queue WHERE thread_id = ?", thread_id)?
+        runs_delete_by_rowids(mut tx, "DELETE FROM bb_steer_queue WHERE rowid = ?1 AND thread_id = ?2", steer_rids.view_of(), thread_id)?
+        runs_delete_thread_attachments(mut tx, thread_id)?
+        let react_rids = runs_select_rowids(mut tx, "SELECT rowid FROM bb_reactions WHERE thread_id = ?", thread_id)?
+        runs_delete_by_rowids(mut tx, "DELETE FROM bb_reactions WHERE rowid = ?1 AND thread_id = ?2", react_rids.view_of(), thread_id)?
+        let th_rids = runs_select_rowids(mut tx, "SELECT rowid FROM bb_threads WHERE id = ?", thread_id)?
+        if th_rids.is_empty() { return false }
+        let n = tx.exec_params("DELETE FROM bb_threads WHERE rowid = ?1 AND id = ?2", [sql_int(th_rids[0u64]), sql_text(thread_id)])?
         n > 0i64
     })?
 }

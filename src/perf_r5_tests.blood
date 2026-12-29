@@ -22,7 +22,7 @@ test "r5: schema v7 creates module tables at init and upgrades v6 DBs missing th
             let db = open_store(db_path)?
             defer bsqlite.Database.close(move db)
             let (v, ok) = r5_version_and_v7(mut db)?
-            assert v == STORE_SCHEMA_VERSION && v == 7i64 && ok
+            assert v == STORE_SCHEMA_VERSION && v >= 7i64 && ok
             // Simulate a v6 DB: module tables, module indexes and rollups absent.
             let _ = db.exec("DROP TRIGGER bb_usage_roll_bi; DROP TRIGGER bb_usage_roll_ai; DROP TRIGGER bb_usage_roll_ad; DROP TRIGGER bb_usage_roll_au; DROP TRIGGER bb_usage_roll_bu; DROP TABLE bb_usage_dirty; DROP TABLE bb_usage_roll_provider; DROP TABLE bb_usage_roll_agent; DROP INDEX idx_bb_login_meta_dom_prof; DROP INDEX idx_bb_approval_rules_space_scope; DROP TABLE bb_channel_lead; DROP TABLE bb_run_leases; PRAGMA user_version = 6")?
             let (v6, ok6) = r5_version_and_v7(mut db)?
@@ -34,7 +34,7 @@ test "r5: schema v7 creates module tables at init and upgrades v6 DBs missing th
             let db_ro = open_store_ro(db_path)?
             defer bsqlite.Database.close(move db_ro)
             let (v, ok) = r5_version_and_v7(mut db_ro)?
-            assert v == 7i64 && ok
+            assert v == STORE_SCHEMA_VERSION && v >= 7i64 && ok
             assert r5_count(mut db_ro, "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('bb_channel_lead', 'bb_run_leases', 'idx_bb_login_meta_dom_prof', 'idx_bb_approval_rules_space_scope')")? == 4i64
             assert summarize_usage(mut db_ro)? == summarize_usage_exact(mut db_ro)?
             assert summarize_usage(mut db_ro)?.total_turns == 3i64

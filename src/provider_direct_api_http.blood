@@ -114,11 +114,14 @@ priv fn da_feed_bytes(mut feed: DaSseFeed, xs: [u8], mut acc: DirectApiStreamAcc
 }
 
 priv fn da_feed_finish(mut feed: DaSseFeed, mut acc: DirectApiStreamAcc, mut sink: LiveSink) needs { std.sys.Fs, std.sys.Clock } {
-    if !feed.is_sse || feed.line_buf.is_empty() { return }
-    let tail = std.text.from_utf8_lossy(feed.line_buf.view_of())
-    feed.line_buf.clear()
-    da_feed_sse_line(mut feed, tail, mut acc, mut sink)
-    live_flush(mut sink)
+    if !feed.is_sse { return }
+    if !feed.line_buf.is_empty() {
+        let tail = std.text.from_utf8_lossy(feed.line_buf.view_of())
+        feed.line_buf.clear()
+        da_feed_sse_line(mut feed, tail, mut acc, mut sink)
+        live_flush(mut sink)
+    }
+    direct_api_acc_flush(mut acc)
 }
 
 // ---------------------------------------------------------------------------
@@ -504,18 +507,23 @@ priv fn da_round_error(rep: DaHttpReply, acc: DirectApiStreamAcc, secret: str) -
 priv fn da_parse_non_sse_fallback(kind: str, body: str, mut acc: DirectApiStreamAcc, mut sink: LiveSink) needs { std.sys.Fs, std.sys.Clock } {
     let t = body.trim()
     if !t.starts_with("{") { return }
-    if kind != "anthropic" { parse_openai_sse_chunk(t, mut acc, mut sink); live_flush(mut sink); return }
+    if kind != "anthropic" { parse_openai_sse_chunk(t, mut acc, mut sink); direct_api_acc_flush(mut acc); live_flush(mut sink); return }
     let _ok = try {
         let c = std.json.Cursor.new(t)
         if c.opt_field("error")? is .Some(e) { acc.error = e.str_or("message", "anthropic error")?; return }
         if c.opt_field("content")? is .Some(arr) {
             let it = arr
+            let tb = std.text.Builder.new()
             while it.next_elem()? is .Some(blk) {
                 if blk.str_or("type", "")? == "text" {
                     let s = blk.str_or("text", "")?
-                    acc.text = "${acc.text}${s}"
+                    tb.push_str(s)
                     live_delta(mut sink, s)
                 }
+            }
+            let joined = tb.finish()
+            if !joined.is_empty() {
+                acc.text = if acc.text.is_empty() { joined } else { "${acc.text}${joined}" }
             }
             live_flush(mut sink)
         }
@@ -542,6 +550,7 @@ priv fn da_run_one_round(valid: DirectApiConfig, eff_model: str, system_prompt: 
     let endpoint = if valid.kind == "anthropic" { da_anthropic_endpoint(valid.base_url, "/messages") } else { "${valid.base_url}/chat/completions" }
     let acc = DirectApiStreamAcc {}
     let rep = da_send_http(endpoint, "POST", hdrs, req_body, valid.kind, DA_READ_TIMEOUT_MS, mut acc, mut sink)
+    direct_api_acc_flush(mut acc)
     if !rep.body.is_empty() && acc.text.is_empty() && acc.tool_calls.is_empty() && acc.error.is_empty() {
         da_parse_non_sse_fallback(valid.kind, rep.body, mut acc, mut sink)
     }

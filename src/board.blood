@@ -113,14 +113,36 @@ pub fn board_claim(mut db: bsqlite.Database, task_id: str, owner: str, ts: i64) 
     res? > 0i64
 }
 
-pub fn board_next_claim(mut db: bsqlite.Database, owner: str, ts: i64) -> Option<BoardTask> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let params: Vec<bsqlite.OwnedVal> = [sql_text(owner)]
-    let rs = db.query_params("SELECT ${BOARD_TASK_COLS} FROM bb_board_tasks WHERE status = 'open' AND (owner = '' OR owner = ?) ORDER BY priority DESC, created_ms ASC LIMIT 1", params)?
+priv fn board_next_open_for_owner(mut db: bsqlite.Database, owner: str) -> Option<(str, i64, i64, i64)> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query_params(
+        "SELECT id, priority, created_ms, rowid FROM bb_board_tasks WHERE status = 'open' AND owner = ? ORDER BY priority DESC, created_ms ASC LIMIT 1",
+        [sql_text(owner)],
+    )?
     if rs.rows.is_empty() { return .None }
-    let picked_id = row_str(rs.rows[0u64], 0u64)
-    let claimed = board_claim(mut db, picked_id, owner, ts)?
+    let r = rs.rows[0u64]
+    .Some((row_str(r, 0u64), row_i64(r, 1u64), row_i64(r, 2u64), row_i64(r, 3u64)))
+}
+
+priv fn board_claim_better(a: (str, i64, i64, i64), b: (str, i64, i64, i64)) -> bool {
+    if a.1 != b.1 { return a.1 > b.1 }
+    if a.2 != b.2 { return a.2 < b.2 }
+    a.3 < b.3
+}
+
+pub fn board_next_claim(mut db: bsqlite.Database, owner: str, ts: i64) -> Option<BoardTask> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let best = board_next_open_for_owner(mut db, "")?
+    if !owner.is_empty() {
+        if board_next_open_for_owner(mut db, owner)? is .Some(owned) {
+            best = match best {
+                .None => .Some(owned)
+                .Some(unowned) => if board_claim_better(owned, unowned) { .Some(owned) } else { .Some(unowned) }
+            }
+        }
+    }
+    let .Some(winner) = best else { return .None }
+    let claimed = board_claim(mut db, winner.0, owner, ts)?
     if !claimed { return .None }
-    board_get(mut db, picked_id)?
+    board_get(mut db, winner.0)?
 }
 
 pub fn board_done(mut db: bsqlite.Database, task_id: str, result: str, proof_ref: str, what_changed: str, unchecked: str, lesson: str, speed_note: str, ts: i64) -> Result<bool, str> needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -250,11 +272,47 @@ pub fn board_list_outcomes(mut db: bsqlite.Database, task_id: str) -> Vec<BoardO
     out
 }
 
+priv fn board_top_by_status(mut db: bsqlite.Database, status: str) -> Vec<(BoardTask, i64)> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query_params(
+        "SELECT ${BOARD_TASK_COLS}, rowid FROM bb_board_tasks WHERE status = ? ORDER BY priority DESC, updated_ms DESC LIMIT 20",
+        [sql_text(status)],
+    )?
+    let out: Vec<(BoardTask, i64)> = Vec.with_capacity(rs.rows.len())
+    for row in rs.rows {
+        out.push((board_decode_task(row), row_i64(row, 20u64)))
+    }
+    out
+}
+
+priv fn board_active_before(a: (BoardTask, i64), b: (BoardTask, i64)) -> bool {
+    if a.0.priority != b.0.priority { return a.0.priority > b.0.priority }
+    if a.0.updated_ms != b.0.updated_ms { return a.0.updated_ms > b.0.updated_ms }
+    a.1 < b.1
+}
+
+priv fn board_merge_active_top20(open_rows: [(BoardTask, i64)], ip_rows: [(BoardTask, i64)]) -> Vec<BoardTask> {
+    let out: Vec<BoardTask> = Vec.with_capacity(20u64)
+    let i = 0u64
+    let j = 0u64
+    while out.len() < 20u64 && (i < open_rows.len || j < ip_rows.len) {
+        if j >= ip_rows.len || (i < open_rows.len && board_active_before(open_rows[i], ip_rows[j])) {
+            out.push(open_rows[i].0.clone())
+            i += 1u64
+        } else {
+            out.push(ip_rows[j].0.clone())
+            j += 1u64
+        }
+    }
+    out
+}
+
 pub fn board_gate(mut db: bsqlite.Database, owner: str) -> (bool, str) needs { std.sys.Fs } fails { bsqlite.Error } {
     let task_count = if owner.is_empty() {
-        board_count_scalar(mut db, "SELECT COUNT(*) FROM bb_board_tasks WHERE status = 'open' OR status = 'in_progress'")?
+        board_count_scalar(mut db, "SELECT COUNT(*) FROM bb_board_tasks WHERE status = 'open'")?
+            + board_count_scalar(mut db, "SELECT COUNT(*) FROM bb_board_tasks WHERE status = 'in_progress'")?
     } else {
-        board_count_scalar_param(mut db, "SELECT COUNT(*) FROM bb_board_tasks WHERE owner = ? AND (status = 'open' OR status = 'in_progress')", owner)?
+        board_count_scalar_param(mut db, "SELECT COUNT(*) FROM bb_board_tasks WHERE status = 'open' AND owner = ?", owner)?
+            + board_count_scalar_param(mut db, "SELECT COUNT(*) FROM bb_board_tasks WHERE status = 'in_progress' AND owner = ?", owner)?
     }
     let mail_count = if owner.is_empty() {
         board_count_scalar(mut db, "SELECT COUNT(*) FROM bb_mailbox WHERE status = 'unread'")?
@@ -278,22 +336,28 @@ pub fn build_pulse(mut db: bsqlite.Database, ts: i64) -> PulsePacket needs { std
     let agents_total: i64 = if ag_rs.rows.is_empty() { 0i64 } else { row_i64(ag_rs.rows[0u64], 0u64) }
     let agents_active: i64 = if ag_rs.rows.is_empty() { 0i64 } else { row_i64(ag_rs.rows[0u64], 1u64) }
 
-    let tk_rs = db.query("SELECT COALESCE(SUM(CASE WHEN status = 'open' THEN 1 ELSE 0 END), 0), COALESCE(SUM(CASE WHEN status = 'in_progress' THEN 1 ELSE 0 END), 0), COALESCE(SUM(CASE WHEN status = 'done' THEN 1 ELSE 0 END), 0) FROM bb_board_tasks")?
-    let open_tasks: i64 = if tk_rs.rows.is_empty() { 0i64 } else { row_i64(tk_rs.rows[0u64], 0u64) }
-    let in_progress_tasks: i64 = if tk_rs.rows.is_empty() { 0i64 } else { row_i64(tk_rs.rows[0u64], 1u64) }
-    let done_tasks: i64 = if tk_rs.rows.is_empty() { 0i64 } else { row_i64(tk_rs.rows[0u64], 2u64) }
+    let open_tasks = board_count_scalar(mut db, "SELECT COUNT(*) FROM bb_board_tasks WHERE status = 'open'")?
+    let in_progress_tasks = board_count_scalar(mut db, "SELECT COUNT(*) FROM bb_board_tasks WHERE status = 'in_progress'")?
+    let done_tasks = board_count_scalar(mut db, "SELECT COUNT(*) FROM bb_board_tasks WHERE status = 'done'")?
 
     let unread_mailbox = board_count_scalar(mut db, "SELECT COUNT(*) FROM bb_mailbox WHERE status = 'unread'")?
 
-    let us_rs = db.query("SELECT COALESCE(SUM(turns), 0), COALESCE(SUM(input_tokens + output_tokens), 0) FROM bb_usage_events")?
-    let total_turns: i64 = if us_rs.rows.is_empty() { 0i64 } else { row_i64(us_rs.rows[0u64], 0u64) }
-    let total_tokens: i64 = if us_rs.rows.is_empty() { 0i64 } else { row_i64(us_rs.rows[0u64], 1u64) }
-
-    let active_rs = db.query("SELECT ${BOARD_TASK_COLS} FROM bb_board_tasks WHERE status = 'open' OR status = 'in_progress' ORDER BY priority DESC, updated_ms DESC LIMIT 20")? // clot-ok: compile-time const column list (BOARD_TASK_COLS)
-    let active_tasks: Vec<BoardTask> = []
-    for row in active_rs.rows {
-        active_tasks.push(board_decode_task(row))
+    let total_turns: i64 = 0i64
+    let total_tokens: i64 = 0i64
+    if usage_summary_fast(mut db) is .Some(us) {
+        total_turns = us.total_turns
+        total_tokens = us.total_input_tokens + us.total_output_tokens
+    } else {
+        let us_rs = db.query("SELECT COALESCE(SUM(turns), 0), COALESCE(SUM(input_tokens + output_tokens), 0) FROM bb_usage_events")?
+        if !us_rs.rows.is_empty() {
+            total_turns = row_i64(us_rs.rows[0u64], 0u64)
+            total_tokens = row_i64(us_rs.rows[0u64], 1u64)
+        }
     }
+
+    let open_top = board_top_by_status(mut db, "open")?
+    let ip_top = board_top_by_status(mut db, "in_progress")?
+    let active_tasks = board_merge_active_top20(open_top.view_of(), ip_top.view_of())
 
     let pending_items = list_approvals(mut db, "pending")?
     let pending_approvals = pending_items.len().to_i64()
