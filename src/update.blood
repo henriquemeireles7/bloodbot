@@ -157,9 +157,214 @@ priv fn read_small(path: str) -> str needs { std.sys.Fs } {
     try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
 }
 
-// Latest release tag: public API first, then the signed-in GitHub CLI
-// (needed while the repo is private). out holds the tag, or the error.
-priv fn latest_release_tag() -> SvcOut needs { std.sys.Process } {
+priv const UPDATE_API_TIMEOUT_MS: i64 = 20_000i64
+priv const UPDATE_API_MAX_BYTES: u64 = 524_288u64
+priv const UPDATE_SUMS_TIMEOUT_MS: i64 = 60_000i64
+priv const UPDATE_SUMS_MAX_BYTES: u64 = 1_048_576u64
+priv const UPDATE_ASSET_TIMEOUT_MS: i64 = 300_000i64
+priv const UPDATE_ASSET_MAX_BYTES: u64 = 134_217_728u64
+
+priv fn github_token_env() -> str needs { std.sys.Env } {
+    let t1 = (std.sys.Env.var("GITHUB_TOKEN") ?? "").trim()
+    if !t1.is_empty() { return t1 }
+    (std.sys.Env.var("GH_TOKEN") ?? "").trim()
+}
+
+priv fn update_public_forced() -> bool needs { std.sys.Env } {
+    (std.sys.Env.var("BLOODBOT_UPDATE_PUBLIC") ?? "").trim() == "1"
+}
+
+priv fn is_safe_asset_name(asset: str) -> bool {
+    let a = asset.trim()
+    !a.is_empty() && !a.contains("/") && !a.contains("\\") && !a.contains("..")
+}
+
+priv fn update_http_options(
+    accept: str,
+    token: str,
+    timeout_ms: i64,
+    max_bytes: u64,
+    raw_bytes_only: bool,
+    allow_loopback: bool,
+) -> bloodkit.http.ClientOptions {
+    let headers: Vec<bloodkit.http.HttpHeader> = [
+        bloodkit.http.HttpHeader { name: "User-Agent", value: "bloodbot/${VERSION}" },
+    ]
+    if !accept.is_empty() {
+        headers.push(bloodkit.http.HttpHeader { name: "Accept", value: accept.clone() })
+    }
+    if raw_bytes_only {
+        headers.push(bloodkit.http.HttpHeader { name: "Accept-Encoding", value: "identity" })
+    }
+    let clean_tok = token.trim()
+    if !clean_tok.is_empty() && bloodkit.http.is_valid_header_value(clean_tok) {
+        headers.push(bloodkit.http.HttpHeader { name: "Authorization", value: "Bearer ${clean_tok}" })
+    }
+    let policy = if allow_loopback {
+        bloodkit.http.NetworkPolicy.Loopback
+    } else {
+        bloodkit.http.NetworkPolicy.PublicOnly
+    }
+    bloodkit.http.ClientOptions {
+        allow_loopback: allow_loopback,
+        network_policy: policy,
+        timeout_ms: timeout_ms,
+        max_response_bytes: max_bytes,
+        follow_redirects: true,
+        headers: headers,
+        raw_bytes_only: raw_bytes_only,
+    }
+}
+
+priv fn update_http_get(
+    url: str,
+    opts: bloodkit.http.ClientOptions,
+) -> Result<bloodkit.http.ClientResponse, str> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    bloodkit.http.http_get_safe(url, opts)
+}
+
+priv fn write_bytes_file(path: str, data: [u8]) -> Result<(), str> needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreateTrunc)?
+        let w = try std.sys.Fs.write_all(fd, data)
+        std.sys.Fs.close_quiet(move fd)
+        match w {
+            .Ok(_) => .Ok(())
+            .Err(_) => .Err("failed writing ${path}")
+        }
+    } catch { std.sys.IoError { .. } => .Err("failed opening ${path}") }
+}
+
+/// Fetch and validate the latest release tag from a GitHub-compatible releases API URL
+/// via native `bloodkit.http.http_get_safe` (zero `curl` subprocess).
+pub fn fetch_release_tag_from(
+    api_url: str,
+    token: str,
+    allow_loopback: bool,
+) -> SvcOut needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let opts = update_http_options(
+        "application/vnd.github+json",
+        token,
+        UPDATE_API_TIMEOUT_MS,
+        UPDATE_API_MAX_BYTES,
+        false,
+        allow_loopback,
+    )
+    match update_http_get(api_url, opts) {
+        .Err(e) => SvcOut { ok: false, out: "http error: ${e}" }
+        .Ok(resp) => {
+            if resp.status != 200u16 {
+                return SvcOut { ok: false, out: "http ${resp.status}" }
+            }
+            let tag = parse_release_tag(resp.body)
+            if tag.is_empty() {
+                SvcOut { ok: false, out: "invalid or missing release tag" }
+            } else {
+                SvcOut { ok: true, out: tag }
+            }
+        }
+    }
+}
+
+priv fn gh_child_env() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for kv in std.sys.Env.vars() {
+        let (k, v) = kv
+        if k == "GH_NO_UPDATE_NOTIFIER" || k == "GH_PROMPT_DISABLED" { continue }
+        out.push("${k}=${v}")
+    }
+    out.push("GH_NO_UPDATE_NOTIFIER=1")
+    out.push("GH_PROMPT_DISABLED=1")
+    out
+}
+
+priv fn run_gh_quiet(gh_bin: str, args: [str], secs: u64) -> SvcOut needs { std.sys.Env, std.sys.Process } {
+    let bin = if gh_bin.is_empty() { "gh" } else { gh_bin.clone() }
+    let cmd = std.sys.command(bin)
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.env = .Some(gh_child_env())
+    std.sys.timeout(mut cmd, secs * 1_000_000_000u64)
+    match try std.sys.Process.run_status(cmd) {
+        .Ok(o) => SvcOut { ok: !o.timed_out && exit_ok(o.status), out: "${o.stdout}${o.stderr}".trim() }
+        .Err(e) => SvcOut { ok: false, out: "${e.kind} ${e.path}" }
+    }
+}
+
+priv fn http_download_file(
+    url: str,
+    dest: str,
+    token: str,
+    timeout_ms: i64,
+    max_bytes: u64,
+    hash_body: bool,
+    allow_loopback: bool,
+) -> SvcOut needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let opts = update_http_options(
+        "application/octet-stream",
+        token,
+        timeout_ms,
+        max_bytes,
+        true,
+        allow_loopback,
+    )
+    match update_http_get(url, opts) {
+        .Err(e) => SvcOut { ok: false, out: "http error: ${e}" }
+        .Ok(resp) => {
+            if resp.status != 200u16 {
+                return SvcOut { ok: false, out: "http ${resp.status}" }
+            }
+            let raw = resp.body_bytes.view_of()
+            match write_bytes_file(dest, raw) {
+                .Ok(_) => {
+                    let digest = if hash_body { std.enc.hex_str(std.crypto.sha256(raw)) } else { "" }
+                    SvcOut { ok: true, out: digest }
+                }
+                .Err(e) => SvcOut { ok: false, out: e }
+            }
+        }
+    }
+}
+
+/// Download `SHA256SUMS` and `asset` from `base_url` into `dir` using native
+/// `bloodkit.http.http_get_safe` with `raw_bytes_only: true` (exact binary bytes).
+/// On success, `SvcOut.out` carries the lowercase hex SHA-256 of `asset` computed
+/// in-memory to avoid a redundant multi-MB disk re-read.
+pub fn download_release_from(
+    base_url: str,
+    asset: str,
+    dir: str,
+    token: str,
+    allow_loopback: bool,
+) -> SvcOut needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    if !is_safe_asset_name(asset) {
+        return SvcOut { ok: false, out: "invalid release asset: ${asset}" }
+    }
+    let base = fb_strip_trailing_slash(base_url)
+    let sums = http_download_file(
+        "${base}/SHA256SUMS",
+        std.path.join(dir, "SHA256SUMS"),
+        token,
+        UPDATE_SUMS_TIMEOUT_MS,
+        UPDATE_SUMS_MAX_BYTES,
+        false,
+        allow_loopback,
+    )
+    if !sums.ok { return sums }
+    http_download_file(
+        "${base}/${asset}",
+        std.path.join(dir, asset),
+        token,
+        UPDATE_ASSET_TIMEOUT_MS,
+        UPDATE_ASSET_MAX_BYTES,
+        true,
+        allow_loopback,
+    )
+}
+
+// TEMP(bloodbot:cl-ad4b): shell curl+gh transport, reachable only with
+// BLOODBOT_UPDATE_SHELL=1 for one release; delete with its follow-up card.
+priv fn latest_release_tag_shell() -> SvcOut needs { std.sys.Process } {
     let api = svc_run(["curl", "-fsSL", "--proto", "=https", "--tlsv1.2", "-m", "20", "-H", "Accept: application/vnd.github+json", "https://api.github.com/repos/${RELEASE_REPO}/releases/latest"])
     let tag = if api.ok { parse_release_tag(api.out) } else { "" }
     if !tag.is_empty() { return SvcOut { ok: true, out: tag } }
@@ -169,15 +374,64 @@ priv fn latest_release_tag() -> SvcOut needs { std.sys.Process } {
     else { SvcOut { ok: false, out: "${api.out} ${gh.out}".trim() } }
 }
 
-// Fetch the asset and SHA256SUMS into dir, falling back to `gh release download`.
-priv fn download_release(tag: str, asset: str, dir: str) -> SvcOut needs { std.sys.Process } {
-    if !is_valid_release_tag(tag) { return SvcOut { ok: false, out: "invalid release tag: ${tag}" } }
+priv fn latest_release_tag_gh(gh_bin: str) -> SvcOut needs { std.sys.Env, std.sys.Process } {
+    let args: Vec<str> = ["api", "repos/${RELEASE_REPO}/releases/latest", "--jq", ".tag_name"]
+    let gh = run_gh_quiet(gh_bin, args.view_of(), 20u64)
+    let gh_tag = gh.out.trim()
+    if gh.ok && is_valid_release_tag(gh_tag) { SvcOut { ok: true, out: gh_tag } }
+    else { SvcOut { ok: false, out: gh.out.trim() } }
+}
+
+// Latest release tag:
+// 1. Explicit GITHUB_TOKEN/GH_TOKEN -> 1-hop native bloodkit.http HTTPS.
+// 2. Otherwise, if `gh` is installed and BLOODBOT_UPDATE_PUBLIC != "1" ->
+//    `gh api` directly (avoids the dead unauthenticated 404 hop while private),
+//    falling back to native public HTTPS if `gh` fails.
+// 3. Otherwise -> native public HTTPS via bloodkit.http.
+priv fn latest_release_tag(shell: bool) -> SvcOut needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    if shell { return latest_release_tag_shell() }
+    let api_url = "https://api.github.com/repos/${RELEASE_REPO}/releases/latest"
+    let token = github_token_env()
+    if !token.is_empty() {
+        return fetch_release_tag_from(api_url, token, false)
+    }
+    let gh_bin = if update_public_forced() { "" } else { find_cli("gh") }
+    if !gh_bin.is_empty() {
+        let gh = latest_release_tag_gh(gh_bin)
+        if gh.ok { return gh }
+        let native = fetch_release_tag_from(api_url, "", false)
+        return if native.ok { native } else { SvcOut { ok: false, out: "${gh.out} ${native.out}".trim() } }
+    }
+    fetch_release_tag_from(api_url, "", false)
+}
+
+// TEMP(bloodbot:cl-ad4b): shell curl+gh download fallback for BLOODBOT_UPDATE_SHELL=1.
+priv fn download_release_shell(tag: str, asset: str, dir: str) -> SvcOut needs { std.sys.Process } {
     let base = "https://github.com/${RELEASE_REPO}/releases/download/${tag}"
     let d1 = svc_run_for(["curl", "-fsSL", "--proto", "=https", "--tlsv1.2", "-m", "300", "-o", std.path.join(dir, asset), "${base}/${asset}"], 310u64)
     let d2 = svc_run_for(["curl", "-fsSL", "--proto", "=https", "--tlsv1.2", "-m", "60", "-o", std.path.join(dir, "SHA256SUMS"), "${base}/SHA256SUMS"], 70u64)
     if d1.ok && d2.ok { return d1 }
     let gh = svc_run_for(["gh", "release", "download", tag.clone(), "--repo", RELEASE_REPO, "--pattern", asset.clone(), "--pattern", "SHA256SUMS", "--dir", dir.clone(), "--clobber"], 310u64)
     if gh.ok { gh } else { SvcOut { ok: false, out: "${d1.out} ${d2.out} ${gh.out}" } }
+}
+
+priv fn download_release_gh(gh_bin: str, tag: str, asset: str, dir: str) -> SvcOut needs { std.sys.Env, std.sys.Process } {
+    let args: Vec<str> = ["release", "download", tag.clone(), "--repo", RELEASE_REPO, "--pattern", asset.clone(), "--pattern", "SHA256SUMS", "--dir", dir.clone(), "--clobber"]
+    run_gh_quiet(gh_bin, args.view_of(), 310u64)
+}
+
+// Fetch SHA256SUMS and the asset into dir natively via bloodkit.http,
+// falling back to `gh release download` when the release requires authenticated API download.
+priv fn download_release(tag: str, asset: str, dir: str, shell: bool) -> SvcOut needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    if !is_valid_release_tag(tag) { return SvcOut { ok: false, out: "invalid release tag: ${tag}" } }
+    if shell { return download_release_shell(tag, asset, dir) }
+    let base = "https://github.com/${RELEASE_REPO}/releases/download/${tag}"
+    let native = download_release_from(base, asset, dir, github_token_env(), false)
+    if native.ok { return native }
+    let gh_bin = find_cli("gh")
+    if gh_bin.is_empty() { return native }
+    let gh = download_release_gh(gh_bin, tag, asset, dir)
+    if gh.ok { gh } else { SvcOut { ok: false, out: "${native.out} ${gh.out}".trim() } }
 }
 
 priv fn archive_mode_prefix_ok(tok: str) -> bool {
@@ -245,8 +499,9 @@ pub fn service_runs_bin(unit: str, bin: str) -> bool {
     bin.starts_with("/private/") && unit.contains(bin[8u64..bin.len()])
 }
 
-pub fn cmd_update(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Random } {
-    let latest = latest_release_tag()
+pub fn cmd_update(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let shell = update_shell_requested()
+    let latest = latest_release_tag(shell)
     if !latest.ok { write_stderr("update: could not read the latest release (private repo? sign in with: gh auth login): ${latest.out}"); return 1u8 }
     let tag = latest.out
     if !version_newer(tag, VERSION) {
@@ -259,7 +514,6 @@ pub fn cmd_update(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.
         write_stdout("bloodbot ${tag} is available (you have ${VERSION}): ${asset}\nRun `bloodbot update` to install it.\n")
         return 0u8
     }
-    let shell = update_shell_requested()
     let dir = std.path.join(default_data_dir(), "cache/update-${std.sys.Process.pid()}")
     clear_dir(dir, shell)
     try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => { write_stderr("update: cannot create staging dir ${dir}"); return 1u8 } }
@@ -268,10 +522,10 @@ pub fn cmd_update(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.
     let tgz = std.path.join(dir, asset)
     let sums_path = std.path.join(dir, "SHA256SUMS")
     write_stdout("Downloading ${asset} (${tag}) ...\n")
-    let dl = download_release(tag, asset, dir)
+    let dl = download_release(tag, asset, dir, shell)
     if !dl.ok { write_stderr("update: download failed: ${dl.out}"); return 1u8 }
     let want = sums_lookup(read_small(sums_path), asset)
-    let got = file_sha256(tgz, shell)
+    let got = if !shell && fb_is_hex64(dl.out) { dl.out.clone() } else { file_sha256(tgz, shell) }
     if want.is_empty() || want != got {
         write_stderr("update: checksum mismatch for ${asset} (want ${want}, got ${got}); nothing changed")
         return 1u8

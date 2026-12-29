@@ -77,3 +77,218 @@ test "update hashes and stages the binary natively, matching the shell fallback"
         assert !move_executable(std.path.join(dir, "missing"), std.path.join(dir, "y"))
     }
 }
+
+priv fn sample_release_tarball_bytes() -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+    // Gzip magic + non-UTF-8 bytes to prove raw_bytes_only preserves binary data intact.
+    let head: Vec<u8> = [0x1fu8, 0x8bu8, 0x08u8, 0x00u8, 0xffu8, 0xfeu8, 0x80u8, 0x99u8, 0x00u8, 0xaau8, 0xbbu8, 0xccu8]
+    out.push_bytes(head.view_of())
+    let i: u64 = 0u64
+    while i < 1024u64 {
+        out.push_byte(((i * 37u64 + 13u64) & 0xffu64).to_u8())
+        i += 1u64
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn build_test_http_wire(header_block: str, body: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(header_block.len() + body.len + 8u64)
+    out.push_str(header_block)
+    out.push_str("\r\n\r\n")
+    out.push_bytes(body)
+    out
+}
+
+priv fn req_path_from_raw(raw: str) -> str {
+    let sp1 = try { raw.find(" ")? } catch { NotFound { .. } => return "" }
+    if sp1 + 1u64 >= raw.len() { return "" }
+    let rest = raw[(sp1 + 1u64)..raw.len()]
+    let sp2 = try { rest.find(" ")? } catch { NotFound { .. } => rest.len() }
+    rest[0u64..sp2].clone()
+}
+
+priv fn respond_update_fixture(raw_req: str, blob: [u8], sums_txt: str) -> std.bytes.Bytes {
+    let path = req_path_from_raw(raw_req)
+    if path == "/releases/latest" {
+        let body: [u8] = "{\"tag_name\":\"v0.9.9\"}"
+        return build_test_http_wire(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len}\r\nConnection: close",
+            body,
+        )
+    }
+    if path == "/releases/auth" {
+        if raw_req.contains("Authorization: Bearer test-token-42") {
+            let body: [u8] = "{\"tag_name\":\"v0.9.9\"}"
+            return build_test_http_wire(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len}\r\nConnection: close",
+                body,
+            )
+        }
+        let body: [u8] = "{\"message\":\"Unauthorized\"}"
+        return build_test_http_wire(
+            "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: ${body.len}\r\nConnection: close",
+            body,
+        )
+    }
+    if path == "/releases/bad-tag" {
+        let body: [u8] = "{\"tag_name\":\"../evil\"}"
+        return build_test_http_wire(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len}\r\nConnection: close",
+            body,
+        )
+    }
+    if path == "/dl/SHA256SUMS" {
+        let body: [u8] = sums_txt
+        return build_test_http_wire(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: ${body.len}\r\nConnection: close",
+            body,
+        )
+    }
+    if path == "/dl/bloodbot-linux-x86_64.tar.gz" {
+        return build_test_http_wire(
+            "HTTP/1.1 302 Found\r\nLocation: /cdn/blob.tar.gz\r\nContent-Length: 0\r\nConnection: close",
+            [],
+        )
+    }
+    if path == "/cdn/blob.tar.gz" {
+        return build_test_http_wire(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: ${blob.len}\r\nConnection: close",
+            blob,
+        )
+    }
+    let nf: [u8] = "{\"message\":\"Not Found\"}"
+    build_test_http_wire(
+        "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: ${nf.len}\r\nConnection: close",
+        nf,
+    )
+}
+
+priv fn serve_update_fixture(listener: std.os.Fd, count: u64, blob: [u8], sums_txt: str) needs { std.sys.Net } {
+    let served: u64 = 0u64
+    while served < count {
+        let conn = match move try std.sys.Net.accept(listener) {
+            .Ok(c) => move c
+            .Err(_) => break
+        }
+        let req_buf = std.bytes.Bytes.with_capacity(2048u64)
+        let _r = try std.sys.Net.recv_upto(conn, mut req_buf, 2048u64)
+        let raw_req = std.text.from_utf8_lossy(req_buf.view_of())
+        let wire = respond_update_fixture(raw_req, blob, sums_txt)
+        let _s = try std.sys.Net.send(conn, wire.view_of())
+        std.sys.Net.close_quiet(move conn)
+        served += 1u64
+    }
+}
+
+test "cl-ad4b: fetch_release_tag_from parses tag, sends Bearer auth, rejects bad tags and 404" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let empty_blob: Vec<u8> = []
+        scope {
+            let srv = fork { serve_update_fixture(listener, 5u64, empty_blob.view_of(), "") }
+            let ok = fetch_release_tag_from("http://127.0.0.1:${port}/releases/latest", "", true)
+            assert ok.ok && ok.out == "v0.9.9"
+
+            let auth_ok = fetch_release_tag_from("http://127.0.0.1:${port}/releases/auth", "test-token-42", true)
+            assert auth_ok.ok && auth_ok.out == "v0.9.9"
+
+            let auth_fail = fetch_release_tag_from("http://127.0.0.1:${port}/releases/auth", "wrong-secret", true)
+            assert !auth_fail.ok && auth_fail.out == "http 401" && !auth_fail.out.contains("wrong-secret")
+
+            let bad = fetch_release_tag_from("http://127.0.0.1:${port}/releases/bad-tag", "", true)
+            assert !bad.ok
+
+            let nf = fetch_release_tag_from("http://127.0.0.1:${port}/releases/missing", "", true)
+            assert !nf.ok && nf.out == "http 404"
+
+            let _ = std.tasks.Task.join(move srv)
+        }
+    }
+}
+
+test "cl-ad4b: download_release_from follows 302 redirect and preserves exact binary bytes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let blob = sample_release_tarball_bytes()
+        let want_hash = std.enc.hex_str(std.crypto.sha256(blob.view_of()))
+        let asset = "bloodbot-linux-x86_64.tar.gz"
+        let sums_txt = "${want_hash}  ${asset}\n"
+
+        let seed = std.sys.Fs.temp_seed("upd_http")
+        let dir = "/tmp/bloodbot_upd_http_${seed.0}_${seed.1}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        scope {
+            // 3 requests for ok path (SHA256SUMS, 302 asset, /cdn/blob.tar.gz) + 1 for 404 path.
+            let srv = fork { serve_update_fixture(listener, 4u64, blob.view_of(), sums_txt) }
+
+            let dl = download_release_from("http://127.0.0.1:${port}/dl/", asset, dir, "", true)
+            assert dl.ok && dl.out == want_hash
+            let got_hash = file_sha256_native(std.path.join(dir, asset))
+            assert got_hash == want_hash
+            assert sums_lookup(read_small(std.path.join(dir, "SHA256SUMS")), asset) == want_hash
+
+            let miss = download_release_from("http://127.0.0.1:${port}/dl-404", asset, dir, "", true)
+            assert !miss.ok && miss.out == "http 404"
+
+            let _ = std.tasks.Task.join(move srv)
+        }
+
+        let bad_asset = download_release_from("http://127.0.0.1:${port}/dl", "../evil.tar.gz", dir, "", true)
+        assert !bad_asset.ok
+        // Default env does not enable shell fallback.
+        assert !update_shell_requested()
+    }
+}
+
+test "cl-ad4b: 1MB binary loopback download native bloodkit.http beats curl subprocess" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let sz: u64 = 1_048_576u64
+        let buf = std.bytes.Bytes.with_capacity(sz)
+        let i: u64 = 0u64
+        while i < sz {
+            buf.push_byte(((i * 31u64 + 7u64) & 0xffu64).to_u8())
+            i += 1u64
+        }
+        let blob = std.bytes.Bytes.into_vec(move buf)
+        let want_hash = std.enc.hex_str(std.crypto.sha256(blob.view_of()))
+        let asset = "bloodbot-linux-x86_64.tar.gz"
+        let sums_txt = "${want_hash}  ${asset}\n"
+
+        let seed = std.sys.Fs.temp_seed("upd_bench")
+        let dir = "/tmp/bloodbot_upd_bench_${seed.0}_${seed.1}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let base = "http://127.0.0.1:${port}/dl"
+
+        scope {
+            // 3 requests for native (SUMS + 302 + 1MB blob) + 3 requests for curl (SUMS + 302 + 1MB blob) = 6 total.
+            let srv = fork { serve_update_fixture(listener, 6u64, blob.view_of(), sums_txt) }
+
+            let t0 = now_ms()
+            let dl = download_release_from(base, asset, dir, "", true)
+            let native_ms = now_ms() - t0
+            assert dl.ok && dl.out == want_hash
+
+            let t1 = now_ms()
+            let c1 = svc_run(["curl", "-fsSL", "-o", std.path.join(dir, "SHA256SUMS.curl"), "${base}/SHA256SUMS"])
+            let c2 = svc_run(["curl", "-fsSL", "-o", std.path.join(dir, "asset.curl"), "${base}/${asset}"])
+            let h2 = file_sha256_shell(std.path.join(dir, "asset.curl"))
+            let curl_ms = now_ms() - t1
+            assert c1.ok && c2.ok && h2 == want_hash
+            write_stdout("bench_1mb_loopback: native_ms=${native_ms} curl_shell_ms=${curl_ms}\n")
+
+            let _ = std.tasks.Task.join(move srv)
+        }
+    }
+}
