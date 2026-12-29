@@ -1,3 +1,5 @@
+[![BloodPkg](https://bloodpkg.org/badge/henriquemeireles7/bloodbot.svg)](https://bloodpkg.org/pkg/henriquemeireles7/bloodbot/)
+
 <!-- standalone-oss-split: henriquemeireles7/bloodbot (Apache-2.0) from getzenyOS -->
 <div align="center">
 
