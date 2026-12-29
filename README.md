@@ -16,7 +16,8 @@ runs directly on your existing <strong>Claude</strong>, <strong>OpenAI Codex</st
 
 <p>
   <a href="#quickstart-60-seconds">Quickstart</a> ·
-  <a href="examples/README.md">Examples</a> ·
+  <a href="#dogfood-templates-real-blood-infrastructure">Templates</a> ·
+  <a href="docs/INTEGRATIONS.md">Integrations</a> ·
   <a href="#architecture">Architecture</a> ·
   <a href="skills/bloodbot/SKILL.md">Agent Skill</a> ·
   <a href="CONTRIBUTING.md">Contributing</a>
@@ -25,16 +26,18 @@ runs directly on your existing <strong>Claude</strong>, <strong>OpenAI Codex</st
 </div>
 
 > [!NOTE]
-> **Status & Trust:** Pre-1.0 (`v0.5.0`); CLI flags and SQLite schema evolve with additive migrations until `1.0`.
-> **Zero telemetry & fail-closed local-first:** `bloodbot` never phones home; it invokes only your configured local CLIs/MCP tools, keeps vaults AES-256-GCM encrypted (stdin-only, never printed), enforces `Host`/`Origin` CSRF checks, and binds `127.0.0.1` by default.
+> **Status & Trust:** Pre-1.0 (`v0.6.0`); CLI flags and SQLite schema evolve with additive migrations until `1.0`.
+> **Zero telemetry & fail-closed local-first:** `bloodbot` never phones home; it invokes only your configured local CLIs/MCP tools, keeps vaults AES-256-GCM encrypted (stdin-only, never printed), enforces `Host`/`Origin` CSRF checks, respects `NO_COLOR=1`, and binds `127.0.0.1` by default.
 
 ## Quickstart (60 seconds)
 
-### 1. Install (1-line or inspectable checksum-verified route)
+### 1. Install (Homebrew, 1-line, or inspectable checksum-verified route)
 
-**One-line install** (macOS Apple silicon & Linux x86-64; verifies `SHA256SUMS` before installing to `~/.local/bin`):
+**Homebrew** (macOS & Linux) or **one-line install** (verifies `SHA256SUMS` before installing to `~/.local/bin`):
 
 ```sh
+brew install henriquemeireles7/tap/bloodbot
+# or checksum-verified shell installer:
 curl -fsSL https://raw.githubusercontent.com/henriquemeireles7/bloodbot/main/install.sh | sh
 export PATH="$HOME/.local/bin:$PATH"
 bloodbot version
@@ -55,9 +58,9 @@ bloodbot version
 
 | Platform | Prebuilt status | Requirements |
 |---|---|---|
-| macOS 15+ Apple Silicon (`arm64`) | Shipped (`v0.5.0`+) | Optional provider CLI (`claude`, `codex`, `gemini`, `opencode`) or built-in offline `mock` |
-| Linux x86-64 | Shipped (`v0.5.0`+) | glibc 2.28+, optional provider CLI or built-in `mock` |
-| Linux arm64 (`aarch64`) | Source (`0.5.0`) | Build from source with Blood `0.0.23` + Clang 16+ |
+| macOS 15+ Apple Silicon (`arm64`) | Shipped (`v0.6.0`+) | Optional provider CLI (`claude`, `codex`, `gemini`, `opencode`) or built-in offline `mock` |
+| Linux x86-64 | Shipped (`v0.6.0`+) | glibc 2.28+, optional provider CLI or built-in `mock` |
+| Linux arm64 (`aarch64`) | Source (`0.6.0`) | Build from source with Blood `0.0.23` + Clang 16+ |
 | Windows WSL2 | Shipped via Linux x86-64 binary | WSL2 x86-64; Mission Control opens via `http://127.0.0.1:7777` |
 
 - **Cache / Update / Uninstall:** State lives in `~/.bloodbot/` (override with `--db <path>`). Update via `bloodbot update` or re-running `install.sh`; uninstall with `bloodbot service uninstall; bloodbot app uninstall; rm -f ~/.local/bin/bloodbot` (optionally `rm -rf ~/.bloodbot`).
@@ -81,7 +84,43 @@ bloodbot doctor --json
 bloodbot serve --port 7777
 ```
 
-See the full runnable walkthrough in [`examples/quickstart/README.md`](examples/quickstart/README.md) and more guides in [`examples/README.md`](examples/README.md), [Getting started](docs/GETTING-STARTED.md), [Providers](docs/PROVIDERS.md), [Approvals](docs/APPROVALS.md), [Benchmarks](docs/BENCHMARKS.md), [OpenBot parity](docs/PARITY.md), and [Changelog](CHANGELOG.md).
+See the full runnable walkthrough in [`examples/quickstart/README.md`](examples/quickstart/README.md) and more guides in [`examples/README.md`](examples/README.md), [Integrations](docs/INTEGRATIONS.md), [Getting started](docs/GETTING-STARTED.md), [Providers](docs/PROVIDERS.md), [Approvals](docs/APPROVALS.md), [Benchmarks](docs/BENCHMARKS.md), [OpenBot parity](docs/PARITY.md), and [Changelog](CHANGELOG.md).
+
+<p align="center">
+  <img src="assets/demo-animated.svg" alt="bloodbot CLI dogfood templates, Mission Control 5-column Kanban board, and sanitized export-run replay card" width="840">
+</p>
+
+## Dogfood Templates (Real Blood Infrastructure)
+
+`bloodbot` ships **5 built-in real-infrastructure dogfood templates** (exposed on both CLI and read-only `GET /api/templates`) — zero placeholder demos, 100% Apache-2.0:
+
+| Template ID | Infrastructure | What it runs |
+|---|---|---|
+| `clot-ci-guard` | `clot` | `clot check . --format json`, `clot secrets . --json`, `clot fix --dry-run --json` |
+| `bloodserver-fleet-health` | `bloodserver` | Read-only `bloodserver doctor --json` and `bloodserver demo --json` load & disk audit |
+| `freewill-decision-stage` | `freewill` | `freewill doctor --json` + `GET /api/decisions/feed` with Four-Stops human approval guard |
+| `spine-app-builder` | `spine` + `bloodui` + `bloodflows` | Full-stack Blood app engineering (`bui-onboard`, `blood check && blood test`) |
+| `oss-release-readiness` | Clean-room OSS gate | `clot secrets . --json`, Apache-2.0/AGPL-3.0 parity, `AGENTS.md`/`SKILL.md`, zero path leaks |
+
+```sh
+# List, inspect, and preview (strictly --dry-run by default; zero DB writes)
+bloodbot templates list --json
+bloodbot templates show clot-ci-guard --json
+bloodbot templates apply clot-ci-guard --dry-run
+
+# Seed the template's agent, routine, and Kanban card into SQLite
+bloodbot templates apply clot-ci-guard --apply --workspace .
+
+# Export a sanitized, shareable run replay card (strips tokens, cookies, vault markers, home paths, private IPs)
+bloodbot export-run latest --format markdown
+bloodbot export-run latest --format html > replay.html
+bloodbot export-run latest --format json
+
+# Generate tab completions for bash, zsh, or fish (and respect NO_COLOR=1 in CI)
+bloodbot completions zsh > ~/.zsh/completions/_bloodbot
+```
+
+Checked-in JSON Schemas for automation & CI validation live in [`schemas/doctor.schema.json`](schemas/doctor.schema.json), [`schemas/templates.schema.json`](schemas/templates.schema.json), and [`schemas/export-run.schema.json`](schemas/export-run.schema.json). See [`docs/INTEGRATIONS.md`](docs/INTEGRATIONS.md) for Claude Code, Codex, Gemini CLI, OpenCode, Cursor MCP bridge, and `clot` / `freewill` / `bloodserver` setup.
 
 ### AI Agent Quickstart (read-only discovery first)
 
@@ -137,9 +176,9 @@ Each agent is a SQLite row until it takes a turn, which is why additional idle a
 ## CLI overview
 
 ```sh
-bloodbot <doctor|status|init|serve|open|service|app|update>
-bloodbot <agent|thread|chat|spawn|runs|board|approvals|mailbox|channel>
-bloodbot <tables|memories|skills|routines|usage|traces|vault|mcp|companion|template>
+bloodbot <doctor|status|init|serve|open|service|app|update|completions>
+bloodbot <templates|export-run|agent|thread|chat|spawn|runs|board|approvals|mailbox|channel>
+bloodbot <tables|memories|skills|routines|usage|traces|vault|mcp|companion>
 bloodbot <browser|policy|hooks|mcp-bridge|migrate-openbot|fleet>
 ```
 
@@ -173,7 +212,8 @@ See [CONTRIBUTING.md](CONTRIBUTING.md), [AGENTS.md](AGENTS.md), [CODE_OF_CONDUCT
 | `src/` | Pure-Blood CLI, runtime, SQLite store, HTTP/SSE server, MCP bridge, vault & tests |
 | `web/` | Embedded zero-build Mission Control + Chat SPA assets |
 | `desktop/` | Lightweight native desktop wrapper metadata & installer assets |
-| `docs/` | Getting started, providers, approvals, benchmarks, remote access & parity guides |
+| `docs/` | [Integrations](docs/INTEGRATIONS.md), getting started, providers, approvals, benchmarks, remote access & parity guides |
+| `schemas/` | Checked-in JSON Schemas (`doctor.schema.json`, `templates.schema.json`, `export-run.schema.json`) |
 | `examples/` | Disposable offline [60s quickstart](examples/quickstart/README.md) & [examples index](examples/README.md) |
 | `skills/` | AI agent skills including [`skills/bloodbot/SKILL.md`](skills/bloodbot/SKILL.md) and [`board-workflow`](skills/board-workflow/SKILL.md) |
 | `tools/` | Benchmark harness (`bench.ts`), asset generator, and release helpers |

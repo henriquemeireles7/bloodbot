@@ -1,0 +1,63 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/henriquemeireles7/bloodbot/main/schemas/export-run.schema.json",
+  "title": "BloodBot Sanitized Run Replay Card",
+  "description": "JSON output contract for `bloodbot export-run <run-id|latest> --format json`.",
+  "type": "object",
+  "required": [
+    "ok",
+    "version",
+    "run_id",
+    "trace_id",
+    "thread_id",
+    "agent_id",
+    "agent_name",
+    "provider",
+    "model",
+    "status",
+    "duration_ms",
+    "tool_count",
+    "turns",
+    "input_tokens",
+    "output_tokens",
+    "started_ms",
+    "ended_ms",
+    "prompt_summary",
+    "summary",
+    "error_summary",
+    "tools",
+    "redacted"
+  ],
+  "properties": {
+    "ok": { "type": "boolean" },
+    "version": { "type": "string" },
+    "run_id": { "type": "string" },
+    "trace_id": { "type": "string" },
+    "thread_id": { "type": "string" },
+    "agent_id": { "type": "string" },
+    "agent_name": { "type": "string" },
+    "provider": { "type": "string" },
+    "model": { "type": "string" },
+    "status": { "type": "string" },
+    "duration_ms": { "type": "integer", "minimum": 0 },
+    "tool_count": { "type": "integer", "minimum": 0 },
+    "turns": { "type": "integer", "minimum": 0 },
+    "input_tokens": { "type": "integer", "minimum": 0 },
+    "output_tokens": { "type": "integer", "minimum": 0 },
+    "started_ms": { "type": "integer", "minimum": 0 },
+    "ended_ms": { "type": "integer", "minimum": 0 },
+    "prompt_summary": { "type": "string" },
+    "summary": { "type": "string" },
+    "error_summary": { "type": "string" },
+    "tools": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "redacted": {
+      "type": "boolean",
+      "const": true,
+      "description": "Always true: secrets, cookies, vault markers, home paths, and private IPs are stripped fail-closed."
+    }
+  },
+  "additionalProperties": false
+}

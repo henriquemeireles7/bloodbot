@@ -266,42 +266,6 @@ priv fn hdr_set_once(mut flag: bool, mut bad: bool, mut dst: str, move val: str)
     dst = move val
 }
 
-@inline
-priv fn hdr_has_ctl(bs: [u8], s: u64, e: u64, allow_tab: bool) -> bool {
-    for i in s..e {
-        let b = bs[i]
-        if (b < 32u8 && (!allow_tab || b != '\t')) || b == 127u8 { return true }
-    }
-    false
-}
-
-@inline
-priv fn hdr_valid_name(bs: [u8], s: u64, e: u64) -> bool {
-    if e <= s || e - s > 128u64 { return false }
-    for i in s..e {
-        let b = bs[i]
-        if b <= 32u8 || b >= 127u8 || b == ':' { return false }
-    }
-    true
-}
-
-@inline
-priv fn hdr_valid_method(bs: [u8], s: u64, e: u64) -> bool {
-    if e <= s || e - s > 16u64 { return false }
-    for i in s..e { if bs[i] < 'A' || bs[i] > 'Z' { return false } }
-    true
-}
-
-priv fn hdr_intern_method(raw: str, bs: [u8], s: u64, e: u64) -> str {
-    let n = e - s
-    if n == 3u64 && std.bytes.eq(bs[s..e], "GET") { return "GET" }
-    if n == 4u64 && std.bytes.eq(bs[s..e], "POST") { return "POST" }
-    if n == 3u64 && std.bytes.eq(bs[s..e], "PUT") { return "PUT" }
-    if n == 6u64 && std.bytes.eq(bs[s..e], "DELETE") { return "DELETE" }
-    if n == 7u64 && std.bytes.eq(bs[s..e], "OPTIONS") { return "OPTIONS" }
-    raw[s..e].clone()
-}
-
 priv fn parse_hdr_c(mut m: HeaderMeta, mut seen: HeaderSeen, raw: str, bs: [u8], ns: u64, ne: u64, vs: u64, ve: u64) {
     let nlen = ne - ns
     if nlen == 14u64 && hdr_eq_ci(bs, ns, ne, "content-length") { parse_cl_bytes(mut m, mut seen, bs, vs, ve); return }
@@ -328,36 +292,38 @@ priv fn parse_hdr_c_or_a(mut m: HeaderMeta, mut seen: HeaderSeen, raw: str, bs: 
     }
 }
 
+priv fn parse_hdr_extension(mut m: HeaderMeta, mut seen: HeaderSeen, raw: str, bs: [u8], ls: u64, colon: u64, vs: u64, ve: u64) {
+    if hdr_eq_ci(bs, ls, colon, "x-freewill-signature") {
+        let v = raw[vs..ve].clone(); hdr_set_once(mut seen.fw_sig, mut m.bad, mut m.freewill_sig, move v)
+    } else if hdr_eq_ci(bs, ls, colon, "x-webhook-secret") {
+        let v = raw[vs..ve].clone(); hdr_set_once(mut seen.wh_sec, mut m.bad, mut m.webhook_secret, move v)
+    } else if hdr_eq_ci(bs, ls, colon, "x-bloodbot-signature") {
+        let v = raw[vs..ve].clone(); hdr_set_once(mut seen.wh_sig, mut m.bad, mut m.webhook_sig, move v)
+    } else if hdr_eq_ci(bs, ls, colon, "x-forwarded-proto") {
+        m.forwarded_proto = hdr_lower_str(bs, vs, ve)
+    } else if hdr_eq_ci(bs, ls, colon, "x-forwarded-for") {
+        let v = raw[vs..ve].clone()
+        if !v.is_empty() {
+            m.forwarded_for = if m.forwarded_for.is_empty() { v } else { "${m.forwarded_for}, ${v}" }
+        }
+    }
+}
+
 priv fn parse_hdr_misc(mut m: HeaderMeta, mut seen: HeaderSeen, raw: str, bs: [u8], ls: u64, colon: u64, vs: u64, ve: u64) {
     let nlen = colon - ls
     match hdr_lower_b(bs[ls]) {
         'i' => if nlen == 13u64 && hdr_eq_ci(bs, ls, colon, "if-none-match") { m.if_none_match = raw[vs..ve].clone() }
         'e' => if nlen == 6u64 && hdr_eq_ci(bs, ls, colon, "expect") && hdr_eq_ci(bs, vs, ve, "100-continue") { m.expect_100 = true }
-        'x' => {
-            if nlen == 20u64 && hdr_eq_ci(bs, ls, colon, "x-freewill-signature") {
-                let v = raw[vs..ve].clone(); hdr_set_once(mut seen.fw_sig, mut m.bad, mut m.freewill_sig, move v)
-            } else if nlen == 16u64 && hdr_eq_ci(bs, ls, colon, "x-webhook-secret") {
-                let v = raw[vs..ve].clone(); hdr_set_once(mut seen.wh_sec, mut m.bad, mut m.webhook_secret, move v)
-            } else if nlen == 20u64 && hdr_eq_ci(bs, ls, colon, "x-bloodbot-signature") {
-                let v = raw[vs..ve].clone(); hdr_set_once(mut seen.wh_sig, mut m.bad, mut m.webhook_sig, move v)
-            } else if nlen == 17u64 && hdr_eq_ci(bs, ls, colon, "x-forwarded-proto") {
-                m.forwarded_proto = hdr_lower_str(bs, vs, ve)
-            } else if nlen == 15u64 && hdr_eq_ci(bs, ls, colon, "x-forwarded-for") {
-                let v = raw[vs..ve].clone()
-                if !v.is_empty() {
-                    m.forwarded_for = if m.forwarded_for.is_empty() { v } else { "${m.forwarded_for}, ${v}" }
-                }
-            }
-        }
+        'x' => parse_hdr_extension(mut m, mut seen, raw, bs, ls, colon, vs, ve)
         _ => {}
     }
 }
 
 priv fn parse_header_line_bytes(mut m: HeaderMeta, mut seen: HeaderSeen, raw: str, bs: [u8], ls: u64, le: u64) {
     let colon = hdr_find_byte(bs, ls, le, ':')
-    if colon <= ls || colon >= le || !hdr_valid_name(bs, ls, colon) { m.bad = true; return }
+    if colon <= ls || colon >= le || !bloodbot.wire.valid_name(bs, ls, colon) { m.bad = true; return }
     let (vs, ve) = hdr_trim_ws(bs, colon + 1u64, le)
-    if hdr_has_ctl(bs, vs, ve, true) { m.bad = true; return }
+    if bloodbot.wire.has_ctl(bs, vs, ve, true) { m.bad = true; return }
     let nlen = colon - ls
     match hdr_lower_b(bs[ls]) {
         'c' | 'a' => parse_hdr_c_or_a(mut m, mut seen, raw, bs, ls, colon, vs, ve)
@@ -372,9 +338,9 @@ priv fn parse_header_line_bytes(mut m: HeaderMeta, mut seen: HeaderSeen, raw: st
 }
 
 priv fn parse_req_line_bytes(mut m: HeaderMeta, raw: str, bs: [u8], r0s: u64, r0e: u64) {
-    if r0s >= r0e || hdr_has_ctl(bs, r0s, r0e, false) { m.bad = true; return }
+    if r0s >= r0e || bloodbot.wire.has_ctl(bs, r0s, r0e, false) { m.bad = true; return }
     let sp1 = hdr_find_byte(bs, r0s, r0e, ' ')
-    if sp1 >= r0e || !hdr_valid_method(bs, r0s, sp1) { m.bad = true; return }
+    if sp1 >= r0e || !bloodbot.wire.valid_method(bs, r0s, sp1) { m.bad = true; return }
     let sp2 = hdr_find_byte(bs, sp1 + 1u64, r0e, ' ')
     if sp2 <= sp1 + 1u64 || sp2 >= r0e || hdr_find_byte(bs, sp2 + 1u64, r0e, ' ') < r0e { m.bad = true; return }
     if bs[sp1 + 1u64] != '/' { m.bad = true; return }
@@ -389,8 +355,8 @@ priv fn parse_req_line_bytes(mut m: HeaderMeta, raw: str, bs: [u8], r0s: u64, r0
     let q = hdr_find_byte(bs, sp1 + 1u64, sp2, '?')
     let dec = url_decode(raw[(sp1 + 1u64)..q].clone())
     let dbs: [u8] = dec
-    if hdr_has_ctl(dbs, 0u64, dbs.len, false) { m.bad = true; return }
-    m.method = hdr_intern_method(raw, bs, r0s, sp1)
+    if bloodbot.wire.has_ctl(dbs, 0u64, dbs.len, false) { m.bad = true; return }
+    m.method = bloodbot.wire.intern_method(raw, bs, r0s, sp1)
     m.path = move dec
     if q < sp2 { m.query = raw[(q + 1u64)..sp2].clone() }
 }

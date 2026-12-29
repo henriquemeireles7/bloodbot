@@ -1,0 +1,519 @@
+namespace bloodbot
+
+// ---------------------------------------------------------------------------
+// Real-Infrastructure Dogfood Templates (`bloodbot templates list|show|apply`)
+// Five battle-tested templates wiring Blood's own Apache-2.0 infrastructure:
+//   1. clot-ci-guard
+//   2. bloodserver-fleet-health
+//   3. freewill-decision-stage
+//   4. spine-app-builder
+//   5. oss-release-readiness
+// ---------------------------------------------------------------------------
+
+@derive(std.Json, Eq, Show)
+pub struct DogfoodTemplate {
+    pub id: str
+    pub name: str
+    pub category: str
+    pub infra: str
+    pub description: str
+    pub agent_id: str
+    pub agent_name: str
+    pub agent_title: str
+    pub provider: str
+    pub section: str
+    pub schedule: str
+    pub gate_cmd: str
+    pub commands: Vec<str>
+    pub instructions: str
+    pub routine_id: str
+    pub routine_name: str
+    pub routine_prompt: str
+    pub board_title: str
+    pub board_why: str
+    pub board_proof_plan: str
+    pub safety_notes: str
+    pub read_only_default: bool = true
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TemplateListResponse {
+    pub ok: bool = true
+    pub version: str = VERSION
+    pub count: i64 = 0
+    pub templates: Vec<DogfoodTemplate> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TemplateShowResponse {
+    pub ok: bool = true
+    pub template: DogfoodTemplate
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TemplateApplyResponse {
+    pub ok: bool = true
+    pub dry_run: bool = true
+    pub applied: bool = false
+    pub template_id: str
+    pub workspace: str
+    pub agent_id: str
+    pub routine_id: str
+    pub task_id: str
+    pub created: Vec<str> = []
+    pub note: str = ""
+}
+
+priv fn tpl_clot_ci_guard() -> DogfoodTemplate {
+    DogfoodTemplate {
+        id: "clot-ci-guard",
+        name: "Clot Local CI Guard",
+        category: "code-gate",
+        infra: "clot",
+        description: "Continuous local code gate running clot check, clot secrets, and clot fix --dry-run before landing commits.",
+        agent_id: "tpl_clot_ci_guard",
+        agent_name: "ClotGuard",
+        agent_title: "Local CI & Secret Gatekeeper",
+        provider: "claude",
+        section: "infra",
+        schedule: "*/15 * * * *",
+        gate_cmd: "clot check . --format json",
+        commands: [
+            "clot check . --format json",
+            "clot secrets . --json",
+            "clot fix --dry-run --json",
+        ],
+        instructions: "You are ClotGuard. Before any commit lands, run `clot check . --format json`, `clot secrets . --json`, and `clot fix --dry-run --json`. Report every blocking finding with file and line; never weaken checks or bypass secret scans.",
+        routine_id: "rtn_tpl_clot_ci_guard",
+        routine_name: "Clot CI & Secret Sweep",
+        routine_prompt: "Run `clot check . --format json`, `clot secrets . --json`, and `clot fix --dry-run --json` in the repository workspace. Summarize findings and open a board card for any blocking failure.",
+        board_title: "Verify repository with clot check, clot secrets, and clot fix --dry-run",
+        board_why: "Catch anti-cheat violations, complexity regressions, and leaked secrets locally in under 100 ms before commits land.",
+        board_proof_plan: "clot check . --format json && clot secrets . --json && clot fix --dry-run --json",
+        safety_notes: "Strictly read-only by default: clot fix always runs with --dry-run until an operator approves edits.",
+        read_only_default: true,
+    }
+}
+
+priv fn tpl_bloodserver_fleet_health() -> DogfoodTemplate {
+    DogfoodTemplate {
+        id: "bloodserver-fleet-health",
+        name: "BloodServer Fleet Health Monitor",
+        category: "fleet-ops",
+        infra: "bloodserver",
+        description: "Fleet compute and disk hygiene monitor running bloodserver doctor --json and bloodserver demo --json (read-only by default).",
+        agent_id: "tpl_bloodserver_health",
+        agent_name: "FleetWatch",
+        agent_title: "Fleet Compute & Disk Hygiene Monitor",
+        provider: "claude",
+        section: "infra",
+        schedule: "*/30 * * * *",
+        gate_cmd: "bloodserver doctor --json",
+        commands: [
+            "bloodserver doctor --json",
+            "bloodserver demo --json",
+        ],
+        instructions: "You are FleetWatch. Run `bloodserver doctor --json` and `bloodserver demo --json` in read-only mode to inspect host CPU load, compute offload readiness, and disk headroom. Flag sustained high load or low free disk space on the work board without deleting files.",
+        routine_id: "rtn_tpl_bloodserver_health",
+        routine_name: "BloodServer Read-Only Fleet Check",
+        routine_prompt: "Execute `bloodserver doctor --json` and `bloodserver demo --json`. Report load averages, offload host availability, and disk headroom; flag any host above load ceiling or below disk threshold.",
+        board_title: "Audit host CPU load and disk headroom via bloodserver doctor --json",
+        board_why: "Prevent build stalls and disk-full outages across local and remote Blood hosts without destructive auto-cleanup.",
+        board_proof_plan: "bloodserver doctor --json && bloodserver demo --json",
+        safety_notes: "Read-only by default: never prunes caches, kills services, or restarts remote nodes without explicit approval.",
+        read_only_default: true,
+    }
+}
+
+priv fn tpl_freewill_decision_stage() -> DogfoodTemplate {
+    DogfoodTemplate {
+        id: "freewill-decision-stage",
+        name: "Freewill Decision Triage & Four-Stops Stage",
+        category: "decisions",
+        infra: "freewill",
+        description: "Autonomous decision triage wired to local freewill doctor --json and GET /api/decisions/feed with Four-Stops human approval enforcement.",
+        agent_id: "tpl_freewill_triage",
+        agent_name: "DecisionStage",
+        agent_title: "Four-Stops Decision Triage Agent",
+        provider: "claude",
+        section: "decisions",
+        schedule: "0 * * * *",
+        gate_cmd: "freewill doctor --json",
+        commands: [
+            "freewill doctor --json",
+            "curl -fsS http://127.0.0.1:7780/api/decisions/feed",
+        ],
+        instructions: "You are DecisionStage. Check local freewill health with `freewill doctor --json` and inspect `GET /api/decisions/feed`. Rank open options with concrete evidence and enforce Four-Stops fail-closed human approval before any spend, pricing change, payout, or outside human message.",
+        routine_id: "rtn_tpl_freewill_stage",
+        routine_name: "Freewill Decision Feed Triage",
+        routine_prompt: "Run `freewill doctor --json` and read `GET /api/decisions/feed`. Prepare concise option trade-offs and route any money or external-communication decision through bloodbot approvals.",
+        board_title: "Triage local freewill decision feed with Four-Stops approval guard",
+        board_why: "Keep autonomous work grounded in ranked evidence while guaranteeing human approval on irreversible spend or external actions.",
+        board_proof_plan: "freewill doctor --json && curl -fsS http://127.0.0.1:7780/api/decisions/feed",
+        safety_notes: "Fail-closed Four-Stops guard: zero spend, live price edits, refunds, or external messages without recorded human approval.",
+        read_only_default: true,
+    }
+}
+
+priv fn tpl_spine_app_builder() -> DogfoodTemplate {
+    DogfoodTemplate {
+        id: "spine-app-builder",
+        name: "Spine Full-Stack App Builder",
+        category: "app-engineering",
+        infra: "spine+bloodui+bloodflows",
+        description: "Full-stack Blood app workflow composing spine, bloodui (bui-onboard), bloodflows, and blood check && blood test.",
+        agent_id: "tpl_spine_builder",
+        agent_name: "SpineBuilder",
+        agent_title: "Full-Stack Blood App Engineer",
+        provider: "claude",
+        section: "engineering",
+        schedule: "0 */4 * * *",
+        gate_cmd: "blood check",
+        commands: [
+            "bui-onboard --help",
+            "blood check",
+            "blood test",
+        ],
+        instructions: "You are SpineBuilder. Build customer-facing Blood apps on top of spine, bloodui (starting from `bui-onboard`), and bloodflows without rebuilding lower-layer HTTP, SQLite, auth, UI, or workflow plumbing. Verify every slice with `blood check && blood test`.",
+        routine_id: "rtn_tpl_spine_builder",
+        routine_name: "Spine App Check & Test Loop",
+        routine_prompt: "Inspect open app board tasks, verify bloodui (`bui-onboard`) and bloodflows module wiring, and confirm `blood check && blood test` passes cleanly.",
+        board_title: "Build and verify spine + bloodui + bloodflows feature slice",
+        board_why: "Ship single-binary Blood applications quickly by composing audited Layer 2/3 primitives with zero rework.",
+        board_proof_plan: "bui-onboard --help && blood check && blood test",
+        safety_notes: "Enforces strict layer boundaries: apps import spine/bloodui/bloodflows and never bypass `blood check && blood test`.",
+        read_only_default: true,
+    }
+}
+
+priv fn tpl_oss_release_readiness() -> DogfoodTemplate {
+    DogfoodTemplate {
+        id: "oss-release-readiness",
+        name: "Clean-Room OSS Release Readiness Gate",
+        category: "release",
+        infra: "oss-gate",
+        description: "Clean-room open-source launch gate checking clot secrets, Apache-2.0/AGPL-3.0 license parity, AGENTS.md/SKILL.md, and zero personal-path leaks.",
+        agent_id: "tpl_oss_release_gate",
+        agent_name: "ReleaseGate",
+        agent_title: "Clean-Room OSS Release Auditor",
+        provider: "claude",
+        section: "release",
+        schedule: "0 10 * * *",
+        gate_cmd: "clot secrets . --json",
+        commands: [
+            "clot secrets . --json",
+            "blood check",
+            "blood test",
+        ],
+        instructions: "You are ReleaseGate. Before cutting or publishing any open-source release, run `clot secrets . --json`, verify Apache-2.0 or AGPL-3.0 LICENSE matches README claims, confirm AGENTS.md and SKILL.md are current, and block export if any personal home path, vault file, or private token appears.",
+        routine_id: "rtn_tpl_oss_release",
+        routine_name: "OSS Clean-Room Readiness Audit",
+        routine_prompt: "Audit the repo for clean-room OSS launch readiness: run `clot secrets . --json`, check LICENSE/README parity, validate AGENTS.md and SKILL.md, and verify zero personal-path leaks.",
+        board_title: "Run clean-room OSS release audit (secrets, license parity, AGENTS.md, SKILL.md)",
+        board_why: "Guarantee every public Apache-2.0 or AGPL-3.0 export ships with zero secret leaks, accurate licensing, and complete agent docs.",
+        board_proof_plan: "clot secrets . --json && blood check && blood test",
+        safety_notes: "Fail-closed boundary check: blocks release on any secret match, license mismatch, or personal directory path.",
+        read_only_default: true,
+    }
+}
+
+/// Returns all 5 real-infrastructure Blood dogfood templates in deterministic order.
+pub fn dogfood_templates() -> Vec<DogfoodTemplate> {
+    [
+        tpl_clot_ci_guard(),
+        tpl_bloodserver_fleet_health(),
+        tpl_freewill_decision_stage(),
+        tpl_spine_app_builder(),
+        tpl_oss_release_readiness(),
+    ]
+}
+
+/// Finds a dogfood template by exact id (case-insensitive).
+pub fn find_dogfood_template(id: str) -> Option<DogfoodTemplate> {
+    let want = std.text.ascii_lower_str(id.trim())
+    for tpl in dogfood_templates() {
+        if tpl.id == want { return .Some(tpl.clone()) }
+    }
+    .None
+}
+
+priv fn tpl_task_id(tpl_id: str) -> str {
+    "bt_tpl_${tpl_id.replace("-", "_")}"
+}
+
+/// Builds a strictly read-only dry-run preview response with zero DB writes.
+pub fn preview_dogfood_template(tpl: DogfoodTemplate, workspace: str) -> TemplateApplyResponse {
+    let ws = if workspace.trim().is_empty() { "." } else { workspace.trim() }
+    let tid = tpl_task_id(tpl.id)
+    TemplateApplyResponse {
+        ok: true,
+        dry_run: true,
+        applied: false,
+        template_id: tpl.id.clone(),
+        workspace: ws.clone(),
+        agent_id: tpl.agent_id.clone(),
+        routine_id: tpl.routine_id.clone(),
+        task_id: tid.clone(),
+        created: [
+            "agent:${tpl.agent_id}",
+            "routine:${tpl.routine_id}",
+            "board:${tid}",
+        ],
+        note: "Dry-run preview only (0 DB writes). Pass --apply to seed agent, routine, and board card.",
+    }
+}
+
+/// Seeds the template's agent, scheduled routine, and starter board card into SQLite.
+pub fn apply_dogfood_template(
+    mut db: bsqlite.Database,
+    tpl: DogfoodTemplate,
+    workspace: str,
+    provider_override: str,
+    ts: i64,
+) -> TemplateApplyResponse needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let ws = if workspace.trim().is_empty() { "." } else { workspace.trim() }
+    let now = if ts > 0i64 { ts } else { now_ms() }
+    let prov = if provider_override.trim().is_empty() { tpl.provider.clone() } else { provider_override.trim() }
+    let tid = tpl_task_id(tpl.id)
+
+    upsert_agent(mut db, Agent {
+        id: tpl.agent_id.clone(),
+        name: tpl.agent_name.clone(),
+        title: tpl.agent_title.clone(),
+        description: tpl.description.clone(),
+        provider: prov,
+        model: "",
+        workspace: ws.clone(),
+        instructions: tpl.instructions.clone(),
+        section: tpl.section.clone(),
+        paused: false,
+        skills_csv: "",
+        browser_enabled: false,
+        created_ms: now,
+        updated_ms: now,
+    })?
+
+    upsert_routine(mut db, Routine {
+        id: tpl.routine_id.clone(),
+        agent_id: tpl.agent_id.clone(),
+        name: tpl.routine_name.clone(),
+        schedule: tpl.schedule.clone(),
+        prompt: tpl.routine_prompt.clone(),
+        gate_cmd: tpl.gate_cmd.clone(),
+        enabled: true,
+        last_run_ms: 0i64,
+        last_status: "never",
+        run_count: 0i64,
+        created_ms: now,
+    })?
+
+    if board_get(mut db, tid)?.is_none() {
+        let _bt = board_open(mut db, BoardTask {
+            id: tid.clone(),
+            title: tpl.board_title.clone(),
+            project: tpl.infra.clone(),
+            owner: tpl.agent_id.clone(),
+            kind: "template",
+            status: "open",
+            tags_csv: "dogfood,${tpl.category}",
+            priority: 70i64,
+            why: tpl.board_why.clone(),
+            proof_plan: tpl.board_proof_plan.clone(),
+            created_ms: now,
+            updated_ms: now,
+        })?
+    }
+
+    TemplateApplyResponse {
+        ok: true,
+        dry_run: false,
+        applied: true,
+        template_id: tpl.id.clone(),
+        workspace: ws.clone(),
+        agent_id: tpl.agent_id.clone(),
+        routine_id: tpl.routine_id.clone(),
+        task_id: tid.clone(),
+        created: [
+            "agent:${tpl.agent_id}",
+            "routine:${tpl.routine_id}",
+            "board:${tid}",
+        ],
+        note: "Seeded agent, routine, and board card into local SQLite database.",
+    }
+}
+
+pub fn build_templates_list_response() -> TemplateListResponse {
+    let tpls = dogfood_templates()
+    TemplateListResponse {
+        ok: true,
+        version: VERSION,
+        count: tpls.len().to_i64(),
+        templates: tpls,
+    }
+}
+
+pub fn format_templates_list_text(tpls: [DogfoodTemplate], use_color: bool) -> str {
+    let b = std.text.Builder.new()
+    b.push_str(cli_style("BloodBot Dogfood Templates", "1;31", use_color))
+    b.push_str(" (${std.text.show(tpls.len().to_i64())} real Blood infra templates)\n")
+    for t in tpls {
+        let id_s = cli_style(t.id, "1;36", use_color)
+        let infra_s = cli_style("[${t.infra}]", "33", use_color)
+        b.push_str("  ${id_s}\t${infra_s}\t${t.description}\n")
+    }
+    b.push_str("\nInspect one: bloodbot templates show <id>\n")
+    b.push_str("Preview:     bloodbot templates apply <id> --dry-run\n")
+    b.push_str("Seed DB:     bloodbot templates apply <id> --apply\n")
+    b.finish()
+}
+
+pub fn format_template_show_text(tpl: DogfoodTemplate, use_color: bool) -> str {
+    let b = std.text.Builder.new()
+    b.push_str(cli_style("${tpl.name} (${tpl.id})", "1;36", use_color))
+    b.push_str("\n")
+    b.push_str("  infra:     ${tpl.infra}  category=${tpl.category}\n")
+    b.push_str("  agent:     ${tpl.agent_id} (${tpl.agent_name} / ${tpl.provider})\n")
+    b.push_str("  routine:   ${tpl.routine_id} (${tpl.schedule}) gate=`${tpl.gate_cmd}`\n")
+    b.push_str("  board:     ${tpl.board_title}\n")
+    b.push_str("  safety:    ${tpl.safety_notes}\n")
+    b.push_str("  commands:\n")
+    for c in tpl.commands {
+        b.push_str("    - ${c}\n")
+    }
+    b.finish()
+}
+
+priv fn tpl_cmd_apply_legacy(opts: CliOpts, tpl_id: str, ws: str, do_apply: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    if !do_apply {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_bool("dry_run", true)
+        w.field_bool("applied", false)
+        w.field_str("template_id", tpl_id)
+        w.field_str("workspace", ws)
+        w.field_str("note", "Dry-run preview only. Pass --apply to seed starter team template.")
+        w.end_object()
+        write_stdout("${w.finish()}\n")
+        return 0u8
+    }
+    let db = try { open_ready_db(opts.db_path)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+    defer bsqlite.Database.close(move db)
+    let created = try { apply_team_template(mut db, tpl_id, ws, now_ms())? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+    if created.is_empty() {
+        write_stderr("unknown template: ${tpl_id}")
+        return 1u8
+    }
+    if opts.json {
+        write_stdout("${std.json.encode(created)}\n")
+    } else {
+        write_stdout("Applied team template '${tpl_id}' (${std.text.show(created.len().to_i64())} items)\n")
+    }
+    0u8
+}
+
+priv fn tpl_cmd_apply(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    let pos = positional_args(opts.rest, 2u64)
+    if pos.is_empty() {
+        write_stderr("usage: bloodbot templates apply <id> [--dry-run] [--apply] [--workspace DIR] [--provider P] [--json]")
+        return 2u8
+    }
+    let tpl_id = pos[0u64].clone()
+    let ws = flag_str(opts.rest, "--workspace", ".")
+    let prov = flag_str(opts.rest, "--provider", "")
+    let do_apply = flag_bool(opts.rest, "--apply") && !opts.dry_run
+
+    let found = find_dogfood_template(tpl_id)
+    if found is .None {
+        let low = std.text.ascii_lower_str(tpl_id.trim())
+        if low == "solo-founder" || low == "app-studio" || low == "repo-maintainer" {
+            return tpl_cmd_apply_legacy(opts, low, ws, do_apply)
+        }
+        write_stderr("unknown template '${tpl_id}' (run `bloodbot templates list` to see available templates)")
+        return 1u8
+    }
+    let .Some(tpl) = found else { return 1u8 }
+
+    if !do_apply {
+        let prev = preview_dogfood_template(tpl, ws)
+        if opts.json {
+            write_stdout("${std.json.encode(prev)}\n")
+        } else {
+            let uc = cli_use_color()
+            write_stdout("${cli_style("[DRY-RUN]", "33", uc)} Template '${prev.template_id}' (workspace=${prev.workspace})\n")
+            write_stdout("  would create agent:   ${prev.agent_id}\n")
+            write_stdout("  would create routine: ${prev.routine_id}\n")
+            write_stdout("  would create board:   ${prev.task_id}\n")
+            write_stdout("  ${prev.note}\n")
+        }
+        return 0u8
+    }
+
+    let db = try { open_ready_db(opts.db_path)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+    defer bsqlite.Database.close(move db)
+    let res = try { apply_dogfood_template(mut db, tpl, ws, prov, now_ms())? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+    if opts.json {
+        write_stdout("${std.json.encode(res)}\n")
+    } else {
+        let uc = cli_use_color()
+        write_stdout("${cli_style("[APPLIED]", "32", uc)} Template '${res.template_id}' into ${opts.db_path}\n")
+        write_stdout("  agent:   ${res.agent_id}\n")
+        write_stdout("  routine: ${res.routine_id}\n")
+        write_stdout("  board:   ${res.task_id}\n")
+    }
+    0u8
+}
+
+pub fn cmd_templates(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    if opts.rest.len() < 2u64 {
+        write_stderr("usage: bloodbot templates <list|show|apply> [id] [--dry-run] [--apply] [--json]")
+        return 2u8
+    }
+    let sub = std.text.ascii_lower_str(opts.rest[1u64].trim())
+    if sub == "list" {
+        let resp = build_templates_list_response()
+        if opts.json {
+            write_stdout("${std.json.encode(resp)}\n")
+        } else {
+            write_stdout(format_templates_list_text(resp.templates.view_of(), cli_use_color()))
+        }
+        return 0u8
+    }
+    if sub == "show" {
+        let pos = positional_args(opts.rest, 2u64)
+        if pos.is_empty() {
+            write_stderr("usage: bloodbot templates show <id> [--json]")
+            return 2u8
+        }
+        let .Some(tpl) = find_dogfood_template(pos[0u64]) else {
+            write_stderr("unknown template '${pos[0u64]}' (run `bloodbot templates list`)")
+            return 1u8
+        }
+        if opts.json {
+            write_stdout("${std.json.encode(TemplateShowResponse { ok: true, template: tpl })}\n")
+        } else {
+            write_stdout(format_template_show_text(tpl, cli_use_color()))
+        }
+        return 0u8
+    }
+    if sub == "apply" { return tpl_cmd_apply(opts) }
+    write_stderr("unknown templates subcommand: ${sub} (choose list, show, or apply)")
+    2u8
+}
+
+/// Read-only HTTP routes for Mission Control: `GET /api/templates` and `GET /api/templates/<id>`.
+pub fn handle_templates_route(req: HttpRequest) -> Option<HttpResponse> {
+    if req.method != "GET" { return .None }
+    if req.path == "/api/templates" {
+        return .Some(ok_json(build_templates_list_response()))
+    }
+    if req.path.starts_with("/api/templates/") {
+        let rest = req.path[15u64..req.path.len()].clone()
+        if rest.is_empty() || rest.contains("/") { return .None }
+        return match find_dogfood_template(rest) {
+            .Some(tpl) => .Some(ok_json(TemplateShowResponse { ok: true, template: tpl }))
+            .None => .Some(http_error(404u16, "Template not found: ${rest}"))
+        }
+    }
+    .None
+}

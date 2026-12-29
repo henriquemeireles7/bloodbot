@@ -1,0 +1,39 @@
+namespace bloodbot.wire
+
+@inline
+pub fn has_ctl(bs: [u8], s: u64, e: u64, allow_tab: bool) -> bool {
+    if e > bs.len || s > e { return true }
+    for i in s..e {
+        let b = bs[i]
+        if (b < 32u8 && (!allow_tab || b != '\t')) || b == 127u8 { return true }
+    }
+    false
+}
+
+@inline
+pub fn valid_name(bs: [u8], s: u64, e: u64) -> bool {
+    if e > bs.len || e <= s || e - s > 128u64 { return false }
+    for i in s..e {
+        let b = bs[i]
+        if b <= 32u8 || b >= 127u8 || b == ':' { return false }
+    }
+    true
+}
+
+@inline
+pub fn valid_method(bs: [u8], s: u64, e: u64) -> bool {
+    if e > bs.len || e <= s || e - s > 16u64 { return false }
+    for i in s..e { if bs[i] < 'A' || bs[i] > 'Z' { return false } }
+    true
+}
+
+pub fn intern_method(raw: str, bs: [u8], s: u64, e: u64) -> str {
+    if e > bs.len || e > raw.len() || s >= e { return "" }
+    let n = e - s
+    if n == 3u64 && std.bytes.eq(bs[s..e], "GET") { return "GET" }
+    if n == 4u64 && std.bytes.eq(bs[s..e], "POST") { return "POST" }
+    if n == 3u64 && std.bytes.eq(bs[s..e], "PUT") { return "PUT" }
+    if n == 6u64 && std.bytes.eq(bs[s..e], "DELETE") { return "DELETE" }
+    if n == 7u64 && std.bytes.eq(bs[s..e], "OPTIONS") { return "OPTIONS" }
+    raw[s..e].clone()
+}

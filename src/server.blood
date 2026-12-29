@@ -636,19 +636,30 @@ priv fn handle_rivals_route(
     .None
 }
 
+priv const FAVICON_SVG: str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="8" fill="#dc1f3a"/><text x="16" y="23" text-anchor="middle" fill="#fff" font-family="sans-serif" font-weight="800" font-size="20">B</text></svg>"##
+
+priv fn route_builtin_get(
+    mut db: bsqlite.Database, req: HttpRequest, db_path: str, repo_dir: str,
+) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } fails { bsqlite.Error } {
+    if req.path == "/" || req.path == "/index.html" { return .Some(serve_index_html(repo_dir)) }
+    if req.path == "/favicon.ico" {
+        return .Some(HttpResponse { status: 200u16, status_text: "OK", content_type: "image/svg+xml", body: FAVICON_SVG, is_sse: false })
+    }
+    if req.path == "/api/health" { return .Some(ok_json(HealthPayload { ok: true, version: VERSION, ts: now_ms() })) }
+    if req.path == "/api/doctor" { return .Some(ok_json(build_doctor_report(mut db, db_path, repo_dir))) }
+    if req.path == "/api/pulse" { return .Some(ok_json(build_pulse(mut db, now_ms())?)) }
+    if req.path == "/api/events" { return .Some(srv_events_sse(mut db, std.json.encode(build_pulse(mut db, now_ms())?))) }
+    if req.path == "/api/usage" { return .Some(ok_json(UsagePayload { summary: summarize_usage(mut db)?, events: list_usage(mut db, 100)? })) }
+    .None
+}
+
 priv fn route_api_inner(
     mut db: bsqlite.Database, req: HttpRequest, db_path: str, repo_dir: str,
 ) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } fails { bsqlite.Error } {
     if req.method == "OPTIONS" { return HttpResponse { status: 204u16, status_text: "No Content", content_type: "text/plain", body: "", is_sse: false } }
-    if req.method == "GET" && (req.path == "/" || req.path == "/index.html") { return serve_index_html(repo_dir) }
-    if req.method == "GET" && req.path == "/favicon.ico" {
-        return HttpResponse { status: 200u16, status_text: "OK", content_type: "image/svg+xml", body: r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="8" fill="#dc1f3a"/><text x="16" y="23" text-anchor="middle" fill="#fff" font-family="sans-serif" font-weight="800" font-size="20">B</text></svg>"##, is_sse: false }
+    if req.method == "GET" {
+        match move route_builtin_get(mut db, req, db_path, repo_dir)? { .Some(r) => return r, .None => {} }
     }
-    if req.method == "GET" && req.path == "/api/health" { return ok_json(HealthPayload { ok: true, version: VERSION, ts: now_ms() }) }
-    if req.method == "GET" && req.path == "/api/doctor" { return ok_json(build_doctor_report(mut db, db_path, repo_dir)) }
-    if req.method == "GET" && req.path == "/api/pulse" { return ok_json(build_pulse(mut db, now_ms())?) }
-    if req.method == "GET" && req.path == "/api/events" { return srv_events_sse(mut db, std.json.encode(build_pulse(mut db, now_ms())?)) }
-    if req.method == "GET" && req.path == "/api/usage" { return ok_json(UsagePayload { summary: summarize_usage(mut db)?, events: list_usage(mut db, 100)? }) }
     match move handle_rivals_route(mut db, req, db_path, repo_dir)? { .Some(r) => return r, .None => {} }
     match move handle_providers_with_db(mut db, req) { .Some(r) => return r, .None => {} }
     // Exact paths only (tables query/exec with params, threads/archive, channel lead): before generic thread routes.

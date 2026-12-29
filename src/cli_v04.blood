@@ -635,61 +635,6 @@ priv fn cliv4_channel(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, st
     2u8
 }
 
-priv fn cliv4_template(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
-    if opts.rest.len() < 2u64 {
-        write_stderr("usage: bloodbot template <list|apply> ...")
-        return 2u8
-    }
-    let sub = opts.rest[1u64]
-    if sub == "list" {
-        if opts.json {
-            write_stdout("[{\"name\":\"solo-founder\",\"description\":\"Lean founder team: builder, researcher, operator\"},{\"name\":\"app-studio\",\"description\":\"Multi-app studio: product, engineering, growth, QA\"},{\"name\":\"repo-maintainer\",\"description\":\"Open-source maintainer: triage, coder, reviewer\"}]\n")
-        } else {
-            write_stdout("solo-founder\tLean founder team: builder, researcher, operator\n")
-            write_stdout("app-studio\tMulti-app studio: product, engineering, growth, QA\n")
-            write_stdout("repo-maintainer\tOpen-source maintainer: triage, coder, reviewer\n")
-        }
-        return 0u8
-    }
-    if sub == "apply" {
-        let pos = positional_args(opts.rest, 2u64)
-        if pos.is_empty() {
-            write_stderr("usage: bloodbot template apply <solo-founder|app-studio|repo-maintainer> [--workspace <dir>]")
-            return 2u8
-        }
-        let tpl = pos[0u64].clone()
-        let ws = flag_str(opts.rest, "--workspace", ".")
-        if opts.dry_run {
-            let w = std.json.Writer.new()
-            w.begin_object()
-            w.field_bool("dry_run", true)
-            w.field_str("template", tpl)
-            w.field_str("workspace", ws)
-            w.end_object()
-            write_stdout("${w.finish()}\n")
-            return 0u8
-        }
-        let db = try { open_ready_db(opts.db_path)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
-        defer bsqlite.Database.close(move db)
-        let created = try { apply_team_template(mut db, tpl, ws, now_ms())? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
-        if created.is_empty() {
-            write_stderr("unknown template: ${tpl} (choose solo-founder, app-studio, or repo-maintainer)")
-            return 1u8
-        }
-        if opts.json {
-            write_stdout("${std.json.encode(created)}\n")
-        } else {
-            write_stdout("Applied template '${tpl}' (${std.text.show(created.len().to_i64())} items):\n")
-            for item in created {
-                write_stdout("  - ${item}\n")
-            }
-        }
-        return 0u8
-    }
-    write_stderr("unknown template subcommand: ${sub}")
-    2u8
-}
-
 priv fn cliv4_stress_worker(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
     let agent_id = flag_str(opts.rest, "--agent", "stress_0")
     let iters = parse_i64_or(flag_str(opts.rest, "--iters", "20"), 20i64)
@@ -715,7 +660,6 @@ pub fn cmd_v04_dispatch(
     if cmd == "mcp" { return .Some(cliv4_mcp(opts)) }
     if cmd == "hub" { return .Some(cli_hub_dispatch(opts)) }
     if cmd == "channel" { return .Some(cliv4_channel(opts)) }
-    if cmd == "template" { return .Some(cliv4_template(opts)) }
     if cmd == "crm-wake" { return .Some(cliv4_crm_wake(opts)) }
     .None
 }

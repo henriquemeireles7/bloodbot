@@ -602,6 +602,10 @@ priv fn s04_channel_post(mut db: bsqlite.Database, body: str) -> HttpResponse ne
 priv fn s04_template_apply(mut db: bsqlite.Database, body: str) -> HttpResponse needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
     let tmpl = s04_json_str(body, "template", "solo-founder")
     let ws = s04_json_str(body, "workspace", ".")
+    if find_dogfood_template(tmpl) is .Some(dt) {
+        let res = apply_dogfood_template(mut db, dt, ws, s04_json_str(body, "provider", ""), now_ms())?
+        return s04_ok_json(TemplateApplyPayload { ok: true, template: tmpl, created: res.created })
+    }
     let created = apply_team_template(mut db, tmpl, ws, now_ms())?
     s04_ok_json(TemplateApplyPayload { ok: true, template: tmpl, created: created })
 }
@@ -680,6 +684,7 @@ pub fn handle_v04_route(
     repo_dir: str,
 ) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } fails { bsqlite.Error } {
     match move s04_handle_static_get(req, repo_dir) { .Some(r) => return .Some(r), .None => {} }
+    match move handle_templates_route(req) { .Some(r) => return .Some(r), .None => {} }
     match move handle_skill_route(req, repo_dir) { .Some(r) => return .Some(r), .None => {} }
     match move handle_reactions_route(mut db, req)? { .Some(r) => return .Some(r), .None => {} }
     match move handle_library_route(mut db, req)? { .Some(r) => return .Some(r), .None => {} }

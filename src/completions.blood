@@ -1,0 +1,236 @@
+namespace bloodbot
+
+// ---------------------------------------------------------------------------
+// Shell Completions (`bloodbot completions <bash|zsh|fish>`) & NO_COLOR Helper
+// ---------------------------------------------------------------------------
+
+priv fn cli_esc() -> str {
+    let b = std.bytes.Bytes.with_capacity(1u64)
+    b.push_byte(0x1Bu8)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+/// Returns true when terminal ANSI colors must be disabled (per no-color.org).
+pub fn cli_no_color_env(no_color_val: Option<str>, term_val: Option<str>) -> bool {
+    if no_color_val is .Some(v) {
+        if !v.is_empty() { return true }
+    }
+    if term_val is .Some(t) {
+        if std.text.ascii_lower_str(t.trim()) == "dumb" { return true }
+    }
+    false
+}
+
+/// Evaluates `NO_COLOR` and `TERM` from the current process environment.
+pub fn cli_use_color() -> bool needs { std.sys.Env } {
+    !cli_no_color_env(std.sys.Env.var("NO_COLOR"), std.sys.Env.var("TERM"))
+}
+
+/// Wraps `text` in an ANSI SGR sequence when `use_color` is true, or returns plain text.
+pub fn cli_style(text: str, ansi_code: str, use_color: bool) -> str {
+    if !use_color || ansi_code.is_empty() { return text.clone() }
+    let esc = cli_esc()
+    "${esc}[${ansi_code}m${text}${esc}[0m"
+}
+
+priv fn comp_bash_script() -> str {
+    r##"# bash completion for bloodbot
+_bloodbot_completions() {
+  local cur prev cmd
+  COMPREPLY=()
+  cur="${COMP_WORDS[COMP_CWORD]}"
+  prev="${COMP_WORDS[COMP_CWORD-1]}"
+  cmd="${COMP_WORDS[1]}"
+
+  local top_cmds="open serve doctor init status templates export-run completions mcp-bridge migrate-openbot update service version agent thread chat spawn runs board approvals mailbox channel vault mcp skills routines usage traces tables memories help"
+  local global_flags="--db --json --dry-run --host --port --repo --help"
+
+  if [[ ${COMP_CWORD} -eq 1 ]]; then
+    COMPREPLY=( $(compgen -W "${top_cmds} ${global_flags}" -- "${cur}") )
+    return 0
+  fi
+
+  case "${cmd}" in
+    templates|template)
+      if [[ ${COMP_CWORD} -eq 2 ]]; then
+        COMPREPLY=( $(compgen -W "list show apply" -- "${cur}") )
+      elif [[ ${COMP_CWORD} -eq 3 && ( "${prev}" == "show" || "${prev}" == "apply" ) ]]; then
+        COMPREPLY=( $(compgen -W "clot-ci-guard bloodserver-fleet-health freewill-decision-stage spine-app-builder oss-release-readiness" -- "${cur}") )
+      else
+        COMPREPLY=( $(compgen -W "--dry-run --apply --workspace --provider --json" -- "${cur}") )
+      fi
+      return 0
+      ;;
+    export-run)
+      if [[ "${prev}" == "--format" ]]; then
+        COMPREPLY=( $(compgen -W "markdown html json" -- "${cur}") )
+      elif [[ ${COMP_CWORD} -eq 2 ]]; then
+        COMPREPLY=( $(compgen -W "latest" -- "${cur}") )
+      else
+        COMPREPLY=( $(compgen -W "--format --json --db" -- "${cur}") )
+      fi
+      return 0
+      ;;
+    completions)
+      COMPREPLY=( $(compgen -W "bash zsh fish" -- "${cur}") )
+      return 0
+      ;;
+    service)
+      COMPREPLY=( $(compgen -W "install uninstall status restart" -- "${cur}") )
+      return 0
+      ;;
+    update)
+      COMPREPLY=( $(compgen -W "--check --json" -- "${cur}") )
+      return 0
+      ;;
+    migrate-openbot)
+      COMPREPLY=( $(compgen -W "--openbot-dir --openbot-config --provider --apply --json" -- "${cur}") )
+      return 0
+      ;;
+  esac
+
+  COMPREPLY=( $(compgen -W "${global_flags}" -- "${cur}") )
+}
+complete -F _bloodbot_completions bloodbot
+"##
+}
+
+priv fn comp_zsh_script() -> str {
+    r##"#compdef bloodbot
+# zsh completion for bloodbot
+
+_bloodbot() {
+  local -a commands templates_sub tpl_ids shells service_sub
+  commands=(
+    'open:Start BloodBot if needed and open Mission Control'
+    'serve:Start Mission Control HTTP/SSE server'
+    'doctor:Inspect providers, clot, blood-browser, skills, and DB'
+    'init:Initialize SQLite DB and mcp-config.json'
+    'status:Fast read-only fleet diagnostics'
+    'templates:List, inspect, and apply real Blood infra dogfood templates'
+    'export-run:Export a sanitized shareable run replay card'
+    'completions:Generate bash, zsh, or fish shell completions'
+    'mcp-bridge:Run built-in stdio JSON-RPC 2.0 MCP server'
+    'migrate-openbot:Dry-run-first migration from OpenBot'
+    'update:Check or install latest verified release'
+    'service:Manage background launchd/systemd service'
+    'version:Print compiled bloodbot version'
+    'agent:Manage persistent named agents'
+    'thread:Inspect and manage conversation threads'
+    'chat:Run a live agent turn'
+    'spawn:Launch a background subagent run'
+    'runs:Inspect, stream, steer, or stop runs'
+    'board:Coordinate tasks on the unified work board'
+    'approvals:Review pending human-in-the-loop approvals'
+    'help:Show top-level usage'
+  )
+  templates_sub=('list:List built-in dogfood templates' 'show:Inspect one template' 'apply:Preview or seed template into SQLite')
+  tpl_ids=('clot-ci-guard' 'bloodserver-fleet-health' 'freewill-decision-stage' 'spine-app-builder' 'oss-release-readiness')
+  shells=('bash' 'zsh' 'fish')
+  service_sub=('install' 'uninstall' 'status' 'restart')
+
+  _arguments -C \
+    '--db[SQLite database path]:file:_files' \
+    '--json[Emit machine-readable JSON]' \
+    '--dry-run[Preview without writing changes]' \
+    '--host[Bind host for serve]:host:' \
+    '--port[Port for serve]:port:' \
+    '--repo[Repository directory]:dir:_files -/' \
+    '1:command:->cmd' \
+    '*::arg:->args'
+
+  case "$state" in
+    cmd)
+      _describe -t commands 'bloodbot commands' commands
+      ;;
+    args)
+      case "${words[1]}" in
+        templates|template)
+          if (( CURRENT == 2 )); then
+            _describe -t templates_sub 'templates subcommand' templates_sub
+          elif (( CURRENT == 3 )); then
+            compadd -a tpl_ids
+          else
+            _arguments '--dry-run[Preview only]' '--apply[Seed into SQLite]' '--workspace[Workspace dir]:dir:_files -/' '--provider[Override provider]:provider:' '--json[JSON output]'
+          fi
+          ;;
+        export-run)
+          _arguments '1:run_id:(latest)' '--format[Output format]:format:(markdown html json)' '--json[Emit JSON]' '--db[SQLite path]:file:_files'
+          ;;
+        completions)
+          compadd -a shells
+          ;;
+        service)
+          compadd -a service_sub
+          ;;
+      esac
+      ;;
+  esac
+}
+
+compdef _bloodbot bloodbot
+"##
+}
+
+priv fn comp_fish_script() -> str {
+    r##"# fish completion for bloodbot
+set -l __bb_cmds open serve doctor init status templates export-run completions mcp-bridge migrate-openbot update service version agent thread chat spawn runs board approvals mailbox channel vault mcp skills routines usage traces tables memories help
+
+complete -c bloodbot -n "not __fish_seen_subcommand_from $__bb_cmds" -a open -d "Open Mission Control"
+complete -c bloodbot -n "not __fish_seen_subcommand_from $__bb_cmds" -a serve -d "Start Mission Control HTTP/SSE server"
+complete -c bloodbot -n "not __fish_seen_subcommand_from $__bb_cmds" -a doctor -d "Inspect providers, clot, skills, and DB"
+complete -c bloodbot -n "not __fish_seen_subcommand_from $__bb_cmds" -a init -d "Initialize DB and mcp-config.json"
+complete -c bloodbot -n "not __fish_seen_subcommand_from $__bb_cmds" -a status -d "Read-only fleet diagnostics"
+complete -c bloodbot -n "not __fish_seen_subcommand_from $__bb_cmds" -a templates -d "Real Blood infra dogfood templates"
+complete -c bloodbot -n "not __fish_seen_subcommand_from $__bb_cmds" -a export-run -d "Export sanitized run replay card"
+complete -c bloodbot -n "not __fish_seen_subcommand_from $__bb_cmds" -a completions -d "Print bash, zsh, or fish completions"
+complete -c bloodbot -n "not __fish_seen_subcommand_from $__bb_cmds" -a mcp-bridge -d "Run built-in stdio MCP server"
+complete -c bloodbot -n "not __fish_seen_subcommand_from $__bb_cmds" -a migrate-openbot -d "Dry-run-first OpenBot migration"
+complete -c bloodbot -n "not __fish_seen_subcommand_from $__bb_cmds" -a update -d "Check or install latest verified release"
+complete -c bloodbot -n "not __fish_seen_subcommand_from $__bb_cmds" -a service -d "Manage background service"
+complete -c bloodbot -n "not __fish_seen_subcommand_from $__bb_cmds" -a version -d "Print bloodbot version"
+
+complete -c bloodbot -n "__fish_seen_subcommand_from templates; and not __fish_seen_subcommand_from list show apply" -a "list show apply"
+complete -c bloodbot -n "__fish_seen_subcommand_from templates; and __fish_seen_subcommand_from show apply" -a "clot-ci-guard bloodserver-fleet-health freewill-decision-stage spine-app-builder oss-release-readiness"
+complete -c bloodbot -n "__fish_seen_subcommand_from templates" -l dry-run -d "Preview without writing"
+complete -c bloodbot -n "__fish_seen_subcommand_from templates" -l apply -d "Seed into SQLite"
+complete -c bloodbot -n "__fish_seen_subcommand_from templates" -l json -d "JSON output"
+
+complete -c bloodbot -n "__fish_seen_subcommand_from export-run" -a "latest" -d "Most recent run"
+complete -c bloodbot -n "__fish_seen_subcommand_from export-run" -l format -xa "markdown html json" -d "Replay card format"
+complete -c bloodbot -n "__fish_seen_subcommand_from export-run" -l json -d "JSON output"
+
+complete -c bloodbot -n "__fish_seen_subcommand_from completions" -a "bash zsh fish" -d "Target shell"
+complete -c bloodbot -n "__fish_seen_subcommand_from service" -a "install uninstall status restart"
+complete -c bloodbot -l db -r -d "SQLite database path"
+complete -c bloodbot -l json -d "Machine-readable JSON output"
+complete -c bloodbot -l dry-run -d "Preview without mutating state"
+"##
+}
+
+/// Renders shell completion script for `bash`, `zsh`, or `fish`.
+pub fn render_shell_completions(shell: str) -> Result<str, str> {
+    let key = std.text.ascii_lower_str(shell.trim())
+    if key == "bash" { return .Ok(comp_bash_script()) }
+    if key == "zsh" { return .Ok(comp_zsh_script()) }
+    if key == "fish" { return .Ok(comp_fish_script()) }
+    .Err("unsupported shell '${shell}' (choose bash, zsh, or fish)")
+}
+
+pub fn cmd_completions(opts: CliOpts) -> u8 needs { std.sys.Stdio } {
+    let pos = positional_args(opts.rest, 1u64)
+    if pos.is_empty() {
+        write_stderr("usage: bloodbot completions <bash|zsh|fish>")
+        return 2u8
+    }
+    match render_shell_completions(pos[0u64]) {
+        .Ok(script) => {
+            write_stdout(script)
+            0u8
+        }
+        .Err(msg) => {
+            write_stderr("completions: ${msg}")
+            2u8
+        }
+    }
+}

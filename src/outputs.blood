@@ -515,10 +515,13 @@ priv fn out_handle_sites_serve(mut db: bsqlite.Database, req: HttpRequest, data_
         .None => {
             if !is_valid_site_slug(rest) { return .Some(http_error(400u16, "Invalid site slug")) }
             if out_site_serve_meta(mut db, rest)?.is_none() { return .Some(http_error(404u16, "Site not found: ${rest}")) }
-            let loc = sanitize_safe_url("/sites/${rest}/") ?? "/sites/"
+            let .Some(safe_redirect) = sanitize_safe_url("/sites/${rest}/") else { return .Some(http_error(400u16, "Invalid site URL")) }
+            if !safe_redirect.starts_with("/sites/") || safe_redirect.contains("\r") || safe_redirect.contains("\n") {
+                return .Some(http_error(400u16, "Invalid site URL"))
+            }
             .Some(HttpResponse {
                 status: 301u16, status_text: "Moved Permanently", content_type: "text/plain; charset=utf-8",
-                body: "", extra_headers: "Location: ${loc}\r\nX-Content-Type-Options: nosniff\r\n",
+                body: "", extra_headers: "Location: ${safe_redirect}\r\nX-Content-Type-Options: nosniff\r\n",
             })
         }
         .Some(pos) => .Some(serve_site_asset_in(mut db, data_dir, rest[0u64..pos].clone(), rest[(pos + 1u64)..rest.len()].clone(), req.if_none_match)?)

@@ -10,8 +10,10 @@ Use this skill to inspect a local `bloodbot` environment, run zero-API-key offli
 ## When to Use
 
 - Checking installed AI CLI providers (`claude`, `codex`, `gemini`, `opencode`), `clot`, `blood-browser`, and local database health.
+- Discovering and previewing the 5 built-in real-infrastructure dogfood templates (`bloodbot templates list|show|apply`).
+- Exporting fail-closed sanitized run replay cards (`bloodbot export-run <run-id|latest> --format markdown|html|json`) or shell completions (`bloodbot completions <bash|zsh|fish>`).
 - Running fast offline smoke tests against a disposable SQLite database using the built-in `mock` provider.
-- Connecting an MCP client to `bloodbot mcp-bridge` or inspecting available tools.
+- Connecting an MCP client to `bloodbot mcp-bridge` or inspecting available tools (see `docs/INTEGRATIONS.md`).
 - Coordinating multi-agent tasks via `bloodbot board`, `agent`, `channel`, and `mailbox`.
 
 ## Read-Only Diagnostics (Always Start Here)
@@ -22,9 +24,28 @@ Run these read-only commands first. They do not mutate `~/.bloodbot` or install 
 bloodbot version
 bloodbot doctor --json
 bloodbot status --json
+bloodbot templates list --json
 ```
 
 Report detected providers, database state, and any missing prerequisites before proposing state changes.
+
+## Dogfood Templates, Sanitized Run Exports & Completions
+
+All 5 built-in dogfood templates (`clot-ci-guard`, `bloodserver-fleet-health`, `freewill-decision-stage`, `spine-app-builder`, `oss-release-readiness`) default to `--dry-run` (zero DB writes) unless `--apply` is explicitly passed:
+
+```sh
+bloodbot templates show clot-ci-guard --json
+bloodbot templates apply clot-ci-guard --dry-run --json
+# Only with explicit confirmation:
+bloodbot templates apply clot-ci-guard --apply --workspace . --json
+
+# Export a sanitized shareable proof card (secrets, cookies, vault markers, home paths & private IPs stripped)
+bloodbot export-run latest --format markdown
+bloodbot export-run latest --format json
+
+# Generate shell completions (bash, zsh, fish); set NO_COLOR=1 for plain CI output
+bloodbot completions zsh
+```
 
 ## Offline `mock` Quickstart (Zero API Keys, Disposable DB)
 

@@ -114,6 +114,15 @@ priv fn gemini_is_symlink(p: str) -> bool needs { std.sys.Fs } {
     }
 }
 
+priv fn gemini_settings_path_safe(real_cwd: str, dir: str, file: str) -> bool needs { std.sys.Fs } {
+    if gemini_is_symlink(dir) || gemini_is_symlink(file) { return false }
+    if path_exists(dir) {
+        let real_dir = try { std.sys.Fs.resolve(dir)? } catch { std.sys.IoError { .. } => return false }
+        if !is_path_within_workspace(real_cwd, real_dir) { return false }
+    }
+    true
+}
+
 /// Puts the settings in <cwd>/.gemini/settings.json. False (turn runs without
 /// BloodBot's tools) when the folder can't be used or the file is the user's.
 pub fn gemini_mcp_install(cwd: str, settings: str) -> bool needs { std.sys.Fs, std.sys.Env } {
@@ -124,11 +133,7 @@ pub fn gemini_mcp_install(cwd: str, settings: str) -> bool needs { std.sys.Fs, s
     if !gemini_settings_dir_ok(real_cwd, real_home) { return false }
     let dir = std.path.join(trim_slash(real_cwd), ".gemini")
     let file = std.path.join(dir, "settings.json")
-    if gemini_is_symlink(dir) || gemini_is_symlink(file) { return false }
-    if path_exists(dir) {
-        let real_dir = try { std.sys.Fs.resolve(dir)? } catch { std.sys.IoError { .. } => return false }
-        if !is_path_within_workspace(real_cwd, real_dir) { return false }
-    }
+    if !gemini_settings_path_safe(real_cwd, dir, file) { return false }
     if path_exists(file) {
         let have = try { std.sys.Fs.read_text(file)? } catch { _ => return false }
         if have == settings { return true }

@@ -40,6 +40,12 @@ pub fn open_store(db_path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.
 // db_exec_retry, db_exec_params_retry, db_query_retry, db_query_params_retry)
 // live in src/store_concurrency.blood.
 
+priv fn store_legacy_ready(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } {
+    let probe = try db.query("SELECT COUNT(*) FROM sqlite_master WHERE (type = 'table' AND name IN ('bb_reactions', 'bb_waits', 'bb_reactive_wakes', 'bb_routine_runs', 'bb_dashboards', 'bb_sites', 'bb_agent_skills', 'bb_agent_tasks', 'bb_crm_wake_events', 'bb_messages_fts', 'bb_memories_tri_fts', 'bb_board_tasks_tri_fts', 'bb_fts_dirty', 'bb_fts_state', 'bb_fts_overflow', 'bb_fts_heavy', 'bb_fleet_activity')) OR (type = 'index' AND name IN ('idx_bb_active_runs_started', 'idx_bb_active_runs_thread_status', 'idx_bb_active_runs_upd_started', 'idx_bb_active_runs_end_started', 'idx_bb_approvals_decided', 'idx_bb_approvals_created', 'idx_bb_memories_agent_upd', 'idx_bb_memories_scope_upd', 'idx_bb_mailbox_status', 'idx_bb_tasks_owner_nc_upd', 'idx_bb_mailbox_to_nc_cre', 'idx_bb_routine_runs_outcome_rtn', 'idx_bb_msg_deliv_created', 'idx_bb_tasks_status_prio_upd', 'idx_bb_tasks_status_owner_prio', 'idx_bb_steer_thread', 'idx_bb_traces_dur_started', 'idx_bb_traces_agent_dur_started')) OR (type = 'table' AND name = 'bb_agents' AND sql LIKE '%extra_json%')")
+    if probe is .Ok(rs) && !rs.rows.is_empty() && row_i64(rs.rows[0u64], 0u64) >= 36i64 && store_has_v7_objects(mut db) { return true }
+    false
+}
+
 pub fn open_store_ro(db_path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
     let exists: bool = try { std.sys.Fs.exists(db_path)? } catch { std.sys.IoError { .. } => false }
     if exists {
@@ -51,12 +57,7 @@ pub fn open_store_ro(db_path: str) -> bsqlite.Database needs { std.sys.Fs, std.s
                 if ver >= STORE_SCHEMA_VERSION && (try { store_has_fast_guard(mut db)? } catch { _ => false }) {
                     return db
                 }
-                if ver == 0i64 {
-                    let probe = try db.query("SELECT COUNT(*) FROM sqlite_master WHERE (type = 'table' AND name IN ('bb_reactions', 'bb_waits', 'bb_reactive_wakes', 'bb_routine_runs', 'bb_dashboards', 'bb_sites', 'bb_agent_skills', 'bb_agent_tasks', 'bb_crm_wake_events', 'bb_messages_fts', 'bb_memories_tri_fts', 'bb_board_tasks_tri_fts', 'bb_fts_dirty', 'bb_fts_state', 'bb_fts_overflow', 'bb_fts_heavy', 'bb_fleet_activity')) OR (type = 'index' AND name IN ('idx_bb_active_runs_started', 'idx_bb_active_runs_thread_status', 'idx_bb_active_runs_upd_started', 'idx_bb_active_runs_end_started', 'idx_bb_approvals_decided', 'idx_bb_approvals_created', 'idx_bb_memories_agent_upd', 'idx_bb_memories_scope_upd', 'idx_bb_mailbox_status', 'idx_bb_tasks_owner_nc_upd', 'idx_bb_mailbox_to_nc_cre', 'idx_bb_routine_runs_outcome_rtn', 'idx_bb_msg_deliv_created', 'idx_bb_tasks_status_prio_upd', 'idx_bb_tasks_status_owner_prio', 'idx_bb_steer_thread', 'idx_bb_traces_dur_started', 'idx_bb_traces_agent_dur_started')) OR (type = 'table' AND name = 'bb_agents' AND sql LIKE '%extra_json%')")
-                    if probe is .Ok(rs) && !rs.rows.is_empty() && row_i64(rs.rows[0u64], 0u64) >= 36i64 && store_has_v7_objects(mut db) {
-                        return db
-                    }
-                }
+                if ver == 0i64 && store_legacy_ready(mut db) { return db }
                 bsqlite.Database.close(move db)
                 return open_store_migrate(db_path)?
             }

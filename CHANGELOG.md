@@ -2,12 +2,13 @@
 
 Release notes for `bloodbot`.
 
-## On main, coming in the next release
+## What's new in v0.6.0
 
-- **Onboarding** that connects your providers and creates your first agent, with an **Import from OpenBot** step: preview first, pick the provider, then import (never reads vaults, cookies or secrets).
-- **Four providers:** Claude, Codex, Gemini and OpenCode. Gemini chats now stream live, keep their session, and start a fresh one by themselves if Gemini lost the old one.
-- **Fast provider checks:** versions are read from the install folders, so the providers page answers in about 20 ms instead of 1 to 2.6 s.
-- **File library**, desktop notifications, emoji reactions, ask-user cards, agent sections and a model picker, plus settings for MCP servers and API keys.
+- **Real-infrastructure dogfood templates (`bloodbot templates list|show|apply` & `GET /api/templates`):** 5 battle-tested Apache-2.0 templates wiring Blood's own tools (`clot-ci-guard`, `bloodserver-fleet-health`, `freewill-decision-stage`, `spine-app-builder`, `oss-release-readiness`). Strictly `--dry-run` preview by default (0 DB writes); `--apply` seeds the agent, `$0` wake-gated routine, and Kanban board card into SQLite.
+- **Shareable sanitized run replay cards (`bloodbot export-run <run-id|latest> --format markdown|html|json`):** Generates clean Markdown, standalone escaped HTML, or JSON proof cards with fail-closed redaction stripping secret tokens (`sk-`, `ghp_`, `Bearer`, `xoxb-`, etc.), cookies, vault markers, `/home/<user>/` and `/Users/<user>/` paths, and private IPv4 addresses.
+- **Shell completions & `NO_COLOR=1` support:** Added `bloodbot completions <bash|zsh|fish>` covering all top-level commands and subcommands, plus `NO_COLOR=1` / `TERM=dumb` respect across human-readable CLI output.
+- **Integrations guide, JSON Schemas & animated demo:** Added [`docs/INTEGRATIONS.md`](docs/INTEGRATIONS.md), checked-in JSON Schemas (`schemas/{doctor,templates,export-run}.schema.json`), and a silent CSS-keyframe animated demo SVG (`assets/demo-animated.svg`).
+- **Onboarding & fast provider checks:** Connects Claude, Codex, Gemini, and OpenCode with fast install-folder version checks, file library, desktop notifications, emoji reactions, ask-user cards, agent sections, and model picker.
 
 ## What's new in v0.5.0
 

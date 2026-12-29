@@ -1,0 +1,132 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/henriquemeireles7/bloodbot/main/schemas/templates.schema.json",
+  "title": "BloodBot Dogfood Templates Contract",
+  "description": "JSON output contract for `bloodbot templates list|show|apply --json` and `GET /api/templates`.",
+  "oneOf": [
+    { "$ref": "#/$defs/TemplateListResponse" },
+    { "$ref": "#/$defs/TemplateShowResponse" },
+    { "$ref": "#/$defs/TemplateApplyResponse" }
+  ],
+  "$defs": {
+    "DogfoodTemplate": {
+      "type": "object",
+      "required": [
+        "id",
+        "name",
+        "category",
+        "infra",
+        "description",
+        "agent_id",
+        "agent_name",
+        "agent_title",
+        "provider",
+        "section",
+        "schedule",
+        "gate_cmd",
+        "commands",
+        "instructions",
+        "routine_id",
+        "routine_name",
+        "routine_prompt",
+        "board_title",
+        "board_why",
+        "board_proof_plan",
+        "safety_notes",
+        "read_only_default"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "enum": [
+            "clot-ci-guard",
+            "bloodserver-fleet-health",
+            "freewill-decision-stage",
+            "spine-app-builder",
+            "oss-release-readiness"
+          ]
+        },
+        "name": { "type": "string" },
+        "category": { "type": "string" },
+        "infra": { "type": "string" },
+        "description": { "type": "string" },
+        "agent_id": { "type": "string" },
+        "agent_name": { "type": "string" },
+        "agent_title": { "type": "string" },
+        "provider": { "type": "string" },
+        "section": { "type": "string" },
+        "schedule": { "type": "string" },
+        "gate_cmd": { "type": "string" },
+        "commands": {
+          "type": "array",
+          "items": { "type": "string" },
+          "minItems": 1
+        },
+        "instructions": { "type": "string" },
+        "routine_id": { "type": "string" },
+        "routine_name": { "type": "string" },
+        "routine_prompt": { "type": "string" },
+        "board_title": { "type": "string" },
+        "board_why": { "type": "string" },
+        "board_proof_plan": { "type": "string" },
+        "safety_notes": { "type": "string" },
+        "read_only_default": { "type": "boolean" }
+      },
+      "additionalProperties": false
+    },
+    "TemplateListResponse": {
+      "type": "object",
+      "required": ["ok", "version", "count", "templates"],
+      "properties": {
+        "ok": { "type": "boolean" },
+        "version": { "type": "string" },
+        "count": { "type": "integer", "minimum": 0 },
+        "templates": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/DogfoodTemplate" }
+        }
+      },
+      "additionalProperties": false
+    },
+    "TemplateShowResponse": {
+      "type": "object",
+      "required": ["ok", "template"],
+      "properties": {
+        "ok": { "type": "boolean" },
+        "template": { "$ref": "#/$defs/DogfoodTemplate" }
+      },
+      "additionalProperties": false
+    },
+    "TemplateApplyResponse": {
+      "type": "object",
+      "required": [
+        "ok",
+        "dry_run",
+        "applied",
+        "template_id",
+        "workspace",
+        "agent_id",
+        "routine_id",
+        "task_id",
+        "created",
+        "note"
+      ],
+      "properties": {
+        "ok": { "type": "boolean" },
+        "dry_run": { "type": "boolean" },
+        "applied": { "type": "boolean" },
+        "template_id": { "type": "string" },
+        "workspace": { "type": "string" },
+        "agent_id": { "type": "string" },
+        "routine_id": { "type": "string" },
+        "task_id": { "type": "string" },
+        "created": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "note": { "type": "string" }
+      },
+      "additionalProperties": false
+    }
+  }
+}

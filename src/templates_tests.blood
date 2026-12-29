@@ -1,0 +1,170 @@
+namespace bloodbot
+
+// ---------------------------------------------------------------------------
+// Real-Infrastructure Dogfood Templates Tests
+// Verifies all 5 templates list cleanly, serialize to valid JSON, contain
+// zero personal paths or secrets, make zero DB writes on dry-run/default,
+// seed agent/routine/board card on --apply, and serve GET /api/templates.
+// ---------------------------------------------------------------------------
+
+priv fn tt_req(method: str, path: str, body: str) -> HttpRequest {
+    HttpRequest { method: method.clone(), path: path.clone(), query: "", content_length: body.len(), body: body.clone() }
+}
+
+priv fn tt_json_valid(raw: str) -> bool {
+    try {
+        let c = std.json.Cursor.new(raw.trim())
+        let span = c.raw()?
+        span.len() == raw.trim().len()
+    } catch { std.json.Bad { .. } => false }
+}
+
+test "templates: all 5 real Blood infra dogfood templates list cleanly with valid JSON and zero leaks" {
+    let resp = build_templates_list_response()
+    assert resp.ok
+    assert resp.count == 5i64
+    assert resp.templates.len() == 5u64
+
+    let encoded = std.json.encode(resp)
+    assert tt_json_valid(encoded)
+
+    let expected: Vec<str> = [
+        "clot-ci-guard",
+        "bloodserver-fleet-health",
+        "freewill-decision-stage",
+        "spine-app-builder",
+        "oss-release-readiness",
+    ]
+    for id in expected {
+        assert find_dogfood_template(id) is .Some(t) && t.id == id && t.read_only_default
+    }
+
+    // Verify specific real infrastructure commands are present in each template.
+    assert find_dogfood_template("clot-ci-guard") is .Some(t1)
+        && t1.commands.len() == 3u64
+        && t1.gate_cmd.contains("clot check")
+    assert find_dogfood_template("bloodserver-fleet-health") is .Some(t2)
+        && t2.gate_cmd.contains("bloodserver doctor")
+    assert find_dogfood_template("freewill-decision-stage") is .Some(t3)
+        && t3.gate_cmd.contains("freewill doctor")
+        && t3.instructions.contains("/api/decisions/feed")
+        && t3.safety_notes.contains("Four-Stops")
+    assert find_dogfood_template("spine-app-builder") is .Some(t4)
+        && t4.instructions.contains("bui-onboard")
+        && t4.instructions.contains("bloodflows")
+    assert find_dogfood_template("oss-release-readiness") is .Some(t5)
+        && t5.instructions.contains("clot secrets")
+        && t5.instructions.contains("AGENTS.md")
+        && t5.instructions.contains("SKILL.md")
+
+    // Negative leak assertions: zero personal paths, zero raw secret prefixes.
+    let leak_home = "${"/home/"}user/"
+    let leak_mac = "${"/Users/"}henrique"
+    let leak_ob = "${"OpenBot/"}Shared"
+    let leak_sk = "${"sk-"}live"
+    let leak_ghp = "${"ghp_"}abc"
+    assert !encoded.contains(leak_home)
+    assert !encoded.contains(leak_mac)
+    assert !encoded.contains(leak_ob)
+    assert !encoded.contains(leak_sk)
+    assert !encoded.contains(leak_ghp)
+
+    // Unknown template returns None.
+    assert find_dogfood_template("nonexistent-slop").is_none()
+}
+
+test "templates: dry-run and default apply make zero DB writes; --apply seeds agent, routine, and board card" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bb-tpl-test")?
+        let db_path = "${dir.path()}/tpl.db"
+        defer std.test.TempDir.close_quiet(move dir)
+
+        // Initialize empty DB and close before running CLI commands (avoids cross-handle bsqlite cache staleness).
+        let init_db = open_store(db_path)?
+        bsqlite.Database.close(move init_db)
+
+        // 1. Default apply (without --apply) is strictly dry-run -> 0 DB writes.
+        let dry_default = CliOpts {
+            db_path: db_path.clone(), json: true, dry_run: false,
+            host: "127.0.0.1", port: 7777u16, repo_dir: ".",
+            rest: ["templates", "apply", "clot-ci-guard", "--workspace", "."],
+        }
+        assert cmd_templates(dry_default) == 0u8
+
+        // 2. Explicit --dry-run (even combined with --apply) -> still 0 DB writes.
+        let dry_explicit = CliOpts {
+            db_path: db_path.clone(), json: true, dry_run: true,
+            host: "127.0.0.1", port: 7777u16, repo_dir: ".",
+            rest: ["templates", "apply", "clot-ci-guard", "--apply"],
+        }
+        assert cmd_templates(dry_explicit) == 0u8
+
+        {
+            let check_empty = open_store_ro_retry(db_path)?
+            defer bsqlite.Database.close(move check_empty)
+            assert list_agents(mut check_empty)?.is_empty()
+            assert list_routines(mut check_empty)?.is_empty()
+            assert board_list(mut check_empty, "", "", "")?.is_empty()
+        }
+
+        // 3. Real --apply seeds agent, routine, and starter board card cleanly.
+        let apply_opts = CliOpts {
+            db_path: db_path.clone(), json: true, dry_run: false,
+            host: "127.0.0.1", port: 7777u16, repo_dir: ".",
+            rest: ["templates", "apply", "clot-ci-guard", "--apply", "--provider", "mock", "--workspace", "."],
+        }
+        assert cmd_templates(apply_opts) == 0u8
+
+        let db = open_store(db_path)?
+        defer bsqlite.Database.close(move db)
+
+        let ag = get_agent(mut db, "tpl_clot_ci_guard")?
+        assert ag is .Some(a) && a.name == "ClotGuard" && a.provider == "mock"
+        let rt = get_routine(mut db, "rtn_tpl_clot_ci_guard")?
+        assert rt is .Some(r) && r.agent_id == "tpl_clot_ci_guard" && r.gate_cmd.contains("clot check")
+        let cards = board_list(mut db, "", "tpl_clot_ci_guard", "")?
+        assert cards.len() == 1u64 && cards[0u64].id == "bt_tpl_clot_ci_guard" && cards[0u64].status == "open"
+
+        // 4. Applying all 5 templates (including re-applying clot-ci-guard) seeds 5 distinct agents, routines, and board cards.
+        for tpl in dogfood_templates() {
+            let res = apply_dogfood_template(mut db, tpl, ".", "mock", 1000i64)?
+            assert res.ok && res.applied && !res.dry_run && res.created.len() == 3u64
+        }
+        assert list_agents(mut db)?.len() == 5u64
+        assert list_routines(mut db)?.len() == 5u64
+        assert board_list(mut db, "", "", "")?.len() == 5u64
+
+        // 5. CLI show and unknown error exit codes.
+        let show_ok = CliOpts {
+            db_path: db_path.clone(), json: true, dry_run: false,
+            host: "127.0.0.1", port: 7777u16, repo_dir: ".",
+            rest: ["templates", "show", "oss-release-readiness"],
+        }
+        assert cmd_templates(show_ok) == 0u8
+        let show_miss = CliOpts {
+            db_path: db_path.clone(), json: true, dry_run: false,
+            host: "127.0.0.1", port: 7777u16, repo_dir: ".",
+            rest: ["templates", "show", "does-not-exist"],
+        }
+        assert cmd_templates(show_miss) == 1u8
+    }
+}
+
+test "templates: read-only HTTP GET /api/templates and /api/templates/<id> routes" {
+    let .Some(res) = handle_templates_route(tt_req("GET", "/api/templates", "")) else { assert false; return }
+    assert res.status == 200u16 && tt_json_valid(res.body)
+    assert res.body.contains("clot-ci-guard")
+    assert res.body.contains("bloodserver-fleet-health")
+    assert res.body.contains("freewill-decision-stage")
+    assert res.body.contains("spine-app-builder")
+    assert res.body.contains("oss-release-readiness")
+
+    let r_one = handle_templates_route(tt_req("GET", "/api/templates/spine-app-builder", ""))
+    assert r_one is .Some(res1) && res1.status == 200u16 && tt_json_valid(res1.body) && res1.body.contains("bui-onboard")
+
+    let r_404 = handle_templates_route(tt_req("GET", "/api/templates/unknown-tpl", ""))
+    assert r_404 is .Some(res404) && res404.status == 404u16
+
+    // POST is not handled by the read-only route (passes through to /api/templates/apply).
+    assert handle_templates_route(tt_req("POST", "/api/templates/apply", "{}")).is_none()
+}

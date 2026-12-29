@@ -1,0 +1,77 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/henriquemeireles7/bloodbot/main/schemas/doctor.schema.json",
+  "title": "BloodBot Doctor Report",
+  "description": "JSON output contract for `bloodbot doctor --json`.",
+  "type": "object",
+  "required": [
+    "ok",
+    "version",
+    "db_path",
+    "providers",
+    "blood_browser_path",
+    "blood_browser_ok",
+    "bloodgate_path",
+    "bloodgate_ok",
+    "skills_count",
+    "agents_count"
+  ],
+  "properties": {
+    "ok": {
+      "type": "boolean",
+      "description": "True when the local SQLite store is readable and healthy."
+    },
+    "version": {
+      "type": "string",
+      "description": "Compiled bloodbot semantic version."
+    },
+    "db_path": {
+      "type": "string",
+      "description": "Path to the inspected SQLite database."
+    },
+    "providers": {
+      "type": "array",
+      "description": "Detected local provider CLIs and authentication readiness.",
+      "items": {
+        "type": "object",
+        "required": ["name", "available", "binary_path", "version", "auth_detected", "note"],
+        "properties": {
+          "name": { "type": "string" },
+          "available": { "type": "boolean" },
+          "binary_path": { "type": "string" },
+          "version": { "type": "string" },
+          "auth_detected": { "type": "boolean" },
+          "note": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    },
+    "blood_browser_path": {
+      "type": "string",
+      "description": "Resolved path to blood-browser binary, or empty string if absent."
+    },
+    "blood_browser_ok": {
+      "type": "boolean",
+      "description": "True when blood-browser was found on PATH or standard locations."
+    },
+    "bloodgate_path": {
+      "type": "string",
+      "description": "Resolved path to clot binary (key kept as bloodgate_path for backwards compatibility)."
+    },
+    "bloodgate_ok": {
+      "type": "boolean",
+      "description": "True when clot was detected."
+    },
+    "skills_count": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Number of SKILL.md packages discovered in the repository and global skills folders."
+    },
+    "agents_count": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Number of configured agents in bb_agents."
+    }
+  },
+  "additionalProperties": false
+}

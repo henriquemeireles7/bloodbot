@@ -1,0 +1,101 @@
+namespace bloodbot
+
+// The two workers may select the same open row before either writes. Each
+// attempt linearizes at the conditional UPDATE, not at the earlier SELECT.
+// Measure both possible write orders with independent connections, then
+// explore every select/write interleaving using those observed transitions.
+@derive(Eq, Ord, Hash, Copy)
+priv struct LeaseState {
+    selected: u8 = 0u8
+    attempted: u8 = 0u8
+    winners: u8 = 0u8
+}
+
+@derive(Copy)
+priv struct LeaseModel {
+    first_a: bool
+    first_b: bool
+    after_a: bool
+    after_b: bool
+}
+
+impl verify.Model<LeaseState, u8> for LeaseModel {
+    fn init(m: Self, mut out: Vec<LeaseState>) { out.push(LeaseState {}) }
+
+    fn actions(m: Self, s: LeaseState, mut out: Vec<u8>) {
+        if (s.attempted & 1u8) == 0u8 { out.push(1u8) }
+        if (s.attempted & 2u8) == 0u8 { out.push(2u8) }
+    }
+
+    fn step(m: Self, s: LeaseState, worker: u8) -> Option<LeaseState> {
+        let next = s
+        if (s.selected & worker) == 0u8 && s.winners == 0u8 {
+            next.selected = s.selected | worker
+            return .Some(next)
+        }
+        next.attempted = s.attempted | worker
+        if (s.selected & worker) == 0u8 { return .Some(next) }
+        let won = if s.winners == 0u8 {
+            if worker == 1u8 { m.first_a } else { m.first_b }
+        } else {
+            if worker == 1u8 { m.after_b } else { m.after_a }
+        }
+        if won { next.winners = s.winners | worker }
+        .Some(next)
+    }
+
+    fn check(m: Self, s: LeaseState, mut broken: Vec<verify.FailureId>) {
+        if s.winners == 3u8 || (s.attempted == 3u8 && s.winners == 0u8) {
+            broken.push(verify.FailureId.invariant("board", verify.FailureKind.Custom("expected exactly one owner")))
+        }
+    }
+}
+
+test "board_lease_verify: two stale candidates, exactly one winner in either order" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bb-board-lease")?
+        let path = "${tmp.path()}/board.db"
+        defer std.test.TempDir.close_quiet(move tmp)
+        let a = open_store(path)?
+        defer bsqlite.Database.close(move a)
+        let b = open_store(path)?
+        defer bsqlite.Database.close(move b)
+
+        let _ = board_open(mut a, BoardTask { id: "ab", title: "A first" })?
+        assert bloodbot.queue.candidate(mut a, "a")? == .Some("ab")
+        assert bloodbot.queue.candidate(mut b, "b")? == .Some("ab")
+        let first_a = board_claim(mut a, "ab", "a", 1i64)?
+        let after_a = board_claim(mut b, "ab", "b", 2i64)?
+        let _ = board_open(mut b, BoardTask { id: "ba", title: "B first" })?
+        let first_b = board_claim(mut b, "ba", "b", 3i64)?
+        let after_b = board_claim(mut a, "ba", "a", 4i64)?
+        let model = LeaseModel { first_a, first_b, after_a, after_b }
+        let proof = verify.spec<LeaseModel, LeaseState, u8>(model).try_explore(.{ name: "board_lease_verify" })
+        proof.verdict.assert_proved()
+        assert proof.space.states_len() > 4u64
+        let .Some(ab) = board_get(mut b, "ab")? else { assert false; return }
+        let .Some(ba) = board_get(mut a, "ba")? else { assert false; return }
+        assert ab.owner == "a" && ab.status == "in_progress" && ab.updated_ms == 1i64
+        assert ba.owner == "b" && ba.status == "in_progress" && ba.updated_ms == 3i64
+        assert !board_claim(mut a, "ab", "a", 5i64)?
+        assert board_next_claim(mut b, "b", 6i64)? is .None
+    }
+}
+
+test "board_lease_verify: reservations, closed cards and caller rollback" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        let _ = board_open(mut db, BoardTask { id: "held", title: "Reserved", owner: "a" })?
+        let _ = board_open(mut db, BoardTask { id: "done", title: "Finished", status: "done" })?
+        let _ = board_open(mut db, BoardTask { id: "free", title: "Open" })?
+        assert !board_claim(mut db, "free", "  ", 1i64)?
+        assert !board_claim(mut db, "done", "b", 1i64)?
+        assert !board_claim(mut db, "held", "b", 1i64)?
+        let _ = db.exec("BEGIN IMMEDIATE")?
+        assert board_claim(mut db, "held", "a", 2i64)?
+        let _ = db.exec("ROLLBACK")?
+        assert board_claim(mut db, "held", "a", 3i64)?
+        assert board_next_claim(mut db, "b", 4i64)? is .Some(t) && t.id == "free"
+    }
+}

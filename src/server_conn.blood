@@ -17,6 +17,13 @@ priv struct ConnReadBuf {
     deadline_ms: i64 = 0i64
 }
 
+// Both listeners start a single deadline at the first byte of a request.
+priv fn conn_start_read(mut st: ConnReadBuf, now: i64) {
+    if st.reading { return }
+    st.reading = true
+    st.deadline_ms = now + HTTP_READ_TIMEOUT_MS
+}
+
 priv enum ConnReadStep {
     NeedMore
     Ready(HttpRequest, bool)
@@ -101,7 +108,7 @@ priv fn conn_read_once(
             return .Some(.Error(http_error(400u16, "Malformed HTTP request")))
         }
         .Ok(_) => {
-            if !st.reading { st.reading = true; st.deadline_ms = now + HTTP_READ_TIMEOUT_MS }
+            conn_start_read(mut st, now)
             if !st.have_headers {
                 if conn_try_parse_headers(fd, mut st, prev_len, cache) is .Some(err) { return .Some(.Error(err)) }
             }
@@ -111,13 +118,11 @@ priv fn conn_read_once(
             .None
         }
         .Err(std.sys.IoError { kind, .. }) => {
-            if kind is .WouldBlock {
-                if st.reading && now >= st.deadline_ms {
-                    return .Some(.Error(http_error(408u16, "Request read timed out")))
-                }
-                return .Some(.NeedMore)
+            if !(kind is .WouldBlock) { return .Some(.Closed) }
+            if st.reading && now >= st.deadline_ms {
+                return .Some(.Error(http_error(408u16, "Request read timed out")))
             }
-            .Some(.Closed)
+            .Some(.NeedMore)
         }
     }
 }

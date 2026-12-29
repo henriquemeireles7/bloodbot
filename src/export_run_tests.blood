@@ -1,0 +1,199 @@
+namespace bloodbot
+
+// ---------------------------------------------------------------------------
+// Shareable Sanitized Run Replay Card, Completions & NO_COLOR Tests
+// Includes dedicated fail-closed negative tests proving secrets, cookies,
+// vault markers, personal home paths, and private IPs are NEVER leaked.
+// ---------------------------------------------------------------------------
+
+priv fn ert_json_valid(raw: str) -> bool {
+    try {
+        let c = std.json.Cursor.new(raw.trim())
+        let span = c.raw()?
+        span.len() == raw.trim().len()
+    } catch { std.json.Bad { .. } => false }
+}
+
+test "export_run: fail-closed redaction strips tokens, cookies, vault markers, home paths, and private IPs" {
+    let tok_sk = "${"sk-"}proj_AbCdEf0123456789SecretValue"
+    let tok_ghp = "${"ghp_"}0123456789abcdef0123456789abcdef0123"
+    let tok_xoxb = "${"xoxb-"}1234567890-9876543210-SlackBotSecret"
+    let tok_bearer = "eyJhbGciOiJIUzI1NiJ9.payloadsecret.sigvalue"
+    let vault_blob = "v2:00112233445566778899aabb:deadbeef00112233445566778899aabbccddeeff"
+    let home_lin = "/home/alice/projects/demo/main.blood"
+    let home_mac = "/Users/bob/workspace/app/config.json"
+    let ip_lan = "192.168.1.42"
+    let ip_ten = "10.24.0.9"
+    let ip_172 = "172.16.8.15"
+    let ip_loop = "127.0.0.1"
+    let ip_ts = "100.64.12.34"
+
+    let dirty = "openai=${tok_sk} github=${tok_ghp} slack=${tok_xoxb} Authorization: Bearer ${tok_bearer}\nCookie: bb_session=super_secret_cookie_val; theme=dark\nvault=${vault_blob} key=.vault.key\npaths=${home_lin} ${home_mac}\nips=${ip_lan} ${ip_ten} ${ip_172} ${ip_loop} ${ip_ts}"
+
+    let clean = sanitize_export_text(dirty)
+    assert !clean.contains(tok_sk)
+    assert !clean.contains(tok_ghp)
+    assert !clean.contains(tok_xoxb)
+    assert !clean.contains(tok_bearer)
+    assert !clean.contains("super_secret_cookie_val")
+    assert !clean.contains(vault_blob)
+    assert !clean.contains(".vault.key")
+    assert !clean.contains("/home/alice/")
+    assert !clean.contains("/Users/bob/")
+    assert !clean.contains(ip_lan)
+    assert !clean.contains(ip_ten)
+    assert !clean.contains(ip_172)
+    assert !clean.contains(ip_loop)
+    assert !clean.contains(ip_ts)
+
+    // Non-sensitive parts and replacement markers remain readable.
+    assert clean.contains("<HOME>/projects/demo/main.blood")
+    assert clean.contains("<HOME>/workspace/app/config.json")
+    assert clean.contains("[REDACTED_IP]")
+}
+
+test "export_run: exports markdown, escaped standalone HTML, and JSON for active run and latest without leaking secrets" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+
+        let tok_sk = "${"sk-"}secret_998877665544332211"
+        let tok_ghp = "${"ghp_"}11223344556677889900aabbccddeeff1122"
+        let tok_xoxb = "${"xoxb-"}555555-666666-secretSlack"
+        let tok_bearer = "my_private_bearer_9999"
+
+        upsert_agent(mut db, Agent {
+            id: "ag_exp", name: "AuditBot", provider: "mock", model: "mock-v1",
+            workspace: ".", created_ms: 1000, updated_ms: 1000,
+        })?
+        create_active_run(mut db, ActiveRun {
+            id: "run_exp_001",
+            thread_id: "th_exp_1",
+            agent_id: "ag_exp",
+            trace_id: "tr_exp_001",
+            role: "auditor",
+            prompt: "Audit /home/alice/repo with Bearer ${tok_bearer} on 192.168.1.99 <script>alert(1)</script>",
+            status: "done",
+            reply_preview: "Checked ${tok_sk}, ${tok_ghp}, ${tok_xoxb}, Cookie: bb_session=leak123 at /Users/bob/app and 10.0.0.7",
+            error_msg: "",
+            started_ms: 1000,
+            updated_ms: 1450,
+            ended_ms: 1450,
+        })?
+        record_usage(mut db, UsageEvent {
+            id: "usg_exp_1", agent_id: "ag_exp", thread_id: "th_exp_1", trace_id: "tr_exp_001",
+            provider: "mock", model: "mock-v1", input_tokens: 120, output_tokens: 64,
+            duration_ms: 450, turns: 1, status: "ok", created_ms: 1450,
+        })?
+        record_trace_span(mut db, TraceSpan {
+            id: "sp_t1", trace_id: "tr_exp_001", agent_id: "ag_exp", thread_id: "th_exp_1",
+            kind: "tool", name: "board_list", status: "ok", started_ms: 1100, ended_ms: 1150, duration_ms: 50,
+        })?
+        record_trace_span(mut db, TraceSpan {
+            id: "sp_t2", trace_id: "tr_exp_001", agent_id: "ag_exp", thread_id: "th_exp_1",
+            kind: "tool", name: "clot_check", status: "ok", started_ms: 1150, ended_ms: 1200, duration_ms: 50,
+        })?
+
+        let .Ok(card) = build_run_replay_card(mut db, "latest") else { assert false; return }
+        assert card.ok && card.redacted
+        assert card.run_id == "run_exp_001"
+        assert card.agent_name == "AuditBot"
+        assert card.model == "mock-v1"
+        assert card.duration_ms == 450i64
+        assert card.tool_count == 2i64
+        assert card.status == "done"
+
+        let md = render_replay_markdown(card)
+        let html = render_replay_html(card)
+        let js = render_replay_json(card)
+        assert ert_json_valid(js)
+
+        // All 3 formats must contain zero leaked secrets, cookies, paths, or private IPs.
+        let outputs: Vec<str> = [md.clone(), html.clone(), js.clone()]
+        for out in outputs {
+            assert !out.contains(tok_sk)
+            assert !out.contains(tok_ghp)
+            assert !out.contains(tok_xoxb)
+            assert !out.contains(tok_bearer)
+            assert !out.contains("leak123")
+            assert !out.contains("/home/alice/")
+            assert !out.contains("/Users/bob/")
+            assert !out.contains("192.168.1.99")
+            assert !out.contains("10.0.0.7")
+        }
+
+        // HTML must strictly escape script tags.
+        assert !html.contains("<script>alert(1)</script>")
+        assert html.contains("&lt;script&gt;alert(1)&lt;/script&gt;")
+        assert html.contains("<!doctype html>")
+        assert md.contains("# BloodBot Run Replay Card")
+
+        // Explicit run_id and trace_id lookup also succeed; unknown returns Err.
+        assert build_run_replay_card(mut db, "run_exp_001") is .Ok(_)
+        assert build_run_replay_card(mut db, "tr_exp_001") is .Ok(_)
+        assert build_run_replay_card(mut db, "run_missing").is_err()
+    }
+}
+
+test "export_run: falls back to latest usage event when bb_active_runs is empty (chat turns)" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        upsert_agent(mut db, Agent { id: "ag_chat", name: "ChatBot", provider: "mock", model: "mock-chat", created_ms: 100, updated_ms: 100 })?
+        record_usage(mut db, UsageEvent {
+            id: "usg_c1", agent_id: "ag_chat", thread_id: "th_c1", trace_id: "tr_c1",
+            provider: "mock", model: "mock-chat", input_tokens: 40, output_tokens: 20,
+            duration_ms: 12, turns: 1, status: "ok", created_ms: 200,
+        })?
+        add_message(mut db, Message {
+            id: "m_u1", thread_id: "th_c1", agent_id: "ag_chat", role: "user",
+            content: "Check status from /home/alice/work", trace_id: "tr_c1", created_ms: 190,
+        })?
+        add_message(mut db, Message {
+            id: "m_a1", thread_id: "th_c1", agent_id: "ag_chat", role: "assistant",
+            content: "All checks green.", trace_id: "tr_c1", created_ms: 200,
+        })?
+        let res = build_run_replay_card(mut db, "latest")
+        assert res is .Ok(c) && c.run_id == "tr_c1" && c.summary.contains("All checks green") && !c.prompt_summary.contains("/home/alice/")
+    }
+}
+
+test "completions: bash, zsh, fish include all required commands and reject unknown shells" {
+    let required: Vec<str> = [
+        "open", "serve", "doctor", "init", "status", "templates",
+        "export-run", "completions", "mcp-bridge", "migrate-openbot",
+        "update", "service", "version",
+    ]
+    for sh in ["bash", "zsh", "fish"] {
+        let .Ok(script) = render_shell_completions(sh) else { assert false; return }
+        for cmd in required {
+            assert script.contains(cmd)
+        }
+    }
+    assert render_shell_completions("powershell").is_err()
+}
+
+test "no_color: respects NO_COLOR=1 and TERM=dumb and omits ANSI escapes" {
+    assert cli_no_color_env(.Some("1"), .Some("xterm-256color"))
+    assert cli_no_color_env(.Some("true"), .None)
+    assert cli_no_color_env(.None, .Some("dumb"))
+    assert !cli_no_color_env(.None, .Some("xterm-256color"))
+    assert !cli_no_color_env(.Some(""), .Some("xterm-256color"))
+
+    let plain = cli_style("BloodBot", "1;31", false)
+    let colored = cli_style("BloodBot", "1;31", true)
+    assert plain == "BloodBot"
+    assert colored.contains("BloodBot") && colored.len() > plain.len()
+
+    let tpls = dogfood_templates()
+    let txt_no_color = format_templates_list_text(tpls.view_of(), false)
+    let txt_color = format_templates_list_text(tpls.view_of(), true)
+    assert txt_no_color.contains("clot-ci-guard")
+    assert txt_color.len() > txt_no_color.len()
+    // Verify zero ESC byte (0x1B) in NO_COLOR output.
+    let has_esc = false
+    for i in 0u64..txt_no_color.len() {
+        if txt_no_color.byte(i) == 0x1Bu8 { has_esc = true; break }
+    }
+    assert !has_esc
+}

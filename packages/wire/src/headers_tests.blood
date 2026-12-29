@@ -1,0 +1,17 @@
+namespace bloodbot.wire
+
+test "header bounds and method checks reject incomplete inputs" {
+    let line = "POST /"
+    let bytes: [u8] = line
+    assert valid_method(bytes, 0u64, 4u64)
+    assert intern_method(line, bytes, 0u64, 4u64) == "POST"
+    assert !valid_method(bytes, 0u64, 5u64)
+    assert !valid_method(bytes, 0u64, 7u64)
+    assert !valid_name("Host:", 0u64, 5u64)
+    assert valid_name("Host:", 0u64, 4u64)
+    assert !valid_name(bytes, 3u64, 1u64)
+    assert has_ctl(bytes, 0u64, 7u64, true)
+    assert has_ctl("a\tb", 0u64, 3u64, false)
+    assert !has_ctl("a\tb", 0u64, 3u64, true)
+    assert has_ctl("a\rb", 0u64, 3u64, true)
+}

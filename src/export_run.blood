@@ -1,0 +1,576 @@
+namespace bloodbot
+
+// ---------------------------------------------------------------------------
+// Shareable Sanitized Run Replay Card (`bloodbot export-run <run-id|latest>`)
+// Fail-closed redaction strips secret tokens, cookies, vault markers, home
+// directory user paths, and private IPv4 addresses before emitting Markdown,
+// standalone HTML, or JSON.
+// ---------------------------------------------------------------------------
+
+@derive(std.Json, Eq, Show)
+pub struct RunReplayCard {
+    pub ok: bool = true
+    pub version: str = VERSION
+    pub run_id: str
+    pub trace_id: str = ""
+    pub thread_id: str = ""
+    pub agent_id: str = ""
+    pub agent_name: str = ""
+    pub provider: str = ""
+    pub model: str = ""
+    pub status: str = "ok"
+    pub duration_ms: i64 = 0
+    pub tool_count: i64 = 0
+    pub turns: i64 = 1
+    pub input_tokens: i64 = 0
+    pub output_tokens: i64 = 0
+    pub started_ms: i64 = 0
+    pub ended_ms: i64 = 0
+    pub prompt_summary: str = ""
+    pub summary: str = ""
+    pub error_summary: str = ""
+    pub tools: Vec<str> = []
+    pub redacted: bool = true
+}
+
+// ---------------------------------------------------------------------------
+// Fail-Closed Sanitization Pipeline
+// ---------------------------------------------------------------------------
+
+priv fn er_is_tok_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        || b == '_' || b == '-' || b == '.' || b == ':' || b == '+' || b == '/' || b == '='
+}
+
+priv fn er_is_path_user_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        || b == '_' || b == '-' || b == '.'
+}
+
+priv fn er_is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+priv fn er_match_at(s: str, pos: u64, needle: str) -> bool {
+    if pos + needle.len() > s.len() { return false }
+    let i: u64 = 0u64
+    while i < needle.len() {
+        if s.byte(pos + i) != needle.byte(i) { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn er_scrub_token_prefixes(s: str) -> str {
+    let prefixes: Vec<str> = [
+        "sk-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_",
+        "xoxb-", "xoxp-", "xoxa-", "xoxr-", "AKIA", "AIza",
+    ]
+    let out = std.text.Builder.new()
+    let i: u64 = 0u64
+    while i < s.len() {
+        let matched = false
+        for p in prefixes {
+            if er_match_at(s, i, p) {
+                let end = i + p.len()
+                while end < s.len() && er_is_tok_char(s.byte(end)) { end += 1u64 }
+                if end > i + p.len() {
+                    out.push_str("[REDACTED_TOKEN]")
+                    i = end
+                    matched = true
+                    break
+                }
+            }
+        }
+        if !matched {
+            let next = i + 1u64
+            while next < s.len() && !s.is_char_boundary(next) { next += 1u64 }
+            out.push_str(s[i..next])
+            i = next
+        }
+    }
+    out.finish()
+}
+
+priv fn er_next_char(s: str, i: u64) -> u64 {
+    let next = i + 1u64
+    while next < s.len() && !s.is_char_boundary(next) { next += 1u64 }
+    next
+}
+
+priv fn er_try_scrub_bearer(s: str, low: str, i: u64) -> Option<(u64, str)> {
+    if !er_match_at(low, i, "bearer ") { return .None }
+    let j = i + 7u64
+    while j < s.len() && (s.byte(j) == ' ' || s.byte(j) == '\t') { j += 1u64 }
+    let end = j
+    while end < s.len() && er_is_tok_char(s.byte(end)) { end += 1u64 }
+    if end > j { .Some((end, "Bearer [REDACTED]")) } else { .None }
+}
+
+priv fn er_try_scrub_cookie(s: str, low: str, i: u64) -> Option<(u64, str)> {
+    if er_match_at(low, i, "set-cookie:") || er_match_at(low, i, "cookie:") {
+        let end = i
+        while end < s.len() && s.byte(end) != '\n' && s.byte(end) != '\r' { end += 1u64 }
+        return .Some((end, "[REDACTED_COOKIE]"))
+    }
+    if er_match_at(low, i, "bb_session=") || er_match_at(low, i, "session_id=") {
+        let end = i
+        while end < s.len() && er_is_tok_char(s.byte(end)) { end += 1u64 }
+        return .Some((end, "[REDACTED_COOKIE]"))
+    }
+    .None
+}
+
+priv fn er_try_scrub_vault_blob(s: str, low: str, i: u64) -> Option<(u64, str)> {
+    if !er_match_at(low, i, "v2:") { return .None }
+    let end = i + 3u64
+    let colons: u64 = 0u64
+    while end < s.len() && er_is_tok_char(s.byte(end)) {
+        if s.byte(end) == ':' { colons += 1u64 }
+        end += 1u64
+    }
+    if colons >= 1u64 && end > i + 16u64 { .Some((end, "[REDACTED_VAULT]")) } else { .None }
+}
+
+priv fn er_try_scrub_sensitive_at(s: str, low: str, i: u64) -> Option<(u64, str)> {
+    if er_try_scrub_bearer(s, low, i) is .Some(r) { return .Some(r) }
+    if er_try_scrub_cookie(s, low, i) is .Some(r) { return .Some(r) }
+    er_try_scrub_vault_blob(s, low, i)
+}
+
+priv fn er_scrub_bearer_and_cookies(s: str) -> str {
+    let low = std.text.ascii_lower_str(s)
+    let out = std.text.Builder.new()
+    let i: u64 = 0u64
+    while i < s.len() {
+        if er_try_scrub_sensitive_at(s, low, i) is .Some((end, repl)) {
+            out.push_str(repl)
+            i = end
+            continue
+        }
+        let next = er_next_char(s, i)
+        out.push_str(s[i..next])
+        i = next
+    }
+    out.finish()
+}
+
+priv fn er_try_scrub_home_at(s: str, i: u64) -> Option<(u64, str)> {
+    let (hit_len, sep): (u64, u8) = if er_match_at(s, i, "/home/") { (6u64, '/') }
+        else if er_match_at(s, i, "/Users/") { (7u64, '/') }
+        else if er_match_at(s, i, "C:\\Users\\") { (9u64, '\\') }
+        else { return .None }
+    let j = i + hit_len
+    while j < s.len() && er_is_path_user_char(s.byte(j)) { j += 1u64 }
+    if j <= i + hit_len { return .None }
+    if j < s.len() && s.byte(j) == sep {
+        return .Some((j + 1u64, if sep == '/' { "<HOME>/" } else { "<HOME>\\" }))
+    }
+    .Some((j, "<HOME>"))
+}
+
+priv fn er_scrub_home_paths(s: str) -> str {
+    let out = std.text.Builder.new()
+    let i: u64 = 0u64
+    while i < s.len() {
+        if er_try_scrub_home_at(s, i) is .Some((end, repl)) {
+            out.push_str(repl)
+            i = end
+            continue
+        }
+        let next = er_next_char(s, i)
+        out.push_str(s[i..next])
+        i = next
+    }
+    out.finish()
+}
+
+priv fn er_parse_octet(s: str, pos: u64) -> Option<(u64, u64)> {
+    let i = pos
+    let val: u64 = 0u64
+    let digits: u64 = 0u64
+    while i < s.len() && digits < 3u64 && er_is_digit(s.byte(i)) {
+        val = val * 10u64 + (s.byte(i) - '0').to_u64()
+        i += 1u64
+        digits += 1u64
+    }
+    if digits == 0u64 || val > 255u64 { return .None }
+    .Some((val, i))
+}
+
+priv fn er_is_private_ipv4(a: u64, b: u64) -> bool {
+    a == 10u64 || a == 127u64
+        || (a == 192u64 && b == 168u64)
+        || (a == 172u64 && b >= 16u64 && b <= 31u64)
+        || (a == 100u64 && b >= 64u64 && b <= 127u64)
+}
+
+priv fn er_match_private_ipv4(s: str, pos: u64) -> Option<u64> {
+    if pos > 0u64 && (er_is_digit(s.byte(pos - 1u64)) || s.byte(pos - 1u64) == '.') { return .None }
+    let .Some((o1, p1)) = er_parse_octet(s, pos) else { return .None }
+    if p1 >= s.len() || s.byte(p1) != '.' { return .None }
+    let .Some((o2, p2)) = er_parse_octet(s, p1 + 1u64) else { return .None }
+    if p2 >= s.len() || s.byte(p2) != '.' { return .None }
+    let .Some((_, p3)) = er_parse_octet(s, p2 + 1u64) else { return .None }
+    if p3 >= s.len() || s.byte(p3) != '.' { return .None }
+    let .Some((_, p4)) = er_parse_octet(s, p3 + 1u64) else { return .None }
+    if p4 < s.len() && (er_is_digit(s.byte(p4)) || s.byte(p4) == '.') { return .None }
+    if !er_is_private_ipv4(o1, o2) { return .None }
+    .Some(p4)
+}
+
+priv fn er_scrub_private_ips(s: str) -> str {
+    let out = std.text.Builder.new()
+    let i: u64 = 0u64
+    while i < s.len() {
+        if er_is_digit(s.byte(i)) {
+            if er_match_private_ipv4(s, i) is .Some(end) {
+                out.push_str("[REDACTED_IP]")
+                i = end
+                continue
+            }
+        }
+        let next = i + 1u64
+        while next < s.len() && !s.is_char_boundary(next) { next += 1u64 }
+        out.push_str(s[i..next])
+        i = next
+    }
+    out.finish()
+}
+
+/// Fail-closed redaction for shareable run exports: runs core secret redactors,
+/// then strips prefixed tokens, Bearer/Cookie/vault markers, user home paths,
+/// and private IPv4 addresses.
+pub fn sanitize_export_text(raw: str) -> str {
+    if raw.is_empty() { return "" }
+    let s1 = redact_text(raw)
+    let s2 = er_scrub_token_prefixes(s1)
+    let s3 = er_scrub_bearer_and_cookies(s2)
+    let s4 = s3.replace(".vault.key", "[REDACTED_VAULT]")
+    let s5 = er_scrub_home_paths(s4)
+    er_scrub_private_ips(s5)
+}
+
+// ---------------------------------------------------------------------------
+// Load Run & Assemble Sanitized Replay Card
+// ---------------------------------------------------------------------------
+
+priv fn er_find_usage_by_trace(mut db: bsqlite.Database, trace_id: str) -> Option<UsageEvent> needs { std.sys.Fs } {
+    if trace_id.is_empty() { return .None }
+    match try db.query_params(
+        "SELECT id, agent_id, thread_id, trace_id, provider, model, input_tokens, cached_tokens, output_tokens, duration_ms, turns, status, created_ms FROM bb_usage_events WHERE trace_id = ? ORDER BY created_ms DESC LIMIT 1",
+        [sql_text(trace_id)],
+    ) {
+        .Ok(rs) => if rs.rows.is_empty() { .None } else { .Some(store_decode_usage(rs.rows[0u64])) }
+        .Err(_) => .None
+    }
+}
+
+priv fn er_assistant_summary_for_trace(mut db: bsqlite.Database, trace_id: str) -> (str, str) needs { std.sys.Fs } {
+    if trace_id.is_empty() { return ("", "") }
+    let prompt_s = ""
+    let reply_s = ""
+    match try db.query_params(
+        "SELECT role, content FROM bb_messages WHERE trace_id = ? ORDER BY created_ms ASC",
+        [sql_text(trace_id)],
+    ) {
+        .Ok(rs) => {
+            for row in rs.rows {
+                let role = row_str(row, 0u64)
+                let content = row_str(row, 1u64)
+                if role == "user" && prompt_s.is_empty() { prompt_s = content }
+                else if role == "assistant" { reply_s = content }
+            }
+        }
+        .Err(_) => {}
+    }
+    (prompt_s, reply_s)
+}
+
+priv fn er_push_unique_tool(mut tools: Vec<str>, raw_name: str) {
+    let clean = sanitize_export_text(raw_name)
+    if clean.is_empty() { return }
+    for t in tools { if t == clean { return } }
+    tools.push(clean)
+}
+
+priv fn er_collect_tools(mut db: bsqlite.Database, trace_id: str) -> (i64, Vec<str>, i64, str, str) needs { std.sys.Fs } {
+    if trace_id.is_empty() { return (0i64, [], 0i64, "", "") }
+    let spans = try { list_traces(mut db, trace_id, "", 200i64)? } catch { _ => [] }
+    let tools: Vec<str> = []
+    let tool_count: i64 = 0i64
+    let dur: i64 = 0i64
+    let out_prev = ""
+    let err_prev = ""
+    for sp in spans {
+        if sp.kind == "tool" {
+            tool_count += 1i64
+            er_push_unique_tool(mut tools, sp.name)
+        } else if sp.kind == "turn" {
+            if sp.duration_ms > dur { dur = sp.duration_ms }
+            if out_prev.is_empty() { out_prev = sp.output_preview.clone() }
+            if err_prev.is_empty() { err_prev = sp.error_msg.clone() }
+        }
+    }
+    (tool_count, tools, dur, out_prev, err_prev)
+}
+
+priv fn er_agent_meta(mut db: bsqlite.Database, agent_id: str) -> (str, str, str) needs { std.sys.Fs } {
+    if agent_id.is_empty() { return ("", "", "") }
+    match try get_agent(mut db, agent_id) {
+        .Ok(.Some(ag)) => (ag.name.clone(), ag.provider.clone(), ag.model.clone())
+        _ => ("", "", "")
+    }
+}
+
+priv fn er_from_active_run(mut db: bsqlite.Database, run: ActiveRun) -> RunReplayCard needs { std.sys.Fs } {
+    let (ag_name, ag_prov, ag_model) = er_agent_meta(mut db, run.agent_id)
+    let usg = er_find_usage_by_trace(mut db, run.trace_id)
+    let (tool_count, tools, span_dur, span_out, span_err) = er_collect_tools(mut db, run.trace_id)
+    let (msg_prompt, msg_reply) = er_assistant_summary_for_trace(mut db, run.trace_id)
+
+    let prov = ag_prov
+    let model = ag_model
+    let dur = if run.ended_ms > run.started_ms { run.ended_ms - run.started_ms } else { span_dur }
+    let in_tok: i64 = 0i64
+    let out_tok: i64 = 0i64
+    let turns: i64 = 1i64
+    if usg is .Some(u) {
+        if !u.provider.is_empty() { prov = u.provider.clone() }
+        if !u.model.is_empty() { model = u.model.clone() }
+        if u.duration_ms > 0i64 { dur = u.duration_ms }
+        in_tok = u.input_tokens
+        out_tok = u.output_tokens
+        turns = if u.turns > 0i64 { u.turns } else { 1i64 }
+    }
+    let raw_prompt = if !run.prompt.is_empty() { run.prompt.clone() } else { msg_prompt }
+    let raw_summary = if !run.reply_preview.is_empty() { run.reply_preview.clone() } else if !msg_reply.is_empty() { msg_reply } else { span_out }
+    let raw_err = if !run.error_msg.is_empty() { run.error_msg.clone() } else { span_err }
+
+    RunReplayCard {
+        ok: true,
+        version: VERSION,
+        run_id: sanitize_export_text(run.id),
+        trace_id: sanitize_export_text(run.trace_id),
+        thread_id: sanitize_export_text(run.thread_id),
+        agent_id: sanitize_export_text(run.agent_id),
+        agent_name: sanitize_export_text(if ag_name.is_empty() { run.agent_id } else { ag_name }),
+        provider: sanitize_export_text(prov),
+        model: sanitize_export_text(if model.is_empty() { prov } else { model }),
+        status: sanitize_export_text(run.status),
+        duration_ms: dur,
+        tool_count: tool_count,
+        turns: turns,
+        input_tokens: in_tok,
+        output_tokens: out_tok,
+        started_ms: run.started_ms,
+        ended_ms: run.ended_ms,
+        prompt_summary: truncate_preview(sanitize_export_text(raw_prompt), 320u64),
+        summary: truncate_preview(sanitize_export_text(raw_summary), 800u64),
+        error_summary: truncate_preview(sanitize_export_text(raw_err), 320u64),
+        tools: tools,
+        redacted: true,
+    }
+}
+
+priv fn er_from_usage_event(mut db: bsqlite.Database, u: UsageEvent) -> RunReplayCard needs { std.sys.Fs } {
+    let (ag_name, _, ag_model) = er_agent_meta(mut db, u.agent_id)
+    let (tool_count, tools, span_dur, span_out, span_err) = er_collect_tools(mut db, u.trace_id)
+    let (msg_prompt, msg_reply) = er_assistant_summary_for_trace(mut db, u.trace_id)
+    let model = if !u.model.is_empty() { u.model.clone() } else if !ag_model.is_empty() { ag_model } else { u.provider.clone() }
+    let summary = if !msg_reply.is_empty() { msg_reply } else { span_out }
+    let rid = if !u.trace_id.is_empty() { u.trace_id.clone() } else { u.id.clone() }
+    let dur = if u.duration_ms > 0i64 { u.duration_ms } else { span_dur }
+
+    RunReplayCard {
+        ok: true,
+        version: VERSION,
+        run_id: sanitize_export_text(rid),
+        trace_id: sanitize_export_text(u.trace_id),
+        thread_id: sanitize_export_text(u.thread_id),
+        agent_id: sanitize_export_text(u.agent_id),
+        agent_name: sanitize_export_text(if ag_name.is_empty() { u.agent_id } else { ag_name }),
+        provider: sanitize_export_text(u.provider),
+        model: sanitize_export_text(model),
+        status: sanitize_export_text(u.status),
+        duration_ms: dur,
+        tool_count: tool_count,
+        turns: if u.turns > 0i64 { u.turns } else { 1i64 },
+        input_tokens: u.input_tokens,
+        output_tokens: u.output_tokens,
+        started_ms: u.created_ms,
+        ended_ms: u.created_ms + dur,
+        prompt_summary: truncate_preview(sanitize_export_text(msg_prompt), 320u64),
+        summary: truncate_preview(sanitize_export_text(summary), 800u64),
+        error_summary: truncate_preview(sanitize_export_text(span_err), 320u64),
+        tools: tools,
+        redacted: true,
+    }
+}
+
+/// Loads `<run-id>` (or `latest`) from SQLite and returns a sanitized `RunReplayCard`.
+pub fn build_run_replay_card(mut db: bsqlite.Database, run_key: str) -> Result<RunReplayCard, str> needs { std.sys.Fs } {
+    let key = run_key.trim()
+    if key.is_empty() { return .Err("missing required argument: <run-id|latest>") }
+    if std.text.ascii_lower_str(key) == "latest" {
+        let runs = try { list_active_runs(mut db, "", "", 1i64)? } catch { _ => [] }
+        if !runs.is_empty() { return .Ok(er_from_active_run(mut db, runs[0u64])) }
+        let usg = try { list_usage(mut db, 1i64)? } catch { _ => [] }
+        if !usg.is_empty() { return .Ok(er_from_usage_event(mut db, usg[0u64])) }
+        return .Err("no runs found in database")
+    }
+    match try get_active_run(mut db, key) {
+        .Ok(.Some(r)) => return .Ok(er_from_active_run(mut db, r))
+        _ => {}
+    }
+    if er_find_usage_by_trace(mut db, key) is .Some(u) {
+        return .Ok(er_from_usage_event(mut db, u))
+    }
+    .Err("run not found: ${key}")
+}
+
+// ---------------------------------------------------------------------------
+// Output Renderers: Markdown, Standalone HTML (Escaped), JSON
+// ---------------------------------------------------------------------------
+
+priv fn er_escape_html(s: str) -> str {
+    let out = std.text.Builder.new()
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '&' { out.push_str("&amp;"); i += 1u64 }
+        else if b == '<' { out.push_str("&lt;"); i += 1u64 }
+        else if b == '>' { out.push_str("&gt;"); i += 1u64 }
+        else if b == '"' { out.push_str("&quot;"); i += 1u64 }
+        else if b == '\'' { out.push_str("&#39;"); i += 1u64 }
+        else {
+            let next = i + 1u64
+            while next < s.len() && !s.is_char_boundary(next) { next += 1u64 }
+            out.push_str(s[i..next])
+            i = next
+        }
+    }
+    out.finish()
+}
+
+pub fn render_replay_markdown(card: RunReplayCard) -> str {
+    let tools_line = if card.tools.is_empty() { "none" } else { std.text.join(card.tools, ", ") }
+    let b = std.text.Builder.new()
+    b.push_str("# BloodBot Run Replay Card\n\n")
+    b.push_str("| Field | Value |\n|---|---|\n")
+    b.push_str("| Run ID | `${card.run_id}` |\n")
+    b.push_str("| Agent | `${card.agent_name}` (`${card.agent_id}`) |\n")
+    b.push_str("| Model | `${card.model}` (${card.provider}) |\n")
+    b.push_str("| Status | **${card.status}** |\n")
+    b.push_str("| Duration | ${std.text.show(card.duration_ms)} ms |\n")
+    b.push_str("| Tool Calls | ${std.text.show(card.tool_count)} (${tools_line}) |\n")
+    b.push_str("| Tokens | ${std.text.show(card.input_tokens)} in / ${std.text.show(card.output_tokens)} out |\n")
+    b.push_str("| Sanitized | `true` (secrets, cookies, vault markers, home paths, private IPs stripped) |\n\n")
+    if !card.prompt_summary.is_empty() {
+        b.push_str("## Prompt\n\n${card.prompt_summary}\n\n")
+    }
+    if !card.summary.is_empty() {
+        b.push_str("## Summary\n\n${card.summary}\n\n")
+    }
+    if !card.error_summary.is_empty() {
+        b.push_str("## Error\n\n${card.error_summary}\n\n")
+    }
+    b.push_str("_Generated by bloodbot v${card.version}_\n")
+    b.finish()
+}
+
+pub fn render_replay_html(card: RunReplayCard) -> str {
+    let tools_str = if card.tools.is_empty() { "none" } else { std.text.join(card.tools, ", ") }
+    let rid = er_escape_html(card.run_id)
+    let ag = er_escape_html(card.agent_name)
+    let model = er_escape_html(card.model)
+    let prov = er_escape_html(card.provider)
+    let status = er_escape_html(card.status)
+    let prompt = er_escape_html(card.prompt_summary)
+    let summary = er_escape_html(card.summary)
+    let err = er_escape_html(card.error_summary)
+    let tools = er_escape_html(tools_str)
+    let ver = er_escape_html(card.version)
+
+    let err_block = if err.is_empty() { "" } else { "<section><h2>Error</h2><pre>${err}</pre></section>" }
+    """
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>BloodBot Run Replay · ${rid}</title>
+<style>
+:root{--bg:#0d0e11;--card:#15171c;--bd:#272a33;--tx:#f4f4f5;--mut:#9ca3af;--acc:#dc1f3a;--ok:#10b981;}
+@media(prefers-color-scheme:light){:root{--bg:#f8f9fb;--card:#ffffff;--bd:#e5e7eb;--tx:#111827;--mut:#4b5563;--acc:#c81e37;--ok:#047857;}}
+body{margin:0;padding:24px;background:var(--bg);color:var(--tx);font:14px/1.5 ui-sans-serif,system-ui,-apple-system,sans-serif;}
+.card{max-width:720px;margin:0 auto;background:var(--card);border:1px solid var(--bd);border-radius:14px;padding:20px 24px;}
+.hdr{display:flex;justify-content:space-between;align-items:center;gap:12px;border-bottom:1px solid var(--bd);padding-bottom:12px;margin-bottom:14px;}
+.badge{background:var(--acc);color:#fff;padding:3px 10px;border-radius:99px;font:600 12px ui-monospace,monospace;}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px;margin-bottom:16px;}
+.stat{border:1px solid var(--bd);border-radius:10px;padding:10px 12px;}
+.k{color:var(--mut);font-size:11px;text-transform:uppercase;letter-spacing:.05em;}
+.v{font:600 14px ui-monospace,monospace;margin-top:2px;word-break:break-word;}
+pre{background:var(--bg);border:1px solid var(--bd);border-radius:10px;padding:12px;white-space:pre-wrap;word-break:break-word;font:12.5px/1.5 ui-monospace,monospace;}
+.foot{margin-top:14px;color:var(--mut);font-size:12px;display:flex;justify-content:space-between;}
+</style>
+</head>
+<body>
+<article class="card">
+  <header class="hdr">
+    <div><strong>bloodbot</strong> · Run Replay <code>${rid}</code></div>
+    <span class="badge">${status}</span>
+  </header>
+  <div class="grid">
+    <div class="stat"><div class="k">Agent</div><div class="v">${ag}</div></div>
+    <div class="stat"><div class="k">Model</div><div class="v">${model} (${prov})</div></div>
+    <div class="stat"><div class="k">Duration</div><div class="v">${std.text.show(card.duration_ms)} ms</div></div>
+    <div class="stat"><div class="k">Tool Calls</div><div class="v">${std.text.show(card.tool_count)}</div></div>
+  </div>
+  <section><h2>Tools</h2><pre>${tools}</pre></section>
+  <section><h2>Prompt</h2><pre>${prompt}</pre></section>
+  <section><h2>Summary</h2><pre>${summary}</pre></section>
+  ${err_block}
+  <footer class="foot"><span>Sanitized export · secrets, cookies, home paths &amp; private IPs stripped</span><span>bloodbot v${ver}</span></footer>
+</article>
+</body>
+</html>
+"""
+}
+
+pub fn render_replay_json(card: RunReplayCard) -> str {
+    std.json.encode(card)
+}
+
+pub fn cmd_export_run(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    let pos = positional_args(opts.rest, 1u64)
+    if pos.is_empty() {
+        write_stderr("usage: bloodbot export-run <run-id|latest> [--format markdown|html|json]")
+        return 2u8
+    }
+    let fmt = if opts.json { "json" } else { std.text.ascii_lower_str(flag_str(opts.rest, "--format", "markdown").trim()) }
+    if fmt != "markdown" && fmt != "md" && fmt != "html" && fmt != "json" {
+        write_stderr("export-run: unsupported format '${fmt}' (choose markdown, html, or json)")
+        return 2u8
+    }
+    let db = match move ce_open_ro_busy(opts.db_path) {
+        .Ok(d) => move d
+        .Err(e) => { write_stderr("export-run: could not open database ${opts.db_path}: ${e}"); return 1u8 }
+    }
+    defer bsqlite.Database.close(move db)
+
+    match build_run_replay_card(mut db, pos[0u64]) {
+        .Err(msg) => {
+            write_stderr("export-run: ${msg}")
+            1u8
+        }
+        .Ok(card) => {
+            if fmt == "json" {
+                write_stdout("${render_replay_json(card)}\n")
+            } else if fmt == "html" {
+                write_stdout(render_replay_html(card))
+            } else {
+                write_stdout(render_replay_markdown(card))
+            }
+            0u8
+        }
+    }
+}

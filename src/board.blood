@@ -101,48 +101,23 @@ pub fn board_open(mut db: bsqlite.Database, task: BoardTask) -> BoardTask needs 
 }
 
 pub fn board_claim(mut db: bsqlite.Database, task_id: str, owner: str, ts: i64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    let params: Vec<bsqlite.OwnedVal> = [
-        sql_text(owner),
-        sql_int(ts),
-        sql_text(task_id),
-    ]
-    let own_tx = !db.is_in_transaction() && (try { let _ = db.exec("BEGIN IMMEDIATE")?; true } catch { _ => false })
-    let res = try db.exec_params("UPDATE bb_board_tasks SET owner = ?, status = 'in_progress', updated_ms = ? WHERE id = ? AND status != 'done'", params)
-    if res is .Ok(n) && n > 0i64 { fts_tri_sync_quiet(mut db, "board") }
-    if own_tx { let _end = try db.exec(if res.is_ok() { "COMMIT" } else { "ROLLBACK" }) }
-    res? > 0i64
-}
-
-priv fn board_next_open_for_owner(mut db: bsqlite.Database, owner: str) -> Option<(str, i64, i64, i64)> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rs = db.query_params(
-        "SELECT id, priority, created_ms, rowid FROM bb_board_tasks WHERE status = 'open' AND owner = ? ORDER BY priority DESC, created_ms ASC LIMIT 1",
-        [sql_text(owner)],
-    )?
-    if rs.rows.is_empty() { return .None }
-    let r = rs.rows[0u64]
-    .Some((row_str(r, 0u64), row_i64(r, 1u64), row_i64(r, 2u64), row_i64(r, 3u64)))
-}
-
-priv fn board_claim_better(a: (str, i64, i64, i64), b: (str, i64, i64, i64)) -> bool {
-    if a.1 != b.1 { return a.1 > b.1 }
-    if a.2 != b.2 { return a.2 < b.2 }
-    a.3 < b.3
+    if owner.trim().is_empty() { return false }
+    let own_tx = !db.is_in_transaction()
+    if own_tx { let _ = db.exec("BEGIN IMMEDIATE")? }
+    let result = try bloodbot.queue.acquire(mut db, task_id, owner, ts)
+    if result is .Ok(true) { fts_tri_sync_quiet(mut db, "board") }
+    if own_tx {
+        let end = try db.exec(if result.is_ok() { "COMMIT" } else { "ROLLBACK" })
+        if end.is_err() && db.is_in_transaction() { let _ = try db.exec("ROLLBACK") }
+        let _ = end?
+    }
+    result?
 }
 
 pub fn board_next_claim(mut db: bsqlite.Database, owner: str, ts: i64) -> Option<BoardTask> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let best = board_next_open_for_owner(mut db, "")?
-    if !owner.is_empty() {
-        if board_next_open_for_owner(mut db, owner)? is .Some(owned) {
-            best = match best {
-                .None => .Some(owned)
-                .Some(unowned) => if board_claim_better(owned, unowned) { .Some(owned) } else { .Some(unowned) }
-            }
-        }
-    }
-    let .Some(winner) = best else { return .None }
-    let claimed = board_claim(mut db, winner.0, owner, ts)?
-    if !claimed { return .None }
-    board_get(mut db, winner.0)?
+    let .Some(task_id) = bloodbot.queue.candidate(mut db, owner)? else { return .None }
+    if !board_claim(mut db, task_id, owner, ts)? { return .None }
+    board_get(mut db, task_id)?
 }
 
 pub fn board_done(mut db: bsqlite.Database, task_id: str, result: str, proof_ref: str, what_changed: str, unchecked: str, lesson: str, speed_note: str, ts: i64) -> Result<bool, str> needs { std.sys.Fs } fails { bsqlite.Error } {

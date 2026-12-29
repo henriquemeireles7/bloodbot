@@ -84,7 +84,9 @@ priv fn ce_help_entries() -> Vec<(str, str)> {
         ("mcp", "usage: bloodbot mcp <list|add|enable|disable|delete> [args] [--args '[]'] [--env-keys '[]'] [--scope global] [--json]\n  Manage external MCP servers merged into mcp-config.json.\n  example: bloodbot mcp list --json\n"),
         ("companion", "usage: bloodbot companion <serve|plist|list|add|delete|run> [args] [--host H] [--port 7778] [--token TOK] [--workspace DIR] [--json]\n  Run or manage remote companion nodes (alias: companions).\n  example: bloodbot companion list --json\n"),
         ("companion-plist", "usage: bloodbot companion-plist [--host H] [--port 7778] [--bin PATH] [--workspace DIR] [--allow-computer-use] [--out FILE]\n  Render a macOS LaunchAgent plist for the companion daemon.\n  example: bloodbot companion-plist --out ~/Library/LaunchAgents/com.bloodbot.companion.plist\n"),
-        ("template", "usage: bloodbot template <list|apply> [solo-founder|app-studio|repo-maintainer] [--workspace DIR] [--dry-run] [--json]\n  List or apply starter multi-agent team templates (alias: templates).\n  example: bloodbot template list --json\n"),
+        ("template", "usage: bloodbot templates <list|show|apply> [id] [--dry-run] [--apply] [--workspace DIR] [--provider P] [--json]\n  List, inspect, or apply real Blood infrastructure dogfood templates (dry-run by default; pass --apply to seed SQLite).\n  example: bloodbot templates list --json\n"),
+        ("export-run", "usage: bloodbot export-run <run-id|latest> [--format markdown|html|json] [--db PATH] [--json]\n  Export a sanitized, shareable run replay card (strips secrets, cookies, vault markers, home paths, and private IPs).\n  example: bloodbot export-run latest --format markdown\n"),
+        ("completions", "usage: bloodbot completions <bash|zsh|fish>\n  Print shell completion script for bash, zsh, or fish.\n  example: bloodbot completions zsh > _bloodbot\n"),
         ("crm-wake", "usage: bloodbot crm-wake --json <payload> [--dry-run]\n  Evaluate or process a CRM wake event with the Four-Stops guard.\n  example: bloodbot crm-wake --json '{\"event\":\"lead\"}' --dry-run\n"),
         ("browser", "usage: bloodbot browser <status|fetch> [url] [--json]\n  Check blood-browser availability or fetch a page as markdown.\n  example: bloodbot browser status\n"),
         ("gate", "usage: bloodbot gate <check|run> [args] [--repo DIR] [--json]\n  Run local clot/gate verification checks.\n  example: bloodbot gate check\n"),
@@ -129,7 +131,7 @@ pub fn canonical_cli_cmd(raw: str) -> str {
     raw.clone()
 }
 
-priv const CE_VALID_CMDS_CSV: str = "help,version,init,status,doctor,serve,auth-hash,service,open,app,update,agent,thread,chat,spawn,runs,board,jobs,usage,traces,tables,memories,skills,routines,approvals,mailbox,channel,vault,mcp,companion,companion-plist,template,crm-wake,browser,gate,policy,mcp-bridge,migrate-openbot,hooks,fleet,providers,hub"
+priv const CE_VALID_CMDS_CSV: str = "help,version,init,status,doctor,serve,auth-hash,service,open,app,update,agent,thread,chat,spawn,runs,board,jobs,usage,traces,tables,memories,skills,routines,approvals,mailbox,channel,vault,mcp,companion,companion-plist,template,templates,export-run,completions,crm-wake,browser,gate,policy,mcp-bridge,migrate-openbot,hooks,fleet,providers,hub"
 priv const CE_MAX_CMD_LEN: u64 = 15u64
 
 priv fn ce_min3(a: u64, b: u64, c: u64) -> u64 {
@@ -284,8 +286,10 @@ pub fn cmd_status(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.
     if opts.json {
         write_stdout("${std.json.encode(diag)}\n")
     } else {
+        let uc = cli_use_color()
+        let hdr = cli_style("BloodBot Status v${diag.version}", "1;31", uc)
         write_stdout("""
-BloodBot Status v${diag.version}
+${hdr}
   DB:         ${diag.db_path} (${std.text.show(diag.db_bytes)} B, WAL ${std.text.show(diag.wal_bytes)} B)
   Agents:     ${std.text.show(diag.agents_total)} total (${std.text.show(diag.agents_paused)} paused)
   Threads:    ${std.text.show(diag.threads_total)}  Active runs: ${std.text.show(diag.active_runs)}

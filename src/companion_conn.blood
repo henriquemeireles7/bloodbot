@@ -76,7 +76,7 @@ priv fn comp_read_once(fd: std.os.Fd, mut st: ConnReadBuf, now: i64) -> Option<C
             return .Some(.Error(comp_resp_err(400u16, "malformed HTTP request")))
         }
         .Ok(_) => {
-            if !st.reading { st.reading = true; st.deadline_ms = now + HTTP_READ_TIMEOUT_MS }
+            conn_start_read(mut st, now)
             if !st.have_headers {
                 if comp_try_headers(fd, mut st, prev_len) is .Some(err) { return .Some(.Error(err)) }
             }
@@ -86,13 +86,11 @@ priv fn comp_read_once(fd: std.os.Fd, mut st: ConnReadBuf, now: i64) -> Option<C
             .None
         }
         .Err(std.sys.IoError { kind, .. }) => {
-            if kind is .WouldBlock {
-                if st.reading && now >= st.deadline_ms {
-                    return .Some(.Error(comp_resp_err(408u16, "request read timed out")))
-                }
-                return .Some(.NeedMore)
+            if !(kind is .WouldBlock) { return .Some(.Closed) }
+            if st.reading && now >= st.deadline_ms {
+                return .Some(.Error(comp_resp_err(408u16, "request read timed out")))
             }
-            .Some(.Closed)
+            .Some(.NeedMore)
         }
     }
 }

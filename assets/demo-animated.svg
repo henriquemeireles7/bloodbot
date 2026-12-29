@@ -1,0 +1,152 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 500" width="920" height="500" role="img" aria-label="bloodbot CLI templates, Mission Control 5-column Kanban board, and sanitized export-run demo">
+  <style>
+    :root {
+      --bg: #0b0c10;
+      --panel: #13151b;
+      --panel2: #191c24;
+      --bd: #282c38;
+      --tx: #f4f4f5;
+      --mut: #9ca3af;
+      --acc: #dc1f3a;
+      --ok: #10b981;
+      --warn: #f59e0b;
+      --info: #38bdf8;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+    }
+    @media (prefers-color-scheme: light) {
+      :root {
+        --bg: #f3f5f8;
+        --panel: #ffffff;
+        --panel2: #f8fafc;
+        --bd: #d6dce5;
+        --tx: #111827;
+        --mut: #4b5563;
+        --acc: #c81e37;
+        --ok: #059669;
+        --warn: #d97706;
+        --info: #0284c7;
+      }
+    }
+    .bg { fill: var(--bg); }
+    .panel { fill: var(--panel); stroke: var(--bd); stroke-width: 1.5; }
+    .panel2 { fill: var(--panel2); stroke: var(--bd); stroke-width: 1; }
+    .tx { fill: var(--tx); font-family: var(--sans); }
+    .mut { fill: var(--mut); font-family: var(--sans); }
+    .mono { fill: var(--tx); font-family: var(--mono); }
+    .mono-mut { fill: var(--mut); font-family: var(--mono); }
+    .mono-acc { fill: var(--acc); font-family: var(--mono); font-weight: 700; }
+    .mono-ok { fill: var(--ok); font-family: var(--mono); font-weight: 700; }
+    .mono-info { fill: var(--info); font-family: var(--mono); }
+
+    @keyframes fadeStep1 { 0%, 6% { opacity: 0; } 10%, 100% { opacity: 1; } }
+    @keyframes fadeStep2 { 0%, 28% { opacity: 0; } 33%, 100% { opacity: 1; } }
+    @keyframes fadeStep3 { 0%, 56% { opacity: 0; } 61%, 100% { opacity: 1; } }
+    @keyframes fadeStep4 { 0%, 74% { opacity: 0; } 79%, 100% { opacity: 1; } }
+    @keyframes kanbanSlide {
+      0%, 22% { transform: translate(0px, 0px); }
+      32%, 48% { transform: translate(168px, 0px); }
+      58%, 72% { transform: translate(336px, 0px); }
+      82%, 100% { transform: translate(672px, 0px); }
+    }
+    @keyframes pulseDot {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.35; }
+    }
+
+    .s1 { animation: fadeStep1 10s infinite; }
+    .s2 { animation: fadeStep2 10s infinite; }
+    .s3 { animation: fadeStep3 10s infinite; }
+    .s4 { animation: fadeStep4 10s infinite; }
+    .live-card { animation: kanbanSlide 10s cubic-bezier(0.22, 1, 0.36, 1) infinite; }
+    .pulse { animation: pulseDot 1.6s ease-in-out infinite; }
+  </style>
+
+  <!-- Outer Canvas -->
+  <rect class="bg" x="0" y="0" width="920" height="500" rx="16"/>
+
+  <!-- Top Bar -->
+  <rect class="panel" x="16" y="14" width="888" height="44" rx="10"/>
+  <circle cx="36" cy="36" r="5" fill="#dc1f3a"/>
+  <circle cx="52" cy="36" r="5" fill="#f59e0b"/>
+  <circle cx="68" cy="36" r="5" fill="#10b981"/>
+  <text class="mono" x="88" y="40" font-size="13" font-weight="700">blood<tspan fill="#dc1f3a">bot</tspan> v0.6.0 · Mission Control &amp; Real Blood Infra Templates</text>
+  <circle class="pulse" cx="766" cy="36" r="4.5" fill="#10b981"/>
+  <text class="mono-mut" x="778" y="40" font-size="11.5">127.0.0.1:7777</text>
+
+  <!-- Left/Top CLI Terminal Panel -->
+  <rect class="panel" x="16" y="70" width="888" height="176" rx="10"/>
+  <text class="mono-mut" x="30" y="90" font-size="11">TERMINAL · ZERO API KEYS · SUBSCRIPTION-NATIVE</text>
+
+  <!-- Step 1: templates list -->
+  <g class="s1">
+    <text class="mono" x="30" y="112" font-size="12.5"><tspan class="mono-acc">$</tspan> bloodbot templates list</text>
+    <text class="mono-info" x="44" y="130" font-size="11.5">clot-ci-guard             <tspan class="mono-mut">[clot]        clot check, clot secrets, clot fix --dry-run</tspan></text>
+    <text class="mono-info" x="44" y="146" font-size="11.5">bloodserver-fleet-health  <tspan class="mono-mut">[bloodserver] bloodserver doctor --json &amp; demo --json</tspan></text>
+    <text class="mono-info" x="44" y="162" font-size="11.5">freewill-decision-stage   <tspan class="mono-mut">[freewill]    /api/decisions/feed + Four-Stops guard</tspan></text>
+    <text class="mono-info" x="44" y="178" font-size="11.5">spine-app-builder         <tspan class="mono-mut">[spine]       bloodui (bui-onboard) + bloodflows + blood test</tspan></text>
+    <text class="mono-info" x="44" y="194" font-size="11.5">oss-release-readiness     <tspan class="mono-mut">[oss-gate]    clot secrets + Apache-2.0/AGPL-3.0 + SKILL.md</tspan></text>
+  </g>
+
+  <!-- Step 2: bloodbot open -->
+  <g class="s2">
+    <text class="mono" x="486" y="112" font-size="12.5"><tspan class="mono-acc">$</tspan> bloodbot open</text>
+    <text class="mono-ok" x="500" y="130" font-size="11.5">✓ Mission Control ready on http://127.0.0.1:7777</text>
+  </g>
+
+  <!-- Step 4: export-run -->
+  <g class="s4">
+    <text class="mono" x="486" y="156" font-size="12.5"><tspan class="mono-acc">$</tspan> bloodbot export-run latest --format markdown</text>
+    <text class="mono-ok" x="500" y="174" font-size="11.5">✓ Sanitized replay card exported (secrets, cookies,</text>
+    <text class="mono-mut" x="500" y="190" font-size="11.5">  vault markers, home paths &amp; private IPs stripped)</text>
+    <rect x="500" y="202" width="380" height="30" rx="6" class="panel2"/>
+    <text class="mono" x="512" y="221" font-size="11">run_9f3a · ClotGuard · 3 tools · 420 ms · <tspan class="mono-ok">redacted: true</tspan></text>
+  </g>
+
+  <!-- Bottom Mission Control 5-Column Kanban Board -->
+  <rect class="panel" x="16" y="258" width="888" height="226" rx="10"/>
+  <text class="tx" x="30" y="280" font-size="13" font-weight="700">Mission Control · Live 5-Column Kanban Board</text>
+  <text class="mono-mut" x="706" y="280" font-size="11">GET /api/templates · SSE live</text>
+
+  <!-- 5 Columns -->
+  <g transform="translate(30, 294)">
+    <!-- Col 1: to-do -->
+    <rect class="panel2" x="0" y="0" width="156" height="174" rx="8"/>
+    <text class="mono-mut" x="12" y="20" font-size="11" font-weight="700">TO-DO</text>
+    <!-- Col 2: working -->
+    <rect class="panel2" x="168" y="0" width="156" height="174" rx="8"/>
+    <text class="mono-info" x="180" y="20" font-size="11" font-weight="700">WORKING</text>
+    <!-- Col 3: improving -->
+    <rect class="panel2" x="336" y="0" width="156" height="174" rx="8"/>
+    <text class="mono" x="348" y="20" font-size="11" font-weight="700" fill="#f59e0b">IMPROVING</text>
+    <!-- Col 4: blocked -->
+    <rect class="panel2" x="504" y="0" width="156" height="174" rx="8"/>
+    <text class="mono-acc" x="516" y="20" font-size="11" font-weight="700">BLOCKED</text>
+    <rect class="panel" x="514" y="34" width="136" height="58" rx="7"/>
+    <text class="tx" x="524" y="53" font-size="11" font-weight="600">Four-Stops Gate</text>
+    <text class="mono-mut" x="524" y="70" font-size="10">DecisionStage</text>
+    <text class="mono-acc" x="524" y="84" font-size="9.5">awaiting approval</text>
+
+    <!-- Col 5: done -->
+    <rect class="panel2" x="672" y="0" width="156" height="174" rx="8"/>
+    <text class="mono-ok" x="684" y="20" font-size="11" font-weight="700">DONE</text>
+    <rect class="panel" x="682" y="106" width="136" height="56" rx="7"/>
+    <text class="tx" x="692" y="124" font-size="11" font-weight="600">Fleet Disk Audit</text>
+    <text class="mono-mut" x="692" y="140" font-size="10">FleetWatch · 0 err</text>
+    <text class="mono-ok" x="692" y="154" font-size="9.5">bloodserver ok</text>
+
+    <!-- Animated Card progressing to-do -> working -> improving -> done -->
+    <g class="live-card">
+      <rect x="10" y="34" width="136" height="64" rx="7" fill="var(--panel)" stroke="#dc1f3a" stroke-width="1.6"/>
+      <text class="tx" x="20" y="53" font-size="11.5" font-weight="700">clot-ci-guard</text>
+      <text class="mono-mut" x="20" y="69" font-size="10">clot check + secrets</text>
+      <text class="mono-ok" x="20" y="86" font-size="9.5">0 findings · 420 ms</text>
+    </g>
+
+    <!-- Static waiting card -->
+    <rect class="panel" x="10" y="106" width="136" height="56" rx="7"/>
+    <text class="tx" x="20" y="124" font-size="11" font-weight="600">oss-release-gate</text>
+    <text class="mono-mut" x="20" y="140" font-size="10">Apache-2.0 parity</text>
+    <text class="mono-info" x="20" y="154" font-size="9.5">dry-run ready</text>
+  </g>
+</svg>
