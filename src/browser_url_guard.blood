@@ -3,184 +3,183 @@ namespace bloodbot
 // Strict URL authority parsing, IPv6 canonicalization, and SSRF validation
 // shared by the pure-Blood HTTP browser engine and Chromium CDP driver.
 
+@inline
 priv fn br_ascii_lo(b: u8) -> u8 {
     if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
 }
 
 priv fn br_scheme_len(u: str) -> u64 {
-    if u.len() < 8u64 { return 0u64 }
-    if br_ascii_lo(u.byte(0u64)) != 'h' || br_ascii_lo(u.byte(1u64)) != 't' || br_ascii_lo(u.byte(2u64)) != 't' || br_ascii_lo(u.byte(3u64)) != 'p' {
+    let bs: [u8] = u
+    let n = bs.len
+    if n < 8u64 { return 0u64 }
+    if br_ascii_lo(bs[0u64]) != 'h' || br_ascii_lo(bs[1u64]) != 't' || br_ascii_lo(bs[2u64]) != 't' || br_ascii_lo(bs[3u64]) != 'p' {
         return 0u64
     }
-    if u.byte(4u64) == ':' && u.byte(5u64) == '/' && u.byte(6u64) == '/' { return 7u64 }
-    if u.len() >= 9u64 && br_ascii_lo(u.byte(4u64)) == 's' && u.byte(5u64) == ':' && u.byte(6u64) == '/' && u.byte(7u64) == '/' { return 8u64 }
+    if bs[4u64] == ':' && bs[5u64] == '/' && bs[6u64] == '/' { return 7u64 }
+    if n >= 9u64 && br_ascii_lo(bs[4u64]) == 's' && bs[5u64] == ':' && bs[6u64] == '/' && bs[7u64] == '/' { return 8u64 }
     0u64
 }
 
 priv fn br_raw_auth_end(u: str, start: u64) -> u64 {
-    for i in start..u.len() {
-        let b = u.byte(i)
+    let bs: [u8] = u
+    let i = start
+    while i < bs.len {
+        let b = bs[i]
         if b == '/' || b == '?' || b == '#' { return i }
+        i += 1u64
     }
-    u.len()
+    bs.len
 }
 
 priv fn br_auth_has_unsafe(auth: str) -> bool {
     auth.contains("@") || auth.contains("\\")
 }
 
+priv fn br_range_has_unsafe_auth(bs: [u8], s: u64, e: u64) -> bool {
+    let i = s
+    while i < e {
+        let b = bs[i]
+        if b == '@' || b == '\\' { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn br_find_byte_in(bs: [u8], s: u64, e: u64, needle: u8) -> u64 {
+    let i = s
+    while i < e {
+        if bs[i] == needle { return i }
+        i += 1u64
+    }
+    e
+}
+
+priv fn br_host_bounds_in_auth(bs: [u8], s: u64, e: u64) -> Option<(u64, u64)> {
+    if s >= e || br_range_has_unsafe_auth(bs, s, e) { return .None }
+    if bs[s] == '[' {
+        let r = br_find_byte_in(bs, s + 1u64, e, ']')
+        if r >= e { return .None }
+        if r + 1u64 < e && bs[r + 1u64] != ':' { return .None }
+        return .Some((s + 1u64, r))
+    }
+    let ci = br_find_byte_in(bs, s, e, ':')
+    .Some((s, ci))
+}
+
+priv fn br_slice_lower(u: str, bs: [u8], s: u64, e: u64) -> str {
+    let has_upper = false
+    let i = s
+    while i < e {
+        let b = bs[i]
+        if b >= 'A' && b <= 'Z' { has_upper = true; break }
+        i += 1u64
+    }
+    let raw = u[s..e].clone()
+    if has_upper { std.text.ascii_lower_str(raw) } else { raw }
+}
+
 pub fn extract_url_host(url: str) -> str {
     let u = url.trim()
     let start = br_scheme_len(u)
     if start == 0u64 { return "" }
-    let auth = u[start..br_raw_auth_end(u, start)].clone()
-    if auth.is_empty() || br_auth_has_unsafe(auth) { return "" }
-    if auth.starts_with("[") {
-        let rb: Option<u64> = try { .Some(auth.find("]")?) } catch { NotFound { .. } => .None }
-        let .Some(r) = rb else { return "" }
-        if r + 1u64 < auth.len() && auth.byte(r + 1u64) != ':' { return "" }
-        return std.text.ascii_lower_str(auth[1u64..r].clone())
-    }
-    let col: Option<u64> = try { .Some(auth.find(":")?) } catch { NotFound { .. } => .None }
-    let host = if col is .Some(ci) { auth[0u64..ci].clone() } else { auth }
-    std.text.ascii_lower_str(host)
+    let bs: [u8] = u
+    let auth_end = br_raw_auth_end(u, start)
+    let .Some((hs, he)) = br_host_bounds_in_auth(bs, start, auth_end) else { return "" }
+    br_slice_lower(u, bs, hs, he)
 }
 
-priv fn br_is_all_digits(s: str) -> bool {
-    if s.is_empty() { return false }
-    for i in 0u64..s.len() {
-        let b = s.byte(i)
+priv fn br_range_all_digits(bs: [u8], s: u64, e: u64) -> bool {
+    if s >= e { return false }
+    let i = s
+    while i < e {
+        let b = bs[i]
         if b < '0' || b > '9' { return false }
+        i += 1u64
     }
     true
 }
 
 priv fn br_is_nonstandard_ip(h: str) -> bool {
-    if br_is_all_digits(h) || h.starts_with("0x") { return true }
-    let parts = h.split(".")
+    let bs: [u8] = h
+    let n = bs.len
+    if n == 0u64 { return true }
+    if n >= 2u64 && bs[0u64] == '0' && (bs[1u64] == 'x' || bs[1u64] == 'X') { return true }
     let all_num = true
     let has_octal_or_hex = false
-    for p in parts {
-        if p.is_empty() { return true }
-        if p.starts_with("0x") { has_octal_or_hex = true; continue }
-        if !br_is_all_digits(p) { all_num = false; break }
-        if p.len() > 1u64 && p.byte(0u64) == '0' { has_octal_or_hex = true }
+    let parts: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos <= n {
+        let dot = br_find_byte_in(bs, pos, n, '.')
+        if dot == pos { return true }
+        parts += 1u64
+        let seg_len = dot - pos
+        if seg_len >= 2u64 && bs[pos] == '0' && (bs[pos + 1u64] == 'x' || bs[pos + 1u64] == 'X') {
+            has_octal_or_hex = true
+        } else if !br_range_all_digits(bs, pos, dot) {
+            all_num = false
+            break
+        } else if seg_len > 1u64 && bs[pos] == '0' {
+            has_octal_or_hex = true
+        }
+        if dot == n { break }
+        pos = dot + 1u64
     }
-    all_num && (has_octal_or_hex || parts.len() != 4u64)
+    all_num && (has_octal_or_hex || parts != 4u64)
 }
 
 priv fn br_hex_val(b: u8) -> Option<u32> {
-    if b >= '0' && b <= '9' { return .Some((b - '0').to_u32()) }
-    if b >= 'a' && b <= 'f' { return .Some(10u32 + (b - 'a').to_u32()) }
-    if b >= 'A' && b <= 'F' { return .Some(10u32 + (b - 'A').to_u32()) }
-    .None
-}
-
-priv fn br_parse_hex16(s: str) -> Option<u32> {
-    if s.is_empty() || s.len() > 4u64 { return .None }
-    let acc: u32 = 0u32
-    for i in 0u64..s.len() {
-        let .Some(d) = br_hex_val(s.byte(i)) else { return .None }
-        acc = (acc << 4u32) | d
+    match std.enc.hex_nibble(b) {
+        .Some(n) => .Some(n.to_u32())
+        .None => .None
     }
-    .Some(acc)
-}
-
-priv fn br_parse_v4_octet(s: str) -> Option<u32> {
-    if !br_is_all_digits(s) || s.len() > 3u64 || (s.len() > 1u64 && s.byte(0u64) == '0') { return .None }
-    let v: u32 = 0u32
-    for i in 0u64..s.len() { v = v * 10u32 + (s.byte(i) - '0').to_u32() }
-    if v <= 255u32 { .Some(v) } else { .None }
-}
-
-priv fn br_parse_v4_tail(s: str) -> Option<(u32, u32)> {
-    let parts = s.split(".")
-    if parts.len() != 4u64 { return .None }
-    let .Some(a) = br_parse_v4_octet(parts[0u64]) else { return .None }
-    let .Some(b) = br_parse_v4_octet(parts[1u64]) else { return .None }
-    let .Some(c) = br_parse_v4_octet(parts[2u64]) else { return .None }
-    let .Some(d) = br_parse_v4_octet(parts[3u64]) else { return .None }
-    .Some(((a << 8u32) | b, (c << 8u32) | d))
-}
-
-priv fn br_parse_v6_groups(side: str, allow_v4: bool) -> Option<Vec<u32>> {
-    let out: Vec<u32> = []
-    if side.is_empty() { return .Some(out) }
-    let parts = side.split(":")
-    let last = parts.len() - 1u64
-    for i in 0u64..parts.len() {
-        let p = parts[i]
-        if i == last && allow_v4 && p.contains(".") {
-            let .Some((hi, lo)) = br_parse_v4_tail(p) else { return .None }
-            out.push(hi)
-            out.push(lo)
-            continue
-        }
-        let .Some(val) = br_parse_hex16(p) else { return .None }
-        out.push(val)
-    }
-    .Some(out)
-}
-
-priv fn br_parse_ipv6(h: str) -> Option<Vec<u32>> {
-    if h.contains("%") { return .None }
-    let dbl: Option<u64> = try { .Some(h.find("::")?) } catch { NotFound { .. } => .None }
-    let .Some(pos) = dbl else {
-        let .Some(g) = br_parse_v6_groups(h, true) else { return .None }
-        return if g.len() == 8u64 { .Some(g) } else { .None }
-    }
-    let left_s = h[0u64..pos].clone()
-    let right_s = h[(pos + 2u64)..h.len()].clone()
-    if right_s.contains("::") { return .None }
-    let .Some(left) = br_parse_v6_groups(left_s, false) else { return .None }
-    let .Some(right) = br_parse_v6_groups(right_s, true) else { return .None }
-    if left.len() + right.len() >= 8u64 { return .None }
-    let out: Vec<u32> = []
-    for v in left { out.push(v) }
-    let pad = 8u64 - left.len() - right.len()
-    for _ in 0u64..pad { out.push(0u32) }
-    for v in right { out.push(v) }
-    .Some(out)
 }
 
 priv fn br_is_blocked_ipv6(h: str) -> bool {
-    if !h.contains(":") { return false }
-    let .Some(g) = br_parse_ipv6(h) else { return true }
-    let z0_3 = g[0u64] == 0u32 && g[1u64] == 0u32 && g[2u64] == 0u32 && g[3u64] == 0u32
-    if z0_3 && g[4u64] == 0u32 && (g[5u64] == 0u32 || g[5u64] == 0xffffu32) { return true }
-    if z0_3 && g[4u64] == 0xffffu32 && g[5u64] == 0u32 { return true }
-    if g[0u64] == 0x0064u32 && g[1u64] == 0xff9bu32 { return true }
-    if g[0u64] == 0x0100u32 && g[1u64] == 0u32 && g[2u64] == 0u32 && g[3u64] == 0u32 { return true }
-    (g[0u64] & 0xffc0u32) == 0xfe80u32 || (g[0u64] & 0xfe00u32) == 0xfc00u32 || (g[0u64] & 0xff00u32) == 0xff00u32
+    let bs: [u8] = h
+    if br_find_byte_in(bs, 0u64, bs.len, ':') >= bs.len { return false }
+    bloodkit.http.validate_resolved_ip_with_policy(h, bloodkit.http.NetworkPolicy.PublicOnly).is_err()
 }
 
-priv fn br_is_blocked_host(host: str) -> bool {
-    let h = std.text.ascii_lower_str(host.trim())
-    while h.ends_with(".") && h.len() > 1u64 { h = h[0u64..(h.len() - 1u64)].clone() }
-    if h.is_empty() { return true }
-    if br_is_blocked_ipv6(h) || br_is_nonstandard_ip(h) { return true }
-    if h == "169.254.169.254" || h.starts_with("169.254.") || h == "100.100.100.200" { return true }
-    if h == "metadata.google.internal" || h == "metadata.goog" { return true }
-    h == "0.0.0.0" || h.starts_with("0.")
+priv fn br_is_blocked_host_lower(h_raw: str) -> bool {
+    let bs: [u8] = h_raw
+    let end = bs.len
+    while end > 1u64 && bs[end - 1u64] == '.' { end -= 1u64 }
+    if end == 0u64 { return true }
+    let h = if end == bs.len { h_raw.clone() } else { h_raw[0u64..end].clone() }
+    if br_is_blocked_ipv6(h) { return true }
+    let b0 = bs[0u64]
+    if b0 == '.' || (b0 >= '0' && b0 <= '9') {
+        if bloodkit.http.parse_ipv4_strict(h).is_some() {
+            return bloodkit.http.validate_resolved_ip_with_policy(h, bloodkit.http.NetworkPolicy.PrivateLan).is_err()
+        }
+        if br_is_nonstandard_ip(h) { return true }
+    }
+    b0 == 'm' && (h == "metadata.google.internal" || h == "metadata.goog")
 }
 
 pub fn validate_browser_url(raw: str) -> Result<str, str> {
     let u = raw.trim()
-    if u.is_empty() { return .Err("URL is required") }
-    if u.len() > 4096u64 { return .Err("URL exceeds 4096 bytes") }
+    let bs: [u8] = u
+    if bs.len == 0u64 { return .Err("URL is required") }
+    if bs.len > 4096u64 { return .Err("URL exceeds 4096 bytes") }
     let start = br_scheme_len(u)
     if start == 0u64 {
         return .Err("Blocked URL scheme: only http:// and https:// are allowed")
     }
-    for i in 0u64..u.len() {
-        if u.byte(i) < 0x20u8 { return .Err("URL contains control characters") }
+    let i: u64 = 0u64
+    while i < bs.len {
+        if bs[i] < 0x20u8 { return .Err("URL contains control characters") }
+        i += 1u64
     }
-    let auth = u[start..br_raw_auth_end(u, start)].clone()
-    if br_auth_has_unsafe(auth) {
+    let auth_end = br_raw_auth_end(u, start)
+    if br_range_has_unsafe_auth(bs, start, auth_end) {
         return .Err("Blocked URL authority: userinfo or backslash disallowed")
     }
-    let host = extract_url_host(u)
-    if br_is_blocked_host(host) {
+    let .Some((hs, he)) = br_host_bounds_in_auth(bs, start, auth_end) else {
+        return .Err("Blocked target host: ")
+    }
+    let host = br_slice_lower(u, bs, hs, he)
+    if br_is_blocked_host_lower(host) {
         return .Err("Blocked target host: ${host}")
     }
     .Ok(u)

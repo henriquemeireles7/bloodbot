@@ -1,0 +1,127 @@
+namespace bloodbot
+
+// Comprehensive parity tests for `src/browser_url_guard.blood` deduplicated onto
+// `bloodkit.http.ip_fence` (`validate_resolved_ip_with_policy` & `parse_ipv4_strict`).
+
+test "browser_url_guard IPv4, IPv6, NAT64, 6to4, Teredo, octal/hex, and metadata parity" {
+    // Allowed public DNS, loopback/LAN IPv4, and globally routable IPv6
+    for ok_url in [
+        "https://example.com/app?x=1",
+        "http://127.0.0.1:8080/login",
+        "http://localhost:3000/dashboard",
+        "http://10.0.0.5:8000/internal",
+        "http://172.16.4.2/status",
+        "http://192.168.1.25:9000/",
+        "https://93.184.216.34/path",
+        "http://[2606:4700:4700::1111]/",
+        "https://[2001:4860:4860::8888]:443/dns-query",
+        "http://example.com?@169.254.169.254/",
+    ] {
+        assert validate_browser_url(ok_url) is .Ok(_)
+    }
+
+    // Blocked IPv4 metadata, unspecified, multicast, and CGNAT
+    for bad_v4 in [
+        "http://169.254.169.254/latest/meta-data/",
+        "http://169.254.170.2/v2/credentials",
+        "http://100.100.100.200/latest/meta-data/",
+        "http://0.0.0.0:80/",
+        "http://0.1.2.3/",
+        "http://224.0.0.1/",
+        "http://255.255.255.255/",
+    ] {
+        assert validate_browser_url(bad_v4) is .Err(_)
+    }
+
+    // Blocked obfuscated / non-standard IPv4 forms (decimal, hex, octal, shorthand)
+    for bad_obf in [
+        "http://2852039166/latest/meta-data",
+        "http://2130706433/",
+        "http://0xa9fea9fe/",
+        "http://0x7f000001/",
+        "http://0177.0.0.1/",
+        "http://0251.0376.0251.0376/",
+        "http://169.254.43518/",
+        "http://127.1/",
+        "http://0x7f.0.0.1/",
+        "http://127..0.1/",
+    ] {
+        assert validate_browser_url(bad_obf) is .Err(_)
+    }
+
+    // Blocked IPv6: loopback, unspecified, IPv4-mapped/compat/SIIT, NAT64, discard,
+    // link-local/zone-id, ULA/AWS IMDS, multicast, 6to4, Teredo, documentation, malformed
+    for bad_v6 in [
+        "http://[::1]/",
+        "http://[0000::1]/",
+        "http://[0:0:0:0:0:0:0:1]/",
+        "http://[::]/",
+        "http://[::ffff:169.254.169.254]/",
+        "http://[::ffff:a9fe:a9fe]/",
+        "http://[::0:ffff:169.254.169.254]/",
+        "http://[0000:0000:0000:0000:0000:ffff:a9fe:a9fe]/",
+        "http://[::169.254.169.254]/",
+        "http://[::ffff:0:169.254.169.254]/",
+        "http://[64:ff9b::169.254.169.254]/",
+        "http://[64:ff9b:1::1]/",
+        "http://[100::1]/",
+        "http://[fe80::1]/",
+        "http://[fe80::1%eth0]/",
+        "http://[fec0::1]/",
+        "http://[fc00::1]/",
+        "http://[fd00:ec2::254]/",
+        "http://[ff02::1]/",
+        "http://[2002:a9fe:a9fe::1]/",
+        "http://[2001::1]/",
+        "http://[2001:db8::1]/",
+        "http://[::1::2]/",
+        "http://[gggg::1]/",
+    ] {
+        assert validate_browser_url(bad_v6) is .Err(_)
+    }
+
+    // Blocked metadata hostnames (including trailing dots and mixed case) & bad authorities
+    for bad_meta in [
+        "http://metadata.google.internal/computeMetadata/v1/",
+        "http://metadata.google.internal./computeMetadata/v1/",
+        "http://METADATA.GOOGLE.INTERNAL/",
+        "http://metadata.goog/",
+        "http://metadata.goog./",
+        "http://u@example.com:80@169.254.169.254/",
+        "http://169.254.169.254\\latest/meta-data",
+        "file:///etc/passwd",
+        "javascript:alert(1)",
+        "http://example.com/\nX-Evil: 1",
+    ] {
+        assert validate_browser_url(bad_meta) is .Err(_)
+    }
+}
+
+test "browser_url_guard br_hex_val and cross-module IPv6 parity with oauth and direct_api" {
+    assert br_hex_val('0') == .Some(0u32)
+    assert br_hex_val('9') == .Some(9u32)
+    assert br_hex_val('a') == .Some(10u32)
+    assert br_hex_val('f') == .Some(15u32)
+    assert br_hex_val('A') == .Some(10u32)
+    assert br_hex_val('F') == .Some(15u32)
+    assert br_hex_val('g') is .None
+    assert br_hex_val('/') is .None
+
+    // Cross-module callers (oauth & direct_api) still permit loopback [::1] and public IPv6
+    // while blocking 6to4, Teredo, NAT64, AWS IPv6 IMDS, link-local, and zone IDs
+    assert oauth_validate_endpoint_url("http://[::1]:8080/mcp") is .Ok(_)
+    assert direct_api_validate_url("http://[::1]:11434/v1") is .Ok(_)
+    assert oauth_validate_endpoint_url("https://[2606:4700:4700::1111]/mcp") is .Ok(_)
+    assert direct_api_validate_url("https://[2606:4700:4700::1111]/v1") is .Ok(_)
+
+    for bad_ip in [
+        "https://[2002:a9fe:a9fe::1]/v1",
+        "https://[2001::1]/v1",
+        "https://[64:ff9b::169.254.169.254]/v1",
+        "https://[fd00:ec2::254]/v1",
+        "https://[fe80::1%eth0]/v1",
+    ] {
+        assert oauth_validate_endpoint_url(bad_ip) is .Err(_)
+        assert direct_api_validate_url(bad_ip) is .Err(_)
+    }
+}
