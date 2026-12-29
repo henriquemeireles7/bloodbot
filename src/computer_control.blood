@@ -256,7 +256,7 @@ priv fn cc_refuse(profile: str, profile_dir: str, msg: str) -> BrowserActionResu
 
 pub fn cc_guarded_browser_exec(
     mut db: bsqlite.Database, profile: str, profile_dir: str, req: BrDriverReq, now: i64,
-) -> BrowserActionResult needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+) -> BrowserActionResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     match try assert_bot_screen_allowed(mut db, profile, now) {
         .Ok(.Ok(true)) => ()
         .Ok(.Err(msg)) => return cc_refuse(profile, profile_dir, msg)

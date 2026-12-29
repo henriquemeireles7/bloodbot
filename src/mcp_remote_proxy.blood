@@ -37,7 +37,7 @@ priv fn mrp_find(mut db: bsqlite.Database, key: str) -> Option<McpServerConfig> 
 }
 
 // A server with no stored OAuth bundle is treated as public (no token).
-priv fn mrp_token(mut db: bsqlite.Database, name: str, url: str, now: i64) -> Result<str, str> needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+priv fn mrp_token(mut db: bsqlite.Database, name: str, url: str, now: i64) -> Result<str, str> needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let .Some(bundle) = oauth_load_token_bundle_internal(mut db, name) else { return .Ok("") }
     if bundle.server_url != url { return .Err("MCP address changed, sign in again") }
     oauth_refresh_token(mut db, name, now)
@@ -60,7 +60,7 @@ pub fn mrp_unwrap_rpc(body: str) -> (bool, str) {
 }
 
 // initialize -> notifications/initialized -> method, sharing one session id.
-priv fn mrp_rpc(mut db: bsqlite.Database, key: str, method: str, params: str, now: i64) -> (bool, str) needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+priv fn mrp_rpc(mut db: bsqlite.Database, key: str, method: str, params: str, now: i64) -> (bool, str) needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let .Some(srv) = mrp_find(mut db, key) else { return (false, "No HTTP MCP server named ${key}; see remote_mcp_servers") }
     let url = oauth_extract_mcp_http_url(srv)
     let token = match mrp_token(mut db, srv.name, url, now) { .Ok(t) => t, .Err(e) => return (false, e) }
@@ -107,7 +107,7 @@ pub fn mrp_push_tool_specs(mut w: Vec<ToolSpec>) {
     push_tool_spec(mut w, "remote_mcp_call", "Call one tool on a remote HTTP MCP server; get names and input schemas from remote_mcp_tools first", r#"{"type":"object","properties":{"server":{"type":"string"},"tool":{"type":"string"},"arguments":{"type":"object"}},"required":["server","tool"]}"#)
 }
 
-pub fn mrp_call_tool(mut db: bsqlite.Database, tool_name: str, args: Option<std.json.Cursor>, ts: i64) -> Option<(bool, str)> needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+pub fn mrp_call_tool(mut db: bsqlite.Database, tool_name: str, args: Option<std.json.Cursor>, ts: i64) -> Option<(bool, str)> needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
     if tool_name == "remote_mcp_servers" { return .Some(mrp_t_servers(mut db, ts)) }
     if tool_name != "remote_mcp_tools" && tool_name != "remote_mcp_call" { return .None }
     let server = arg_str(args, "server", "")

@@ -77,37 +77,130 @@ pub fn rename_library_folder(mut db: bsqlite.Database, from: str, raw_to: str, n
     .Ok(to)
 }
 
+priv fn lib_stmt_str(st: bsqlite.Statement, col: u32) -> str fails { bsqlite.Error } {
+    val_to_str(st.column(col)?)
+}
+
+priv fn lib_stmt_i64(st: bsqlite.Statement, col: u32) -> i64 fails { bsqlite.Error } {
+    match st.column(col)? {
+        .Int(n) => n
+        .Real(f) => if std.f64.is_finite(f) { f.to_i64() } else { 0i64 }
+        .Text(bs) => {
+            let s = std.text.from_utf8_lossy(bs.view_of())
+            try { std.num.parse_i64(s)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0i64 }
+        }
+        .Null | .Blob(_) => 0i64
+    }
+}
+
+priv fn lib_decode_stmt(st: bsqlite.Statement) -> (i64, LibraryItem) fails { bsqlite.Error } {
+    let rid = lib_stmt_i64(st, 0u32)?
+    let id = lib_stmt_str(st, 1u32)?
+    let item = LibraryItem {
+        id: id.clone(), thread_id: lib_stmt_str(st, 2u32)?, filename: lib_stmt_str(st, 3u32)?,
+        mime_type: lib_stmt_str(st, 4u32)?, size_bytes: lib_stmt_i64(st, 5u32)?,
+        created_ms: lib_stmt_i64(st, 6u32)?,
+        from_agent: id.starts_with("${AGENT_FILE_PREFIX}_"),
+    }
+    (rid, item)
+}
+
+priv fn lib_delete_folder_body(mut db: bsqlite.Database, name: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let lib_rs = db.query_params("SELECT rowid FROM bb_library WHERE folder = ?", [sql_text(name)])?
+    if !lib_rs.rows.is_empty() {
+        let del_st = db.prepare("DELETE FROM bb_library WHERE rowid = ?1 AND folder = ?2")?
+        defer bloodkit.sqlite.finish_statement_quiet(move del_st, mut db)
+        for row in lib_rs.rows {
+            del_st.reset(mut db)?
+            del_st.bind(1u32, sql_int(row_i64(row, 0u64)))?
+            del_st.bind(2u32, sql_text(name))?
+            let _ = del_st.step(mut db)?
+        }
+    }
+    let fld_rs = db.query_params("SELECT rowid FROM bb_library_folders WHERE name = ?", [sql_text(name)])?
+    for row in fld_rs.rows {
+        let _ = db.exec_params("DELETE FROM bb_library_folders WHERE rowid = ?1 AND name = ?2", [sql_int(row_i64(row, 0u64)), sql_text(name)])?
+    }
+}
+
 /// Deleting a folder keeps its files: they go back to Unsorted.
 pub fn delete_library_folder(mut db: bsqlite.Database, name: str) -> Result<str, str> needs { std.sys.Fs } fails { bsqlite.Error } {
     if !lib_folder_exists(mut db, name)? { return .Err("No folder named ${name}") }
-    let p1: Vec<bsqlite.OwnedVal> = [sql_text(name)]
-    let _ = db.exec_params("DELETE FROM bb_library WHERE folder = ?", p1)?
-    let p2: Vec<bsqlite.OwnedVal> = [sql_text(name)]
-    let _ = db.exec_params("DELETE FROM bb_library_folders WHERE name = ?", p2)?
+    let own_tx = !db.is_in_transaction() && (try { let _ = db.exec("BEGIN IMMEDIATE")?; true } catch { _ => false })
+    let res = try lib_delete_folder_body(mut db, name)
+    if own_tx { let _end = try db.exec(if res.is_ok() { "COMMIT" } else { "ROLLBACK" }) }
+    if res is .Err(e) { fail e }
     .Ok(name.clone())
+}
+
+priv fn lib_check_attachments_exist(mut db: bsqlite.Database, ids: [str]) -> Result<(), str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let st = db.prepare("SELECT 1 FROM bb_attachments WHERE id = ?1 LIMIT 1")?
+    defer bloodkit.sqlite.finish_statement_quiet(move st, mut db)
+    for id in ids {
+        st.reset(mut db)?
+        st.bind(1u32, sql_text(id))?
+        if !(st.step(mut db)? is .Row) { return .Err("No file with id ${id}") }
+    }
+    .Ok(())
+}
+
+priv fn lib_unsort_ids_tx(mut db: bsqlite.Database, ids: [str]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let hits: Vec<(i64, str)> = []
+    {
+        let sel_st = db.prepare("SELECT rowid FROM bb_library WHERE attachment_id = ?1")?
+        defer bloodkit.sqlite.finish_statement_quiet(move sel_st, mut db)
+        for id in ids {
+            sel_st.reset(mut db)?
+            sel_st.bind(1u32, sql_text(id))?
+            while sel_st.step(mut db)? is .Row {
+                hits.push((lib_stmt_i64(sel_st, 0u32)?, id.clone()))
+            }
+        }
+    }
+    if hits.is_empty() { return }
+    let del_st = db.prepare("DELETE FROM bb_library WHERE rowid = ?1 AND attachment_id = ?2")?
+    defer bloodkit.sqlite.finish_statement_quiet(move del_st, mut db)
+    for (rid, id) in hits {
+        del_st.reset(mut db)?
+        del_st.bind(1u32, sql_int(rid))?
+        del_st.bind(2u32, sql_text(id))?
+        let _ = del_st.step(mut db)?
+    }
+}
+
+priv fn lib_assign_ids_tx(mut db: bsqlite.Database, ids: [str], folder: str, now: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params("INSERT OR IGNORE INTO bb_library_folders (name, created_ms) VALUES (?, ?)", [sql_text(folder), sql_int(now)])?
+    let up_st = db.prepare("INSERT OR REPLACE INTO bb_library (attachment_id, folder, updated_ms) VALUES (?1, ?2, ?3)")?
+    defer bloodkit.sqlite.finish_statement_quiet(move up_st, mut db)
+    for id in ids {
+        up_st.reset(mut db)?
+        up_st.bind(1u32, sql_text(id))?
+        up_st.bind(2u32, sql_text(folder))?
+        up_st.bind(3u32, sql_int(now))?
+        let _ = up_st.step(mut db)?
+    }
+}
+
+priv fn lib_move_body_tx(mut db: bsqlite.Database, ids: [str], folder: str, now: i64) -> Result<i64, str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if lib_check_attachments_exist(mut db, ids)? is .Err(e) { return .Err(e) }
+    if folder.is_empty() { lib_unsort_ids_tx(mut db, ids)? } else { lib_assign_ids_tx(mut db, ids, folder, now)? }
+    .Ok(ids.len().to_i64())
 }
 
 /// Move files into a folder (made if missing); folder "" means Unsorted.
 pub fn move_to_library_folder(mut db: bsqlite.Database, ids: [str], raw_folder: str, now: i64) -> Result<i64, str> needs { std.sys.Fs } fails { bsqlite.Error } {
     if ids.is_empty() { return .Err("Pass the file ids to move") }
-    for id in ids {
-        if get_attachment(mut db, id)?.is_none() { return .Err("No file with id ${id}") }
-    }
     let folder = if raw_folder.trim().is_empty() { "" } else {
-        match move create_library_folder(mut db, raw_folder, now)? { .Ok(n) => n, .Err(e) => { return .Err(e) } }
+        match move lib_folder_name(raw_folder) { .Ok(n) => n, .Err(e) => { return .Err(e) } }
     }
-    let moved: i64 = 0
-    for id in ids {
-        if folder.is_empty() {
-            let p: Vec<bsqlite.OwnedVal> = [sql_text(id)]
-            let _ = db.exec_params("DELETE FROM bb_library WHERE attachment_id = ?", p)?
-        } else {
-            let p: Vec<bsqlite.OwnedVal> = [sql_text(id), sql_text(folder), sql_int(now)]
-            let _ = db.exec_params("INSERT OR REPLACE INTO bb_library (attachment_id, folder, updated_ms) VALUES (?, ?, ?)", p)?
-        }
-        moved = moved + 1
+    let own_tx = !db.is_in_transaction() && (try { let _ = db.exec("BEGIN IMMEDIATE")?; true } catch { _ => false })
+    let res = try lib_move_body_tx(mut db, ids, folder, now)
+    let commit_ok = match res { .Ok(.Ok(_)) => true, _ => false }
+    if own_tx { let _end = try db.exec(if commit_ok { "COMMIT" } else { "ROLLBACK" }) }
+    match move res {
+        .Ok(r) => r
+        .Err(e) => fail e
     }
-    .Ok(moved)
 }
 
 priv fn lib_decode(row: bsqlite.OutRow) -> LibraryItem {
@@ -174,23 +267,220 @@ priv fn lib_page_sql(ctx: LibCtx, folder: str, q: str) -> (str, Vec<bsqlite.Owne
 // when the page holds many keys next to the table size, one scan is cheaper
 // (a lookup costs about as much as scanning 20 rows).
 const LIB_LOOKUP_RATIO: i64 = 20
+const LIB_ROWID_MAX: i64 = 9_223_372_036_854_775_807i64
+const LIB_FOLDER_PK_MAX: i64 = 512i64
+const LIB_SMALL_TABLE_MAX: i64 = 256i64
+
 priv fn lib_lookup(mut db: bsqlite.Database, keys: [str], table_rows: i64, scan_sql: str, one_sql: str) -> std.Map<str, str> needs { std.sys.Fs } fails { bsqlite.Error } {
     let out: std.Map<str, str> = std.Map.new()
     if keys.is_empty() || table_rows <= 0 { return out }
     if keys.len().to_i64() * LIB_LOOKUP_RATIO >= table_rows {
-        for row in db.query(scan_sql)?.rows { out.insert(row_str(row, 0u64), row_str(row, 1u64)) }
+        for row in db.query(scan_sql)?.rows { out.insert(row_str(row, 0u64), row_str(row, 1u64)) } // clot-ok: scan_sql is always a static literal in lib_label_page
         return out
     }
+    let st = db.prepare(one_sql)? // clot-ok: one_sql is always a static literal in lib_label_page
+    defer bloodkit.sqlite.finish_statement_quiet(move st, mut db)
     for k in keys {
-        let rs = db.query_params(one_sql, [sql_text(k)])?
-        if !rs.rows.is_empty() { out.insert(k.clone(), row_str(rs.rows[0u64], 0u64)) }
+        st.reset(mut db)?
+        st.bind(1u32, sql_text(k))?
+        if st.step(mut db)? is .Row { out.insert(k.clone(), lib_stmt_str(st, 0u32)?) }
     }
     out
 }
 
 priv fn lib_count(mut db: bsqlite.Database, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rs = db.query(sql)?
+    let rs = db.query(sql)? // clot-ok: sql is always a static literal in library.blood
     if rs.rows.is_empty() { 0 } else { row_i64(rs.rows[0u64], 0u64) }
+}
+
+priv fn lib_q_thread_ids(mut db: bsqlite.Database, q_low: str) -> std.Map<str, bool> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: std.Map<str, bool> = std.Map.new()
+    if q_low.is_empty() { return out }
+    let rs = db.query_params("SELECT id FROM bb_threads WHERE instr(lower(title), ?) > 0", [sql_text(q_low)])?
+    for row in rs.rows { out.insert(row_str(row, 0u64), true) }
+    out
+}
+
+priv fn lib_item_matches_q(it: LibraryItem, q_low: str, q_threads: std.Map<str, bool>, folder_matches_q: bool) -> bool {
+    if q_low.is_empty() || folder_matches_q { return true }
+    ascii_lower_str(it.filename).contains(q_low) || q_threads.contains_str(it.thread_id)
+}
+
+priv fn lib_sort_by_rowid_desc(mut xs: Vec<(i64, LibraryItem)>) {
+    let n = xs.len()
+    if n < 2u64 { return }
+    let gaps: [u64; 8] = [701u64, 301u64, 132u64, 57u64, 23u64, 10u64, 4u64, 1u64]
+    for g in gaps {
+        if g >= n { continue }
+        for i in g..n {
+            let cur = xs[i].clone()
+            let j = i
+            while j >= g && xs[j - g].0 < cur.0 {
+                xs[j] = xs[j - g].clone()
+                j -= g
+            }
+            xs[j] = cur
+        }
+    }
+}
+
+priv fn lib_read_chunk(mut st: bsqlite.Statement, mut db: bsqlite.Database, cursor: i64) -> Vec<(i64, LibraryItem)> needs { std.sys.Fs } fails { bsqlite.Error } {
+    st.reset(mut db)?
+    st.bind(1u32, sql_int(cursor))?
+    let batch: Vec<(i64, LibraryItem)> = []
+    while st.step(mut db)? is .Row {
+        batch.push(lib_decode_stmt(st)?)
+    }
+    st.reset(mut db)?
+    batch
+}
+
+priv fn lib_read_id_chunk(mut st: bsqlite.Statement, mut db: bsqlite.Database, cursor: i64) -> Vec<(i64, str)> needs { std.sys.Fs } fails { bsqlite.Error } {
+    st.reset(mut db)?
+    st.bind(1u32, sql_int(cursor))?
+    let batch: Vec<(i64, str)> = []
+    while st.step(mut db)? is .Row {
+        batch.push((lib_stmt_i64(st, 0u32)?, lib_stmt_str(st, 1u32)?))
+    }
+    st.reset(mut db)?
+    batch
+}
+
+priv fn lib_fetch_unsorted_plain(mut db: bsqlite.Database, cap: i64) -> Vec<LibraryItem> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let hit_ids: Vec<str> = []
+    {
+        let chunk_st = db.prepare("SELECT rowid, id FROM bb_attachments WHERE rowid < ?1 ORDER BY rowid DESC LIMIT 128")?
+        defer bloodkit.sqlite.finish_statement_quiet(move chunk_st, mut db)
+        let probe_st = db.prepare("SELECT 1 FROM bb_library WHERE attachment_id = ?1 LIMIT 1")?
+        defer bloodkit.sqlite.finish_statement_quiet(move probe_st, mut db)
+        let cursor = LIB_ROWID_MAX
+        loop {
+            let batch = lib_read_id_chunk(mut chunk_st, mut db, cursor)?
+            if batch.is_empty() { break }
+            let blen = batch.len()
+            cursor = batch[blen - 1u64].0
+            for (_rid, aid) in batch {
+                probe_st.reset(mut db)?
+                probe_st.bind(1u32, sql_text(aid))?
+                if probe_st.step(mut db)? is .Done {
+                    hit_ids.push(aid.clone())
+                    if hit_ids.len().to_i64() >= cap { break }
+                }
+            }
+            if hit_ids.len().to_i64() >= cap || blen < 128u64 { break }
+        }
+    }
+    let out: Vec<LibraryItem> = []
+    if hit_ids.is_empty() { return out }
+    let pk_st = db.prepare("SELECT rowid, id, thread_id, filename, mime_type, size_bytes, created_ms FROM bb_attachments WHERE id = ?1 LIMIT 1")?
+    defer bloodkit.sqlite.finish_statement_quiet(move pk_st, mut db)
+    for aid in hit_ids {
+        pk_st.reset(mut db)?
+        pk_st.bind(1u32, sql_text(aid))?
+        if pk_st.step(mut db)? is .Row {
+            let (_rid, it) = lib_decode_stmt(pk_st)?
+            out.push(move it)
+        }
+    }
+    out
+}
+
+priv fn lib_fetch_unsorted(mut db: bsqlite.Database, cap: i64, q_low: str, q_threads: std.Map<str, bool>) -> Vec<LibraryItem> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if q_low.is_empty() { return lib_fetch_unsorted_plain(mut db, cap)? }
+    let out: Vec<LibraryItem> = []
+    let chunk_st = db.prepare("SELECT rowid, id, thread_id, filename, mime_type, size_bytes, created_ms FROM bb_attachments WHERE rowid < ?1 ORDER BY rowid DESC LIMIT 128")?
+    defer bloodkit.sqlite.finish_statement_quiet(move chunk_st, mut db)
+    let probe_st = db.prepare("SELECT 1 FROM bb_library WHERE attachment_id = ?1 LIMIT 1")?
+    defer bloodkit.sqlite.finish_statement_quiet(move probe_st, mut db)
+    let cursor = LIB_ROWID_MAX
+    loop {
+        let batch = lib_read_chunk(mut chunk_st, mut db, cursor)?
+        if batch.is_empty() { break }
+        let blen = batch.len()
+        cursor = batch[blen - 1u64].0
+        for (_rid, it) in batch {
+            if !lib_item_matches_q(it, q_low, q_threads, false) { continue }
+            probe_st.reset(mut db)?
+            probe_st.bind(1u32, sql_text(it.id))?
+            if probe_st.step(mut db)? is .Done {
+                out.push(it.clone())
+                if out.len().to_i64() >= cap { return out }
+            }
+        }
+        if blen < 128u64 { break }
+    }
+    out
+}
+
+priv fn lib_fetch_folder_pk(
+    mut db: bsqlite.Database, id_rows: [bsqlite.OutRow], cap: i64,
+    q_low: str, q_threads: std.Map<str, bool>, folder_matches_q: bool,
+) -> Vec<LibraryItem> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let matched: Vec<(i64, LibraryItem)> = []
+    {
+        let pk_st = db.prepare("SELECT rowid, id, thread_id, filename, mime_type, size_bytes, created_ms FROM bb_attachments WHERE id = ?1 LIMIT 1")?
+        defer bloodkit.sqlite.finish_statement_quiet(move pk_st, mut db)
+        for row in id_rows {
+            pk_st.reset(mut db)?
+            pk_st.bind(1u32, sql_text(row_str(row, 0u64)))?
+            if pk_st.step(mut db)? is .Row {
+                let (rid, it) = lib_decode_stmt(pk_st)?
+                if lib_item_matches_q(it, q_low, q_threads, folder_matches_q) {
+                    matched.push((rid, it))
+                }
+            }
+        }
+    }
+    lib_sort_by_rowid_desc(mut matched)
+    let out: Vec<LibraryItem> = []
+    let take = if matched.len().to_i64() > cap { cap.to_u64() } else { matched.len() }
+    for i in 0u64..take { out.push(matched[i].1.clone()) }
+    out
+}
+
+priv fn lib_fetch_folder_chunks(
+    mut db: bsqlite.Database, id_rows: [bsqlite.OutRow], cap: i64,
+    q_low: str, q_threads: std.Map<str, bool>, folder_matches_q: bool,
+) -> Vec<LibraryItem> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let in_folder: std.Map<str, bool> = std.Map.new()
+    for row in id_rows { in_folder.insert(row_str(row, 0u64), true) }
+    let out: Vec<LibraryItem> = []
+    let chunk_st = db.prepare("SELECT rowid, id, thread_id, filename, mime_type, size_bytes, created_ms FROM bb_attachments WHERE rowid < ?1 ORDER BY rowid DESC LIMIT 128")?
+    defer bloodkit.sqlite.finish_statement_quiet(move chunk_st, mut db)
+    let cursor = LIB_ROWID_MAX
+    loop {
+        let batch = lib_read_chunk(mut chunk_st, mut db, cursor)?
+        if batch.is_empty() { break }
+        let blen = batch.len()
+        cursor = batch[blen - 1u64].0
+        for (_rid, it) in batch {
+            if in_folder.contains_str(it.id) && lib_item_matches_q(it, q_low, q_threads, folder_matches_q) {
+                out.push(it.clone())
+                if out.len().to_i64() >= cap { return out }
+            }
+        }
+        if blen < 128u64 { break }
+    }
+    out
+}
+
+priv fn lib_fetch_folder(
+    mut db: bsqlite.Database, folder: str, cap: i64,
+    q_low: str, q_threads: std.Map<str, bool>, folder_matches_q: bool,
+) -> Vec<LibraryItem> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let id_rs = db.query_params("SELECT attachment_id FROM bb_library WHERE folder = ?", [sql_text(folder)])?
+    if id_rs.rows.is_empty() { return [] }
+    let n_ids = id_rs.rows.len().to_i64()
+    if n_ids <= cap * 4i64 || n_ids <= LIB_FOLDER_PK_MAX {
+        return lib_fetch_folder_pk(mut db, id_rs.rows.view_of(), cap, q_low, q_threads, folder_matches_q)?
+    }
+    lib_fetch_folder_chunks(mut db, id_rs.rows.view_of(), cap, q_low, q_threads, folder_matches_q)?
+}
+
+priv fn lib_folder_in_ctx_matches(folders: [str], folder: str, q_low: str) -> bool {
+    if q_low.is_empty() || !ascii_lower_str(folder).contains(q_low) { return false }
+    for name in folders { if name == folder { return true } }
+    false
 }
 
 // Chat titles and (for "*") folder labels for one page; `sorted` is the row
@@ -230,9 +520,19 @@ pub fn list_library(mut db: bsqlite.Database, folder: str, q: str, limit: i64) -
     }
     out.unsorted = if out.total > sorted { out.total - sorted } else { 0 }
     for name in ctx.folders { out.folders.push(LibraryFolder { name: name.clone(), count: counts.get_cloned_str(name).unwrap_or(0) }) }
-    let (sql, params) = lib_page_sql(ctx, folder, ascii_lower_str(q.trim()))
-    params.push(sql_int(cap))
-    for row in db.query_params(sql, params)?.rows { out.items.push(lib_decode(row)) }
+    let q_low = ascii_lower_str(q.trim())
+    if folder == LIB_ALL || out.total <= LIB_SMALL_TABLE_MAX {
+        let (sql, params) = lib_page_sql(ctx, folder, q_low)
+        params.push(sql_int(cap))
+        for row in db.query_params(sql, params)?.rows { out.items.push(lib_decode(row)) }
+    } else if folder.is_empty() {
+        let q_threads = lib_q_thread_ids(mut db, q_low)?
+        out.items = lib_fetch_unsorted(mut db, cap, q_low, q_threads)?
+    } else if counts.get_cloned_str(folder).unwrap_or(0) > 0 {
+        let f_hit = lib_folder_in_ctx_matches(ctx.folders.view_of(), folder, q_low)
+        let q_threads = if f_hit { std.Map.new() } else { lib_q_thread_ids(mut db, q_low)? }
+        out.items = lib_fetch_folder(mut db, folder, cap, q_low, q_threads, f_hit)?
+    }
     lib_label_page(mut db, mut out.items, folder, sorted)?
     out
 }

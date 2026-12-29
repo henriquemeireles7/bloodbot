@@ -1,0 +1,250 @@
+namespace bloodbot
+
+// Round-16 10WH regression & parity tests:
+// 1. Schema v10 additive indexes (6), v9->v10 upgrade, fast-guard repair, lock-free RO open.
+// 2. Unified activity two-seek index union parity (dedup, tied timestamps, secondary sort, Map agent names).
+// 3. Rowid-guarded delete_side_chat (with msgs, 0 msgs, orphaned msgs, miss, sibling isolation, lock-free miss).
+// 4. Two-seek merged fleet_memory_page & list_memories (double-count exclusion, tied updated_ms, offset slicing, empty agent).
+// 5. Rowid-guarded delete_memory + FTS trigram sync + lock-free miss.
+
+priv fn r16_t_count(mut db: bsqlite.Database, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query(sql)? // clot-ok: test helper with static SQL literals
+    if rs.rows.is_empty() { 0i64 } else { row_i64(rs.rows[0u64], 0u64) }
+}
+
+test "r16: schema v10 creates 6 additive indexes, upgrades v9 DBs, repairs fast-guard, and stays lock-free on RO open" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bb-r16-schema")?
+        let db_path = "${dir.path()}/r16.db"
+        defer std.test.TempDir.close_quiet(move dir)
+        let idx_sql = "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name IN ('idx_bb_active_runs_upd_started', 'idx_bb_active_runs_end_started', 'idx_bb_approvals_decided', 'idx_bb_approvals_created', 'idx_bb_memories_agent_upd', 'idx_bb_memories_scope_upd')"
+        {
+            let db = open_store(db_path)?
+            defer bsqlite.Database.close(move db)
+            assert store_user_version(mut db)? == STORE_SCHEMA_VERSION && STORE_SCHEMA_VERSION >= 10i64
+            assert r16_t_count(mut db, idx_sql)? == 6i64
+            // Simulate a v9 DB missing all 6 v10 indexes
+            let _ = db.exec("DROP INDEX idx_bb_active_runs_upd_started; DROP INDEX idx_bb_active_runs_end_started; DROP INDEX idx_bb_approvals_decided; DROP INDEX idx_bb_approvals_created; DROP INDEX idx_bb_memories_agent_upd; DROP INDEX idx_bb_memories_scope_upd; PRAGMA user_version = 9")?
+            assert r16_t_count(mut db, idx_sql)? == 0i64
+        }
+        {
+            let db_ro = open_store_ro(db_path)?
+            defer bsqlite.Database.close(move db_ro)
+            assert store_user_version(mut db_ro)? == STORE_SCHEMA_VERSION
+            assert r16_t_count(mut db_ro, idx_sql)? == 6i64
+            // Drop one index while staying at v10 -> fast-guard must detect and repair
+            let _ = db_ro.exec("DROP INDEX idx_bb_memories_scope_upd")?
+        }
+        {
+            let db = open_store(db_path)?
+            defer bsqlite.Database.close(move db)
+            assert r16_t_count(mut db, idx_sql)? == 6i64
+            // Under an active WAL writer lock, open_store_ro on a complete v10 DB never blocks on DDL
+            let _ = db.exec("BEGIN IMMEDIATE")?
+            let _ = db.exec("INSERT OR REPLACE INTO bb_settings (key, value) VALUES ('r16_lock', '1')")?
+            {
+                let ro = open_store_ro(db_path)?
+                defer bsqlite.Database.close(move ro)
+                assert store_user_version(mut ro)? == STORE_SCHEMA_VERSION
+            }
+            let _ = db.exec("ROLLBACK")?
+        }
+    }
+}
+
+test "r16: unified activity two-seek union preserves exact dedup, tie-breaks, and agent-name map parity" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        upsert_agent(mut db, Agent { id: "ag_a", name: "Alpha", provider: "claude", created_ms: 1, updated_ms: 1 })?
+        upsert_agent(mut db, Agent { id: "ag_b", name: "Beta", provider: "claude", created_ms: 1, updated_ms: 1 })?
+
+        // Runs with mixed ended_ms vs updated_ms, identical max_ts, and started_ms + rowid ties
+        let _ = db.exec("""
+            INSERT INTO bb_active_runs (id, thread_id, agent_id, prompt, status, reply_preview, started_ms, updated_ms, ended_ms) VALUES
+                ('r_end_wins', 'th1', 'ag_a', 'p1', 'completed', 'ok', 100, 200, 500),
+                ('r_upd_wins', 'th1', 'ag_b', 'p2', 'running',   'ok', 150, 500, 0),
+                ('r_tie_low',  'th1', '',     'p3', 'completed', 'ok', 100, 500, 500),
+                ('r_tie_hi',   'th1', 'ag_x', 'p4', 'completed', 'ok', 120, 500, 500),
+                ('r_top',      'th1', 'ag_a', 'p5', 'completed', 'ok', 50,  600, 600),
+                ('r_old',      'th1', 'ag_a', 'p6', 'completed', 'ok', 10,  100, 100);
+        """)?
+        // Approvals with mixed decided_ms vs created_ms and exact ties
+        let _ = db.exec("""
+            INSERT INTO bb_approvals (id, agent_id, thread_id, kind, title, detail, status, created_ms, decided_ms) VALUES
+                ('a_cre',  'ag_a', 'th1', 'confirm', 'T1', 'D1', 'pending',  550, 0),
+                ('a_dec',  'ag_b', 'th1', 'confirm', 'T2', 'D2', 'approved', 100, 550),
+                ('a_both', '',     'th1', 'confirm', 'T3', 'D3', 'approved', 550, 550),
+                ('a_top',  'ag_x', 'th1', 'confirm', 'T4', 'D4', 'approved', 200, 700),
+                ('a_old',  'ag_a', 'th1', 'confirm', 'T5', 'D5', 'pending',  50,  0);
+        """)?
+
+        // Exact parity against reference SQL for runs (limit=4)
+        let ref_runs = db.query("SELECT id FROM bb_active_runs ORDER BY CASE WHEN ended_ms > updated_ms THEN ended_ms ELSE updated_ms END DESC, started_ms DESC LIMIT 4")?
+        let got_runs = list_unified_activity(mut db, 4i64, "run")?
+        assert got_runs.len() == 4u64 && ref_runs.rows.len() == 4u64
+        for i in 0u64..4u64 {
+            assert got_runs[i].id == row_str(ref_runs.rows[i], 0u64)
+        }
+        // Check exact order: r_top(600), r_upd_wins(500,st=150), r_tie_hi(500,st=120), r_end_wins(500,st=100,rowid=1)
+        assert got_runs[0u64].id == "r_top" && got_runs[0u64].agent_name == "Alpha"
+        assert got_runs[1u64].id == "r_upd_wins" && got_runs[1u64].agent_name == "Beta"
+        assert got_runs[2u64].id == "r_tie_hi" && got_runs[2u64].agent_name == "Agent"
+        assert got_runs[3u64].id == "r_end_wins"
+
+        // All 6 runs: r_tie_low has empty agent_id -> "Workspace"
+        let all_runs = list_unified_activity(mut db, 10i64, "run")?
+        assert all_runs.len() == 6u64
+        assert all_runs[4u64].id == "r_tie_low" && all_runs[4u64].agent_name == "Workspace"
+
+        // Exact parity against reference SQL for approvals (limit=3)
+        let ref_aprs = db.query("SELECT id FROM bb_approvals ORDER BY CASE WHEN decided_ms > created_ms THEN decided_ms ELSE created_ms END DESC LIMIT 3")?
+        let got_aprs = list_unified_activity(mut db, 3i64, "approval")?
+        assert got_aprs.len() == 3u64 && ref_aprs.rows.len() == 3u64
+        for i in 0u64..3u64 {
+            assert got_aprs[i].id == row_str(ref_aprs.rows[i], 0u64)
+        }
+        assert got_aprs[0u64].id == "a_top" && got_aprs[0u64].agent_name == "Agent"
+        assert got_aprs[1u64].id == "a_cre" && got_aprs[1u64].agent_name == "Alpha"
+        assert got_aprs[2u64].id == "a_dec" && got_aprs[2u64].agent_name == "Beta"
+    }
+}
+
+test "r16: delete_side_chat rowid-guarded deletes isolate siblings, handle empty/orphaned chats, and skip writes on miss" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bb-r16-scdel")?
+        let db_path = "${dir.path()}/sc.db"
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = open_store(db_path)?
+        defer bsqlite.Database.close(move db)
+        create_thread(mut db, Thread { id: "th_1", agent_id: "ag_1", title: "Main", created_ms: 10, updated_ms: 10 })?
+
+        // Chat A with 2 messages, Chat B sibling with 1 message, Chat C with 0 messages, plus orphaned message on sc_orphan
+        let _ = db.exec("""
+            INSERT INTO bb_side_chats (id, thread_id, anchor_message_id, agent_id, title, created_ms, updated_ms) VALUES
+                ('sc_a', 'th_1', 'm1', 'ag_1', 'A', 10, 10),
+                ('sc_b', 'th_1', 'm1', 'ag_1', 'B', 11, 11),
+                ('sc_c', 'th_1', 'm1', 'ag_1', 'C', 12, 12);
+            INSERT INTO bb_side_chat_messages (id, side_chat_id, role, content, created_ms) VALUES
+                ('sm_a1', 'sc_a', 'user', 'hi', 10),
+                ('sm_a2', 'sc_a', 'assistant', 'yo', 11),
+                ('sm_b1', 'sc_b', 'user', 'keep', 12),
+                ('sm_or', 'sc_orphan', 'user', 'orphan', 13);
+        """)?
+
+        // Delete sc_a -> removes sc_a + sm_a1, sm_a2; leaves sc_b & sm_b1 intact
+        let p_a = delete_side_chat(mut db, "sc_a")?
+        assert p_a.ok && p_a.deleted && p_a.id == "sc_a"
+        assert r16_t_count(mut db, "SELECT COUNT(*) FROM bb_side_chat_messages WHERE side_chat_id = 'sc_a'")? == 0i64
+        assert r16_t_count(mut db, "SELECT COUNT(*) FROM bb_side_chat_messages WHERE side_chat_id = 'sc_b'")? == 1i64
+        assert r16_t_count(mut db, "SELECT COUNT(*) FROM bb_side_chats WHERE id = 'sc_b'")? == 1i64
+
+        // Delete sc_c (0 messages) -> deleted=true cleanly
+        let p_c = delete_side_chat(mut db, "sc_c")?
+        assert p_c.ok && p_c.deleted
+        assert r16_t_count(mut db, "SELECT COUNT(*) FROM bb_side_chats WHERE id = 'sc_c'")? == 0i64
+
+        // Delete sc_orphan (messages only, no chat row) -> cleans up orphan messages, deleted=false
+        let p_or = delete_side_chat(mut db, "sc_orphan")?
+        assert p_or.ok && !p_or.deleted
+        assert r16_t_count(mut db, "SELECT COUNT(*) FROM bb_side_chat_messages WHERE side_chat_id = 'sc_orphan'")? == 0i64
+
+        // Miss under an active WAL writer lock succeeds lock-free!
+        let _ = db.exec("BEGIN IMMEDIATE")?
+        let _ = db.exec("INSERT OR REPLACE INTO bb_settings (key, value) VALUES ('r16_sc_lock', '1')")?
+        {
+            let db2 = bsqlite.Database.open_rw(db_path)?
+            defer bsqlite.Database.close(move db2)
+            let p_miss = delete_side_chat(mut db2, "sc_missing")?
+            assert p_miss.ok && !p_miss.deleted
+        }
+        let _ = db.exec("ROLLBACK")?
+    }
+}
+
+test "r16: fleet_memory_page and list_memories exclude double-counts, preserve exact ties, and slice offsets" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+
+        // Interleave owned-only, shared-other, owned+shared (both!), and unrelated rows with tied updated_ms
+        let rows_in: Vec<Memory> = [
+            Memory { id: "m_other",  agent_id: "ag_2", scope: "agent",  content: "private other", updated_ms: 900 },
+            Memory { id: "m_own_1",  agent_id: "ag_1", scope: "agent",  content: "own 1",         updated_ms: 500 },
+            Memory { id: "m_sh_1",   agent_id: "ag_2", scope: "shared", content: "shared 1",      updated_ms: 500 },
+            Memory { id: "m_both_1", agent_id: "ag_1", scope: "shared", content: "both 1",        updated_ms: 500 },
+            Memory { id: "m_own_2",  agent_id: "ag_1", scope: "agent",  content: "own 2",         updated_ms: 500 },
+            Memory { id: "m_sh_top", agent_id: "ag_3", scope: "shared", content: "shared top",    updated_ms: 800 },
+            Memory { id: "m_both_2", agent_id: "ag_1", scope: "shared", content: "both 2",        updated_ms: 700 },
+            Memory { id: "m_own_lo", agent_id: "ag_1", scope: "agent",  content: "own low",       updated_ms: 100 },
+        ]
+        for m in rows_in { add_memory(mut db, m)? }
+
+        // Reference SQL order for ag_1 (7 visible rows: excludes m_other, never double-counts m_both_1 or m_both_2)
+        let ref_rs = db.query_params("SELECT id FROM bb_memories WHERE agent_id = ? OR scope = 'shared' ORDER BY updated_ms DESC", [sql_text("ag_1")])?
+        assert ref_rs.rows.len() == 7u64
+
+        let listed = list_memories(mut db, "ag_1")?
+        assert listed.len() == 7u64
+        for i in 0u64..7u64 {
+            assert listed[i].id == row_str(ref_rs.rows[i], 0u64)
+        }
+        // Check exact tie order at updated_ms=500: m_own_1 -> m_sh_1 -> m_both_1 -> m_own_2 (rowid ASC)
+        assert listed[0u64].id == "m_sh_top"
+        assert listed[1u64].id == "m_both_2"
+        assert listed[2u64].id == "m_own_1"
+        assert listed[3u64].id == "m_sh_1"
+        assert listed[4u64].id == "m_both_1"
+        assert listed[5u64].id == "m_own_2"
+        assert listed[6u64].id == "m_own_lo"
+
+        // fleet_memory_page total must be 7 (5 owned + 4 shared - 2 both = 7), with exact offset slicing
+        let pg0 = fleet_memory_page(mut db, "ag_1", 3i64, 0i64)?
+        assert pg0.total == 7i64 && pg0.offset == 0i64 && pg0.memories.len() == 3u64
+        assert pg0.memories[0u64].id == "m_sh_top" && pg0.memories[2u64].id == "m_own_1"
+
+        let pg1 = fleet_memory_page(mut db, "ag_1", 3i64, 3i64)?
+        assert pg1.total == 7i64 && pg1.offset == 3i64 && pg1.memories.len() == 3u64
+        assert pg1.memories[0u64].id == "m_sh_1" && pg1.memories[1u64].id == "m_both_1" && pg1.memories[2u64].id == "m_own_2"
+
+        let pg_past = fleet_memory_page(mut db, "ag_1", 5i64, 10i64)?
+        assert pg_past.total == 7i64 && pg_past.memories.is_empty()
+
+        // Empty agent_id sees all 8 rows in updated_ms DESC order
+        let pg_all = fleet_memory_page(mut db, "", 4i64, 0i64)?
+        assert pg_all.total == 8i64 && pg_all.memories.len() == 4u64 && pg_all.memories[0u64].id == "m_other"
+        assert list_memories(mut db, "")?.len() == 8u64
+    }
+}
+
+test "r16: delete_memory rowid-guarded delete keeps FTS trigram sync intact and stays lock-free on miss" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bb-r16-memdel")?
+        let db_path = "${dir.path()}/mem.db"
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = open_store(db_path)?
+        defer bsqlite.Database.close(move db)
+
+        add_memory(mut db, Memory { id: "m_del", agent_id: "ag_1", scope: "agent", label: "secret", content: "zephyr_token_r16 alpha", updated_ms: 200 })?
+        add_memory(mut db, Memory { id: "m_keep", agent_id: "ag_1", scope: "agent", label: "keep", content: "quasar_token_r16 beta", updated_ms: 100 })?
+        assert search_memories(mut db, "ag_1", "zephyr_token_r16", 10i64)?.len() == 1u64
+        assert search_memories(mut db, "ag_1", "quasar_token_r16", 10i64)?.len() == 1u64
+
+        // Delete hit removes row + drains FTS trigram index cleanly while preserving sibling
+        assert delete_memory(mut db, "m_del")?
+        assert !delete_memory(mut db, "m_del")?
+        assert search_memories(mut db, "ag_1", "zephyr_token_r16", 10i64)?.is_empty()
+        assert search_memories(mut db, "ag_1", "quasar_token_r16", 10i64)?.len() == 1u64
+        assert r16_t_count(mut db, "SELECT COUNT(*) FROM bb_fts_dirty WHERE tbl = 'mem'")? == 0i64
+
+        // Miss under an active WAL writer lock returns false lock-free
+        let _ = db.exec("BEGIN IMMEDIATE")?
+        let _ = db.exec("INSERT OR REPLACE INTO bb_settings (key, value) VALUES ('r16_mem_lock', '1')")?
+        {
+            let db2 = bsqlite.Database.open_rw(db_path)?
+            defer bsqlite.Database.close(move db2)
+            assert !delete_memory(mut db2, "m_nonexistent")?
+        }
+        let _ = db.exec("ROLLBACK")?
+    }
+}

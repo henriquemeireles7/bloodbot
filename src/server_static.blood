@@ -630,7 +630,7 @@ priv struct SrvCached {
 
 priv fn srv_cached_route(
     mut db: bsqlite.Database, req: HttpRequest, db_path: str, repo_dir: str, cached: str, at_ms: i64, ttl_ms: i64,
-) -> SrvCached needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } {
+) -> SrvCached needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
     let now = now_ms()
     if !cached.is_empty() && (now - at_ms) <= ttl_ms {
         return SrvCached { res: http_json(200u16, "OK", cached.clone()), fresh: false, at_ms: at_ms }
@@ -668,7 +668,7 @@ priv fn srv_cached_skills(mut cache: ServerCache, repo_dir: str, heads: bool) ->
     http_json(200u16, "OK", cache.skills_json.clone())
 }
 
-priv fn srv_cached_tables(mut db: bsqlite.Database, mut cache: ServerCache, req: HttpRequest, db_path: str, repo_dir: str) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } {
+priv fn srv_cached_tables(mut db: bsqlite.Database, mut cache: ServerCache, req: HttpRequest, db_path: str, repo_dir: str) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
     let sq = query_param(req.query, "system")
     if sq == "1" || sq == "true" {
         let c = srv_cached_route(mut db, req, db_path, repo_dir, cache.tables_all_json, cache.tables_at_ms, 15_000)
@@ -682,7 +682,7 @@ priv fn srv_cached_tables(mut db: bsqlite.Database, mut cache: ServerCache, req:
 
 priv fn srv_ensure_agents_status_cache(
     mut db: bsqlite.Database, mut cache: ServerCache, db_path: str, repo_dir: str,
-) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } {
+) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
     let now = now_ms()
     if !cache.agents_status_json.is_empty() && !cache.agents_status_etag.is_empty() && (now - cache.agents_status_at_ms) <= 1_000 {
         return .None
@@ -697,7 +697,7 @@ priv fn srv_ensure_agents_status_cache(
 
 priv fn srv_cached_agents_status(
     mut db: bsqlite.Database, mut cache: ServerCache, req: HttpRequest, db_path: str, repo_dir: str, is_stream: bool,
-) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } {
+) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
     if srv_ensure_agents_status_cache(mut db, mut cache, db_path, repo_dir) is .Some(err_res) { return err_res }
     let tag = cache.agents_status_etag.clone()
     if is_stream {
@@ -720,7 +720,7 @@ priv fn srv_cached_agents_status(
     res
 }
 
-priv fn srv_cached_get_ext(mut db: bsqlite.Database, mut cache: ServerCache, req: HttpRequest, db_path: str, repo_dir: str) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } {
+priv fn srv_cached_get_ext(mut db: bsqlite.Database, mut cache: ServerCache, req: HttpRequest, db_path: str, repo_dir: str) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
     let unfiltered_status = (req.path == "/api/agents/status" && req.query.is_empty())
         || (req.path == "/api/agents" && req.query == "status=1")
     if unfiltered_status {
@@ -760,7 +760,7 @@ priv fn srv_cached_get_ext(mut db: bsqlite.Database, mut cache: ServerCache, req
     .None
 }
 
-priv fn srv_cached_get(mut db: bsqlite.Database, mut cache: ServerCache, req: HttpRequest, db_path: str, repo_dir: str) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } {
+priv fn srv_cached_get(mut db: bsqlite.Database, mut cache: ServerCache, req: HttpRequest, db_path: str, repo_dir: str) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
     if req.method != "GET" { return .None }
     let refresh = query_param(req.query, "refresh") == "1"
     if req.path == "/api/doctor" && !refresh { return .Some(srv_cached_doctor(mut db, mut cache, db_path, repo_dir)) }

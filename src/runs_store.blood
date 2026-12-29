@@ -128,6 +128,115 @@ pub fn list_active_runs(mut db: bsqlite.Database, status: str, parent_run_id: st
     out
 }
 
+priv fn runs_decode_active_at(row: bsqlite.OutRow, off: u64) -> ActiveRun {
+    ActiveRun {
+        id: row_str(row, off),
+        thread_id: row_str(row, off + 1u64),
+        agent_id: row_str(row, off + 2u64),
+        parent_run_id: row_str(row, off + 3u64),
+        trace_id: row_str(row, off + 4u64),
+        role: row_str(row, off + 5u64),
+        prompt: row_str(row, off + 6u64),
+        status: row_str(row, off + 7u64),
+        pid: row_i64(row, off + 8u64),
+        stream_path: row_str(row, off + 9u64),
+        reply_preview: row_str(row, off + 10u64),
+        error_msg: row_str(row, off + 11u64),
+        started_ms: row_i64(row, off + 12u64),
+        updated_ms: row_i64(row, off + 13u64),
+        ended_ms: row_i64(row, off + 14u64),
+    }
+}
+
+priv fn runs_pick_newer(move a: Option<(i64, ActiveRun)>, move b: Option<(i64, ActiveRun)>) -> Option<ActiveRun> {
+    match a {
+        .Some((ra, x)) => match b {
+            .Some((rb, y)) => {
+                if x.started_ms > y.started_ms || (x.started_ms == y.started_ms && ra < rb) { .Some(x.clone()) } else { .Some(y.clone()) }
+            }
+            .None => .Some(x.clone())
+        }
+        .None => match b {
+            .Some((_, y)) => .Some(y.clone())
+            .None => .None
+        }
+    }
+}
+
+priv fn runs_latest_for_thread_status(
+    mut db: bsqlite.Database, thread_id: str, agent_id: str, status: str,
+) -> Option<(i64, ActiveRun)> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = if agent_id.is_empty() {
+        db.query_params(
+            "SELECT rowid, ${RUNS_ACTIVE_COLS} FROM bb_active_runs WHERE thread_id = ? AND status = ? ORDER BY started_ms DESC LIMIT 1",
+            [sql_text(thread_id), sql_text(status)],
+        )?
+    } else {
+        db.query_params(
+            "SELECT rowid, ${RUNS_ACTIVE_COLS} FROM bb_active_runs WHERE thread_id = ? AND status = ? AND agent_id = ? ORDER BY started_ms DESC LIMIT 1",
+            [sql_text(thread_id), sql_text(status), sql_text(agent_id)],
+        )?
+    }
+    if rs.rows.is_empty() { return .None }
+    let r = rs.rows[0u64]
+    .Some((row_i64(r, 0u64), runs_decode_active_at(r, 1u64)))
+}
+
+/// Indexed lookup for the newest running/queued run on a thread (optionally filtered by agent_id).
+/// Splits status into two equality seeks so `idx_bb_active_runs_thread_status` fires.
+pub fn runs_latest_live_for_thread(
+    mut db: bsqlite.Database, thread_id: str, agent_id: str,
+) -> Option<ActiveRun> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let a = runs_latest_for_thread_status(mut db, thread_id, agent_id, "running")?
+    let b = runs_latest_for_thread_status(mut db, thread_id, agent_id, "queued")?
+    runs_pick_newer(move a, move b)
+}
+
+priv fn runs_latest_for_agent_status(
+    mut db: bsqlite.Database, agent_id: str, status: str,
+) -> Option<(i64, ActiveRun)> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query_params(
+        "SELECT rowid, ${RUNS_ACTIVE_COLS} FROM bb_active_runs WHERE agent_id = ? AND status = ? ORDER BY started_ms DESC LIMIT 1",
+        [sql_text(agent_id), sql_text(status)],
+    )?
+    if rs.rows.is_empty() { return .None }
+    let r = rs.rows[0u64]
+    .Some((row_i64(r, 0u64), runs_decode_active_at(r, 1u64)))
+}
+
+/// Indexed lookup for the newest running/queued run for an agent (across threads).
+pub fn runs_latest_live_for_agent(mut db: bsqlite.Database, agent_id: str) -> Option<ActiveRun> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let a = runs_latest_for_agent_status(mut db, agent_id, "running")?
+    let b = runs_latest_for_agent_status(mut db, agent_id, "queued")?
+    runs_pick_newer(move a, move b)
+}
+
+/// Indexed lookup for all running/queued run IDs on a thread.
+pub fn runs_live_ids_for_thread(mut db: bsqlite.Database, thread_id: str) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Vec<str> = []
+    let r1 = db.query_params("SELECT id FROM bb_active_runs WHERE thread_id = ? AND status = 'running'", [sql_text(thread_id)])?
+    for row in r1.rows { out.push(row_str(row, 0u64)) }
+    let r2 = db.query_params("SELECT id FROM bb_active_runs WHERE thread_id = ? AND status = 'queued'", [sql_text(thread_id)])?
+    for row in r2.rows { out.push(row_str(row, 0u64)) }
+    out
+}
+
+/// Indexed existence probe for any running/queued run on a thread.
+pub fn runs_thread_has_live(mut db: bsqlite.Database, thread_id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let r1 = db.query_params("SELECT 1 FROM bb_active_runs WHERE thread_id = ? AND status = 'running' LIMIT 1", [sql_text(thread_id)])?
+    if !r1.rows.is_empty() { return true }
+    let r2 = db.query_params("SELECT 1 FROM bb_active_runs WHERE thread_id = ? AND status = 'queued' LIMIT 1", [sql_text(thread_id)])?
+    !r2.rows.is_empty()
+}
+
+/// Indexed lookup for a running/queued run ID on a thread with a specific role.
+pub fn runs_live_id_for_thread_role(mut db: bsqlite.Database, thread_id: str, role: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let r1 = db.query_params("SELECT id FROM bb_active_runs WHERE thread_id = ? AND status = 'running' AND role = ? LIMIT 1", [sql_text(thread_id), sql_text(role)])?
+    if !r1.rows.is_empty() { return row_str(r1.rows[0u64], 0u64) }
+    let r2 = db.query_params("SELECT id FROM bb_active_runs WHERE thread_id = ? AND status = 'queued' AND role = ? LIMIT 1", [sql_text(thread_id), sql_text(role)])?
+    if r2.rows.is_empty() { "" } else { row_str(r2.rows[0u64], 0u64) }
+}
+
 // ---------------------------------------------------------------------------
 // Steer Queue
 // ---------------------------------------------------------------------------

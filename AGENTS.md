@@ -1,35 +1,36 @@
-# Repository Rules (`bloodbot`)
+# Agent Contract (`bloodbot`)
 
-This repository uses **direct-to-`main` serialized landing via `clot`** (formerly `bloodgate`). **Never open GitHub Pull Requests** here.
+Read [`skills/bloodbot/SKILL.md`](skills/bloodbot/SKILL.md) first for safe read-only diagnostics, offline `mock` verification, MCP discovery, and vault/migration boundaries. For human contributor guidelines and fork PR workflow, see [CONTRIBUTING.md](CONTRIBUTING.md).
 
-## Workflow (Mandatory for All Agents)
-1. **Install hooks once per clone:** `clot hooks install .`
-   - `pre-commit` runs `clot hooks run pre-commit`
-   - `prepare-commit-msg` adds the `Task:` trailer of the job in hand (`$CLOT_TASK`, or `git config clot.taskCmd` set once per clone; never commit board commands)
-   - `commit-msg` enforces Conventional Commits (`feat:`, `fix:`, `perf:`, `refactor:`, `docs:`, `test:`, `chore:`, `ci:`) plus required trailers: `Task:`, `Why:`, `Verified:`, `Unchecked:`
-   - `pre-push` runs `clot check . --changed origin/main` and `clot gate .`
-2. **Work in an isolated worktree (never edit dirty `main` directly):**
-   ```sh
-   clot wt open --name <slug>
-   ```
-3. **Gate locally before committing:**
-   ```sh
-   clot check . --strict
-   clot secrets .
-   clot gate .
-   ```
-   All configured steps (`blood-check`, `blood-test` with `min_tests` floor, `bandage`, `clot-check`, `build`) must pass with 0 errors.
-4. **Speed rounds before landing:**
-   - Every build/fix runs at least 2 measured speed rounds (measure -> fix hottest bottleneck -> re-measure, twice) using `bun tools/bench.ts`.
-   - Every numbered release runs 5 measured speed rounds + `ten-rounds` hardening.
-5. **Land directly on `main` (NO PRs):**
-   ```sh
-   clot land .
-   clot wt finish <worktree-path>
-   ```
-   Or queue it with `clot submit`. `land`, `train`, and `submit` refuse commits that break commit rules, even ones made with `--no-verify`.
-   `clot land` fetches `origin/main`, refuses red `main` (unless `--allow-red` for a fix-forward), rebases cleanly, runs `clot gate` with cached SHA-256 receipts, acquires the local `flock` slot, re-verifies if `main` moved, and pushes fast-forward only.
-6. **Hard safety lines:**
-   - Never weaken a check, test, or `min_tests` floor to pass.
-   - Never force-push or rewrite `main`.
-   - Never commit secrets, tokens, or private company/personal data.
+## Build & Verify Commands
+
+Toolchain: Blood version pinned in [`blood-toolchain.toml`](blood-toolchain.toml) + Clang 16+.
+
+```sh
+blood pkg fetch
+blood check
+blood test
+blood build -o build/bloodbot
+./build/bloodbot doctor --json
+```
+
+When `clot` is installed, run static hygiene and secret gates before submitting changes:
+
+```sh
+clot check . --strict --format json
+clot secrets . --format json
+```
+
+## Non-Negotiable Invariants
+
+1. **Layer 2 boundaries.** `bloodbot` sits on `bloodkit` and `clot.lib` (`Apache-2.0`). Never import higher-layer apps or copy-paste lower-layer HTTP/SQLite/vault primitives.
+2. **Never weaken checks to pass.** Do not skip tests, lower `min_tests` floors, or silence security/lint rules.
+3. **Zero secret or personal-path leaks.** Never log or echo raw vault values, tokens, cookies, or password hashes; never hardcode personal home directories or private host paths in source, tests, or docs.
+4. **Fail-closed security boundaries.** Keep `Host`/`Origin` CSRF/DNS-rebinding checks, remote auth requirements (`--host 0.0.0.0` requires auth), symlink-escape checks, and OpenBot migration secret exclusions strictly enforced.
+5. **Deterministic `--json` & exit contracts.** Keep `--json` stdout pure single-document JSON (incidental logs on stderr), preserve `--dry-run` read-only previews, and keep `mcp-bridge` `tools/list` aligned with docs.
+
+## Pull Requests & Commits
+
+- Use Conventional Commits (`feat:`, `fix:`, `perf:`, `refactor:`, `docs:`, `test:`, `chore:`).
+- Add a regression test for every bug fix and verify CLI/HTTP changes against a temporary `--db` path.
+- Submit Pull Requests from a fork branch; never rewrite shared `main` history.

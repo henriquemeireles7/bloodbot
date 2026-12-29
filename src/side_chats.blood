@@ -225,13 +225,37 @@ pub fn create_side_chat(
     .Ok(SideChatCreatePayload { ok: true, side_chat: chat, messages: msgs })
 }
 
+priv fn sc_delete_side_chat_tx(mut db: bsqlite.Database, sid: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let msg_rs = db.query_params("SELECT rowid FROM bb_side_chat_messages WHERE side_chat_id = ?", [sql_text(sid)])?
+    if !msg_rs.rows.is_empty() {
+        let del_st = db.prepare("DELETE FROM bb_side_chat_messages WHERE rowid = ?1 AND side_chat_id = ?2")?
+        defer bloodkit.sqlite.finish_statement_quiet(move del_st, mut db)
+        for row in msg_rs.rows {
+            del_st.reset(mut db)?
+            del_st.bind(1u32, sql_int(row_i64(row, 0u64)))?
+            del_st.bind(2u32, sql_text(sid))?
+            let _ = del_st.step(mut db)?
+        }
+    }
+    let chat_rs = db.query_params("SELECT rowid FROM bb_side_chats WHERE id = ? LIMIT 1", [sql_text(sid)])?
+    if chat_rs.rows.is_empty() { return false }
+    let n = db.exec_params("DELETE FROM bb_side_chats WHERE rowid = ?1 AND id = ?2", [sql_int(row_i64(chat_rs.rows[0u64], 0u64)), sql_text(sid)])?
+    n > 0i64
+}
+
 pub fn delete_side_chat(mut db: bsqlite.Database, side_chat_id: str) -> SideChatDeletePayload needs { std.sys.Fs } fails { bsqlite.Error } {
     ensure_side_chats_schema(mut db)?
     let sid = side_chat_id.trim()
     if sid.is_empty() { return SideChatDeletePayload { ok: true, deleted: false, id: "" } }
-    let _ = db.exec_params("DELETE FROM bb_side_chat_messages WHERE side_chat_id = ?", [sql_text(sid)])?
-    let n = db.exec_params("DELETE FROM bb_side_chats WHERE id = ?", [sql_text(sid)])?
-    SideChatDeletePayload { ok: true, deleted: n > 0i64, id: sid }
+    let msg_rs = db.query_params("SELECT rowid FROM bb_side_chat_messages WHERE side_chat_id = ?", [sql_text(sid)])?
+    let chat_rs = db.query_params("SELECT rowid FROM bb_side_chats WHERE id = ? LIMIT 1", [sql_text(sid)])?
+    if msg_rs.rows.is_empty() && chat_rs.rows.is_empty() {
+        return SideChatDeletePayload { ok: true, deleted: false, id: sid }
+    }
+    let own_tx = !db.is_in_transaction() && (try { let _ = db.exec("BEGIN IMMEDIATE")?; true } catch { _ => false })
+    let res = try sc_delete_side_chat_tx(mut db, sid)
+    if own_tx { let _end = try db.exec(if res.is_ok() { "COMMIT" } else { "ROLLBACK" }) }
+    SideChatDeletePayload { ok: true, deleted: res?, id: sid }
 }
 
 pub fn list_side_chat_messages(mut db: bsqlite.Database, side_chat_id: str) -> Result<Vec<SideChatMessage>, str> needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -295,13 +319,16 @@ pub fn save_side_chat_draft(
 // Unified Chronological Activity Feed (Runs + Approvals + Routines + Threads)
 // ---------------------------------------------------------------------------
 
-priv fn sc_agent_name_for(agents: [Agent], agent_id: str) -> str {
+priv fn sc_agent_names_map(agents: [Agent]) -> std.Map<str, str> {
+    let out: std.Map<str, str> = std.Map.new()
+    for a in agents { out.insert(a.id.clone(), a.name.clone()) }
+    out
+}
+
+priv fn sc_agent_name_for(agent_names: std.Map<str, str>, agent_id: str) -> str {
     let target = agent_id.trim()
     if target.is_empty() { return "Workspace" }
-    for a in agents {
-        if a.id == target { return a.name.clone() }
-    }
-    "Agent"
+    agent_names.get_cloned_str(target).unwrap_or("Agent")
 }
 
 priv fn sc_clean_preview(raw: str, max_len: u64) -> str {
@@ -315,42 +342,152 @@ priv fn sc_clean_preview(raw: str, max_len: u64) -> str {
 
 priv fn sc_max_ts(a: i64, b: i64) -> i64 { if a >= b { a } else { b } }
 
-priv fn sc_collect_runs(mut db: bsqlite.Database, agents: [Agent], lim: i64, mut out: Vec<ActivityItem>) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rs = db.query_params("SELECT id, thread_id, agent_id, prompt, status, reply_preview, started_ms, updated_ms, ended_ms FROM bb_active_runs ORDER BY CASE WHEN ended_ms > updated_ms THEN ended_ms ELSE updated_ms END DESC, started_ms DESC LIMIT ?", [sql_int(lim)])?
-    for row in rs.rows {
-        let aid = row_str(row, 2u64)
-        let prompt = sc_clean_preview(row_str(row, 3u64), 80u64)
-        let preview = sc_clean_preview(row_str(row, 5u64), 110u64)
-        let ts = sc_max_ts(row_i64(row, 8u64), sc_max_ts(row_i64(row, 7u64), row_i64(row, 6u64)))
-        let status = row_str(row, 4u64)
+priv struct ScRunCand {
+    rid: i64
+    id: str
+    thread_id: str
+    agent_id: str
+    prompt: str
+    status: str
+    reply_preview: str
+    started_ms: i64
+    updated_ms: i64
+    ended_ms: i64
+    sort_ts: i64
+}
+
+priv struct ScAprCand {
+    rid: i64
+    id: str
+    agent_id: str
+    thread_id: str
+    kind: str
+    title: str
+    detail: str
+    status: str
+    sort_ts: i64
+}
+
+priv fn sc_push_run_rows(rows: [bsqlite.OutRow], mut seen: std.Map<str, bool>, mut cands: Vec<ScRunCand>) {
+    for row in rows {
+        let id = row_str(row, 1u64)
+        if seen.contains_str(id) { continue }
+        seen.insert(id.clone(), true)
+        let st_ms = row_i64(row, 7u64)
+        let up_ms = row_i64(row, 8u64)
+        let en_ms = row_i64(row, 9u64)
+        cands.push(ScRunCand {
+            rid: row_i64(row, 0u64), id: id, thread_id: row_str(row, 2u64),
+            agent_id: row_str(row, 3u64), prompt: row_str(row, 4u64),
+            status: row_str(row, 5u64), reply_preview: row_str(row, 6u64),
+            started_ms: st_ms, updated_ms: up_ms, ended_ms: en_ms,
+            sort_ts: sc_max_ts(en_ms, up_ms),
+        })
+    }
+}
+
+priv fn sc_run_before(a: ScRunCand, b: ScRunCand) -> bool {
+    if a.sort_ts != b.sort_ts { return a.sort_ts > b.sort_ts }
+    if a.started_ms != b.started_ms { return a.started_ms > b.started_ms }
+    a.rid < b.rid
+}
+
+priv fn sc_sort_run_cands(mut cands: Vec<ScRunCand>) {
+    let n = cands.len()
+    for i in 1u64..n {
+        let cur = cands[i].clone()
+        let j = i
+        while j > 0u64 && sc_run_before(cur, cands[j - 1u64]) {
+            cands[j] = cands[j - 1u64].clone()
+            j -= 1u64
+        }
+        cands[j] = cur
+    }
+}
+
+priv fn sc_collect_runs(mut db: bsqlite.Database, agent_names: std.Map<str, str>, lim: i64, mut out: Vec<ActivityItem>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs_upd = db.query_params("SELECT rowid, id, thread_id, agent_id, prompt, status, reply_preview, started_ms, updated_ms, ended_ms FROM bb_active_runs ORDER BY updated_ms DESC, started_ms DESC LIMIT ?", [sql_int(lim)])?
+    let rs_end = db.query_params("SELECT rowid, id, thread_id, agent_id, prompt, status, reply_preview, started_ms, updated_ms, ended_ms FROM bb_active_runs ORDER BY ended_ms DESC, started_ms DESC LIMIT ?", [sql_int(lim)])?
+    let seen: std.Map<str, bool> = std.Map.new()
+    let cands: Vec<ScRunCand> = Vec.with_capacity(rs_upd.rows.len() + rs_end.rows.len())
+    sc_push_run_rows(rs_upd.rows.view_of(), mut seen, mut cands)
+    sc_push_run_rows(rs_end.rows.view_of(), mut seen, mut cands)
+    sc_sort_run_cands(mut cands)
+    let want = if cands.len().to_i64() < lim { cands.len() } else { lim.to_u64() }
+    for i in 0u64..want {
+        let c = cands[i]
+        let prompt = sc_clean_preview(c.prompt, 80u64)
+        let preview = sc_clean_preview(c.reply_preview, 110u64)
+        let ts = sc_max_ts(c.sort_ts, c.started_ms)
         out.push(ActivityItem {
-            id: row_str(row, 0u64), kind: "run",
+            id: c.id.clone(), kind: "run",
             title: if prompt.is_empty() { "Agent run" } else { prompt },
-            subtitle: if preview.is_empty() { "Status: ${status}" } else { preview },
-            status: status, agent_id: aid.clone(), agent_name: sc_agent_name_for(agents, aid),
-            thread_id: row_str(row, 1u64), ts_ms: ts,
+            subtitle: if preview.is_empty() { "Status: ${c.status}" } else { preview },
+            status: c.status.clone(), agent_id: c.agent_id.clone(),
+            agent_name: sc_agent_name_for(agent_names, c.agent_id),
+            thread_id: c.thread_id.clone(), ts_ms: ts,
         })
     }
 }
 
-priv fn sc_collect_approvals(mut db: bsqlite.Database, agents: [Agent], lim: i64, mut out: Vec<ActivityItem>) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rs = db.query_params("SELECT id, agent_id, thread_id, kind, title, detail, status, created_ms, decided_ms FROM bb_approvals ORDER BY CASE WHEN decided_ms > created_ms THEN decided_ms ELSE created_ms END DESC LIMIT ?", [sql_int(lim)])?
-    for row in rs.rows {
-        let aid = row_str(row, 1u64)
-        let detail = sc_clean_preview(row_str(row, 5u64), 110u64)
-        let akind = row_str(row, 3u64)
-        let ts = sc_max_ts(row_i64(row, 8u64), row_i64(row, 7u64))
+priv fn sc_push_apr_rows(rows: [bsqlite.OutRow], mut seen: std.Map<str, bool>, mut cands: Vec<ScAprCand>) {
+    for row in rows {
+        let id = row_str(row, 1u64)
+        if seen.contains_str(id) { continue }
+        seen.insert(id.clone(), true)
+        let cr_ms = row_i64(row, 8u64)
+        let dec_ms = row_i64(row, 9u64)
+        cands.push(ScAprCand {
+            rid: row_i64(row, 0u64), id: id, agent_id: row_str(row, 2u64),
+            thread_id: row_str(row, 3u64), kind: row_str(row, 4u64),
+            title: row_str(row, 5u64), detail: row_str(row, 6u64),
+            status: row_str(row, 7u64), sort_ts: sc_max_ts(dec_ms, cr_ms),
+        })
+    }
+}
+
+priv fn sc_apr_before(a: ScAprCand, b: ScAprCand) -> bool {
+    if a.sort_ts != b.sort_ts { return a.sort_ts > b.sort_ts }
+    a.rid < b.rid
+}
+
+priv fn sc_sort_apr_cands(mut cands: Vec<ScAprCand>) {
+    let n = cands.len()
+    for i in 1u64..n {
+        let cur = cands[i].clone()
+        let j = i
+        while j > 0u64 && sc_apr_before(cur, cands[j - 1u64]) {
+            cands[j] = cands[j - 1u64].clone()
+            j -= 1u64
+        }
+        cands[j] = cur
+    }
+}
+
+priv fn sc_collect_approvals(mut db: bsqlite.Database, agent_names: std.Map<str, str>, lim: i64, mut out: Vec<ActivityItem>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs_dec = db.query_params("SELECT rowid, id, agent_id, thread_id, kind, title, detail, status, created_ms, decided_ms FROM bb_approvals ORDER BY decided_ms DESC LIMIT ?", [sql_int(lim)])?
+    let rs_cre = db.query_params("SELECT rowid, id, agent_id, thread_id, kind, title, detail, status, created_ms, decided_ms FROM bb_approvals ORDER BY created_ms DESC LIMIT ?", [sql_int(lim)])?
+    let seen: std.Map<str, bool> = std.Map.new()
+    let cands: Vec<ScAprCand> = Vec.with_capacity(rs_dec.rows.len() + rs_cre.rows.len())
+    sc_push_apr_rows(rs_dec.rows.view_of(), mut seen, mut cands)
+    sc_push_apr_rows(rs_cre.rows.view_of(), mut seen, mut cands)
+    sc_sort_apr_cands(mut cands)
+    let want = if cands.len().to_i64() < lim { cands.len() } else { lim.to_u64() }
+    for i in 0u64..want {
+        let c = cands[i]
+        let detail = sc_clean_preview(c.detail, 110u64)
         out.push(ActivityItem {
-            id: row_str(row, 0u64), kind: "approval",
-            title: sc_clean_preview(row_str(row, 4u64), 90u64),
-            subtitle: if detail.is_empty() { "Approval (${akind})" } else { detail },
-            status: row_str(row, 6u64), agent_id: aid.clone(), agent_name: sc_agent_name_for(agents, aid),
-            thread_id: row_str(row, 2u64), ts_ms: ts,
+            id: c.id.clone(), kind: "approval",
+            title: sc_clean_preview(c.title, 90u64),
+            subtitle: if detail.is_empty() { "Approval (${c.kind})" } else { detail },
+            status: c.status.clone(), agent_id: c.agent_id.clone(),
+            agent_name: sc_agent_name_for(agent_names, c.agent_id),
+            thread_id: c.thread_id.clone(), ts_ms: c.sort_ts,
         })
     }
 }
 
-priv fn sc_collect_routines(mut db: bsqlite.Database, agents: [Agent], lim: i64, mut out: Vec<ActivityItem>) needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn sc_collect_routines(mut db: bsqlite.Database, agent_names: std.Map<str, str>, lim: i64, mut out: Vec<ActivityItem>) needs { std.sys.Fs } fails { bsqlite.Error } {
     let rs = db.query_params("SELECT id, agent_id, name, schedule, last_status, last_run_ms, created_ms FROM bb_routines WHERE enabled = 1 OR last_run_ms > 0 ORDER BY CASE WHEN last_run_ms > 0 THEN last_run_ms ELSE created_ms END DESC LIMIT ?", [sql_int(lim)])?
     for row in rs.rows {
         let aid = row_str(row, 1u64)
@@ -362,19 +499,19 @@ priv fn sc_collect_routines(mut db: bsqlite.Database, agents: [Agent], lim: i64,
             id: row_str(row, 0u64), kind: "routine",
             title: sc_clean_preview(row_str(row, 2u64), 90u64),
             subtitle: "Schedule: ${sched} · ${st}",
-            status: st, agent_id: aid.clone(), agent_name: sc_agent_name_for(agents, aid),
+            status: st, agent_id: aid.clone(), agent_name: sc_agent_name_for(agent_names, aid),
             thread_id: "", ts_ms: ts,
         })
     }
 }
 
-priv fn sc_collect_threads(mut db: bsqlite.Database, agents: [Agent], lim: i64, mut out: Vec<ActivityItem>) needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn sc_collect_threads(mut db: bsqlite.Database, agent_names: std.Map<str, str>, lim: i64, mut out: Vec<ActivityItem>) needs { std.sys.Fs } fails { bsqlite.Error } {
     let rs = db.query_params("SELECT id, agent_id, title, status, created_ms, updated_ms FROM bb_threads WHERE archived = 0 ORDER BY updated_ms DESC, created_ms DESC LIMIT ?", [sql_int(lim)])?
     for row in rs.rows {
         let aid = row_str(row, 1u64)
         let tid = row_str(row, 0u64)
         let ts = sc_max_ts(row_i64(row, 5u64), row_i64(row, 4u64))
-        let name = sc_agent_name_for(agents, aid)
+        let name = sc_agent_name_for(agent_names, aid)
         out.push(ActivityItem {
             id: tid.clone(), kind: "thread",
             title: sc_clean_preview(row_str(row, 2u64), 90u64),
@@ -402,11 +539,12 @@ pub fn list_unified_activity(mut db: bsqlite.Database, limit: i64, kind_filter: 
     let lim = if limit <= 0i64 { SC_ACTIVITY_DEFAULT_LIMIT } else if limit > SC_ACTIVITY_MAX_LIMIT { SC_ACTIVITY_MAX_LIMIT } else { limit }
     let kf = ascii_lower_str(kind_filter.trim())
     let agents = list_agents(mut db)?
+    let agent_names = sc_agent_names_map(agents.view_of())
     let out: Vec<ActivityItem> = []
-    if kf.is_empty() || kf == "run" { sc_collect_runs(mut db, agents.view_of(), lim, mut out)? }
-    if kf.is_empty() || kf == "approval" { sc_collect_approvals(mut db, agents.view_of(), lim, mut out)? }
-    if kf.is_empty() || kf == "routine" { sc_collect_routines(mut db, agents.view_of(), lim, mut out)? }
-    if kf.is_empty() || kf == "thread" { sc_collect_threads(mut db, agents.view_of(), lim, mut out)? }
+    if kf.is_empty() || kf == "run" { sc_collect_runs(mut db, agent_names, lim, mut out)? }
+    if kf.is_empty() || kf == "approval" { sc_collect_approvals(mut db, agent_names, lim, mut out)? }
+    if kf.is_empty() || kf == "routine" { sc_collect_routines(mut db, agent_names, lim, mut out)? }
+    if kf.is_empty() || kf == "thread" { sc_collect_threads(mut db, agent_names, lim, mut out)? }
     sc_sort_activity_desc(mut out)
     let want = lim.to_u64()
     if out.len() <= want { return out }

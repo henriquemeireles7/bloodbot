@@ -466,7 +466,7 @@ priv fn sched_prepare(
 
 priv fn sched_run_one_routine(
     mut db: bsqlite.Database, r: Routine, meta: RoutineMeta, mcp_config_path: str, allow_shell_gates: bool, now: i64,
-) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots } {
+) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
     let turn = match move sched_prepare(mut db, r, meta, allow_shell_gates, allow_shell_gates, now) {
         .Err(reason) => return if reason.is_empty() { .None } else { .Some(reason) }
         .Ok(t) => t
@@ -483,7 +483,7 @@ pub fn run_due_routines_at(
     mcp_config_path: str,
     allow_shell_gates: bool,
     now: i64,
-) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots } {
+) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
     let routines: Vec<Routine> = try { list_routines(mut db)? } catch { _ => [] }
     let report: Vec<str> = []
     let metas = rf_meta_map(mut db)
@@ -500,13 +500,13 @@ pub fn run_due_routines_safe(
     mut db: bsqlite.Database,
     mcp_config_path: str,
     allow_shell_gates: bool,
-) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots } {
+) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
     run_due_routines_at(mut db, mcp_config_path, allow_shell_gates, now_ms())
 }
 
 pub fn run_due_routines(
     mut db: bsqlite.Database,
     mcp_config_path: str,
-) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots } {
+) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
     run_due_routines_safe(mut db, mcp_config_path, true)
 }

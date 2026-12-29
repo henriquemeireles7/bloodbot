@@ -1,0 +1,220 @@
+namespace bloodbot
+
+// Round-15 10WH regression & parity tests:
+// 1. Schema v9 additive index `idx_bb_active_runs_thread_status`, v8->v9 upgrade, fast-guard repair, lock-free RO open.
+// 2. Library fast paths: Unsorted keyset chunking, named folder PK & large-folder chunk paths, q search parity, atomic move/delete.
+// 3. Kanban parameterized WHERE index pushdown, kanban_stats_fast UTF-8 octet_length & tie-break digest parity, /api/board/stream short-circuit.
+// 4. Active runs split equality helpers across all 6 callers + cli_ergonomics diagnostics count parity.
+
+priv fn r15_t_count(mut db: bsqlite.Database, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query(sql)? // clot-ok: test helper with static SQL literals
+    if rs.rows.is_empty() { 0i64 } else { row_i64(rs.rows[0u64], 0u64) }
+}
+
+test "r15: schema v9 creates idx_bb_active_runs_thread_status, upgrades v8 DBs, and stays lock-free on RO open" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bb-r15-schema")?
+        let db_path = "${dir.path()}/r15.db"
+        defer std.test.TempDir.close_quiet(move dir)
+        let idx_sql = "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_bb_active_runs_thread_status'"
+        {
+            let db = open_store(db_path)?
+            defer bsqlite.Database.close(move db)
+            assert store_user_version(mut db)? == STORE_SCHEMA_VERSION && STORE_SCHEMA_VERSION >= 9i64
+            assert r15_t_count(mut db, idx_sql)? == 1i64
+            // Simulate a v8 DB missing the v9 index
+            let _ = db.exec("DROP INDEX idx_bb_active_runs_thread_status; PRAGMA user_version = 8")?
+            assert r15_t_count(mut db, idx_sql)? == 0i64
+        }
+        {
+            let db_ro = open_store_ro(db_path)?
+            defer bsqlite.Database.close(move db_ro)
+            assert store_user_version(mut db_ro)? == STORE_SCHEMA_VERSION
+            assert r15_t_count(mut db_ro, idx_sql)? == 1i64
+            // Drop index while staying at v9 -> fast-guard must detect and repair
+            let _ = db_ro.exec("DROP INDEX idx_bb_active_runs_thread_status")?
+        }
+        {
+            let db = open_store(db_path)?
+            defer bsqlite.Database.close(move db)
+            assert r15_t_count(mut db, idx_sql)? == 1i64
+            // Under an active WAL writer lock, open_store_ro on a complete v9 DB never blocks on DDL
+            let _ = db.exec("BEGIN IMMEDIATE")?
+            let _ = db.exec("INSERT OR REPLACE INTO bb_settings (key, value) VALUES ('r15_lock', '1')")?
+            {
+                let ro = open_store_ro(db_path)?
+                defer bsqlite.Database.close(move ro)
+                assert store_user_version(mut ro)? == STORE_SCHEMA_VERSION
+            }
+            let _ = db.exec("ROLLBACK")?
+        }
+    }
+}
+
+test "r15: library fast paths match exact rowid DESC order, q filter, large-folder chunks, and atomic move/delete" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        create_thread(mut db, Thread { id: "th_a", agent_id: "ag_1", title: "Quarterly Taxes", created_ms: 10, updated_ms: 10 })?
+        create_thread(mut db, Thread { id: "th_b", agent_id: "ag_1", title: "General Notes", created_ms: 11, updated_ms: 11 })?
+        let _ = create_library_folder(mut db, "Invoices", 10)?
+        let _ = create_library_folder(mut db, "BigBulk", 11)?
+
+        // Seed 650 attachments (> LIB_SMALL_TABLE_MAX=256 and > LIB_FOLDER_PK_MAX=512)
+        let inv_ids: Vec<str> = []
+        let bulk_ids: Vec<str> = []
+        db.transaction_immediate(|mut tx: bsqlite.Database| {
+            let att_st = tx.prepare("INSERT INTO bb_attachments (id, thread_id, filename, mime_type, size_bytes, storage_path, created_ms) VALUES (?1, ?2, ?3, 'text/plain', 10, '', ?4)")?
+            defer bloodkit.sqlite.finish_statement_quiet(move att_st, mut tx)
+            for i in 0i64..650i64 {
+                let aid = "att_${i}"
+                let tid = if i % 10i64 == 0i64 { "th_a" } else { "th_b" }
+                let fname = if i % 25i64 == 0i64 { "receipt_${i}.pdf" } else { "doc_${i}.txt" }
+                att_st.reset(mut tx)?
+                att_st.bind(1u32, sql_text(aid))?
+                att_st.bind(2u32, sql_text(tid))?
+                att_st.bind(3u32, sql_text(fname))?
+                att_st.bind(4u32, sql_int(1000i64 + i))?
+                let _ = att_st.step(mut tx)?
+                if i >= 10i64 && i < 20i64 { inv_ids.push(aid.clone()) }
+                else if i >= 50i64 && i < 600i64 { bulk_ids.push(aid.clone()) }
+            }
+        })?
+        assert move_to_library_folder(mut db, inv_ids.view_of(), "Invoices", 2000)? is .Ok(10)
+        assert move_to_library_folder(mut db, bulk_ids.view_of(), "BigBulk", 2001)? is .Ok(550)
+
+        // 1. Unsorted (rowids 600..649 are newest 50, then 0..9, 20..49 -> total 90 unsorted)
+        let un = list_library(mut db, "", "", 10)?
+        assert un.total == 650i64 && un.unsorted == 90i64 && un.items.len() == 10u64
+        assert un.items[0u64].id == "att_649" && un.items[9u64].id == "att_640"
+
+        // 2. Unsorted with q matching thread title ("taxes" -> th_a -> i % 10 == 0)
+        let un_q = list_library(mut db, "", "TAXES", 5)?
+        assert un_q.items.len() == 5u64
+        assert un_q.items[0u64].id == "att_640" && un_q.items[4u64].id == "att_600"
+
+        // 3. Small named folder PK path ("Invoices" -> att_19 down to att_10)
+        let inv = list_library(mut db, "Invoices", "", 5)?
+        assert inv.items.len() == 5u64
+        assert inv.items[0u64].id == "att_19" && inv.items[4u64].id == "att_15"
+        // q matching folder name returns all items in folder
+        let inv_fq = list_library(mut db, "Invoices", "invoi", 50)?
+        assert inv_fq.items.len() == 10u64 && inv_fq.items[0u64].id == "att_19"
+
+        // 4. Huge named folder chunk path ("BigBulk" has 550 > 512 -> att_599 down to att_595)
+        let blk = list_library(mut db, "BigBulk", "", 5)?
+        assert blk.items.len() == 5u64
+        assert blk.items[0u64].id == "att_599" && blk.items[4u64].id == "att_595"
+        let blk_q = list_library(mut db, "BigBulk", "receipt", 3)?
+        assert blk_q.items.len() == 3u64 && blk_q.items[0u64].id == "att_575"
+
+        // 5. Atomic move error rolls back without creating folder or modifying bb_library
+        let bad_ids: Vec<str> = ["att_10", "att_missing"]
+        assert move_to_library_folder(mut db, bad_ids.view_of(), "NeverCreated", 3000)? is .Err(_)
+        assert list_library(mut db, "NeverCreated", "", 10)?.items.is_empty()
+        assert list_library(mut db, "Invoices", "", 50)?.items.len() == 10u64
+
+        // 6. Move to Unsorted + delete folder via guarded rowid deletes
+        assert move_to_library_folder(mut db, inv_ids.view_of(), "", 3001)? is .Ok(10)
+        assert list_library(mut db, "Invoices", "", 50)?.items.is_empty()
+        assert list_library(mut db, "", "", 10)?.unsorted == 100i64
+        assert delete_library_folder(mut db, "BigBulk")? is .Ok(_)
+        assert list_library(mut db, "", "", 10)?.unsorted == 650i64
+    }
+}
+
+test "r15: kanban SQL pushdown, kanban_stats_fast UTF-8 octet_length digest parity, and /api/board/stream short-circuit" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        init_schema(mut db)?
+
+        let big_ctx = "abcdefgh".repeat(1024u64)
+        let cards_in: Vec<BoardCard> = [
+            BoardCard { id: "c1", parent_id: "p1", title: "Work 1", status: "working", pillar: "value", repo: "BloodBot", model: "opus-5.5", worker_node: "cloud-vps", worker_id: "w1", priority: 90, est_tokens: 150_000, est_cost_cents: 120, est_loc: 200, actual_tokens: 10_000, actual_loc: 50, context_pack: big_ctx.clone(), log_text: "café ✓ 🚀 log1", created_at: 100, updated_at: 500 },
+            BoardCard { id: "c2", parent_id: "p1", title: "Tie A", status: "done", pillar: "margins", repo: "bloodbot", model: "astra-6.3", worker_node: "mac-henry", worker_id: "w2", priority: 80, est_tokens: 40_000, est_cost_cents: 30, est_loc: 600, actual_tokens: 20_000, actual_loc: 100, context_pack: big_ctx.clone(), log_text: "hello naïve world", created_at: 200, updated_at: 600 },
+            BoardCard { id: "c3", parent_id: "p2", title: "Tie B", status: "improving", pillar: "distribution", repo: "eddy", model: "neon-4", worker_node: "mac-henry", worker_id: "w3", priority: 80, est_tokens: 30_000, est_cost_cents: 25, est_loc: 100, actual_tokens: 5_000, actual_loc: 40, context_pack: big_ctx.clone(), log_text: "日本語テスト", created_at: 200, updated_at: 600 },
+            BoardCard { id: "c4", parent_id: "", title: "Blocked", status: "blocked", pillar: "orchestrator", repo: "spine", model: "sonnet-5.6", worker_node: "", worker_id: "", priority: 50, est_tokens: 10_000, est_cost_cents: 10, est_loc: 20, actual_tokens: 0, actual_loc: 0, context_pack: big_ctx.clone(), log_text: "", created_at: 300, updated_at: 400 },
+            BoardCard { id: "c5", parent_id: "p2", title: "Todo", status: "to-do", pillar: "value", repo: "eddy", model: "opus-5.5", worker_node: "", worker_id: "", priority: 90, est_tokens: 20_000, est_cost_cents: 15, est_loc: 80, actual_tokens: 0, actual_loc: 0, context_pack: big_ctx.clone(), log_text: "ascii", created_at: 100, updated_at: 700 },
+        ]
+        for c in cards_in {
+            let _ = kanban_create_card(mut db, move c.clone(), c.updated_at)?
+        }
+
+        // Exact struct + digest + by_node parity between kanban_stats_fast and full kanban_stats_from_cards
+        let all_cards = kanban_list_cards(mut db, "", "", "", "", "", "", "")?
+        let ref_stats = kanban_stats_from_cards(all_cards.view_of())
+        let fast_stats = kanban_stats_fast(mut db)?
+        assert fast_stats == ref_stats
+        assert fast_stats.split_warnings == 2i64 && fast_stats.working == 1i64 && fast_stats.improving == 1i64 && fast_stats.blocked == 1i64
+
+        // Parameterized SQL pushdown filters match exact order and results
+        let by_st = kanban_list_cards(mut db, "working", "", "", "", "", "", "")?
+        assert by_st.len() == 1u64 && by_st[0u64].id == "c1"
+        let by_pil_mdl = kanban_list_cards(mut db, "", "value", "", "opus-5.5", "", "", "")?
+        assert by_pil_mdl.len() == 2u64 && by_pil_mdl[0u64].id == "c5" && by_pil_mdl[1u64].id == "c1"
+        let by_par = kanban_list_cards(mut db, "", "", "", "", "", "p1", "")?
+        assert by_par.len() == 2u64 && by_par[0u64].id == "c1" && by_par[1u64].id == "c2"
+        let by_repo_ci = kanban_list_cards(mut db, "", "", "BLOODBOT", "", "", "", "tie")?
+        assert by_repo_ci.len() == 1u64 && by_repo_ci[0u64].id == "c2"
+
+        // /api/board/stream short-circuits on If-None-Match, since, and Last-Event-ID
+        let raw_id = fast_stats.digest[1u64..(fast_stats.digest.len() - 1u64)].clone()
+        let s_etag = route_api(mut db, HttpRequest { method: "GET", path: "/api/board/stream", query: "", if_none_match: fast_stats.digest.clone() }, ":memory:", ".")
+        assert s_etag.status == 200u16 && s_etag.body == "retry: 1200\n: unchanged ${raw_id}\n\n" && s_etag.etag == fast_stats.digest
+        let s_since = route_api(mut db, HttpRequest { method: "GET", path: "/api/board/stream", query: "since=${raw_id}" }, ":memory:", ".")
+        assert s_since.body == s_etag.body && s_since.etag == fast_stats.digest
+        let s_lid = route_api(mut db, HttpRequest { method: "GET", path: "/api/board/stream", query: "", last_event_id: raw_id.clone() }, ":memory:", ".")
+        assert s_lid.body == s_etag.body && s_lid.etag == fast_stats.digest
+        let s_full = route_api(mut db, HttpRequest { method: "GET", path: "/api/board/stream", query: "", if_none_match: "\"bd-stale\"" }, ":memory:", ".")
+        assert s_full.body.contains("event: board_updated") && s_full.body.contains("\"c1\"") && s_full.etag == fast_stats.digest
+        let evs = route_api(mut db, HttpRequest { method: "GET", path: "/api/events", query: "" }, ":memory:", ".")
+        assert evs.body.contains("event: board_updated") && evs.body.contains(fast_stats.digest)
+    }
+}
+
+test "r15: active_runs split-equality helpers match exact latest run, tie-breaks, role filters, and diagnostics" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        upsert_agent(mut db, Agent { id: "ag_1", name: "Builder", provider: "mock", created_ms: 10, updated_ms: 10 })?
+        upsert_agent(mut db, Agent { id: "ag_2", name: "Ops", provider: "mock", created_ms: 10, updated_ms: 10 })?
+        let _ = db.exec("""
+            INSERT INTO bb_active_runs (id, thread_id, agent_id, role, status, started_ms) VALUES
+                ('r_done', 'th_1', 'ag_1', 'agent', 'done', 9999),
+                ('r_run1', 'th_1', 'ag_1', 'agent', 'running', 500),
+                ('r_que1', 'th_1', 'ag_1', 'agent', 'queued', 700),
+                ('r_tie_q', 'th_2', 'ag_1', 'agent', 'queued', 800),
+                ('r_tie_r', 'th_2', 'ag_1', 'agent', 'running', 800),
+                ('r_side_q', 'th_side', 'ag_2', 'side_chat', 'queued', 600),
+                ('r_ag_only', 'th_side', 'ag_2', 'agent', 'running', 650);
+        """)?
+
+        // th_1: queued (700) beats running (500)
+        assert th_live_run_on_thread(mut db, "th_1")? is .Some(r1) && r1.id == "r_que1"
+        // th_2: tie at started_ms=800 -> smaller rowid (r_tie_q inserted first) wins, matching SQLite ORDER BY started_ms DESC LIMIT 1
+        assert th_live_run_on_thread(mut db, "th_2")? is .Some(r2) && r2.id == "r_tie_q"
+        // Empty/done-only thread -> None / false
+        assert th_live_run_on_thread(mut db, "th_none")?.is_none()
+        assert thread_has_live_run(mut db, "th_1")? && !thread_has_live_run(mut db, "th_none")?
+
+        // All live IDs on th_1
+        let ids1 = runs_live_ids_for_thread(mut db, "th_1")?
+        assert ids1.len() == 2u64
+
+        // Side-chat role filter ignores 'agent' running run and finds 'side_chat' queued run
+        assert sc_active_reply(mut db, "th_side")? == "r_side_q"
+        assert sc_active_reply(mut db, "th_1")? == ""
+
+        // Reactive wake & routine filters (with and without thread_id)
+        assert rw_live_run_for_wait(mut db, "th_1", "ag_1") is .Some(rw1) && rw1.id == "r_que1"
+        assert rw_live_run_for_wait(mut db, "th_1", "ag_2").is_none()
+        assert rf_find_active_run_for_routine(mut db, "ag_1", "th_1") is .Some(rf1) && rf1.id == "r_que1"
+        assert rf_find_active_run_for_routine(mut db, "ag_1", "") is .Some(rf_all) && rf_all.id == "r_tie_q"
+        assert rf_find_active_run_for_routine(mut db, "ag_2", "") is .Some(rf2) && rf2.id == "r_ag_only"
+
+        // Diagnostics count sums running (3) + queued (3) = 6 (excludes r_done)
+        let diag = collect_fleet_diagnostics(mut db, ":memory:", 1000i64)
+        assert diag.ok && diag.active_runs == 6i64
+    }
+}

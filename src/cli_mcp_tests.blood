@@ -26,7 +26,7 @@ test "parse_skill_md falls back to folder and filename when frontmatter omits na
     assert from_folder.name == "deep-research"
     assert from_folder.body.contains("Compare options.")
 
-    let from_file = parse_skill_md("/home/user/.bloodbot/skills/quick-check.md", "global", "# Check")
+    let from_file = parse_skill_md("/tmp/demo-user/.bloodbot/skills/quick-check.md", "global", "# Check")
     assert from_file.name == "quick-check"
     assert from_file.scope == "global"
 }

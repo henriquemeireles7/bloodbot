@@ -31,7 +31,7 @@ Imported routines are paused. Check each local time zone, instruction, workspace
 
 ## Pre-Flight Verified Evidence (`d08ce69`)
 
-Measured live against `/home/user/OpenBot` and the compiled `bloodbot` binary (`10.33 MB`) with remote password auth enabled:
+Measured live against `$HOME/OpenBot` and the compiled `bloodbot` binary (`10.33 MB`) with remote password auth enabled:
 
 | Check | Verified Result |
 |---|---|
@@ -81,7 +81,7 @@ Keep `bloodbot` bound to loopback (`127.0.0.1`) behind HTTPS TLS termination. Fu
 
 ## Step 2 · Mac Companion Pairing (`cl-b69d`)
 
-Pair **Mac-Henry** and the spare **M1 MacBook** so remote agents can inspect local workspaces and (where explicitly opted in) control desktop UI without exposing raw SSH keys.
+Pair your primary macOS workstation (and any spare Mac nodes) so remote agents can inspect local workspaces and (where explicitly opted in) control desktop UI without exposing raw SSH keys.
 
 1. **Generate a dedicated companion token file (`chmod 600`):**
    ```bash
@@ -189,7 +189,7 @@ Cutover proceeds **only** when every criterion below is green across all 5 shado
 |---|---|---|
 | **Turn Parity** | 100% turn completion across Claude, Codex, Gemini ACP, and OpenCode with session resume | Any provider hangs, drops session ID, or loses streamed tool/text output |
 | **Auth & Remote UX** | iPhone PWA + Mac Safari stay authenticated over HTTPS; `401` unauth; `403` cross-origin | Any auth bypass, cookie drop on reload, or SSE stall behind proxy |
-| **Companion Parity** | Mac-Henry & M1 MacBook pass `health`, `list`/`read`/`write`, and gated `screenshot` | Path escape, token mismatch, or LaunchAgent crash loop |
+| **Companion Parity** | Paired macOS companion nodes pass `health`, `list`/`read`/`write`, and gated `screenshot` | Path escape, token mismatch, or LaunchAgent crash loop |
 | **Waits & Routines** | Zero double-wakes, zero silent routine failures, zero noise from `routine_no_update` | Missed wake, duplicate run spawn, or unredacted secret in `bb_routine_runs` |
 | **Latency & RAM** | `/api/agents/status` & `/api/history/search` p95 < 10 ms; idle RSS < 30 MB; disk well under 150 GB | Unbounded RSS growth, SQLite `BUSY` errors, or disk pressure |
 | **Zero Secret Leaks** | `clot secrets` clean; 0 OpenBot vault/cookie reads; 0 secrets in logs/traces/API responses | Any raw secret, token, cookie, or password hash echoed anywhere |

@@ -696,7 +696,7 @@ pub fn handle_living_pages_route(
 
 // Appends the live `board_updated` summary event onto an SSE response.
 priv fn srv_append_board_sse(mut db: bsqlite.Database, mut res: HttpResponse) needs { std.sys.Fs } {
-    let stats_opt: Option<BoardCardStats> = try { .Some(kanban_stats(mut db)?) } catch { _ => .None }
+    let stats_opt: Option<BoardCardStats> = try { .Some(kanban_stats_fast(mut db)?) } catch { _ => .None }
     if stats_opt is .Some(st) {
         let ev = kanban_last_event(mut db)
         let b_sse = board_updated_summary_sse(st, ev)

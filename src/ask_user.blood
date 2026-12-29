@@ -93,9 +93,7 @@ pub fn get_approval(mut db: bsqlite.Database, id: str) -> Option<ApprovalItem> n
 /// waiting, or it sees the card); otherwise the UI sends it as a message.
 pub fn thread_has_live_run(mut db: bsqlite.Database, thread_id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
     if thread_id.is_empty() { return false }
-    let params: Vec<bsqlite.OwnedVal> = [sql_text(thread_id)]
-    let rs = db.query_params("SELECT 1 FROM bb_active_runs WHERE thread_id = ? AND status IN ('running', 'queued') LIMIT 1", params)?
-    !rs.rows.is_empty()
+    runs_thread_has_live(mut db, thread_id)?
 }
 
 pub fn ask_result_of(a: ApprovalItem) -> AskResult {

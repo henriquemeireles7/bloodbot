@@ -100,7 +100,7 @@ test "file store opens in WAL mode and survives reopen" {
     }
 }
 
-priv fn perf_wal_turn(path: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots } fails { bsqlite.Error, std.sys.IoError } {
+priv fn perf_wal_turn(path: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } fails { bsqlite.Error, std.sys.IoError } {
     let db = open_store(path)?
     defer bsqlite.Database.close(move db)
     upsert_agent(mut db, perf_mock_agent("ag_wal"))?

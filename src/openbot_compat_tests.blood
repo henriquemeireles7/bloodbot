@@ -113,14 +113,14 @@ test "openbot_compat: ob_load_live_agents_md loads Shared + agent, redacts secre
 }
 
 test "openbot_compat: ob_default_agent_folders includes Shared deduped" {
-    let f1 = ob_default_agent_folders("/home/user/OpenBot", "/home/user/OpenBot/Agents/agent-1", ["/work/repo", "/home/user/OpenBot/Shared/"])
+    let f1 = ob_default_agent_folders("/tmp/demo-bot", "/tmp/demo-bot/Agents/agent-1", ["/work/repo", "/tmp/demo-bot/Shared/"])
     assert f1.len() == 2u64
     assert f1[0u64] == "/work/repo"
-    assert f1[1u64] == "/home/user/OpenBot/Shared"
+    assert f1[1u64] == "/tmp/demo-bot/Shared"
 
-    let f2 = ob_default_agent_folders("", "/home/user/OpenBot/Agents/agent-2", [])
+    let f2 = ob_default_agent_folders("", "/tmp/demo-bot/Agents/agent-2", [])
     assert f2.len() == 1u64
-    assert f2[0u64] == "/home/user/OpenBot/Shared"
+    assert f2[0u64] == "/tmp/demo-bot/Shared"
 }
 
 test "openbot_compat: ob_map_provider_model preserves Claude, Codex, Gemini, OpenCode and effort" {

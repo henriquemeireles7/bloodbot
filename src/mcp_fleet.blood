@@ -74,17 +74,31 @@ priv fn fleet_t_list_memories(mut db: bsqlite.Database, args: Option<std.json.Cu
     (true, std.json.encode(res))
 }
 
-// One page in SQL (LIMIT/OFFSET plus a COUNT) instead of loading every row.
+priv fn fleet_mem_count_one(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query_params(sql, params)? // clot-ok: sql is always a static literal in fleet_memory_page
+    if rs.rows.is_empty() { 0i64 } else { row_i64(rs.rows[0u64], 0u64) }
+}
+
+// Indexed page via two-seek merge (agent_id = ? and scope = 'shared' AND agent_id != ?)
+// plus exact inclusion-exclusion count, avoiding OR full-table scans.
 priv fn fleet_memory_page(mut db: bsqlite.Database, agent_id: str, limit: i64, offset: i64) -> MemoryPage needs { std.sys.Fs } fails { bsqlite.Error } {
-    let cols = "id, agent_id, scope, inclusion, label, content, created_ms, updated_ms"
-    let where_sql = if agent_id.is_empty() { "1 = 1 OR ? = ''" } else { "agent_id = ? OR scope = 'shared'" }
-    let cp: Vec<bsqlite.OwnedVal> = [sql_text(agent_id)]
-    let cnt = db.query_params("SELECT COUNT(*) FROM bb_memories WHERE ${where_sql}", cp)?
-    let total = if cnt.rows.is_empty() { 0i64 } else { row_i64(cnt.rows[0u64], 0u64) }
-    let pp: Vec<bsqlite.OwnedVal> = [sql_text(agent_id), sql_int(limit), sql_int(offset)]
-    let rs = db.query_params("SELECT ${cols} FROM bb_memories WHERE ${where_sql} ORDER BY updated_ms DESC LIMIT ? OFFSET ?", pp)?
-    let out: Vec<Memory> = []
-    for row in rs.rows { out.push(store_decode_memory(row)) }
+    if agent_id.is_empty() {
+        let total = fleet_mem_count_one(mut db, "SELECT COUNT(*) FROM bb_memories", [])?
+        if total <= offset || limit <= 0i64 { return MemoryPage { total: total, offset: offset, memories: [] } }
+        let rs = db.query_params("SELECT ${STORE_MEMORY_COLS} FROM bb_memories ORDER BY updated_ms DESC LIMIT ? OFFSET ?", [sql_int(limit), sql_int(offset)])? // clot-ok: compile-time const column list (STORE_MEMORY_COLS)
+        let out: Vec<Memory> = []
+        for row in rs.rows { out.push(store_decode_memory(row)) }
+        return MemoryPage { total: total, offset: offset, memories: out }
+    }
+    let c_own = fleet_mem_count_one(mut db, "SELECT COUNT(*) FROM bb_memories WHERE agent_id = ?", [sql_text(agent_id)])?
+    let c_sh = fleet_mem_count_one(mut db, "SELECT COUNT(*) FROM bb_memories WHERE scope = 'shared'", [])?
+    let c_both = fleet_mem_count_one(mut db, "SELECT COUNT(*) FROM bb_memories WHERE agent_id = ? AND scope = 'shared'", [sql_text(agent_id)])?
+    let total = c_own + c_sh - c_both
+    if total <= offset || limit <= 0i64 { return MemoryPage { total: total, offset: offset, memories: [] } }
+    let need = limit + offset
+    let own = db.query_params("SELECT rowid, ${STORE_MEMORY_COLS} FROM bb_memories WHERE agent_id = ? ORDER BY updated_ms DESC, rowid ASC LIMIT ?", [sql_text(agent_id), sql_int(need)])? // clot-ok: compile-time const column list (STORE_MEMORY_COLS)
+    let sh = db.query_params("SELECT rowid, ${STORE_MEMORY_COLS} FROM bb_memories WHERE scope = 'shared' AND agent_id != ? ORDER BY updated_ms DESC, rowid ASC LIMIT ?", [sql_text(agent_id), sql_int(need)])? // clot-ok: compile-time const column list (STORE_MEMORY_COLS)
+    let out = store_merge_memory_rows(own.rows.view_of(), sh.rows.view_of(), offset, limit)
     MemoryPage { total: total, offset: offset, memories: out }
 }
 

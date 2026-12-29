@@ -21,7 +21,7 @@ test "r14: schema v8 creates 5 additive indexes, upgrades v7 DBs, and repairs fa
         {
             let db = open_store(db_path)?
             defer bsqlite.Database.close(move db)
-            assert store_user_version(mut db)? == STORE_SCHEMA_VERSION && STORE_SCHEMA_VERSION == 8i64
+            assert store_user_version(mut db)? == STORE_SCHEMA_VERSION && STORE_SCHEMA_VERSION >= 8i64
             assert r14_count(mut db, idx_sql)? == 5i64
             // Simulate a v7 DB missing all 5 v8 indexes
             let _ = db.exec("DROP INDEX idx_bb_tasks_status_prio_upd; DROP INDEX idx_bb_tasks_status_owner_prio; DROP INDEX idx_bb_steer_thread; DROP INDEX idx_bb_traces_dur_started; DROP INDEX idx_bb_traces_agent_dur_started; PRAGMA user_version = 7")?
@@ -30,7 +30,7 @@ test "r14: schema v8 creates 5 additive indexes, upgrades v7 DBs, and repairs fa
         {
             let db_ro = open_store_ro(db_path)?
             defer bsqlite.Database.close(move db_ro)
-            assert store_user_version(mut db_ro)? == 8i64
+            assert store_user_version(mut db_ro)? == STORE_SCHEMA_VERSION
             assert r14_count(mut db_ro, idx_sql)? == 5i64
             // Drop one index on v8 DB -> fast-guard must detect and repair
             let _ = db_ro.exec("DROP INDEX idx_bb_steer_thread")?
@@ -45,7 +45,7 @@ test "r14: schema v8 creates 5 additive indexes, upgrades v7 DBs, and repairs fa
             {
                 let ro = open_store_ro(db_path)?
                 defer bsqlite.Database.close(move ro)
-                assert store_user_version(mut ro)? == 8i64
+                assert store_user_version(mut ro)? == STORE_SCHEMA_VERSION
             }
             let _ = db.exec("ROLLBACK")?
         }

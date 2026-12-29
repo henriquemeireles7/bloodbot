@@ -297,7 +297,7 @@ priv fn rw_mk_report(
 
 priv fn rw_run_test_exec(
     mut db: bsqlite.Database, db_path: str, r: Routine, agent: Agent, gate: GateOutcome, payload: str,
-) -> RoutineTestReport needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots } fails { bsqlite.Error } {
+) -> RoutineTestReport needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } fails { bsqlite.Error } {
     let now = now_ms()
     let prompt = rsig_test_prompt(r.clone(), payload)
     if agent.provider == "mock" || db_path.is_empty() {
@@ -318,7 +318,7 @@ priv fn rw_run_test_exec(
 
 pub fn run_test_routine_with_payload(
     mut db: bsqlite.Database, db_path: str, routine_id: str, dry_run: bool, allow_shell: bool, payload: str,
-) -> Result<RoutineTestReport, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots } fails { bsqlite.Error } {
+) -> Result<RoutineTestReport, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } fails { bsqlite.Error } {
     let rid = routine_id.trim()
     if rid.is_empty() { return .Err("missing required argument: routine_id") }
     let .Some(r) = get_routine(mut db, rid)? else { return .Err("Routine not found: ${rid}") }
@@ -340,7 +340,7 @@ pub fn run_test_routine_with_payload(
 
 pub fn run_test_routine(
     mut db: bsqlite.Database, db_path: str, routine_id: str, dry_run: bool, allow_shell: bool,
-) -> Result<RoutineTestReport, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots } fails { bsqlite.Error } {
+) -> Result<RoutineTestReport, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } fails { bsqlite.Error } {
     run_test_routine_with_payload(mut db, db_path, routine_id, dry_run, allow_shell, "")?
 }
 
@@ -596,7 +596,7 @@ priv fn rw_t_delete_routine(mut db: bsqlite.Database, id: str) -> (bool, str) ne
     (true, "{\"deleted\":true,\"id\":${enc_id},\"routine_id\":${enc_id}}")
 }
 
-priv fn rw_t_test_routine(mut db: bsqlite.Database, db_path: str, id: str, dry_run: bool, allow_shell: bool, payload: str) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots } {
+priv fn rw_t_test_routine(mut db: bsqlite.Database, db_path: str, id: str, dry_run: bool, allow_shell: bool, payload: str) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
     let r = try {
         if payload.trim().is_empty() { run_test_routine(mut db, db_path, id, dry_run, allow_shell)? }
         else { run_test_routine_with_payload(mut db, db_path, id, dry_run, allow_shell, payload)? }
@@ -656,7 +656,7 @@ priv fn rw_t_close_wait(mut db: bsqlite.Database, id: str, note: str, ts: i64) -
     rw_res(move r)
 }
 
-priv fn rw_call_routines(mut db: bsqlite.Database, db_path: str, tool_name: str, args: Option<std.json.Cursor>, ts: i64) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots } {
+priv fn rw_call_routines(mut db: bsqlite.Database, db_path: str, tool_name: str, args: Option<std.json.Cursor>, ts: i64) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
     let rid = arg_str(args, "routine_id", arg_str(args, "id", ""))
     if tool_name == "list_routines" { return .Some(rw_t_list_routines(mut db, args)) }
     if tool_name == "create_routine" { return .Some(rw_t_create_routine(mut db, args, true, ts)) }
@@ -666,7 +666,7 @@ priv fn rw_call_routines(mut db: bsqlite.Database, db_path: str, tool_name: str,
     rsig_call_tool(mut db, tool_name, args, ts)
 }
 
-priv fn rw_call_tool(mut db: bsqlite.Database, db_path: str, tool_name: str, args: Option<std.json.Cursor>, ts: i64) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots } {
+priv fn rw_call_tool(mut db: bsqlite.Database, db_path: str, tool_name: str, args: Option<std.json.Cursor>, ts: i64) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
     if rw_call_routines(mut db, db_path, tool_name, args, ts) is .Some(res) { return .Some(res) }
     if tool_name == "await_event" { return .Some(rw_t_await_event(mut db, args, ts)) }
     if tool_name == "list_waits" { return .Some(rw_t_list_waits(mut db, arg_str(args, "agent_id", ""), arg_str(args, "status", "open"), ts)) }
@@ -725,7 +725,7 @@ priv fn rw_http_emit(mut db: bsqlite.Database, db_path: str, args: Option<std.js
     http_json(200u16, "OK", std.json.encode(rep))
 }
 
-priv fn rw_http_routines(mut db: bsqlite.Database, req: HttpRequest, db_path: str) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots } fails { bsqlite.Error } {
+priv fn rw_http_routines(mut db: bsqlite.Database, req: HttpRequest, db_path: str) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } fails { bsqlite.Error } {
     match move rsig_http_route(mut db, req)? { .Some(r) => return .Some(r), .None => {} }
     if req.method == "GET" {
         let .Some(id) = s04_seg_after(req.path, "/api/routines/") else { return .None }
@@ -793,7 +793,7 @@ priv fn rw_http_waits(mut db: bsqlite.Database, req: HttpRequest, db_path: str) 
 
 pub fn handle_routines_waits_route(
     mut db: bsqlite.Database, req: HttpRequest, db_path: str,
-) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots } fails { bsqlite.Error } {
+) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } fails { bsqlite.Error } {
     match move rw_http_routines(mut db, req, db_path)? { .Some(r) => return .Some(r), .None => {} }
     rw_http_waits(mut db, req, db_path)
 }

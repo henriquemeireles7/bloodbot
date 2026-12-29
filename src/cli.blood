@@ -602,7 +602,7 @@ priv fn cmd_thread(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
     2u8
 }
 
-priv fn cmd_chat(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots } {
+priv fn cmd_chat(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net } {
     let pos = positional_args(opts.rest, 1u64)
     if pos.len() < 2u64 {
         write_stderr("usage: bloodbot chat <agent> <prompt> [--thread <id>]")

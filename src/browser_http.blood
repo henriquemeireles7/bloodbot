@@ -336,77 +336,35 @@ finally:
     conn.close()
 """
 
-// TEMP(bloodbot): one-release escape hatch to revert to legacy python3 HTTP helpers when BLOODBOT_HTTP_PYTHON=1 is set.
-pub fn http_python_fallback_requested() -> bool needs { std.sys.Env } {
-    match std.sys.Env.var("BLOODBOT_HTTP_PYTHON") {
-        .Some(v) => v.trim() == "1"
-        .None => false
-    }
-}
-
-priv fn brh_strip_fragment(path: str) -> str {
-    if !path.contains("#") { return path.clone() }
-    let pos: Option<u64> = try { .Some(path.find("#")?) } catch { NotFound { .. } => .None }
-    match pos {
-        .Some(i) => if i == 0u64 { "/" } else { path[0u64..i].clone() }
-        .None => path.clone()
-    }
-}
-
-priv fn brh_build_req_url(u: BrParsedUrl) -> str {
-    let host_part = if u.host.contains(":") { "[${u.host}]" } else { u.host.clone() }
-    let def_port = if u.scheme == "https" { 443u16 } else { 80u16 }
-    let port_part = if u.port == def_port { "" } else { ":${u.port}" }
-    "${u.scheme}://${host_part}${port_part}${brh_strip_fragment(u.path)}"
-}
-
-priv fn brh_send_once_native(u: BrParsedUrl, method: str, cookie_hdr: str, body: str, ctype: str, secret: str) -> Result<BrHttpReply, str> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
-    let hdrs: Vec<bloodkit.http.HttpHeader> = Vec.with_capacity(3u64)
-    hdrs.push(bloodkit.http.HttpHeader { name: "User-Agent", value: "BloodBot/0.5" })
-    if !cookie_hdr.is_empty() { hdrs.push(bloodkit.http.HttpHeader { name: "Cookie", value: cookie_hdr.clone() }) }
-    if !ctype.is_empty() { hdrs.push(bloodkit.http.HttpHeader { name: "Content-Type", value: ctype.clone() }) }
-    let opts = bloodkit.http.ClientOptions {
-        network_policy: bloodkit.http.NetworkPolicy.PrivateLan,
-        follow_redirects: false,
-        timeout_ms: 10_000i64,
-        max_response_bytes: 524_288u64,
-        headers: hdrs,
-    }
-    let resp = match bloodkit.http.http_request_safe(method, brh_build_req_url(u), body, opts) {
-        .Ok(r) => r
-        .Err(e) => return .Err(scrub_secret_text(e, secret))
-    }
-    let loc = ""
-    let set_cookies: Vec<str> = Vec.with_capacity(2u64)
-    for h in resp.headers {
-        if h.name == "set-cookie" { set_cookies.push(h.value.clone()) }
-        else if loc.is_empty() && h.name == "location" { loc = h.value.clone() }
-    }
-    .Ok(BrHttpReply { status: resp.status, location: loc, set_cookies: set_cookies, body: resp.body })
-}
-
-priv fn brh_send_once_python(u: BrParsedUrl, method: str, cookie_hdr: str, body: str, ctype: str, secret: str) -> Result<BrHttpReply, str> needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+priv fn brh_send_once(u: BrParsedUrl, method: str, cookie_hdr: str, body: str, ctype: str, secret: str) -> Result<BrHttpReply, str> needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
     let wreq = BrhWireReq {
-        scheme: u.scheme.clone(), host: u.host.clone(), port: u.port.to_i64(), path: u.path.clone(),
-        method: method.clone(), cookie: cookie_hdr.clone(), body: body.clone(), ctype: ctype.clone(),
+        scheme: u.scheme.clone(),
+        host: u.host.clone(),
+        port: u.port.to_i64(),
+        path: u.path.clone(),
+        method: method.clone(),
+        cookie: cookie_hdr.clone(),
+        body: body.clone(),
+        ctype: ctype.clone(),
     }
     let cmd = std.sys.command("python3")
     scrub_child_env(mut cmd)
     std.sys.arg(mut cmd, "-c")
     std.sys.arg(mut cmd, BRH_FETCH_PY)
-    let raw = match br_run_piped_child(cmd, std.json.encode(wreq), secret) { .Ok(s) => s, .Err(e) => return .Err(e) }
-    let dec = match try std.json.decode<BrhWireResp>(last_json_line(raw)) { .Ok(r) => r, .Err(_) => return .Err("Malformed HTTP helper response") }
+    let raw = match br_run_piped_child(cmd, std.json.encode(wreq), secret) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    let dec = match try std.json.decode<BrhWireResp>(last_json_line(raw)) {
+        .Ok(r) => r
+        .Err(_) => return .Err("Malformed HTTP helper response")
+    }
     if !dec.ok { return .Err(if dec.error.is_empty() { "HTTP request failed" } else { dec.error }) }
     let st: u16 = if dec.status >= 0i64 && dec.status <= 999i64 { dec.status.to_u16() } else { 0u16 }
     .Ok(BrHttpReply { status: st, location: dec.location, set_cookies: dec.set_cookies, body: dec.body })
 }
 
-priv fn brh_send_once(u: BrParsedUrl, method: str, cookie_hdr: str, body: str, ctype: str, secret: str) -> Result<BrHttpReply, str> needs { std.sys.Net, std.sys.Dns, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
-    if http_python_fallback_requested() { return brh_send_once_python(u, method, cookie_hdr, body, ctype, secret) }
-    brh_send_once_native(u, method, cookie_hdr, body, ctype, secret)
-}
-
-priv fn brh_fetch(profile_dir: str, start_url: str, method: str, body: str, ctype: str, secret: str) -> Result<(str, str), str> needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+priv fn brh_fetch(profile_dir: str, start_url: str, method: str, body: str, ctype: str, secret: str) -> Result<(str, str), str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let cur_url = start_url.clone()
     let cur_method = method.clone()
     let cur_body = body.clone()
@@ -608,7 +566,7 @@ priv fn brh_check_secret_target(sess_url: str, target: str, method: str, expecte
     .Ok(true)
 }
 
-priv fn brh_submit_form(profile_dir: str, sess: BrHttpSession, fields: [BrFormField], ts: i64, secret: str, expected_domain: str) -> Result<BrHttpSession, str> needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+priv fn brh_submit_form(profile_dir: str, sess: BrHttpSession, fields: [BrFormField], ts: i64, secret: str, expected_domain: str) -> Result<BrHttpSession, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let info = brh_form_info(sess.html)
     let target = if info.0.is_empty() { sess.url.clone() } else { brh_resolve_rel_url(sess.url, info.0) }
     if !secret.is_empty() {
@@ -660,7 +618,7 @@ priv fn brh_eval_script(profile_dir: str, s: BrHttpSession, script: str) -> str 
     ""
 }
 
-priv fn brh_exec_click(profile: str, profile_dir: str, sess: BrHttpSession, selector: str, text: str, ts: i64) -> BrowserActionResult needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+priv fn brh_exec_click(profile: str, profile_dir: str, sess: BrHttpSession, selector: str, text: str, ts: i64) -> BrowserActionResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let elems = brh_extract_elements(sess.html)
     let want_sel = selector.trim()
     let want_txt = std.text.ascii_lower_str(text.trim())
@@ -686,7 +644,7 @@ priv fn brh_exec_click(profile: str, profile_dir: str, sess: BrHttpSession, sele
     BrowserActionResult { ok: false, backend: "blood-http", profile: profile.clone(), profile_dir: profile_dir.clone(), url: sess.url.clone(), error: "Element not found for click" }
 }
 
-pub fn br_http_exec(profile: str, profile_dir: str, req: BrDriverReq, ts: i64) -> BrowserActionResult needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+pub fn br_http_exec(profile: str, profile_dir: str, req: BrDriverReq, ts: i64) -> BrowserActionResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     if req.action == "open" {
         return match brh_fetch(profile_dir, req.url, "GET", "", "", "") {
             .Ok(pair) => {
@@ -754,7 +712,7 @@ priv fn brh_find_totp_selector(elems: [BrowserElement]) -> str {
 }
 
 // Fill secret fields in memory ONLY: never persist the password or TOTP code into session.json.
-priv fn brh_exec_fill_secret(profile: str, profile_dir: str, sess: BrHttpSession, req: BrDriverReq, ts: i64) -> BrowserActionResult needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+priv fn brh_exec_fill_secret(profile: str, profile_dir: str, sess: BrHttpSession, req: BrDriverReq, ts: i64) -> BrowserActionResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let page_host = extract_url_host(sess.url)
     if !req.expected_domain.is_empty() && !login_domain_matches(page_host, req.expected_domain) {
         return BrowserActionResult { ok: false, backend: "blood-http", profile: profile.clone(), profile_dir: profile_dir.clone(), url: sess.url.clone(), error: "Domain mismatch: refusing to fill secret on ${page_host}" }

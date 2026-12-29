@@ -9,7 +9,7 @@ priv fn otest_rm_tree(path: str) needs { std.sys.Fs } {
     let _rm = try std.sys.Fs.remove_tree(path)
 }
 
-priv fn otest_call_mcp(mut db: bsqlite.Database, db_path: str, tool: str, json: str, ts: i64) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots } {
+priv fn otest_call_mcp(mut db: bsqlite.Database, db_path: str, tool: str, json: str, ts: i64) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
     let raw = std.bytes.of_str(json)
     match mcp04_call_tool(mut db, db_path, tool, .Some(std.json.Cursor.new(raw.view_of())), ts) {
         .Some(r) => r

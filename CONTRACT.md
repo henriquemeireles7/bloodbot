@@ -2,13 +2,11 @@
 
 All source files live in `src/` under `namespace bloodbot` and share `src/types.blood` (DO NOT EDIT `src/types.blood` or `src/main.blood` from parallel subagents).
 
-## Build & Test Command (exact paths on this host)
+## Build & Test Command
 ```sh
-export BLOOD_CC=/home/user/.gemini/antigravity-acp/brain/93c7fb7e-414e-4387-a1ec-73a3de1271a4/scratch/bin/clang
-export BLOOD_CACHE=/home/user/.gemini/antigravity-acp/brain/93c7fb7e-414e-4387-a1ec-73a3de1271a4/scratch/blood-cache
-BLOOD=/home/user/.gemini/antigravity-acp/brain/93c7fb7e-414e-4387-a1ec-73a3de1271a4/scratch/blood-install/bin/blood
-$BLOOD check
-$BLOOD test
+# Requires the Blood toolchain pinned in blood-toolchain.toml and Clang 16+ on PATH.
+blood check
+blood test
 ```
 
 ## Exact Cross-Module Function Signatures

@@ -10,6 +10,7 @@ pub const KB_SPLIT_MAX_LOC: i64 = 500i64
 priv const KB_LAST_EVENT_KEY: str = "board_last_event"
 
 priv const KB_CARD_COLS: str = "id, parent_id, title, description, status, pillar, repo, task_kind, model, worker_node, worker_id, priority, est_tokens, est_cost_cents, est_loc, actual_tokens, actual_loc, context_pack, log_text, split_warning, created_at, updated_at"
+priv const KB_STATS_COLS: str = "id, title, status, pillar, model, worker_node, worker_id, priority, est_tokens, est_cost_cents, est_loc, actual_tokens, actual_loc, octet_length(log_text), created_at, updated_at"
 
 @derive(std.Json, Eq, Show)
 pub struct BoardCard {
@@ -301,12 +302,29 @@ pub fn kanban_list_cards(
     mut db: bsqlite.Database, status: str, pillar: str, repo: str, model: str, worker_node: str, parent_id: str, q: str,
 ) -> Vec<BoardCard> needs { std.sys.Fs } fails { bsqlite.Error } {
     ensure_kanban_board_schema(mut db)?
-    let rs = db.query("SELECT ${KB_CARD_COLS} FROM bb_board_cards ORDER BY priority DESC, updated_at DESC, created_at DESC")? // clot-ok: compile-time const column list (KB_CARD_COLS)
+    let st = status.trim()
+    let pil = pillar.trim()
+    let par = parent_id.trim()
+    let mdl = model.trim()
+    let conds: Vec<str> = []
+    let params: Vec<bsqlite.OwnedVal> = []
+    if !st.is_empty() && st != "all" { conds.push("status = ?"); params.push(sql_text(st)) }
+    if !pil.is_empty() && pil != "all" { conds.push("pillar = ?"); params.push(sql_text(pil)) }
+    if !par.is_empty() { conds.push("parent_id = ?"); params.push(sql_text(par)) }
+    if !mdl.is_empty() { conds.push("model = ?"); params.push(sql_text(mdl)) }
+    let rs = if conds.is_empty() {
+        db.query("SELECT ${KB_CARD_COLS} FROM bb_board_cards ORDER BY priority DESC, updated_at DESC, created_at DESC")? // clot-ok: compile-time const column list (KB_CARD_COLS)
+    } else {
+        let where_sql = std.text.join(conds, " AND ")
+        db.query_params("SELECT ${KB_CARD_COLS} FROM bb_board_cards WHERE ${where_sql} ORDER BY priority DESC, updated_at DESC, created_at DESC", params)? // clot-ok: compile-time const column list and static WHERE predicates with bound params
+    }
     let q_low = std.text.ascii_lower_str(q.trim())
+    let repo_t = repo.trim()
+    let node_t = worker_node.trim()
     let out: Vec<BoardCard> = []
     for row in rs.rows {
         let c = kb_decode_card(row)
-        if kb_card_matches(c, status.trim(), pillar.trim(), repo.trim(), model.trim(), worker_node.trim(), parent_id.trim(), q_low) {
+        if kb_card_matches(c, "", "", repo_t, "", node_t, "", q_low) {
             out.push(c)
         }
     }
@@ -461,42 +479,175 @@ priv fn kb_bump_node(mut nodes: Vec<NodeSlotCount>, node_name: str, status: str)
     else if status == "blocked" { nodes[pos].blocked += 1i64 }
 }
 
+priv fn kb_accum_stats(
+    mut st: BoardCardStats, status: str, pillar: str, worker_node: str,
+    est_tok: i64, est_cost: i64, est_loc: i64, act_tok: i64, act_loc: i64,
+    needs_split: bool, updated_at: i64,
+) {
+    match status {
+        "to-do" => st.todo += 1i64
+        "working" => st.working += 1i64
+        "improving" => st.improving += 1i64
+        "blocked" => st.blocked += 1i64
+        "done" => st.done += 1i64
+        _ => {}
+    }
+    match pillar {
+        "value" => st.value += 1i64
+        "margins" => st.margins += 1i64
+        "distribution" => st.distribution += 1i64
+        "orchestrator" => st.orchestrator += 1i64
+        _ => {}
+    }
+    st.est_tokens_total += est_tok
+    st.actual_tokens_total += act_tok
+    st.est_cost_cents_total += est_cost
+    st.est_loc_total += est_loc
+    st.actual_loc_total += act_loc
+    if needs_split { st.split_warnings += 1i64 }
+    if updated_at > st.updated_at { st.updated_at = updated_at }
+    if status == "working" || status == "improving" || status == "blocked" {
+        kb_bump_node(mut st.by_node, worker_node, status)
+    }
+}
+
 pub fn kanban_stats_from_cards(cards: [BoardCard]) -> BoardCardStats {
     let st = BoardCardStats { total: cards.len().to_i64() }
     for c in cards {
-        match c.status {
-            "to-do" => st.todo += 1i64
-            "working" => st.working += 1i64
-            "improving" => st.improving += 1i64
-            "blocked" => st.blocked += 1i64
-            "done" => st.done += 1i64
-            _ => {}
-        }
-        match c.pillar {
-            "value" => st.value += 1i64
-            "margins" => st.margins += 1i64
-            "distribution" => st.distribution += 1i64
-            "orchestrator" => st.orchestrator += 1i64
-            _ => {}
-        }
-        st.est_tokens_total += c.est_tokens
-        st.actual_tokens_total += c.actual_tokens
-        st.est_cost_cents_total += c.est_cost_cents
-        st.est_loc_total += c.est_loc
-        st.actual_loc_total += c.actual_loc
-        if c.needs_split { st.split_warnings += 1i64 }
-        if c.updated_at > st.updated_at { st.updated_at = c.updated_at }
-        if c.status == "working" || c.status == "improving" || c.status == "blocked" {
-            kb_bump_node(mut st.by_node, c.worker_node, c.status)
-        }
+        kb_accum_stats(
+            mut st, c.status, c.pillar, c.worker_node,
+            c.est_tokens, c.est_cost_cents, c.est_loc, c.actual_tokens, c.actual_loc,
+            c.needs_split, c.updated_at,
+        )
     }
     st.digest = board_cards_digest(cards)
     st
 }
 
+@inline
+priv fn kb_key_before(a: (i64, i64, i64, u64), b: (i64, i64, i64, u64)) -> bool {
+    if a.0 != b.0 { return a.0 > b.0 }
+    if a.1 != b.1 { return a.1 > b.1 }
+    if a.2 != b.2 { return a.2 > b.2 }
+    a.3 < b.3
+}
+
+priv fn kb_sort_stats_order(mut keys: Vec<(i64, i64, i64, u64)>) {
+    let n = keys.len()
+    if n < 2u64 { return }
+    let gaps: [u64; 9] = [1750u64, 701u64, 301u64, 132u64, 57u64, 23u64, 10u64, 4u64, 1u64]
+    for g in gaps {
+        if g >= n { continue }
+        for i in g..n {
+            let cur = keys[i]
+            let j = i
+            while j >= g && kb_key_before(cur, keys[j - g]) {
+                keys[j] = keys[j - g]
+                j -= g
+            }
+            keys[j] = cur
+        }
+    }
+}
+
+@inline
+priv fn kb_push_val_bytes(mut b: std.bytes.Bytes, row: bsqlite.OutRow, idx: u64) {
+    if idx >= row.vals.len() { return }
+    match row.vals[idx] {
+        .Text(bs) | .Blob(bs) => b.push_bytes(bs.view_of())
+        .Int(n) => b.push_str(std.text.show(n))
+        .Real(f) => b.push_str(std.text.show(f))
+        .Null => {}
+    }
+}
+
+@inline
+priv fn kb_val_eq_ascii(row: bsqlite.OutRow, idx: u64, lit: str) -> bool {
+    if idx >= row.vals.len() { return false }
+    if row.vals[idx] is .Text(bs) { std.bytes.eq(bs.view_of(), lit) } else { false }
+}
+
+priv fn kb_accum_stats_row(mut st: BoardCardStats, row: bsqlite.OutRow, est_tok: i64, est_loc: i64, upd: i64) {
+    let is_active = false
+    let status_lit = ""
+    if kb_val_eq_ascii(row, 2u64, "done") { st.done += 1i64 }
+    else if kb_val_eq_ascii(row, 2u64, "to-do") { st.todo += 1i64 }
+    else if kb_val_eq_ascii(row, 2u64, "working") { st.working += 1i64; is_active = true; status_lit = "working" }
+    else if kb_val_eq_ascii(row, 2u64, "improving") { st.improving += 1i64; is_active = true; status_lit = "improving" }
+    else if kb_val_eq_ascii(row, 2u64, "blocked") { st.blocked += 1i64; is_active = true; status_lit = "blocked" }
+
+    if kb_val_eq_ascii(row, 3u64, "value") { st.value += 1i64 }
+    else if kb_val_eq_ascii(row, 3u64, "margins") { st.margins += 1i64 }
+    else if kb_val_eq_ascii(row, 3u64, "distribution") { st.distribution += 1i64 }
+    else if kb_val_eq_ascii(row, 3u64, "orchestrator") { st.orchestrator += 1i64 }
+
+    st.est_tokens_total += est_tok
+    st.est_cost_cents_total += row_i64(row, 9u64)
+    st.est_loc_total += est_loc
+    st.actual_tokens_total += row_i64(row, 11u64)
+    st.actual_loc_total += row_i64(row, 12u64)
+    if est_tok > KB_SPLIT_MAX_TOKENS || est_loc > KB_SPLIT_MAX_LOC { st.split_warnings += 1i64 }
+    if upd > st.updated_at { st.updated_at = upd }
+    if is_active { kb_bump_node(mut st.by_node, row_str(row, 5u64), status_lit) }
+}
+
+priv fn kb_digest_push_stats_row(mut b: std.bytes.Bytes, row: bsqlite.OutRow, priority: i64, upd: i64) {
+    let log_bytes = row_i64(row, 13u64)
+    let log_len = if log_bytes > 0i64 { log_bytes.to_u64() } else { 0u64 }
+    b.push_byte(30u8)
+    kb_push_val_bytes(mut b, row, 0u64)
+    b.push_byte(31u8)
+    kb_push_val_bytes(mut b, row, 2u64)
+    b.push_byte(31u8)
+    kb_push_val_bytes(mut b, row, 3u64)
+    b.push_byte(31u8)
+    kb_push_val_bytes(mut b, row, 4u64)
+    b.push_byte(31u8)
+    kb_push_val_bytes(mut b, row, 5u64)
+    b.push_byte(31u8)
+    kb_push_val_bytes(mut b, row, 6u64)
+    b.push_byte(31u8)
+    b.push_u64(priority.to_u64())
+    b.push_byte(31u8)
+    b.push_u64(row_i64(row, 11u64).to_u64())
+    b.push_byte(31u8)
+    b.push_u64(row_i64(row, 12u64).to_u64())
+    b.push_byte(31u8)
+    b.push_u64(upd.to_u64())
+    b.push_byte(31u8)
+    kb_push_val_bytes(mut b, row, 1u64)
+    b.push_byte(31u8)
+    b.push_u64(log_len)
+}
+
+/// Fast board statistics + bit-for-bit identical ETag digest without reading
+/// heavy blobs (`context_pack`, `description`, `log_text`, `split_warning`),
+/// without SQL `ORDER BY` row-copying, and without allocating `Vec<BoardCard>`
+/// or per-row strings.
+pub fn kanban_stats_fast(mut db: bsqlite.Database) -> BoardCardStats needs { std.sys.Fs } fails { bsqlite.Error } {
+    ensure_kanban_board_schema(mut db)?
+    let rs = db.query("SELECT ${KB_STATS_COLS} FROM bb_board_cards")? // clot-ok: compile-time const column list (KB_STATS_COLS)
+    let n = rs.rows.len()
+    let order: Vec<(i64, i64, i64, u64)> = Vec.with_capacity(n)
+    for idx in 0u64..n {
+        let row = rs.rows[idx]
+        order.push((row_i64(row, 7u64), row_i64(row, 15u64), row_i64(row, 14u64), idx))
+    }
+    kb_sort_stats_order(mut order)
+    let st = BoardCardStats { total: n.to_i64() }
+    let b = std.bytes.Bytes.with_capacity(n * 64u64 + 16u64)
+    b.push_u64(n)
+    for (priority, upd, _, idx) in order {
+        let row = rs.rows[idx]
+        kb_accum_stats_row(mut st, row, row_i64(row, 8u64), row_i64(row, 10u64), upd)
+        kb_digest_push_stats_row(mut b, row, priority, upd)
+    }
+    st.digest = "\"bd-${u64_to_hex(std.hash.xxh64(b.view_of(), 0u64))}\""
+    st
+}
+
 pub fn kanban_stats(mut db: bsqlite.Database) -> BoardCardStats needs { std.sys.Fs } fails { bsqlite.Error } {
-    let cards = kanban_list_cards(mut db, "", "", "", "", "", "", "")?
-    kanban_stats_from_cards(cards.view_of())
+    kanban_stats_fast(mut db)?
 }
 
 // ---------------------------------------------------------------------------
@@ -545,11 +696,16 @@ priv fn kb_handle_get(mut db: bsqlite.Database, req: HttpRequest) -> Option<Http
         return .Some(ok_json(kanban_stats(mut db)?))
     }
     if req.path == "/api/board/stream" {
+        let fast_stats = kanban_stats_fast(mut db)?
+        let since = query_param(req.query, "since")
+        if board_cards_sse_unchanged(fast_stats.digest, req.if_none_match, since, req.last_event_id) {
+            return .Some(board_cards_sse_unchanged_response(fast_stats.digest))
+        }
         let cards = kanban_list_cards(mut db, "", "", "", "", "", "", "")?
         let stats = kanban_stats_from_cards(cards.view_of())
         let ev = kanban_last_event(mut db)
         return .Some(board_cards_sse_response(
-            cards.view_of(), stats, ev, req.if_none_match, query_param(req.query, "since"), req.last_event_id,
+            cards.view_of(), stats, ev, req.if_none_match, since, req.last_event_id,
         ))
     }
     if seg_after(req.path, "/api/board/cards/") is .Some(cid) {

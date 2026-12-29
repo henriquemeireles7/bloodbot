@@ -14,7 +14,6 @@ pub const REMOTE_SESSION_TTL_MS: i64 = 604_800_000i64 // 7 days
 pub const REMOTE_RATE_WINDOW_MS: i64 = 300_000i64     // 5 minutes
 pub const REMOTE_RATE_MAX_FAILS: i64 = 10i64          // 10 failures per window
 priv const REMOTE_RATE_MAX_BUCKETS: u64 = 256u64
-priv const REMOTE_RATE_GLOBAL_KEY: str = "*"
 
 pub struct RemoteAuthConfig {
     pub api_token: str = ""
@@ -23,28 +22,18 @@ pub struct RemoteAuthConfig {
     pub session_secret: str = ""
     pub trust_proxy: bool = false
     pub session_ttl_ms: i64 = REMOTE_SESSION_TTL_MS
-    // TEMP(bloodbot): remove BLOODBOT_RATE_LEGACY escape hatch after one release.
-    pub rate_legacy: bool = false
 }
 
-// TEMP(bloodbot): legacy Vec bucket kept for one release under BLOODBOT_RATE_LEGACY=1.
 pub struct RemoteRateBucket {
     pub key: str = ""
     pub fails: Vec<i64> = []
 }
 
 pub struct RemoteRateLimiter {
-    // TEMP(bloodbot): legacy Vec fields kept for one release under BLOODBOT_RATE_LEGACY=1.
     pub buckets: Vec<RemoteRateBucket> = []
     pub global_fails: Vec<i64> = []
     pub window_ms: i64 = REMOTE_RATE_WINDOW_MS
     pub max_fails: i64 = REMOTE_RATE_MAX_FAILS
-    // TEMP(bloodbot): remove legacy escape hatch after one release.
-    pub legacy: bool = false
-    // Lazily populated pair [per-key window, global window] for zero-copy in-place mutation.
-    priv windows: Vec<bloodkit.resilience.KeyedSlidingWindow> = []
-    priv cfg_win_ms: i64 = 0i64
-    priv cfg_max_fails: i64 = 0i64
 }
 
 @derive(std.Json, Eq, Show)
@@ -86,11 +75,6 @@ priv fn ra_parse_ttl_ms(raw: str) -> i64 {
     secs * 1_000i64
 }
 
-// TEMP(bloodbot): remove BLOODBOT_RATE_LEGACY escape hatch after one release.
-pub fn remote_rate_legacy_requested() -> bool needs { std.sys.Env } {
-    ra_env_truthy(std.sys.Env.var("BLOODBOT_RATE_LEGACY") ?? "")
-}
-
 pub fn remote_auth_from_env() -> RemoteAuthConfig needs { std.sys.Env } {
     RemoteAuthConfig {
         api_token: (std.sys.Env.var("BLOODBOT_API_TOKEN") ?? "").trim(),
@@ -99,7 +83,6 @@ pub fn remote_auth_from_env() -> RemoteAuthConfig needs { std.sys.Env } {
         session_secret: (std.sys.Env.var("BLOODBOT_SESSION_SECRET") ?? "").trim(),
         trust_proxy: ra_env_truthy(std.sys.Env.var("BLOODBOT_TRUST_PROXY") ?? ""),
         session_ttl_ms: ra_parse_ttl_ms(std.sys.Env.var("BLOODBOT_SESSION_TTL_SECS") ?? ""),
-        rate_legacy: remote_rate_legacy_requested(),
     }
 }
 
@@ -157,7 +140,6 @@ pub fn remote_effective_auth(cache: ServerCache) -> RemoteAuthConfig {
         session_secret: cache.auth_cfg.session_secret.clone(),
         trust_proxy: cache.auth_cfg.trust_proxy,
         session_ttl_ms: cache.auth_cfg.session_ttl_ms,
-        rate_legacy: cache.auth_cfg.rate_legacy,
     }
 }
 
@@ -560,27 +542,30 @@ pub fn remote_client_key(req: HttpRequest, cfg: RemoteAuthConfig) -> str {
     "default"
 }
 
-// TEMP(bloodbot): legacy Vec sliding-window fallback kept for one release under BLOODBOT_RATE_LEGACY=1.
 priv fn ra_prune_times(mut xs: Vec<i64>, now: i64, window_ms: i64) {
     let keep: Vec<i64> = []
-    for t in xs { if now - t < window_ms && t <= now + 60_000i64 { keep.push(t) } }
+    for t in xs {
+        if now - t < window_ms && t <= now + 60_000i64 { keep.push(t) }
+    }
     xs = keep
 }
 
 priv fn ra_bucket_idx(buckets: [RemoteRateBucket], key: str) -> Option<u64> {
-    for i in 0u64..buckets.len() { if buckets[i].key == key { return .Some(i) } }
+    for i in 0u64..buckets.len() {
+        if buckets[i].key == key { return .Some(i) }
+    }
     .None
 }
 
 priv fn ra_retry_from(fails: [i64], limit: i64, now: i64, window_ms: i64) -> i64 {
     if fails.len().to_i64() < limit { return 0i64 }
-    let rem = (fails[0u64] + window_ms) - now
+    let oldest = fails[0u64]
+    let rem = (oldest + window_ms) - now
     if rem <= 0i64 { return 1i64 }
     (rem + 999i64) / 1_000i64
 }
 
-// TEMP(bloodbot): remove BLOODBOT_RATE_LEGACY escape hatch after one release.
-pub fn remote_rate_retry_after_legacy(mut lim: RemoteRateLimiter, key: str, now: i64) -> i64 {
+pub fn remote_rate_retry_after(mut lim: RemoteRateLimiter, key: str, now: i64) -> i64 {
     let win = if lim.window_ms > 0i64 { lim.window_ms } else { REMOTE_RATE_WINDOW_MS }
     let cap = if lim.max_fails > 0i64 { lim.max_fails } else { REMOTE_RATE_MAX_FAILS }
     ra_prune_times(mut lim.global_fails, now, win)
@@ -593,7 +578,7 @@ pub fn remote_rate_retry_after_legacy(mut lim: RemoteRateLimiter, key: str, now:
     std.num.max(g_wait, k_wait)
 }
 
-pub fn remote_rate_record_fail_legacy(mut lim: RemoteRateLimiter, key: str, now: i64) {
+pub fn remote_rate_record_fail(mut lim: RemoteRateLimiter, key: str, now: i64) {
     let win = if lim.window_ms > 0i64 { lim.window_ms } else { REMOTE_RATE_WINDOW_MS }
     ra_prune_times(mut lim.global_fails, now, win)
     lim.global_fails.push(now)
@@ -602,57 +587,16 @@ pub fn remote_rate_record_fail_legacy(mut lim: RemoteRateLimiter, key: str, now:
         lim.buckets[idx].fails.push(now)
         return
     }
-    if lim.buckets.len() >= REMOTE_RATE_MAX_BUCKETS { let _drop = try lim.buckets.remove(0u64) }
+    if lim.buckets.len() >= REMOTE_RATE_MAX_BUCKETS {
+        let _drop = try lim.buckets.remove(0u64)
+    }
     lim.buckets.push(RemoteRateBucket { key: key.clone(), fails: [now] })
 }
 
-pub fn remote_rate_clear_legacy(mut lim: RemoteRateLimiter, key: str) {
-    if ra_bucket_idx(lim.buckets.view_of(), key) is .Some(idx) { let _drop = try lim.buckets.remove(idx) }
-}
-
-@inline(always)
-priv fn ra_decision_wait_secs(dec: bloodkit.resilience.RateLimitDecision) -> i64 {
-    if dec.ok { return 0i64 }
-    if dec.retry_after_ms <= 0i64 { return 1i64 }
-    (dec.retry_after_ms - 1i64) / 1_000i64 + 1i64
-}
-
-priv fn ra_init_windows(mut lim: RemoteRateLimiter) {
-    let win = if lim.window_ms > 0i64 { lim.window_ms } else { REMOTE_RATE_WINDOW_MS }
-    let cap = if lim.max_fails > 0i64 { lim.max_fails } else { REMOTE_RATE_MAX_FAILS }
-    let kcap = cap.to_u64()
-    let gcap = if cap > 1_000_000_000i64 { 5_000_000_000u64 } else { (cap * 5i64).to_u64() }
-    let ws: Vec<bloodkit.resilience.KeyedSlidingWindow> = Vec.with_capacity(2u64)
-    ws.push(bloodkit.resilience.KeyedSlidingWindow.new(kcap, win, REMOTE_RATE_MAX_BUCKETS))
-    ws.push(bloodkit.resilience.KeyedSlidingWindow.new(gcap, win, 1u64))
-    lim.windows = move ws
-    lim.cfg_win_ms = lim.window_ms
-    lim.cfg_max_fails = lim.max_fails
-}
-
-@inline
-pub fn remote_rate_retry_after(mut lim: RemoteRateLimiter, key: str, now: i64) -> i64 {
-    if lim.legacy { return remote_rate_retry_after_legacy(mut lim, key, now) }
-    if lim.windows.len() != 2u64 { return 0i64 }
-    let g_wait = ra_decision_wait_secs(lim.windows[1u64].peek(REMOTE_RATE_GLOBAL_KEY, now))
-    let k_wait = ra_decision_wait_secs(lim.windows[0u64].peek(key, now))
-    if g_wait >= k_wait { g_wait } else { k_wait }
-}
-
-@inline
-pub fn remote_rate_record_fail(mut lim: RemoteRateLimiter, key: str, now: i64) {
-    if lim.legacy { remote_rate_record_fail_legacy(mut lim, key, now); return }
-    if lim.windows.len() != 2u64 || lim.cfg_win_ms != lim.window_ms || lim.cfg_max_fails != lim.max_fails {
-        ra_init_windows(mut lim)
-    }
-    let _ = lim.windows[1u64].allow(REMOTE_RATE_GLOBAL_KEY, now)
-    let _ = lim.windows[0u64].allow(key, now)
-}
-
-@inline
 pub fn remote_rate_clear(mut lim: RemoteRateLimiter, key: str) {
-    if lim.legacy { remote_rate_clear_legacy(mut lim, key); return }
-    if lim.windows.len() == 2u64 { let _ = lim.windows[0u64].clear(key) }
+    if ra_bucket_idx(lim.buckets.view_of(), key) is .Some(idx) {
+        let _drop = try lim.buckets.remove(idx)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -695,8 +639,6 @@ priv fn ra_handle_login(mut cache: ServerCache, req: HttpRequest, now: i64) -> H
         return ra_no_store_json(200u16, "OK", std.json.encode(AuthLoginPayload { ok: true, expires_ms: 0i64 }), "")
     }
     let key = remote_client_key(req, cfg)
-    // TEMP(bloodbot): remove BLOODBOT_RATE_LEGACY escape hatch after one release.
-    if cfg.rate_legacy { cache.auth_limiter.legacy = true }
     let wait = remote_rate_retry_after(mut cache.auth_limiter, key, now)
     if wait > 0i64 {
         let err = AuthRateErrorPayload { ok: false, error: "Too many failed login attempts. Try again later.", retry_after: wait }

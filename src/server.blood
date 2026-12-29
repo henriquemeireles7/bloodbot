@@ -404,7 +404,7 @@ priv fn srv_parse_chat_req(body: str) -> ChatSendReq {
 
 priv fn srv_chat_send_with(
     mut db: bsqlite.Database, req: HttpRequest, db_path: str, self_bin: str, skills: [SkillInfo], default_skills_prompt: str,
-) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots } fails { bsqlite.Error } {
+) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net } fails { bsqlite.Error } {
     let p = srv_parse_chat_req(req.body)
     let prompt = match prompt_with_attachments(mut db, p.prompt, p.thread_id, p.att_ids.view_of())? {
         .Ok(pr) => pr
@@ -428,13 +428,13 @@ priv fn srv_chat_send_with(
     ok_json(run_turn_in_chat_for(mut db, self_bin, db_path, browser_on, resolved_id, provider, p.thread_id, prompt, sk_prompt))
 }
 
-priv fn srv_chat_send(mut db: bsqlite.Database, req: HttpRequest, db_path: str, skills: [SkillInfo]) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots } fails { bsqlite.Error } {
+priv fn srv_chat_send(mut db: bsqlite.Database, req: HttpRequest, db_path: str, skills: [SkillInfo]) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net } fails { bsqlite.Error } {
     srv_chat_send_with(mut db, req, db_path, resolve_self_bin(), skills, render_skills_prompt(skills, ""))?
 }
 
 priv fn handle_agents_chat_route(
     mut db: bsqlite.Database, req: HttpRequest, db_path: str, repo_dir: str,
-) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots } fails { bsqlite.Error } {
+) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net } fails { bsqlite.Error } {
     if req.method == "GET" && req.path == "/api/agents" && query_param(req.query, "lite") != "1" && query_param(req.query, "status") != "1" { return .Some(ok_json(list_agents(mut db)?)) }
     if req.method == "POST" && req.path == "/api/agents" { return .Some(srv_post_agent(mut db, req)?) }
     if req.method == "DELETE" {
@@ -573,7 +573,7 @@ priv fn srv_migrate_openbot(mut db: bsqlite.Database, req: HttpRequest) -> HttpR
 // Routines, approvals, mailbox and migration routes.
 priv fn handle_ops_route(
     mut db: bsqlite.Database, req: HttpRequest, db_path: str,
-) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots } fails { bsqlite.Error } {
+) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net } fails { bsqlite.Error } {
     if req.method == "GET" && req.path == "/api/routines" {
         let rows = list_routines(mut db)?
         return .Some(ok_json(rsig_routine_views(mut db, rows.view_of())))
@@ -602,7 +602,7 @@ priv fn handle_ops_route(
 
 priv fn handle_data_ops_route(
     mut db: bsqlite.Database, req: HttpRequest, db_path: str, repo_dir: str,
-) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots } fails { bsqlite.Error } {
+) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net } fails { bsqlite.Error } {
     if req.method == "GET" && req.path == "/api/tables" {
         let sq = query_param(req.query, "system")
         return .Some(ok_json(list_user_tables(mut db, sq == "1" || sq == "true")?))
@@ -638,7 +638,7 @@ priv fn handle_rivals_route(
 
 priv fn route_api_inner(
     mut db: bsqlite.Database, req: HttpRequest, db_path: str, repo_dir: str,
-) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } fails { bsqlite.Error } {
+) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } fails { bsqlite.Error } {
     if req.method == "OPTIONS" { return HttpResponse { status: 204u16, status_text: "No Content", content_type: "text/plain", body: "", is_sse: false } }
     if req.method == "GET" && (req.path == "/" || req.path == "/index.html") { return serve_index_html(repo_dir) }
     if req.method == "GET" && req.path == "/favicon.ico" {
@@ -663,13 +663,13 @@ priv fn route_api_inner(
 
 pub fn route_api(
     mut db: bsqlite.Database, req: HttpRequest, db_path: str, repo_dir: str,
-) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } {
+) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
     try { route_api_inner(mut db, req, db_path, repo_dir)? } catch { e => http_error(500u16, "Database error: ${e}") }
 }
 
 // Origin/Host guards and ServerCache GET caches live in src/server_static.blood.
 
-priv fn srv_respond(mut db: bsqlite.Database, mut cache: ServerCache, req: HttpRequest, db_path: str, repo_dir: str, guarded: bool) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } {
+priv fn srv_respond(mut db: bsqlite.Database, mut cache: ServerCache, req: HttpRequest, db_path: str, repo_dir: str, guarded: bool) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
     if !guarded {
         match move srv_guard(req, cache) { .Some(r) => return r, .None => {} }
     }
@@ -685,7 +685,7 @@ priv fn srv_respond(mut db: bsqlite.Database, mut cache: ServerCache, req: HttpR
 // open for HTTP/1.1 keep-alive reuse, false when the caller must close it.
 priv fn handle_connection_step(
     mut db: bsqlite.Database, mut cache: ServerCache, conn: std.os.Fd, db_path: str, repo_dir: str, allow_ka: bool,
-) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } {
+) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
     let (res, ka) = match move read_http_request(conn, cache) {
         .Closed => return false
         .Req(req, guarded) => {
@@ -706,7 +706,7 @@ priv fn handle_connection_step(
 
 priv fn handle_connection(
     mut db: bsqlite.Database, mut cache: ServerCache, move conn: std.os.Fd, db_path: str, repo_dir: str,
-) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } {
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
     defer std.sys.Net.close_quiet(move conn)
     let _nb = try std.sys.Net.set_nonblocking(conn, true)
     let _ = handle_connection_step(mut db, mut cache, conn, db_path, repo_dir, false)
@@ -714,7 +714,7 @@ priv fn handle_connection(
 
 pub fn start_http_server(
     host: str, port: u16, db_path: str, repo_dir: str,
-) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } {
+) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
     let h_trim = host.trim()
     let is_loopback = remote_is_loopback_bind(h_trim)
     let auth_cfg = remote_auth_from_env()
@@ -723,9 +723,10 @@ pub fn start_http_server(
         return 2u8
     }
     let db = try { open_store_retry(db_path)? } catch { e => { write_stderr("bloodbot: failed to open database ${db_path}: ${e}"); return 1u8 } }
+    defer bsqlite.Database.close(move db)
     let listener = try {
         std.sys.Net.listen(std.sys.SocketAddr.V4 { ip: parse_ipv4(host), port: port }, std.sys.ListenOptions {})?
-    } catch { std.sys.IoError { path, .. } => { bsqlite.Database.close(move db); write_stderr("bloodbot: failed to listen on ${host}:${port} (${path})"); return 1u8 } }
+    } catch { std.sys.IoError { path, .. } => { write_stderr("bloodbot: failed to listen on ${host}:${port} (${path})"); return 1u8 } }
     defer std.sys.Net.close_quiet(move listener)
 
     // A fresh server ends any drain the previous one started; queued runs resume on the next tick.
@@ -744,10 +745,9 @@ pub fn start_http_server(
     let display_host = if host.trim().is_empty() { "127.0.0.1" } else { host.trim() }
     write_stdout("BloodBot v${VERSION} Mission Control listening on http://${display_host}:${port}\n")
 
-    // Poll every socket at once via bloodkit.http (or legacy with BLOODBOT_POLL_LEGACY=1);
-    // the plain blocking loop below is only the fallback for a system without readiness polling.
-    let (polled, db) = provide { std.sys.Poll.Live } { serve_poll_loop_dispatch(move db, mut cache, listener, db_path, repo_dir) }
-    defer bsqlite.Database.close(move db)
+    // Poll every socket at once; the plain blocking loop below is only the
+    // fallback for a system without readiness polling.
+    let polled = provide { std.sys.Poll.Live } { serve_poll_loop(mut db, mut cache, listener, db_path, repo_dir) }
     let running = !polled
     while running {
         let accepted: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch {

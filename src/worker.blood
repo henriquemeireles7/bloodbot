@@ -450,7 +450,7 @@ pub fn exec_run_worker_for(
     run_id: str,
     repo_dir: str,
     thread_id: str,
-) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots } {
+) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
     // One run per chat thread at a time (they share a provider session); runs on
     // different threads, e.g. parallel subagents, proceed concurrently.
     let lock_dir = "${db_path}.locks"
@@ -513,7 +513,7 @@ priv fn wrk_steer_loop(
     mcp_cfg: str,
     skills_prompt: str,
     rel_h: WorkerRelHandle,
-) -> WrkResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots } {
+) -> WrkResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
     let res = WrkResult { end: .Done, reply: rel_h.checkpoint_reply.clone(), error: "", trace_id: "" }
     let .Some(current_prompt) = wrk_rel_first_prompt(mut db, run, rel_h) else { return res }
     let cycle: i64 = 0
@@ -569,7 +569,7 @@ priv fn exec_run_worker_inner(
     db_path: str,
     run_id: str,
     repo_dir: str,
-) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots } {
+) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
     let opened = wrk_open(db_path)
     let .Ok(db) = move opened else {
         write_stderr("bloodbot worker: failed to open database ${db_path}")

@@ -19,7 +19,7 @@ priv fn refresh_skill_headers(mut cache: ServerCache, repo_dir: str) needs { std
 
 priv fn srv_chat_send_cached(
     mut db: bsqlite.Database, mut cache: ServerCache, req: HttpRequest, db_path: str, repo_dir: str,
-) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots } {
+) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net } {
     if req.path.starts_with("/api/skills") || req.path == "/api/migrate-openbot" { cache.skill_headers_at_ms = 0; return .None }
     if req.method != "POST" || req.path != "/api/chat/send" { return .None }
     refresh_skill_headers(mut cache, repo_dir)

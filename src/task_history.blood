@@ -155,9 +155,7 @@ pub fn list_agent_tasks(mut db: bsqlite.Database, status: str, agent_id: str, li
 // ---------------------------------------------------------------------------
 
 priv fn th_live_run_on_thread(mut db: bsqlite.Database, thread_id: str) -> Option<ActiveRun> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rs = db.query_params("SELECT ${RUNS_ACTIVE_COLS} FROM bb_active_runs WHERE thread_id = ? AND status IN ('running', 'queued') ORDER BY started_ms DESC LIMIT 1", [sql_text(thread_id)])?
-    if rs.rows.is_empty() { return .None }
-    .Some(runs_decode_active(rs.rows[0u64]))
+    runs_latest_live_for_thread(mut db, thread_id, "")?
 }
 
 pub fn start_agent_task(
@@ -298,11 +296,9 @@ pub fn close_agent_task(
     let .Some(task) = get_agent_task(mut db, key)? else { return .Err("No task ${key}") }
     if th_check_task_auth(mut db, task.clone(), "") is .Err(m) { return .Err(m) }
     let stopped: Vec<str> = []
-    let live_rs = db.query_params("SELECT id FROM bb_active_runs WHERE thread_id = ? AND status IN ('running', 'queued')", [sql_text(task.thread_id)])?
-    for row in live_rs.rows {
-        let rid = row_str(row, 0u64)
+    for rid in runs_live_ids_for_thread(mut db, task.thread_id)? {
         if th_check_task_auth(mut db, task.clone(), rid) is .Err(m) { return .Err(m) }
-        if stop_active_run(mut db, rid) { stopped.push(rid) }
+        if stop_active_run(mut db, rid) { stopped.push(rid.clone()) }
     }
     let summary = raw_summary.trim()
     let eff_summary = if summary.is_empty() { task.summary.clone() } else { summary.clone() }

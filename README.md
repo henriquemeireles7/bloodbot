@@ -1,33 +1,101 @@
-# bloodbot
+<!-- standalone-oss-split: henriquemeireles7/bloodbot (Apache-2.0) from getzenyOS -->
+<div align="center">
 
-**An open-source, subscription-native AI Agent Operating System written in [Blood](https://blood-lang.org).**
+<img src="assets/bloodbot-logo.svg" alt="bloodbot" width="220">
 
-One compiled native binary. Embedded pure-Blood SQLite (`bsqlite`). Zero Electron. Zero LLM API keys required: runs directly on your existing **Claude**, **OpenAI Codex** and **Google Gemini** subscriptions, or on **OpenCode**'s free models.
+<p><strong>An open-source, subscription-native AI Agent Operating System written in <a href="https://blood-lang.org">Blood</a>.</strong><br>
+One compiled native binary (~5 MB). Embedded pure-Blood SQLite (<code>bsqlite</code>). Zero Electron. Zero LLM API keys required:<br>
+runs directly on your existing <strong>Claude</strong>, <strong>OpenAI Codex</strong>, and <strong>Google Gemini</strong> subscriptions, <strong>OpenCode</strong> free models, or the offline <code>mock</code> driver.</p>
 
-**Guides:** [Getting started](docs/GETTING-STARTED.md) · [Providers](docs/PROVIDERS.md) · [Approvals](docs/APPROVALS.md) · [Benchmarks](docs/BENCHMARKS.md) · [OpenBot parity](docs/PARITY.md) · [Changelog](CHANGELOG.md)
+<p>
+  <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-18191b"></a>
+  <img alt="Blood 0.0.23" src="https://img.shields.io/badge/Blood-0.0.23-dc1f3a">
+  <img alt="Zero Electron" src="https://img.shields.io/badge/Zero%20Electron-native%205MB-18191b">
+  <img alt="Zero API Keys" src="https://img.shields.io/badge/Zero%20API%20Keys-subscription--native-18191b">
+</p>
 
-## Install
+<p>
+  <a href="#quickstart-60-seconds">Quickstart</a> ·
+  <a href="examples/README.md">Examples</a> ·
+  <a href="#architecture">Architecture</a> ·
+  <a href="skills/bloodbot/SKILL.md">Agent Skill</a> ·
+  <a href="CONTRIBUTING.md">Contributing</a>
+</p>
+
+</div>
+
+> [!NOTE]
+> **Status & Trust:** Pre-1.0 (`v0.5.0`); CLI flags and SQLite schema evolve with additive migrations until `1.0`.
+> **Zero telemetry & fail-closed local-first:** `bloodbot` never phones home; it invokes only your configured local CLIs/MCP tools, keeps vaults AES-256-GCM encrypted (stdin-only, never printed), enforces `Host`/`Origin` CSRF checks, and binds `127.0.0.1` by default.
+
+## Quickstart (60 seconds)
+
+### 1. Install (1-line or inspectable checksum-verified route)
+
+**One-line install** (macOS Apple silicon & Linux x86-64; verifies `SHA256SUMS` before installing to `~/.local/bin`):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/henriquemeireles7/bloodbot/main/install.sh | sh
-bloodbot open
+export PATH="$HOME/.local/bin:$PATH"
+bloodbot version
 ```
 
-<details>
-<summary>Private-repo fallback (<code>gh api</code>), installer flags &amp; service commands</summary>
-
-While the repo is private, plain `curl` downloads return 404; use the signed-in GitHub CLI instead (`install.sh` and `bloodbot update` both fall back to `gh` automatically):
+**Inspectable / dry-run verified install** (review script and preview changes before touching services or apps):
 
 ```sh
-gh api repos/henriquemeireles7/bloodbot/contents/install.sh -H 'Accept: application/vnd.github.raw' | sh
+curl -fsSL https://raw.githubusercontent.com/henriquemeireles7/bloodbot/main/install.sh -o install-bloodbot.sh
+less install-bloodbot.sh
+sh install-bloodbot.sh --dry-run
+sh install-bloodbot.sh --no-service --no-app
+export PATH="$HOME/.local/bin:$PATH"
+bloodbot version
 ```
 
-Works on macOS (Apple silicon) and Linux (x86-64). Verifies `SHA256SUMS`, installs `bloodbot` to `~/.local/bin`, and sets up the background service (`launchd` / `systemd --user`) and desktop app (`BloodBot.app` / app-menu entry).
+### Platform & Prerequisites
 
-- Flags: `--version vX.Y.Z`, `--no-service`, `--no-app`, `--dry-run`
-- Day-2 commands: `bloodbot service status`, `bloodbot update [--check]`
+| Platform | Prebuilt status | Requirements |
+|---|---|---|
+| macOS 15+ Apple Silicon (`arm64`) | Shipped (`v0.5.0`+) | Optional provider CLI (`claude`, `codex`, `gemini`, `opencode`) or built-in offline `mock` |
+| Linux x86-64 | Shipped (`v0.5.0`+) | glibc 2.28+, optional provider CLI or built-in `mock` |
+| Linux arm64 (`aarch64`) | Source (`0.5.0`) | Build from source with Blood `0.0.23` + Clang 16+ |
+| Windows WSL2 | Shipped via Linux x86-64 binary | WSL2 x86-64; Mission Control opens via `http://127.0.0.1:7777` |
 
-</details>
+- **Cache / Update / Uninstall:** State lives in `~/.bloodbot/` (override with `--db <path>`). Update via `bloodbot update` or re-running `install.sh`; uninstall with `bloodbot service uninstall; bloodbot app uninstall; rm -f ~/.local/bin/bloodbot` (optionally `rm -rf ~/.bloodbot`).
+
+### 2. First Value in 30 seconds (zero API keys, reversible)
+
+Inspect detected providers and run your first agent turn offline in a disposable database (zero edits to `~/.bloodbot`), or open Mission Control immediately:
+
+```sh
+# Read-only environment check (Claude, Codex, Gemini, OpenCode, clot, blood-browser)
+bloodbot doctor --json
+
+# Instant offline first turn using the built-in mock provider (auto-cleaned on exit)
+(
+  demo=$(mktemp -d) && trap 'rm -rf -- "$demo"' EXIT
+  bloodbot --db "$demo/demo.db" agent add demo-bot --provider mock --workspace "$demo"
+  bloodbot --db "$demo/demo.db" chat demo-bot "Summarize what you can inspect here"
+)
+
+# Launch Mission Control locally (http://127.0.0.1:7777) — zero API keys needed with OpenCode free models
+bloodbot serve --port 7777
+```
+
+See the full runnable walkthrough in [`examples/quickstart/README.md`](examples/quickstart/README.md) and more guides in [`examples/README.md`](examples/README.md), [Getting started](docs/GETTING-STARTED.md), [Providers](docs/PROVIDERS.md), [Approvals](docs/APPROVALS.md), [Benchmarks](docs/BENCHMARKS.md), [OpenBot parity](docs/PARITY.md), and [Changelog](CHANGELOG.md).
+
+### AI Agent Quickstart (read-only discovery first)
+
+Paste into Claude Code, Codex, Gemini, or Cursor to inspect your local setup and discover MCP tools before writing config or starting services:
+
+```text
+Read skills/bloodbot/SKILL.md first. Use the installed bloodbot binary to run `bloodbot version`, `bloodbot doctor --json`, and `bloodbot status --json`. To inspect the built-in MCP tool catalog without mutating state, send a JSON-RPC `initialize` + `tools/list` request to `bloodbot mcp-bridge`. Report detected providers, database state, and available tools. Stop before creating agents, reading vaults, running migrations with --apply, or installing background services until I confirm.
+```
+
+Connect `bloodbot mcp-bridge` to any stdio MCP client:
+
+```json
+{"mcpServers":{"bloodbot":{"command":"bloodbot","args":["mcp-bridge"]}}}
+```
 
 <p align="center">
   <picture>
@@ -37,7 +105,9 @@ Works on macOS (Apple silicon) and Linux (x86-64). Verifies `SHA256SUMS`, instal
   </picture>
 </p>
 
-## What it includes
+## Architecture
+
+`bloodbot` compiles into one self-contained ~5 MB native binary built on Layer 1 [`bloodkit`](https://github.com/henriquemeireles7/bloodkit) primitives (`http`, `sqlite`, `mcp`, `vault`, `proc`, `resilience`, `search`, `extract`) and Layer 0 pure [`clot.lib`](https://github.com/henriquemeireles7/clot):
 
 | Capability | What ships in the binary |
 |---|---|
@@ -64,44 +134,74 @@ Measured with `bun tools/bench.ts --bin ./bloodbot` on v0.5 (`--opt z`) using a 
 
 Each agent is a SQLite row until it takes a turn, which is why additional idle agents cost only kilobytes. See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for build flags, size breakdowns, and per-round numbers.
 
-## Build from source
-
-Requires [Blood](https://blood-lang.org) `0.0.23` (`blood-toolchain.toml`) and Clang 16+.
+## CLI overview
 
 ```sh
-git clone https://github.com/henriquemeireles7/bloodbot.git && cd bloodbot
-blood pkg fetch && blood check && blood test && blood build -o build/bloodbot
+bloodbot <doctor|status|init|serve|open|service|app|update>
+bloodbot <agent|thread|chat|spawn|runs|board|approvals|mailbox|channel>
+bloodbot <tables|memories|skills|routines|usage|traces|vault|mcp|companion|template>
+bloodbot <browser|policy|hooks|mcp-bridge|migrate-openbot|fleet>
+```
 
-./build/bloodbot doctor                  # check Claude, Codex, Gemini, blood-browser & clot
+See [docs/GETTING-STARTED.md](docs/GETTING-STARTED.md) for full subcommand flags and workflows, and [CHANGELOG.md](CHANGELOG.md) for release history.
+
+## Build from source (contributors)
+
+<details>
+<summary>Build and test from source (Blood 0.0.23 + Clang 16+)</summary>
+
+```sh
+blood pkg fetch
+blood check
+blood test
+blood build -o build/bloodbot
+
+./build/bloodbot doctor --json           # inspect Claude, Codex, Gemini, OpenCode, blood-browser & clot
 ./build/bloodbot init                    # initialize ~/.bloodbot/bloodbot.db & mcp-config.json
 ./build/bloodbot migrate-openbot         # dry-run preview (pass --apply to import)
 ./build/bloodbot serve --port 7777       # launch Mission Control on http://127.0.0.1:7777
 ```
 
-## CLI overview
+See [CONTRIBUTING.md](CONTRIBUTING.md), [AGENTS.md](AGENTS.md), [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md), and [SECURITY.md](SECURITY.md) for contribution workflow, engineering invariants, and private security reporting.
 
-```sh
-bloodbot <doctor|init|serve|open|service|app|update>
-bloodbot <agent|thread|chat|spawn|runs|board|approvals|mailbox|channel>
-bloodbot <tables|memories|skills|routines|usage|traces|vault|mcp|companion|template>
-bloodbot <browser|gate|policy|hooks|mcp-bridge|migrate-openbot>
-```
+</details>
 
-See [docs/GETTING-STARTED.md](docs/GETTING-STARTED.md) for full subcommand flags and workflows, and [CHANGELOG.md](CHANGELOG.md) for release history.
+## Repository Map
 
-## The Blood Stack
+| Path | Purpose |
+|---|---|
+| `src/` | Pure-Blood CLI, runtime, SQLite store, HTTP/SSE server, MCP bridge, vault & tests |
+| `web/` | Embedded zero-build Mission Control + Chat SPA assets |
+| `desktop/` | Lightweight native desktop wrapper metadata & installer assets |
+| `docs/` | Getting started, providers, approvals, benchmarks, remote access & parity guides |
+| `examples/` | Disposable offline [60s quickstart](examples/quickstart/README.md) & [examples index](examples/README.md) |
+| `skills/` | AI agent skills including [`skills/bloodbot/SKILL.md`](skills/bloodbot/SKILL.md) and [`board-workflow`](skills/board-workflow/SKILL.md) |
+| `tools/` | Benchmark harness (`bench.ts`), asset generator, and release helpers |
 
-Compiled native [Blood](https://blood-lang.org) (`0.0.23`) tools for autonomous engineering—zero Electron, zero Node/Python runtime bloat, embedded `bsqlite`.
+## Troubleshooting & FAQ
 
-| Project | Role | Access / License |
+- **`bloodbot: command not found` (`PATH` not updated):** Add `export PATH="$HOME/.local/bin:$PATH"` to `~/.zshrc` or `~/.bashrc`, open a new shell, and run `bloodbot version`.
+- **Missing `blood`, `clang`, or OpenSSL:** Prebuilt releases need none of them. Building from source requires Blood `0.0.23` (see [`blood-toolchain.toml`](blood-toolchain.toml)), Clang 16+, and system TLS headers for `bloodkit.http`.
+- **Port `7777` already in use:** Pass another port (`bloodbot serve --port 7788`) or check an existing background instance with `bloodbot status --json`.
+- **Uninstall or reset cleanly:** Stop and remove services with `bloodbot service uninstall; bloodbot app uninstall; rm -f ~/.local/bin/bloodbot`. For an isolated clean reset without deleting `~/.bloodbot`, test with `--db "$(mktemp -d)/test.db"`.
+
+## Blood Ecosystem (`Apache-2.0`)
+
+All 10 core [Blood](https://blood-lang.org) infrastructure repositories are open source under `Apache-2.0`:
+
+| Repository | Layer | Role |
 |---|---|---|
-| [`clot`](https://github.com/henriquemeireles7/clot) | Sub-100 ms local CI gate, anti-cheat linter, warm worktree pool, merge queue & `clot issue` board | Public OSS · MIT |
-| [`bloodkit`](https://github.com/henriquemeireles7/bloodkit) | Shared native runtime & I/O libraries (`http`, `sqlite`, `mcp`, `proc`, `vault`, `otel_sink`, `browser`, `visual`, `resilience`) | Public OSS · MIT |
-| **[`bloodbot`](https://github.com/henriquemeireles7/bloodbot)** | Subscription-native AI Agent OS (Claude, Codex, Gemini, OpenCode) with Mission Control & MCP bridge | Public OSS · MIT |
-| [`freewill`](https://github.com/henriquemeireles7/freewill) | Headless autonomous MCP orchestrator, OTel collector, sequential A/B engine & Four-Stops governor | Public · BSL 1.1 → AGPLv3 |
-| [`bloodspine`](https://github.com/henriquemeireles7/bloodspine) | Production Blood app spine (`packages/*`), live deploy pack (`ops/`), and `starter-app` scaffolder | Public OSS |
-| [`decisions`](https://github.com/henriquemeireles7/decisions) | Standalone Blood + macOS Decision & Taste cockpit powered by headless `freewill` | Private · Commercial |
+| [`clot`](https://github.com/henriquemeireles7/clot) | Layer 0 | Sub-100 ms local CI gate, AI anti-cheat linter, secret scanner, issue board & merge queue |
+| [`bloodkit`](https://github.com/henriquemeireles7/bloodkit) | Layer 1 | Hardened runtime primitives (`http`, `sqlite`, `mcp`, `vault`, `resilience`, `otel_sink`, `proc`, `browser`, `visual`) |
+| **[`bloodbot`](https://github.com/henriquemeireles7/bloodbot)** _(this repo)_ | Layer 2 | Subscription-native AI Agent OS, Mission Control UI, Kanban board & stdio MCP bridge |
+| [`freewill`](https://github.com/henriquemeireles7/freewill) | Layer 2 | Headless decision ledger, For-You ranking, CRM, Four-Stops money locks & execution telemetry |
+| [`openvein`](https://github.com/henriquemeireles7/openvein) | Layer 2 | Pure-Blood LLM router & minimalist Pi agent loop for commercial apps and local models |
+| [`hollyblood`](https://github.com/henriquemeireles7/hollyblood) | Layer 2 | Headless video editing, BYO-key AI media generation & 3D motion graphics engine |
+| [`bloodui`](https://github.com/henriquemeireles7/bloodui) | Layer 2 | Headless & styled UI primitives, WCAG 2.2 AA themes & static Website/Blog/Docs kit |
+| [`bloodflows`](https://github.com/henriquemeireles7/bloodflows) | Layer 2 | Headless transactional workflow engine, reusable business blueprints & SQLite/UI adapters |
+| [`bloodserver`](https://github.com/henriquemeireles7/bloodserver) | Layer 2 | Self-hosted fleet control plane: compute balancer, SSH deployer, storage cleaner & macOS cockpit |
+| [`spine`](https://github.com/henriquemeireles7/spine) | Layer 3 | Opinionated single-binary full-stack Blood framework composing web, SQLite WAL, auth, jobs, payments, UI & workflows |
 
 ## License
 
-[MIT](LICENSE)
+[Apache License 2.0](LICENSE). See [NOTICE](NOTICE) for retained MIT attribution from earlier releases.

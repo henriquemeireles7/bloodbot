@@ -3,8 +3,7 @@ namespace bloodbot
 // Side chats run on their own archived provider thread. A retry or reopening
 // the drawer cannot implicitly wake a model. Only an explicit reply request can.
 priv fn sc_active_reply(mut db: bsqlite.Database, sid: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rs = db.query_params("SELECT id FROM bb_active_runs WHERE thread_id = ? AND role = 'side_chat' AND status IN ('queued','running') LIMIT 1", [sql_text(sid)])?
-    if rs.rows.is_empty() { "" } else { row_str(rs.rows[0u64], 0u64) }
+    runs_live_id_for_thread_role(mut db, sid, "side_chat")?
 }
 
 priv fn sc_reply_prompt(

@@ -1,0 +1,100 @@
+namespace bloodbot
+
+// ---------------------------------------------------------------------------
+// Memories CRUD, Indexed Two-Seek Merge & Rowid-Guarded Delete
+// ---------------------------------------------------------------------------
+
+priv const STORE_MEMORY_COLS: str = "id, agent_id, scope, inclusion, label, content, created_ms, updated_ms"
+
+pub fn add_memory(mut db: bsqlite.Database, m: Memory) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sql = "INSERT INTO bb_memories (${STORE_MEMORY_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET agent_id=excluded.agent_id, scope=excluded.scope, inclusion=excluded.inclusion, label=excluded.label, content=excluded.content, created_ms=excluded.created_ms, updated_ms=excluded.updated_ms"
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(m.id), sql_text(m.agent_id), sql_text(m.scope), sql_text(m.inclusion),
+        sql_text(m.label), sql_text(m.content), sql_int(m.created_ms), sql_int(m.updated_ms),
+    ]
+    let own_tx = !db.is_in_transaction() && (try { let _ = db.exec("BEGIN IMMEDIATE")?; true } catch { _ => false })
+    let res = try db.exec_params(sql, params)
+    if res.is_ok() { fts_tri_sync_quiet(mut db, "mem") }
+    if own_tx { let _end = try db.exec(if res.is_ok() { "COMMIT" } else { "ROLLBACK" }) }
+    let _ = res?
+}
+
+priv fn store_decode_memory_at(row: bsqlite.OutRow, off: u64) -> Memory {
+    Memory {
+        id: row_str(row, off), agent_id: row_str(row, off + 1u64), scope: row_str(row, off + 2u64),
+        inclusion: row_str(row, off + 3u64), label: row_str(row, off + 4u64), content: row_str(row, off + 5u64),
+        created_ms: row_i64(row, off + 6u64), updated_ms: row_i64(row, off + 7u64),
+    }
+}
+
+priv fn store_mem_row_before(a: bsqlite.OutRow, b: bsqlite.OutRow) -> bool {
+    let ua = row_i64(a, 8u64)
+    let ub = row_i64(b, 8u64)
+    ua > ub || (ua == ub && row_i64(a, 0u64) < row_i64(b, 0u64))
+}
+
+// Two-way merge of disjoint `(rowid, STORE_MEMORY_COLS)` streams sorted by
+// `(updated_ms DESC, rowid ASC)`. When `limit >= 0`, slices `[offset..offset+limit]`.
+priv fn store_merge_memory_rows(
+    a: [bsqlite.OutRow], b: [bsqlite.OutRow], offset: i64, limit: i64,
+) -> Vec<Memory> {
+    let out: Vec<Memory> = []
+    if limit == 0i64 { return out }
+    let stop_at = if limit < 0i64 { (a.len + b.len).to_i64() } else { offset + limit }
+    let i = 0u64
+    let j = 0u64
+    let seen = 0i64
+    while seen < stop_at && (i < a.len || j < b.len) {
+        let take_a = if j >= b.len { true } else if i >= a.len { false } else { store_mem_row_before(a[i], b[j]) }
+        if take_a {
+            if seen >= offset { out.push(store_decode_memory_at(a[i], 1u64)) }
+            i += 1u64
+        } else {
+            if seen >= offset { out.push(store_decode_memory_at(b[j], 1u64)) }
+            j += 1u64
+        }
+        seen += 1i64
+    }
+    out
+}
+
+pub fn list_memories(mut db: bsqlite.Database, agent_id: str) -> Vec<Memory> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if agent_id.is_empty() {
+        let rs = db.query("SELECT ${STORE_MEMORY_COLS} FROM bb_memories ORDER BY updated_ms DESC")? // clot-ok: compile-time const column list (STORE_MEMORY_COLS)
+        let out: Vec<Memory> = []
+        for row in rs.rows { out.push(store_decode_memory(row)) }
+        return out
+    }
+    let own = db.query_params("SELECT rowid, ${STORE_MEMORY_COLS} FROM bb_memories WHERE agent_id = ? ORDER BY updated_ms DESC, rowid ASC", [sql_text(agent_id)])? // clot-ok: compile-time const column list (STORE_MEMORY_COLS)
+    let sh = db.query_params("SELECT rowid, ${STORE_MEMORY_COLS} FROM bb_memories WHERE scope = 'shared' AND agent_id != ? ORDER BY updated_ms DESC, rowid ASC", [sql_text(agent_id)])? // clot-ok: compile-time const column list (STORE_MEMORY_COLS)
+    store_merge_memory_rows(own.rows.view_of(), sh.rows.view_of(), 0i64, -1i64)
+}
+
+pub fn search_memories(mut db: bsqlite.Database, agent_id: str, query: str, limit: i64) -> Vec<Memory> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = store_search_memories_rows(mut db, agent_id, query, limit)?
+    let out: Vec<Memory> = []
+    for row in rs.rows { out.push(store_decode_memory(row)) }
+    out
+}
+
+priv fn store_delete_memory_tx(mut db: bsqlite.Database, id: str, rid: i64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let n = db.exec_params("DELETE FROM bb_memories WHERE rowid = ?1 AND id = ?2", [sql_int(rid), sql_text(id)])?
+    if n == 0i64 {
+        let retry = db.query_params("SELECT rowid FROM bb_memories WHERE id = ? LIMIT 1", [sql_text(id)])?
+        if !retry.rows.is_empty() {
+            n = db.exec_params("DELETE FROM bb_memories WHERE rowid = ?1 AND id = ?2", [sql_int(row_i64(retry.rows[0u64], 0u64)), sql_text(id)])?
+        }
+    }
+    if n > 0i64 { fts_tri_sync_quiet(mut db, "mem") }
+    n > 0i64
+}
+
+pub fn delete_memory(mut db: bsqlite.Database, id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query_params("SELECT rowid FROM bb_memories WHERE id = ? LIMIT 1", [sql_text(id)])?
+    if rs.rows.is_empty() { return false }
+    let rid = row_i64(rs.rows[0u64], 0u64)
+    let own_tx = !db.is_in_transaction() && (try { let _ = db.exec("BEGIN IMMEDIATE")?; true } catch { _ => false })
+    let res = try store_delete_memory_tx(mut db, id, rid)
+    if own_tx { let _end = try db.exec(if res.is_ok() { "COMMIT" } else { "ROLLBACK" }) }
+    res?
+}

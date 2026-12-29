@@ -7,7 +7,7 @@ pub fn handle_mcp_request(
     mut br: McpBridge,
     mut db: bsqlite.Database,
     raw_line: str,
-) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots } {
+) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
     let b: [u8] = raw_line
     if br.session.feed(b) is .Some(ev) {
         if move ev is .CallTool(call) { mcp_bridge_on_call(mut br, mut db, move call) }
@@ -56,6 +56,6 @@ pub fn exec_run_worker(
     db_path: str,
     run_id: str,
     repo_dir: str,
-) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots } {
+) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
     exec_run_worker_for(db_path, run_id, repo_dir, "")
 }

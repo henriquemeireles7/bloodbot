@@ -38,7 +38,7 @@ priv layer SecBEnv(run_id: str, thread_id: str, bb_home: str): std.sys.Env needs
     fn hostname() -> str fails { std.sys.IoError } { std.sys.Env.hostname()? }
 }
 
-priv fn secb_mcp(mut db: bsqlite.Database, tool: str, json: str) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots } {
+priv fn secb_mcp(mut db: bsqlite.Database, tool: str, json: str) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
     let raw = std.bytes.of_str(json)
     call_mcp_tool(mut db, ":memory:", tool, .Some(std.json.Cursor.new(raw.view_of())))
 }

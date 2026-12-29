@@ -158,10 +158,13 @@ priv fn hub_build_ctx() -> HubDiscoveryCtx needs { std.sys.Fs, std.sys.Env } {
     }
     let eco_roots: Vec<str> = []
     if std.sys.Env.var("BLOODBOT_ECOSYSTEM_ROOT") is .Some(v) { hub_push_unique_dir(mut eco_roots, v) }
+    if std.sys.Env.var("BLOODBOT_SHARED_REPOS") is .Some(v) { hub_push_unique_dir(mut eco_roots, v) }
     if !home.is_empty() {
-        hub_push_unique_dir(mut eco_roots, std.path.join(home, "OpenBot/Shared/repos"))
+        hub_push_unique_dir(mut eco_roots, std.path.join(home, ".bloodbot/repos"))
         hub_push_unique_dir(mut eco_roots, std.path.join(home, "repos"))
     }
+    hub_push_unique_dir(mut eco_roots, ".")
+    hub_push_unique_dir(mut eco_roots, "..")
     let gz_roots: Vec<str> = []
     if std.sys.Env.var("GETZENY_ROOT") is .Some(v) { hub_push_unique_dir(mut gz_roots, v) }
     for er in eco_roots {

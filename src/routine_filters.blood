@@ -457,21 +457,10 @@ pub fn decide_in_chat_handoff(
 pub fn rf_find_active_run_for_routine(mut db: bsqlite.Database, agent_id: str, thread_id: str) -> Option<ActiveRun> needs { std.sys.Fs } {
     let aid = agent_id.trim()
     let tid = thread_id.trim()
-    let rs_res = if !tid.is_empty() {
-        try db.query_params(
-            "SELECT ${RUNS_ACTIVE_COLS} FROM bb_active_runs WHERE agent_id = ? AND thread_id = ? AND status IN ('running', 'queued') ORDER BY started_ms DESC LIMIT 1",
-            [sql_text(aid), sql_text(tid)],
-        )
-    } else {
-        try db.query_params(
-            "SELECT ${RUNS_ACTIVE_COLS} FROM bb_active_runs WHERE agent_id = ? AND status IN ('running', 'queued') ORDER BY started_ms DESC LIMIT 1",
-            [sql_text(aid)],
-        )
+    if !tid.is_empty() {
+        return try { runs_latest_live_for_thread(mut db, tid, aid)? } catch { _ => .None }
     }
-    match rs_res {
-        .Ok(rs) => if rs.rows.is_empty() { .None } else { .Some(runs_decode_active(rs.rows[0u64])) }
-        .Err(_) => .None
-    }
+    try { runs_latest_live_for_agent(mut db, aid)? } catch { _ => .None }
 }
 
 priv fn rf_set_waiting_since(mut db: bsqlite.Database, meta: RoutineMeta, waiting_since: i64, now: i64) needs { std.sys.Fs } {

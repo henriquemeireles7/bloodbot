@@ -129,7 +129,7 @@ test "agent_messaging caps recipients at 10 validates paths and enforces high lo
 
         // Path validation blocks traversal and secret paths.
         assert am_validate_paths(["../secret.txt"], "/tmp/bb").is_err()
-        assert am_validate_paths(["/home/user/.ssh/id_rsa"], "/tmp/bb").is_err()
+        assert am_validate_paths(["/tmp/demo-user/.ssh/id_rsa"], "/tmp/bb").is_err()
         assert am_validate_paths(["/tmp/bb/.vault.key"], "/tmp/bb").is_err()
         assert am_validate_paths([".env"], "/tmp/bb").is_err()
         let ok_paths = am_validate_paths(["/tmp/notes.md", "src/main.blood", "/tmp/notes.md"], "/tmp/bb")

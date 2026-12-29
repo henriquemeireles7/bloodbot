@@ -269,7 +269,7 @@ pub fn run_agent_turn(
     user_prompt: str,
     mcp_config_path: str,
     extra_system_prompt: str,
-) -> TurnOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots } {
+) -> TurnOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
     let sink = live_off()
     run_agent_turn_live(mut db, agent_id, thread_id, user_prompt, mcp_config_path, extra_system_prompt, mut sink)
 }
@@ -283,7 +283,7 @@ pub fn run_agent_turn_live(
     mcp_config_path: str,
     extra_system_prompt: str,
     mut sink: LiveSink,
-) -> TurnOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots } {
+) -> TurnOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
     let start_ms = now_ms()
     let trace_id = make_id("tr")
 
@@ -510,7 +510,7 @@ pub fn dispatch_agent_mailbox(
     mut db: bsqlite.Database,
     agent_id: str,
     mcp_config_path: str,
-) -> Vec<TurnOutcome> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots } {
+) -> Vec<TurnOutcome> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
     let unread: Vec<MailboxMessage> = try {
         list_mailbox(mut db, agent_id, true)?
     } catch {

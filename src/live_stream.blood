@@ -570,31 +570,42 @@ pub fn fleet_status_sse_response(rows: [AgentLiveStatus], if_none_match: str, si
 // Real-Time Kanban Board Digest & SSE Broadcast (`board_updated`)
 // ---------------------------------------------------------------------------
 
-priv fn kb_digest_push_card(mut b: std.bytes.Bytes, c: BoardCard) {
+priv fn kb_digest_push_fields(
+    mut b: std.bytes.Bytes,
+    id: str, status: str, pillar: str, model: str, worker_node: str, worker_id: str,
+    priority: i64, actual_tokens: i64, actual_loc: i64, updated_at: i64, title: str, log_len: u64,
+) {
     b.push_byte(30u8)
-    b.push_str(c.id)
+    b.push_str(id)
     b.push_byte(31u8)
-    b.push_str(c.status)
+    b.push_str(status)
     b.push_byte(31u8)
-    b.push_str(c.pillar)
+    b.push_str(pillar)
     b.push_byte(31u8)
-    b.push_str(c.model)
+    b.push_str(model)
     b.push_byte(31u8)
-    b.push_str(c.worker_node)
+    b.push_str(worker_node)
     b.push_byte(31u8)
-    b.push_str(c.worker_id)
+    b.push_str(worker_id)
     b.push_byte(31u8)
-    b.push_u64(c.priority.to_u64())
+    b.push_u64(priority.to_u64())
     b.push_byte(31u8)
-    b.push_u64(c.actual_tokens.to_u64())
+    b.push_u64(actual_tokens.to_u64())
     b.push_byte(31u8)
-    b.push_u64(c.actual_loc.to_u64())
+    b.push_u64(actual_loc.to_u64())
     b.push_byte(31u8)
-    b.push_u64(c.updated_at.to_u64())
+    b.push_u64(updated_at.to_u64())
     b.push_byte(31u8)
-    b.push_str(c.title)
+    b.push_str(title)
     b.push_byte(31u8)
-    b.push_u64(c.log_text.len())
+    b.push_u64(log_len)
+}
+
+priv fn kb_digest_push_card(mut b: std.bytes.Bytes, c: BoardCard) {
+    kb_digest_push_fields(
+        mut b, c.id, c.status, c.pillar, c.model, c.worker_node, c.worker_id,
+        c.priority, c.actual_tokens, c.actual_loc, c.updated_at, c.title, c.log_text.len(),
+    )
 }
 
 /// Strong ETag digest for the 5-column Kanban board cards.
@@ -606,6 +617,29 @@ pub fn board_cards_digest(cards: [BoardCard]) -> str {
     }
     let h = std.hash.xxh64(b.view_of(), 0u64)
     "\"bd-${u64_to_hex(h)}\""
+}
+
+/// True when any conditional SSE token matches the board digest.
+pub fn board_cards_sse_unchanged(tag: str, if_none_match: str, since: str, last_event_id: str) -> bool {
+    let raw_id = fs_unquote_etag(tag)
+    let s = since.trim()
+    let lid = last_event_id.trim()
+    etag_matches(if_none_match, tag)
+        || (!s.is_empty() && (s == raw_id || etag_matches(s, tag)))
+        || (!lid.is_empty() && (lid == raw_id || etag_matches(lid, tag)))
+}
+
+/// Lightweight unchanged SSE heartbeat response for `GET /api/board/stream`.
+pub fn board_cards_sse_unchanged_response(tag: str) -> HttpResponse {
+    let raw_id = fs_unquote_etag(tag)
+    HttpResponse {
+        status: 200u16,
+        status_text: "OK",
+        content_type: "text/event-stream; charset=utf-8",
+        body: "retry: 1200\n: unchanged ${raw_id}\n\n",
+        etag: tag.clone(),
+        is_sse: true,
+    }
 }
 
 /// Encodes one compact `board_updated` SSE event carrying stats and latest mutation metadata.
@@ -634,18 +668,12 @@ pub fn board_cards_sse_response(
     if_none_match: str, since: str, last_event_id: str,
 ) -> HttpResponse {
     let tag = if stats.digest.is_empty() { board_cards_digest(cards) } else { stats.digest.clone() }
-    let raw_id = fs_unquote_etag(tag)
-    let s = since.trim()
-    let lid = last_event_id.trim()
-    let unchanged = etag_matches(if_none_match, tag)
-        || (!s.is_empty() && (s == raw_id || etag_matches(s, tag)))
-        || (!lid.is_empty() && (lid == raw_id || etag_matches(lid, tag)))
-    let body = if unchanged {
-        "retry: 1200\n: unchanged ${raw_id}\n\n"
-    } else {
-        let payload = "{\"digest\":${tag},\"action\":${std.json.encode(ev.action)},\"card_id\":${std.json.encode(ev.card_id)},\"status\":${std.json.encode(ev.status)},\"ts\":${ev.ts},\"stats\":${std.json.encode(stats)},\"cards\":${encode_board_cards_slice(cards)}}"
-        "retry: 1200\n${bloodkit.http.encode_sse_event("board_updated", payload, raw_id)}"
+    if board_cards_sse_unchanged(tag, if_none_match, since, last_event_id) {
+        return board_cards_sse_unchanged_response(tag)
     }
+    let raw_id = fs_unquote_etag(tag)
+    let payload = "{\"digest\":${tag},\"action\":${std.json.encode(ev.action)},\"card_id\":${std.json.encode(ev.card_id)},\"status\":${std.json.encode(ev.status)},\"ts\":${ev.ts},\"stats\":${std.json.encode(stats)},\"cards\":${encode_board_cards_slice(cards)}}"
+    let body = "retry: 1200\n${bloodkit.http.encode_sse_event("board_updated", payload, raw_id)}"
     HttpResponse {
         status: 200u16,
         status_text: "OK",
