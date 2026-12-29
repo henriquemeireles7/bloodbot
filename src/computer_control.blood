@@ -82,7 +82,7 @@ priv fn cc_norm_screen(raw: str) -> str {
 priv fn cc_reason(s: str) -> str {
     let t = s.trim()
     if t.is_empty() { return "" }
-    truncate_preview(bloodkit.vault.redact_secrets(clot.lib.redact.redact(t)), 200u64)
+    truncate_preview(redact_text(t), 200u64)
 }
 
 // ---------------------------------------------------------------------------

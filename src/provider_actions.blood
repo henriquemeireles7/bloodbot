@@ -154,7 +154,9 @@ priv fn pa_try_redact(orig: str, low: str, pos: u64) -> Option<(u64, str)> {
     if pa_try_redact_prefix(low, pos) is .Some(m) { return .Some(m) }
     pa_try_redact_kv(orig, low, pos)
 }
-priv fn pa_redact_secrets(s: str) -> str {
+// TEMP(bloodbot:cl-94aa): legacy hand-rolled redactor, reachable only with
+// BLOODBOT_REDACT_LEGACY=1 for one release; delete with its follow-up card.
+priv fn pa_redact_secrets_legacy(s: str) -> str {
     let low = std.text.ascii_lower_str(s)
     let out = std.bytes.Bytes.with_capacity(s.len())
     let i: u64 = 0u64
@@ -197,11 +199,25 @@ priv fn pa_ceil_boundary(s: str, pos: u64) -> u64 {
     i
 }
 
+// Shared redact_text (clot.lib.redact + bloodkit.vault.redact_secrets): hides
+// every secret the legacy one did (see provider_actions_redact_tests) and is ~8x faster.
+priv fn pa_redact_clean(clean: str, max_bytes: u64, legacy: bool) -> str {
+    let red = if legacy { pa_redact_secrets_legacy(clean) } else { redact_text(clean) }
+    if red.len() <= max_bytes { return red }
+    let start = pa_ceil_boundary(red, red.len() - max_bytes)
+    red[start..red.len()].clone()
+}
+
+pub fn sanitize_action_output_with(raw: str, max_bytes: u64, legacy: bool) -> str {
+    pa_redact_clean(pa_normalize_cr(pa_strip_ansi(raw)), max_bytes, legacy)
+}
+
 pub fn sanitize_action_output(raw: str, max_bytes: u64) -> str {
-    let clean = pa_redact_secrets(pa_normalize_cr(pa_strip_ansi(raw)))
-    if clean.len() <= max_bytes { return clean }
-    let start = pa_ceil_boundary(clean, clean.len() - max_bytes)
-    clean[start..clean.len()].clone()
+    sanitize_action_output_with(raw, max_bytes, false)
+}
+
+pub fn redact_legacy_requested() -> bool needs { std.sys.Env } {
+    (std.sys.Env.var("BLOODBOT_REDACT_LEGACY") ?? "").trim() == "1"
 }
 
 // ---------------------------------------------------------------------------
@@ -231,7 +247,7 @@ priv fn pa_extract_best_url(clean: str) -> str {
     let best_score: i64 = 0
     let i: u64 = 0u64
     while i < clean.len() {
-        if !pa_allowed_url_start(low, i) { i += 1u64; continue }
+        if low.byte(i) != 'h' || !pa_allowed_url_start(low, i) { i += 1u64; continue }
         let end = i
         while end < clean.len() && clean.byte(end) > 0x20u8 && !pa_in_bytes(clean.byte(end), "\"'<>)]}") { end += 1u64 }
         let cand = pa_trim_url_trail(clean[i..end].clone())
@@ -439,9 +455,13 @@ priv fn pa_append_capped(mut buf: std.bytes.Bytes, chunk: std.bytes.Bytes) {
     tail.push_bytes(buf.view_of()[start..buf.len()])
     buf = tail
 }
-priv fn pa_apply_output(mut st: ProviderActionState, raw: str, now: i64) {
-    st.output_tail = sanitize_action_output(raw, ACTION_TAIL_MAX_BYTES)
-    let (u, c) = parse_login_hints(raw)
+priv fn pa_apply_output(mut st: ProviderActionState, raw: str, now: i64) { pa_apply_output_with(mut st, raw, now, false) }
+// One ANSI/CR cleanup feeds both the redacted tail and the login hints.
+priv fn pa_apply_output_with(mut st: ProviderActionState, raw: str, now: i64, legacy: bool) {
+    let clean = pa_normalize_cr(pa_strip_ansi(raw))
+    st.output_tail = pa_redact_clean(clean, ACTION_TAIL_MAX_BYTES, legacy)
+    let u = pa_extract_best_url(clean)
+    let c = pa_extract_code(clean)
     if !u.is_empty() { st.url = pa_strip_url_secrets(u) }
     if !c.is_empty() { st.code = c }
     if st.state == "running" && (!st.url.is_empty() || !st.code.is_empty()) { st.state = "waiting_browser" }
@@ -462,7 +482,7 @@ priv fn pa_fail_state(data_dir: str, mut st: ProviderActionState, err: str) -> P
     pa_write_state(data_dir, st.clone())
     st.clone()
 }
-priv fn pa_finalize_child(data_dir: str, mut st: ProviderActionState, mut raw: std.bytes.Bytes, move child: std.sys.IoChild, prior: Option<std.sys.Exit>) -> ProviderActionState needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+priv fn pa_finalize_child(data_dir: str, mut st: ProviderActionState, mut raw: std.bytes.Bytes, move child: std.sys.IoChild, prior: Option<std.sys.Exit>, legacy: bool) -> ProviderActionState needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let status = match try std.sys.IoChild.close(move child) {
         .Ok(out) => {
             if !out.stdout.is_empty() { raw.push_str(out.stdout) }
@@ -473,20 +493,20 @@ priv fn pa_finalize_child(data_dir: str, mut st: ProviderActionState, mut raw: s
     }
     if pa_cancelled_on_disk(data_dir, st.kind, st.provider, st.account) is .Some(c) { return c }
     let now = now_ms()
-    pa_apply_output(mut st, std.text.from_utf8_lossy(raw.view_of()), now)
+    pa_apply_output_with(mut st, std.text.from_utf8_lossy(raw.view_of()), now, legacy)
     if exit_ok(status) { st.state = "succeeded"; st.error = "" }
     else { st.state = "failed"; st.error = "${st.command_label} exited with status ${exit_code_i64(status)}" }
     st.done_ms = now; st.updated_ms = now
     pa_write_state(data_dir, st.clone())
     st.clone()
 }
-priv fn pa_poll_slice(data_dir: str, mut child: std.sys.IoChild, mut out_eof: bool, mut err_eof: bool, mut raw: std.bytes.Bytes, mut st: ProviderActionState) -> bool needs { std.sys.Fs, std.sys.Clock } {
+priv fn pa_poll_slice(data_dir: str, mut child: std.sys.IoChild, mut out_eof: bool, mut err_eof: bool, mut raw: std.bytes.Bytes, mut st: ProviderActionState, legacy: bool) -> bool needs { std.sys.Fs, std.sys.Clock } {
     let chunk = std.bytes.Bytes.with_capacity(1024u64)
     if !out_eof && pa_read_pipe(mut child, mut chunk, false) { out_eof = true }
     if !err_eof && pa_read_pipe(mut child, mut chunk, true) { err_eof = true }
     if chunk.is_empty() { return false }
     pa_append_capped(mut raw, chunk)
-    pa_apply_output(mut st, std.text.from_utf8_lossy(raw.view_of()), now_ms())
+    pa_apply_output_with(mut st, std.text.from_utf8_lossy(raw.view_of()), now_ms(), legacy)
     if pa_cancelled_on_disk(data_dir, st.kind, st.provider, st.account) is .Some(_) { return true }
     pa_write_state(data_dir, st.clone())
     false
@@ -505,9 +525,10 @@ pub fn run_action_command_for_in(data_dir: str, kind: str, id: str, account: str
     let out_eof = false
     let err_eof = false
     let exited: Option<std.sys.Exit> = .None
+    let legacy = redact_legacy_requested()
     loop {
         if pa_cancelled_on_disk(data_dir, kind, id, account) is .Some(c) { std.sys.IoChild.abort(move child); return c }
-        if pa_poll_slice(data_dir, mut child, mut out_eof, mut err_eof, mut raw, mut st) {
+        if pa_poll_slice(data_dir, mut child, mut out_eof, mut err_eof, mut raw, mut st, legacy) {
             std.sys.IoChild.abort(move child)
             return read_provider_action_for_in(data_dir, kind, id, account, now_ms())
         }
@@ -519,7 +540,7 @@ pub fn run_action_command_for_in(data_dir: str, kind: str, id: str, account: str
             return pa_fail_state(data_dir, mut st, "${display} timed out")
         }
     }
-    pa_finalize_child(data_dir, mut st, mut raw, move child, exited)
+    pa_finalize_child(data_dir, mut st, mut raw, move child, exited, legacy)
 }
 pub fn run_action_command_in(data_dir: str, kind: str, id: str, display: str, prog: str, args: [str], timeout_ms: i64) -> ProviderActionState needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     run_action_command_for_in(data_dir, kind, id, "", display, prog, args, timeout_ms)

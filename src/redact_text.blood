@@ -1,0 +1,10 @@
+namespace bloodbot
+
+// The one full redactor for chat text, previews, memories, provider action
+// logs, and run notes: clot.lib.redact (keyed secrets, PEM, high-entropy
+// tokens) then bloodkit.vault (auth headers, prefixed keys, JWTs, emails,
+// payment cards).
+pub fn redact_text(s: str) -> str {
+    if s.is_empty() { return "" }
+    bloodkit.vault.redact_secrets(clot.lib.redact.redact(s))
+}

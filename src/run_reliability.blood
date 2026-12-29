@@ -99,7 +99,7 @@ pub fn get_drain_state(mut db: bsqlite.Database, now: i64) -> DrainState needs {
 pub fn begin_graceful_drain(mut db: bsqlite.Database, drain_ms: i64, reason: str, now: i64) -> DrainState needs { std.sys.Fs, std.sys.Env } fails { bsqlite.Error } {
     ensure_run_reliability_schema(mut db)?
     let eff = resolve_run_drain_ms(drain_ms)
-    let why = if reason.trim().is_empty() { "graceful_drain" } else { truncate_preview(bloodkit.vault.redact_secrets(clot.lib.redact.redact(reason.trim())), 80u64) }
+    let why = if reason.trim().is_empty() { "graceful_drain" } else { truncate_preview(redact_text(reason.trim()), 80u64) }
     let p: Vec<bsqlite.OwnedVal> = [sql_int(now), sql_int(now + eff), sql_int(eff), sql_text(why), sql_int(now)]
     let _ = db.exec_params(
         "INSERT OR REPLACE INTO bb_drain_state (id, draining, started_ms, deadline_ms, drain_ms, reason, updated_ms) VALUES ('global', 1, ?, ?, ?, ?, ?)",
@@ -188,7 +188,7 @@ pub fn checkpoint_run_step(
     step_seq: i64, partial_reply: str, meta: str, now: i64,
 ) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
     ensure_run_reliability_schema(mut db)?
-    let safe_reply = truncate_preview(bloodkit.vault.redact_secrets(clot.lib.redact.redact(partial_reply)), 4096u64)
+    let safe_reply = truncate_preview(redact_text(partial_reply), 4096u64)
     let safe_meta = truncate_preview(clot.lib.redact.redact(meta), 512u64)
     let p: Vec<bsqlite.OwnedVal> = [
         sql_int(step_seq), sql_text(safe_reply), sql_text(safe_meta), sql_int(now), sql_int(now + RUN_LEASE_DEFAULT_MS),

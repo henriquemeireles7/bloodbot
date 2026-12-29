@@ -188,7 +188,7 @@ pub fn normalize_single_line_fact(raw: str) -> Result<str, str> {
     }
     let clean = std.text.from_utf8_lossy(b.view_of()).trim()
     if clean.is_empty() { return .Err("memory fact is empty") }
-    let safe = bloodkit.vault.redact_secrets(clot.lib.redact.redact(clean))
+    let safe = redact_text(clean)
     if safe.len() > MEMORY_MAX_STORAGE_BYTES {
         return .Err("memory fact exceeds storage cap (${MEMORY_MAX_STORAGE_BYTES} bytes)")
     }

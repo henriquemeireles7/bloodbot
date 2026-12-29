@@ -46,7 +46,7 @@ test "sanitize_action_output strips ansi, collapses cr, redacts secrets, and cap
     assert !clean.contains("Installing 10%")
     assert clean.contains("Installing 100%")
     assert clean.contains("disk-usage ok")
-    assert clean.contains("[REDACTED]")
+    assert clean.contains("[REDACTED")
     assert !clean.contains("eyJhbGciOiJIUzI1NiJ9")
     assert !clean.contains("mytok_99887766")
     assert !clean.contains("supersecretvalue")
@@ -156,7 +156,7 @@ test "run_action_command_in captures auth hints, redacts secrets, and persists t
         assert res.url == "https://auth.openai.com/codex/device"
         assert res.code == "ABCD-9876"
         assert res.done_ms > 0
-        assert res.output_tail.contains("[REDACTED]")
+        assert res.output_tail.contains("[REDACTED")
         assert !res.output_tail.contains("leaked_secret_999")
         assert !res.output_tail.contains("topsecret_abc")
         assert !res.output_tail.contains("\u{1b}")
@@ -178,7 +178,7 @@ test "run_action_command_in captures auth hints, redacts secrets, and persists t
         let fres = run_action_command_in(tmp, "install", "claude", "curl install", "/bin/sh", ["-c", fail_script], 10_000)
         assert fres.state == "failed"
         assert fres.error.contains("status 2")
-        assert fres.output_tail.contains("[REDACTED]")
+        assert fres.output_tail.contains("[REDACTED")
         assert !fres.output_tail.contains("secret_key_xyz99")
 
         // 3. Cancel active state in temp dir.

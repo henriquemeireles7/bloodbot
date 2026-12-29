@@ -108,7 +108,7 @@ priv fn rsig_ensure_table_quiet(mut db: bsqlite.Database) needs { std.sys.Fs } {
 priv fn rsig_redact(raw: str) -> str {
     let t = raw.trim()
     if t.is_empty() { return "" }
-    bloodkit.vault.redact_secrets(clot.lib.redact.redact(t))
+    redact_text(t)
 }
 
 pub fn rsig_test_prompt(r: Routine, payload: str) -> str {

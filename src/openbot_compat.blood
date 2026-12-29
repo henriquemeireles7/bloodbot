@@ -34,11 +34,7 @@ priv fn ob_root_from_agents_path(ws: str) -> str {
     ob_clean_dir(ws[0u64..idx].clone())
 }
 
-pub fn ob_redact_text(s: str) -> str {
-    if s.is_empty() { return "" }
-    let step1 = clot.lib.redact.redact(s)
-    bloodkit.vault.redact_secrets(step1)
-}
+pub fn ob_redact_text(s: str) -> str { redact_text(s) }
 
 priv fn ob_cap_bytes(raw: str, max_bytes: u64) -> str {
     if raw.len() <= max_bytes { return raw.clone() }

@@ -1,0 +1,75 @@
+namespace bloodbot
+
+// Parity for cl-a103: provider install/login output moved from the
+// hand-rolled pa_redact_secrets_legacy to shared redact_text
+// (clot.lib.redact + bloodkit.vault.redact_secrets).
+// Every secret the legacy path hid must stay hidden on both paths.
+
+priv fn parr_secret_cases() -> Vec<(str, str)> {
+    let p_ghp = "ghp_"
+    let p_gho = "gho_"
+    let p_skp = "sk-proj-"
+    let p_ska = "sk-ant-"
+    let p_gg = "AIza"
+    let p_ya = "ya29."
+    [
+        ("Authorization: Bearer abcdEFGH12345678xyz", "abcdEFGH12345678xyz"),
+        ("authorization: Basic dXNlcjpwYXNzd29yZA==", "dXNlcjpwYXNzd29yZA"),
+        ("curl -H 'Authorization: token ${p_ghp}aBcDeFgHiJkLmNoPqRsTuVwXyZ012345' https://api.github.com", "${p_ghp}aBcDeFgHiJkLmNoPqRsTuVwXyZ012345"),
+        ("OPENAI_API_KEY=${p_skp}AbCdEfGhIjKlMnOpQrStUvWxYz0123456789", "${p_skp}AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"),
+        ("key ${p_ska}api03-AbCdEfGhIjKlMnOp-QrStUv", "${p_ska}api03-AbCdEfGhIjKlMnOp"),
+        ("google ${p_gg}SyA1b2C3d4E5f6G7h8I9j0KlMnOpQrStUvW", "${p_gg}SyA1b2C3d4E5f6G7h8I9j0KlMnOpQrStUvW"),
+        ("${p_gho}16C7e42F292c6912E7710c838347Ae178B4a", "${p_gho}16C7e42F292c6912E7710c838347Ae178B4a"),
+        ("{\"access_token\": \"${p_ya}a0AfH6SMBxyz123\", \"refresh_token\": \"1//0gAbc-def\"}", "${p_ya}a0AfH6SMBxyz123"),
+        ("password=hunter2hunter2", "hunter2hunter2"),
+        ("secret: s3cr3tValue99", "s3cr3tValue99"),
+        ("token=abc123def456", "abc123def456"),
+        ("api_key = 'zzzz-yyyy-xxxx'", "zzzz-yyyy-xxxx"),
+    ]
+}
+
+test "provider action output hides every secret the legacy redactor hid" {
+    for (input, secret) in parr_secret_cases() {
+        assert !sanitize_action_output(input, 4096u64).contains(secret)
+        assert !sanitize_action_output_with(input, 4096u64, true).contains(secret)
+    }
+}
+
+test "provider action output keeps clean lines, npm scopes, and login urls readable" {
+    let clean = [
+        "npm install -g @anthropic-ai/claude-code done in 4.2s",
+        "progress 42% [=====>    ] 1.2 MB/s",
+        "ts=1735412345678 build ok",
+        "Open https://auth.openai.com/codex/device",
+    ]
+    for s in clean {
+        assert sanitize_action_output(s, 4096u64) == s
+        assert sanitize_action_output(s, 4096u64) == sanitize_action_output_with(s, 4096u64, true)
+    }
+    let email_line = sanitize_action_output("Logged in as kaz@example.com (Pro plan)", 4096u64)
+    assert !email_line.contains("kaz@example.com")
+    assert email_line.contains("Pro plan")
+}
+
+test "provider action output keeps context after a redacted header" {
+    let p_ghp = "ghp_"
+    let out = sanitize_action_output("curl -H 'Authorization: token ${p_ghp}aBcDeFgHiJkLmNoPqRsTuVwXyZ012345' https://api.github.com", 4096u64)
+    assert out.contains("https://api.github.com")
+}
+
+test "provider action output tail stays bounded after redaction" {
+    let big = std.bytes.Bytes.with_capacity(8192u64)
+    for _i in 0u64..200u64 { big.push_str("line token=abc123def456 ok\n") }
+    let out = sanitize_action_output(std.bytes.Bytes.into_str_lossy(move big), 1800u64)
+    assert out.len() <= 1800u64
+    assert !out.contains("abc123def456")
+}
+
+test "shared redact_text hides secrets and emails" {
+    let p_skp = "sk-proj-"
+    let out = redact_text("mail kaz@example.com key ${p_skp}AbCdEfGhIjKlMnOpQrStUvWxYz0123456789")
+    assert !out.contains("kaz@example.com")
+    assert !out.contains("${p_skp}AbCdEfGhIjKlMnOpQrStUvWxYz0123456789")
+    assert redact_text("") == ""
+    assert redact_text("plain status ok") == "plain status ok"
+}
