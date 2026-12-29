@@ -4,7 +4,8 @@ Lock {
       name: "bloodkit.extract"
       url: "https://github.com/henriquemeireles7/bloodkit.git"
       version: "0.1.0"
-      commit: "c21e5bb1d5e919e62b739b048f2c2b58888883b1"
+      ref: "refs/tags/v0.3.1"
+      commit: "9cd9894c4823f47b78a197935a58777de218ef35"
       hash: "blake3:f759da85da39aef2ced265d579d0a40233e8b3f3e6bff4738e2fd0f320fbe1c9"
       path: "packages/extract"
       deps: ["clot.lib", "pdf", "xml"]
@@ -14,17 +15,19 @@ Lock {
       name: "bloodkit.http"
       url: "https://github.com/henriquemeireles7/bloodkit.git"
       version: "0.1.0"
-      commit: "c21e5bb1d5e919e62b739b048f2c2b58888883b1"
-      hash: "blake3:6fe4e59795b5232933323a4782a11d6e19867c766823ba5e8b00393e16bcc227"
+      ref: "refs/tags/v0.3.1"
+      commit: "9cd9894c4823f47b78a197935a58777de218ef35"
+      hash: "blake3:f14a2c99f9282937e65608bb164044bbc7f21f9103327491d4b4758d075c1bdc"
       path: "packages/http"
-      deps: ["brotli", "tls", "tls.io"]
+      deps: ["brotli", "clot.lib", "tls", "tls.io"]
       caps: [.Clock, .Fs, .Net, .Random, .Scheduler]
     }
     LockedDep {
       name: "bloodkit.mcp"
       url: "https://github.com/henriquemeireles7/bloodkit.git"
       version: "0.1.0"
-      commit: "c21e5bb1d5e919e62b739b048f2c2b58888883b1"
+      ref: "refs/tags/v0.3.1"
+      commit: "9cd9894c4823f47b78a197935a58777de218ef35"
       hash: "blake3:d4dea54dfbf830f3d2df292d8ff7be35eb8bbcfc77ae5296c4b3103cb1c4114b"
       path: "packages/mcp"
       caps: [.Stdio]
@@ -33,8 +36,9 @@ Lock {
       name: "bloodkit.proc"
       url: "https://github.com/henriquemeireles7/bloodkit.git"
       version: "0.1.0"
-      commit: "c21e5bb1d5e919e62b739b048f2c2b58888883b1"
-      hash: "blake3:7672fe3befe0ca22a0d17c7861c01b5552fa4c8fb42e03e0b63aa5b817517db7"
+      ref: "refs/tags/v0.3.1"
+      commit: "9cd9894c4823f47b78a197935a58777de218ef35"
+      hash: "blake3:19eb37ef7012f49ef3536d09bb7a4290e9740af7c5a22b0324281124f76686c6"
       path: "packages/proc"
       caps: [.Clock, .Env, .Fs, .Process]
     }
@@ -42,17 +46,27 @@ Lock {
       name: "bloodkit.resilience"
       url: "https://github.com/henriquemeireles7/bloodkit.git"
       version: "0.1.1"
-      commit: "c21e5bb1d5e919e62b739b048f2c2b58888883b1"
-      hash: "blake3:7e8b1f299b2434a48863da9e661b8fc3c4c11714c66bc72f2d8f06d5c8868d9f"
+      ref: "refs/tags/v0.3.1"
+      commit: "9cd9894c4823f47b78a197935a58777de218ef35"
+      hash: "blake3:2ee8138cdc9f5a5a9ec30491d46c30d0f55b4cc617179e5a70f5b59f8e3cb387"
       path: "packages/resilience"
-      deps: ["bsqlite"]
+      deps: ["bloodkit.resilience_core", "bsqlite"]
       caps: [.Clock, .Fs, .Random, .Stdio]
+    }
+    LockedDep {
+      name: "bloodkit.resilience_core"
+      url: "https://github.com/henriquemeireles7/bloodkit.git"
+      version: "0.1.0"
+      commit: "9cd9894c4823f47b78a197935a58777de218ef35"
+      hash: "blake3:1a9713b5e3e399ed37751518ae0487ee3febdc40d8d9d993bc3ae8a13634e855"
+      path: "packages/resilience-core"
     }
     LockedDep {
       name: "bloodkit.search"
       url: "https://github.com/henriquemeireles7/bloodkit.git"
       version: "0.1.0"
-      commit: "c21e5bb1d5e919e62b739b048f2c2b58888883b1"
+      ref: "refs/tags/v0.3.1"
+      commit: "9cd9894c4823f47b78a197935a58777de218ef35"
       hash: "blake3:de5cc8453b1e535a775db9edc1eac76e166dd38d438c10fe6942596a3ab0c42e"
       path: "packages/search"
       deps: ["bloodkit.sqlite", "bsqlite", "clot.lib"]
@@ -62,8 +76,9 @@ Lock {
       name: "bloodkit.sqlite"
       url: "https://github.com/henriquemeireles7/bloodkit.git"
       version: "0.1.0"
-      commit: "c21e5bb1d5e919e62b739b048f2c2b58888883b1"
-      hash: "blake3:df56de9b35bd6b307c0b21d370e06838935fcf8cea52433b6e7631a6a6e93fa9"
+      ref: "refs/tags/v0.3.1"
+      commit: "9cd9894c4823f47b78a197935a58777de218ef35"
+      hash: "blake3:efc09f91e6adc68502db374f2bbe3de03dd5f67461c6b7c6d73ca68e53a17ad0"
       path: "packages/sqlite"
       deps: ["bsqlite", "clot.lib"]
       caps: [.Clock, .Fs, .Random, .Stdio]
@@ -72,8 +87,9 @@ Lock {
       name: "bloodkit.vault"
       url: "https://github.com/henriquemeireles7/bloodkit.git"
       version: "0.1.1"
-      commit: "c21e5bb1d5e919e62b739b048f2c2b58888883b1"
-      hash: "blake3:7da1668c043163402e293c00a24f73606f6e3d00d7b8c3688d8042125abf159b"
+      ref: "refs/tags/v0.3.1"
+      commit: "9cd9894c4823f47b78a197935a58777de218ef35"
+      hash: "blake3:d2bffd4686a94064efd8d487806e50164c285274c774e870f8d29462d75ef9ce"
       path: "packages/vault"
       caps: [.Fs, .Random]
     }
