@@ -341,3 +341,155 @@ test "remote auth: HTTP parser extracts Cookie, X-Forwarded-Proto, X-Forwarded-F
     assert sw.contains("'/auth.js'") && sw.contains("cache: 'no-store'")
     assert views.contains(".auth-gate") && views.contains("min-height: 44px")
 }
+
+priv fn ra_test_key_count(lim: RemoteRateLimiter) -> u64 {
+    if lim.legacy { return lim.buckets.len() }
+    if lim.windows.len() == 2u64 { lim.windows[0u64].key_count() } else { 0u64 }
+}
+
+test "remote auth: cl-fd77 KeyedSlidingWindow parity with legacy Vec on per-key burst, rounding, decay, and clear" {
+    let kw_lim = RemoteRateLimiter {}
+    let leg_lim = RemoteRateLimiter { legacy: true }
+    let base: i64 = 1_000_000i64
+
+    assert ra_test_key_count(kw_lim) == 0u64
+    assert ra_test_key_count(leg_lim) == 0u64
+    assert remote_rate_retry_after(mut kw_lim, "ip-a", base) == 0i64
+    assert remote_rate_retry_after(mut leg_lim, "ip-a", base) == 0i64
+
+    // 9 failures stay under cap (10)
+    for i in 0i64..9i64 {
+        let ts = base + i * 1_000i64
+        remote_rate_record_fail(mut kw_lim, "ip-a", ts)
+        remote_rate_record_fail(mut leg_lim, "ip-a", ts)
+        assert remote_rate_retry_after(mut kw_lim, "ip-a", ts) == 0i64
+        assert remote_rate_retry_after(mut leg_lim, "ip-a", ts) == 0i64
+    }
+
+    // 10th failure triggers lockout; verify exact ceiling-second rounding and window expiry boundary
+    remote_rate_record_fail(mut kw_lim, "ip-a", base + 9_000i64)
+    remote_rate_record_fail(mut leg_lim, "ip-a", base + 9_000i64)
+    assert ra_test_key_count(kw_lim) == 1u64
+    assert ra_test_key_count(leg_lim) == 1u64
+
+    let probes: Vec<(i64, i64)> = [
+        (base + 9_000i64, 291i64),
+        (base + 9_001i64, 291i64),
+        (base + 9_999i64, 291i64),
+        (base + 10_000i64, 290i64),
+        (base + 299_000i64, 1i64),
+        (base + 299_999i64, 1i64),
+        (base + 300_000i64, 0i64),
+    ]
+    for p in probes {
+        let got_kw = remote_rate_retry_after(mut kw_lim, "ip-a", p.0)
+        let got_leg = remote_rate_retry_after(mut leg_lim, "ip-a", p.0)
+        assert got_kw == p.1
+        assert got_kw == got_leg
+    }
+
+    // Clear resets only target key, leaving other keys intact
+    let kw2 = RemoteRateLimiter {}
+    let leg2 = RemoteRateLimiter { legacy: true }
+    for i in 0i64..10i64 {
+        let ts = base + i * 100i64
+        remote_rate_record_fail(mut kw2, "ip-a", ts)
+        remote_rate_record_fail(mut leg2, "ip-a", ts)
+        remote_rate_record_fail(mut kw2, "ip-b", ts)
+        remote_rate_record_fail(mut leg2, "ip-b", ts)
+    }
+    remote_rate_clear(mut kw2, "ip-a")
+    remote_rate_clear(mut leg2, "ip-a")
+    let check_ts = base + 1_500i64
+    assert remote_rate_retry_after(mut kw2, "ip-a", check_ts) == 0i64
+    assert remote_rate_retry_after(mut leg2, "ip-a", check_ts) == 0i64
+    let wb_kw = remote_rate_retry_after(mut kw2, "ip-b", check_ts)
+    let wb_leg = remote_rate_retry_after(mut leg2, "ip-b", check_ts)
+    assert wb_kw == 299i64 && wb_kw == wb_leg
+    assert ra_test_key_count(kw2) == 1u64
+    assert ra_test_key_count(leg2) == 1u64
+}
+
+test "remote auth: cl-fd77 KeyedSlidingWindow parity with legacy Vec on global 5x cap and custom window/max_fails" {
+    let kw_lim = RemoteRateLimiter { window_ms: 10_000i64, max_fails: 3i64 }
+    let leg_lim = RemoteRateLimiter { window_ms: 10_000i64, max_fails: 3i64, legacy: true }
+    let base: i64 = 500_000i64
+
+    // 7 distinct keys * 2 fails = 14 total fails (< 15 global cap, < 3 per-key cap)
+    for k in 0i64..7i64 {
+        let key = "client-${k}"
+        for j in 0i64..2i64 {
+            let ts = base + (k * 2i64 + j) * 100i64
+            remote_rate_record_fail(mut kw_lim, key, ts)
+            remote_rate_record_fail(mut leg_lim, key, ts)
+        }
+    }
+    assert remote_rate_retry_after(mut kw_lim, "fresh-ip", base + 1_400i64) == 0i64
+    assert remote_rate_retry_after(mut leg_lim, "fresh-ip", base + 1_400i64) == 0i64
+
+    // 15th failure across distinct keys triggers global lockout (3 * 5 = 15)
+    remote_rate_record_fail(mut kw_lim, "client-7", base + 1_500i64)
+    remote_rate_record_fail(mut leg_lim, "client-7", base + 1_500i64)
+    let w_kw = remote_rate_retry_after(mut kw_lim, "fresh-ip", base + 1_500i64)
+    let w_leg = remote_rate_retry_after(mut leg_lim, "fresh-ip", base + 1_500i64)
+    assert w_kw == 9i64 && w_kw == w_leg
+
+    // Clearing one per-key bucket MUST NOT reset global lockout
+    remote_rate_clear(mut kw_lim, "client-0")
+    remote_rate_clear(mut leg_lim, "client-0")
+    let w2_kw = remote_rate_retry_after(mut kw_lim, "client-0", base + 2_000i64)
+    let w2_leg = remote_rate_retry_after(mut leg_lim, "client-0", base + 2_000i64)
+    assert w2_kw == 8i64 && w2_kw == w2_leg
+
+    // Once oldest global failure expires at base + 10_000, global lockout clears
+    assert remote_rate_retry_after(mut kw_lim, "fresh-ip", base + 9_999i64) == 1i64
+    assert remote_rate_retry_after(mut leg_lim, "fresh-ip", base + 9_999i64) == 1i64
+    assert remote_rate_retry_after(mut kw_lim, "fresh-ip", base + 10_000i64) == 0i64
+    assert remote_rate_retry_after(mut leg_lim, "fresh-ip", base + 10_000i64) == 0i64
+}
+
+test "remote auth: cl-fd77 KeyedSlidingWindow bounds tracked keys to 256 and supports BLOODBOT_RATE_LEGACY fallback" {
+    let lim = RemoteRateLimiter { window_ms: 60_000i64, max_fails: 100i64 }
+    let base: i64 = 2_000_000i64
+    for i in 0i64..320i64 {
+        remote_rate_record_fail(mut lim, "attacker-${i}", base + i)
+        assert ra_test_key_count(lim) <= 256u64
+    }
+    assert ra_test_key_count(lim) == 256u64
+
+    // Evicted earliest key is no longer tracked; clearing it is a no-op while recent key stays tracked
+    remote_rate_clear(mut lim, "attacker-0")
+    assert ra_test_key_count(lim) == 256u64
+    remote_rate_clear(mut lim, "attacker-319")
+    assert ra_test_key_count(lim) == 255u64
+
+    // Verify legacy escape hatch routes through Vec path when enabled on RemoteAuthConfig
+    provide { std.sys.Host } {
+        assert !remote_rate_legacy_requested()
+        let cfg = RemoteAuthConfig { password: "test-pass-1", trust_proxy: true, rate_legacy: true }
+        let cache = ServerCache {
+            port: 7777u16,
+            bind_host: "127.0.0.1",
+            extra_hosts: "bot.example.com",
+            auth_cfg: cfg,
+        }
+        assert remote_effective_auth(cache).rate_legacy
+        for _ in 0u64..10u64 {
+            let r = handle_remote_auth_route(mut cache, HttpRequest {
+                method: "POST", path: "/api/auth/login", query: "",
+                host_header: "bot.example.com", forwarded_for: "198.51.100.42",
+                body: "{\"password\":\"wrong\"}",
+            }) ?? HttpResponse {}
+            assert r.status == 401u16
+        }
+        let locked = handle_remote_auth_route(mut cache, HttpRequest {
+            method: "POST", path: "/api/auth/login", query: "",
+            host_header: "bot.example.com", forwarded_for: "198.51.100.42",
+            body: "{\"password\":\"test-pass-1\"}",
+        }) ?? HttpResponse {}
+        assert locked.status == 429u16
+        assert cache.auth_limiter.legacy
+        assert cache.auth_limiter.buckets.len() == 1u64
+        assert ra_test_key_count(cache.auth_limiter) == 1u64
+    }
+}
