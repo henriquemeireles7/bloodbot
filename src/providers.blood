@@ -75,9 +75,31 @@ priv fn find_in_path(bin_name: str) -> str needs { std.sys.Fs, std.sys.Env } {
     ""
 }
 
-priv fn find_in_openbot_runtimes(runtime_name: str, bin_name: str) -> str needs { std.sys.Fs, std.sys.Env } {
+priv fn collect_cli_search_dirs(home: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let dirs: Vec<str> = []
+    if std.sys.Env.var("PATH") is .Some(path_env) {
+        for raw in path_env.split(":") {
+            let d = raw.trim()
+            if !d.is_empty() && !dirs.contains(d) && path_exists(d) { dirs.push(d.clone()) }
+        }
+    }
+    for d in common_bin_dirs(home) {
+        if !d.is_empty() && !dirs.contains(d) && path_exists(d) { dirs.push(d.clone()) }
+    }
+    dirs
+}
+
+priv fn find_bin_in_dirs(dirs: [str], bin_name: str) -> str needs { std.sys.Fs } {
+    for d in dirs {
+        let cand = "${d}/${bin_name}"
+        if path_exists(cand) { return cand }
+    }
+    ""
+}
+
+priv fn find_in_openbot_runtimes_at(home: str, runtime_name: str, bin_name: str) -> str needs { std.sys.Fs } {
     let plat = if is_macos() { "darwin-arm64" } else { "linux-x64" }
-    let base = "${default_home_dir()}/.config/OpenBot/provider-runtimes/${runtime_name}/${plat}"
+    let base = "${home}/.config/OpenBot/provider-runtimes/${runtime_name}/${plat}"
     let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(base)? } catch { std.sys.IoError { .. } => [] }
     let i = entries.len()
     while i > 0u64 {
@@ -100,71 +122,198 @@ priv fn extract_runtime_version(bin: str) -> str {
     ""
 }
 
-pub fn find_claude_bin() -> str needs { std.sys.Fs, std.sys.Env } {
+priv fn search_dirs_cached(home: str, mut cache: Option<Vec<str>>) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    match cache {
+        .Some(d) => d.clone()
+        .None => {
+            let d = collect_cli_search_dirs(home)
+            cache = .Some(d.clone())
+            d
+        }
+    }
+}
+
+priv fn find_claude_bin_with(home: str, mut dirs_cache: Option<Vec<str>>) -> str needs { std.sys.Fs, std.sys.Env } {
     let ov = env_non_empty("BLOODBOT_CLAUDE_BIN")
     if !ov.is_empty() && path_exists(ov) { return ov }
-    let p = find_cli("claude")
+    let dirs = search_dirs_cached(home, mut dirs_cache)
+    let p = find_bin_in_dirs(dirs.view_of(), "claude")
     if !p.is_empty() { return p }
-    let loc = "${default_home_dir()}/.claude/local/claude"
+    let loc = "${home}/.claude/local/claude"
     if path_exists(loc) { return loc }
-    find_in_openbot_runtimes("claude", "claude")
+    find_in_openbot_runtimes_at(home, "claude", "claude")
+}
+
+priv fn find_codex_bin_with(home: str, mut dirs_cache: Option<Vec<str>>) -> str needs { std.sys.Fs, std.sys.Env } {
+    let ov = env_non_empty("BLOODBOT_CODEX_BIN")
+    if !ov.is_empty() && path_exists(ov) { return ov }
+    let dirs = search_dirs_cached(home, mut dirs_cache)
+    let p = find_bin_in_dirs(dirs.view_of(), "codex")
+    if !p.is_empty() { return p }
+    let rt = find_in_openbot_runtimes_at(home, "codex", "codex")
+    if !rt.is_empty() { return rt }
+    codex_in_chatgpt_app(home)
+}
+
+priv fn find_gemini_bin_with(home: str, mut dirs_cache: Option<Vec<str>>) -> str needs { std.sys.Fs, std.sys.Env } {
+    let ov = env_non_empty("BLOODBOT_GEMINI_BIN")
+    if !ov.is_empty() && path_exists(ov) { return ov }
+    let dirs = search_dirs_cached(home, mut dirs_cache)
+    let g = find_bin_in_dirs(dirs.view_of(), "gemini")
+    if !g.is_empty() { return g }
+    let ag = find_bin_in_dirs(dirs.view_of(), "antigravity")
+    if !ag.is_empty() { return ag }
+    find_in_openbot_runtimes_at(home, "antigravity", "antigravity")
+}
+
+pub fn find_claude_bin() -> str needs { std.sys.Fs, std.sys.Env } {
+    let dirs_cache: Option<Vec<str>> = .None
+    find_claude_bin_with(default_home_dir(), mut dirs_cache)
 }
 
 pub fn find_codex_bin() -> str needs { std.sys.Fs, std.sys.Env } {
-    let ov = env_non_empty("BLOODBOT_CODEX_BIN")
-    if !ov.is_empty() && path_exists(ov) { return ov }
-    let p = find_cli("codex")
-    if !p.is_empty() { return p }
-    let rt = find_in_openbot_runtimes("codex", "codex")
-    if !rt.is_empty() { return rt }
-    codex_in_chatgpt_app(default_home_dir())
+    let dirs_cache: Option<Vec<str>> = .None
+    find_codex_bin_with(default_home_dir(), mut dirs_cache)
 }
 
 pub fn find_gemini_bin() -> str needs { std.sys.Fs, std.sys.Env } {
-    let ov = env_non_empty("BLOODBOT_GEMINI_BIN")
-    if !ov.is_empty() && path_exists(ov) { return ov }
-    let g = find_cli("gemini")
-    if !g.is_empty() { return g }
-    let ag = find_cli("antigravity")
-    if !ag.is_empty() { return ag }
-    find_in_openbot_runtimes("antigravity", "antigravity")
+    let dirs_cache: Option<Vec<str>> = .None
+    find_gemini_bin_with(default_home_dir(), mut dirs_cache)
 }
 
-priv fn provider_status_from_auth(id: str, bin: str, info: ProviderAuthInfo) -> ProviderStatus {
+priv struct ProviderWavePlan {
+    id: str = ""
+    bin_key: str = ""
+    auth_done: Option<ProviderAuthInfo> = .None
+    auth_slot: i64 = -1
+    ver_slot: i64 = -1
+    status: ProviderStatus
+}
+
+priv fn wave_env_cached(mut cache: Option<Option<Vec<str>>>) -> Option<Vec<str>> needs { std.sys.Env } {
+    match cache {
+        .Some(e) => e.clone()
+        .None => {
+            let e = captured_scrubbed_env()
+            cache = .Some(e.clone())
+            e
+        }
+    }
+}
+
+priv fn auth_probe_args_for(id: str) -> Vec<str> {
+    match id {
+        "claude" => ["auth", "status"]
+        "codex" => ["login", "status"]
+        "opencode" => ["auth", "list"]
+        _ => []
+    }
+}
+
+priv fn plan_provider_auth(
+    data_dir: str, id: str, bin: str, bin_key: str, home: str, refresh: bool, now: i64,
+) -> Option<ProviderAuthInfo> needs { std.sys.Fs, std.sys.Env } {
+    if resolve_cached_auth_key(data_dir, id, bin, bin_key, refresh, now) is .Some(cached) {
+        return .Some(cached)
+    }
+    if id == "gemini" {
+        let info = probe_gemini_auth(bin, home)
+        info.checked_ms = now
+        write_auth_cache(data_dir, "gemini", bin_key, info.clone())
+        return .Some(info)
+    }
+    if id == "opencode" {
+        if opencode_auth_fast_disk(home) is .Some(fast) {
+            fast.checked_ms = now
+            write_auth_cache(data_dir, "opencode", bin_key, fast.clone())
+            return .Some(fast)
+        }
+    }
+    .None
+}
+
+priv fn queue_provider_wave(
+    data_dir: str, home: str, id: str, bin: str, refresh: bool, now: i64,
+    mut env_cache: Option<Option<Vec<str>>>, mut cmds: Vec<std.sys.Command>,
+) -> ProviderWavePlan needs { std.sys.Fs, std.sys.Env } {
     let avail = !bin.is_empty()
-    ProviderStatus {
+    let bin_key = if avail { auth_bin_key(bin) } else { "" }
+    let auth_done = plan_provider_auth(data_dir, id, bin, bin_key, home, refresh, now)
+    let auth_slot: i64 = -1
+    if auth_done.is_none() {
+        let args = auth_probe_args_for(id)
+        if !args.is_empty() {
+            auth_slot = cmds.len().to_i64()
+            let env = wave_env_cached(mut env_cache)
+            cmds.push(make_probe_cmd(bin, args.view_of(), env, AUTH_PROBE_TIMEOUT_NS))
+        }
+    }
+    let st = ProviderStatus {
         name: id.clone(),
         available: avail,
         binary_path: bin.clone(),
         version: if avail { extract_runtime_version(bin) } else { "" },
-        auth_detected: avail && auth_is_signed_in(info),
-        note: info.note.clone(),
+        auth_detected: false,
+        note: "",
     }
+    let ver_slot: i64 = -1
+    if needs_version_probe(data_dir, bin_key, mut st) {
+        ver_slot = cmds.len().to_i64()
+        let env = wave_env_cached(mut env_cache)
+        cmds.push(make_probe_cmd(bin, ["--version"], env, VERSION_PROBE_TIMEOUT_NS))
+    }
+    ProviderWavePlan {
+        id: id.clone(),
+        bin_key: bin_key,
+        auth_done: auth_done,
+        auth_slot: auth_slot,
+        ver_slot: ver_slot,
+        status: st,
+    }
+}
+
+priv fn finalize_provider_wave(
+    data_dir: str, home: str, now: i64, outs: [std.sys.BytesOutput], mut plan: ProviderWavePlan,
+) -> ProviderStatus needs { std.sys.Fs } {
+    let info = match plan.auth_done {
+        .Some(v) => v
+        .None => finish_auth_probe_result(
+            data_dir, plan.id, plan.bin_key, home, now, batch_output_at(outs, plan.auth_slot),
+        )
+    }
+    plan.status.auth_detected = plan.status.available && auth_is_signed_in(info)
+    if !info.note.is_empty() {
+        plan.status.note = info.note
+    } else if plan.id == "opencode" && plan.status.available {
+        plan.status.note = "opencode cli ready (free models); add providers via `opencode auth login`"
+    }
+    if plan.ver_slot >= 0 {
+        let ver = version_from_probe_output(batch_output_at(outs, plan.ver_slot))
+        plan.status.version = ver.clone()
+        if !plan.bin_key.is_empty() {
+            write_cache_text(data_dir, "cache/version-${plan.status.name}.txt", "${plan.bin_key}\n${ver}\n")
+        }
+    }
+    plan.status.clone()
 }
 
 pub fn detect_providers_at(refresh: bool, now: i64) -> Vec<ProviderStatus> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let home = default_home_dir()
     let data_dir = default_data_dir()
+    let dirs_cache: Option<Vec<str>> = .None
+    let env_cache: Option<Option<Vec<str>>> = .None
+    let cmds: Vec<std.sys.Command> = []
+    let plans: Vec<ProviderWavePlan> = [
+        queue_provider_wave(data_dir, home, "claude", find_claude_bin_with(home, mut dirs_cache), refresh, now, mut env_cache, mut cmds),
+        queue_provider_wave(data_dir, home, "codex", find_codex_bin_with(home, mut dirs_cache), refresh, now, mut env_cache, mut cmds),
+        queue_provider_wave(data_dir, home, "gemini", find_gemini_bin_with(home, mut dirs_cache), refresh, now, mut env_cache, mut cmds),
+        queue_provider_wave(data_dir, home, "opencode", find_opencode_bin_with(home, mut dirs_cache), refresh, now, mut env_cache, mut cmds),
+    ]
+    let outs = run_probe_wave(cmds)
     let out: Vec<ProviderStatus> = []
-
-    let cb = find_claude_bin()
-    let xb = find_codex_bin()
-    let (c_info, x_info) = check_claude_codex_auth_parallel(data_dir, cb, xb, home, refresh, now)
-    out.push(provider_status_from_auth("claude", cb, c_info))
-    out.push(provider_status_from_auth("codex", xb, x_info))
-
-    let gb = find_gemini_bin()
-    out.push(provider_status_from_auth("gemini", gb.clone(), check_provider_auth_at(data_dir, "gemini", gb, home, refresh, now)))
-
-    let oc = opencode_status_fast()
-    if oc.available {
-        let oinfo = check_provider_auth_at(data_dir, "opencode", oc.binary_path, home, refresh, now)
-        oc.auth_detected = auth_is_signed_in(oinfo)
-        if !oinfo.note.is_empty() { oc.note = oinfo.note }
+    for plan in mut plans {
+        out.push(finalize_provider_wave(data_dir, home, now, outs.view_of(), mut plan))
     }
-    out.push(oc)
-
-    probe_versions_parallel(mut out)
     out
 }
 

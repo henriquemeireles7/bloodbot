@@ -9,35 +9,18 @@ namespace bloodbot
 // Events are NDJSON with a top-level `type`: step_start, text, tool_use,
 // step_finish (part.tokens) and error (error.data.message).
 
-priv fn find_opencode_bin() -> str needs { std.sys.Fs, std.sys.Env } {
+priv fn find_opencode_bin_with(home: str, mut dirs_cache: Option<Vec<str>>) -> str needs { std.sys.Fs, std.sys.Env } {
     let ov = env_non_empty("BLOODBOT_OPENCODE_BIN")
     if !ov.is_empty() && path_exists(ov) { return ov }
-    // PATH, Homebrew, the official installer's ~/.opencode/bin, bun and npm.
-    let p = find_cli("opencode")
+    let dirs = search_dirs_cached(home, mut dirs_cache)
+    let p = find_bin_in_dirs(dirs.view_of(), "opencode")
     if !p.is_empty() { return p }
-    find_in_openbot_runtimes("opencode", "opencode")
+    find_in_openbot_runtimes_at(home, "opencode", "opencode")
 }
 
-priv fn opencode_status_fast() -> ProviderStatus needs { std.sys.Fs, std.sys.Env } {
-    let bin = find_opencode_bin()
-    let found = !bin.is_empty()
-    let data_dir = env_non_empty("XDG_DATA_HOME")
-    let base = if data_dir.is_empty() { "${default_home_dir()}/.local/share" } else { data_dir }
-    // Only the file's presence is checked; its contents (keys) are never read.
-    let has_logins = path_exists("${base}/opencode/auth.json")
-    let note = if !found { "opencode cli not found" }
-        else if has_logins { "opencode cli ready (signed-in providers + free models)" }
-        else { "opencode cli ready (free models); add providers via `opencode auth login`" }
-    ProviderStatus {
-        name: "opencode",
-        available: found,
-        binary_path: bin.clone(),
-        version: if found { extract_runtime_version(bin) } else { "" },
-        // Free OpenCode Zen models work without a login, so an installed
-        // CLI can always take a turn.
-        auth_detected: found,
-        note: note,
-    }
+priv fn find_opencode_bin() -> str needs { std.sys.Fs, std.sys.Env } {
+    let dirs_cache: Option<Vec<str>> = .None
+    find_opencode_bin_with(default_home_dir(), mut dirs_cache)
 }
 
 priv fn spawn_version_probe(bin: str) -> Option<std.sys.IoChild> needs { std.sys.Env, std.sys.Process } {
@@ -68,39 +51,30 @@ priv fn finish_version_probe(move child: std.sys.IoChild) -> str needs { std.sys
     else { truncate_preview(first_non_empty_line(std.text.from_utf8_lossy(err_buf.view_of())), 120u64) }
 }
 
-priv fn maybe_spawn_probe(mut st: ProviderStatus) -> Option<std.sys.IoChild> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
-    if !st.available || !st.version.is_empty() || st.binary_path.is_empty() { return .None }
-    if cached_cli_version(st.name, st.binary_path) is .Some(v) { st.version = v; return .None }
+priv fn version_from_probe_output(out: Option<(str, str, bool)>) -> str {
+    let .Some((so, se, _)) = out else { return "" }
+    let line = first_non_empty_line(so)
+    if !line.is_empty() { truncate_preview(line, 120u64) }
+    else { truncate_preview(first_non_empty_line(se), 120u64) }
+}
+
+priv fn needs_version_probe(data_dir: str, bin_key: str, mut st: ProviderStatus) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if !st.available || !st.version.is_empty() || st.binary_path.is_empty() { return false }
+    if !bin_key.is_empty() {
+        let raw = read_file_quiet(std.path.join(data_dir, "cache/version-${st.name}.txt"))
+        if version_from_cache(raw, bin_key) is .Some(v) {
+            st.version = v
+            return false
+        }
+    }
     // Reading the install files costs well under a millisecond; running the CLI can take seconds.
     let disk = cli_version_from_install(st.binary_path)
     if !disk.is_empty() {
         st.version = disk
         save_cli_version(st.name, st.binary_path, st.version)
-        return .None
+        return false
     }
-    spawn_version_probe(st.binary_path)
-}
-
-priv fn apply_probe_result(mut items: Vec<ProviderStatus>, idx: u64, move proc_opt: Option<std.sys.IoChild>) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
-    match move proc_opt {
-        .Some(child) => {
-            items[idx].version = finish_version_probe(move child)
-            save_cli_version(items[idx].name, items[idx].binary_path, items[idx].version)
-        }
-        .None => ()
-    }
-}
-
-// Spawn all needed `--version` probes up front so multi-CLI setups pay max(T) instead of sum(T).
-priv fn probe_versions_parallel(mut items: Vec<ProviderStatus>) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
-    let p0: Option<std.sys.IoChild> = if items.len() > 0u64 { maybe_spawn_probe(mut items[0u64]) } else { .None }
-    let p1: Option<std.sys.IoChild> = if items.len() > 1u64 { maybe_spawn_probe(mut items[1u64]) } else { .None }
-    let p2: Option<std.sys.IoChild> = if items.len() > 2u64 { maybe_spawn_probe(mut items[2u64]) } else { .None }
-    let p3: Option<std.sys.IoChild> = if items.len() > 3u64 { maybe_spawn_probe(mut items[3u64]) } else { .None }
-    apply_probe_result(mut items, 0u64, move p0)
-    apply_probe_result(mut items, 1u64, move p1)
-    apply_probe_result(mut items, 2u64, move p2)
-    apply_probe_result(mut items, 3u64, move p3)
+    true
 }
 
 priv fn opencode_tool_event(part: std.json.Cursor, mut res: ProviderTurnResult) fails { std.json.Bad } {

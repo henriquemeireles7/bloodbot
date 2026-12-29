@@ -1,0 +1,198 @@
+namespace bloodbot
+
+// Deterministic concurrency, timeout-isolation, and env-scrubbing tests for
+// single-wave provider detection (`detect_providers_at`, `check_claude_codex_auth_parallel`).
+
+priv struct DoctorStubCfg {
+    data_dir: str
+    home: str
+    claude_bin: str
+    codex_bin: str
+    gemini_bin: str
+    opencode_bin: str
+    secret_token: str = ""
+}
+
+priv fn stub_env_lookup(cfg: DoctorStubCfg, name: str) -> Option<str> {
+    match name {
+        "BLOODBOT_HOME" | "BLOODBOT_DATA_DIR" => .Some(cfg.data_dir.clone())
+        "HOME" => .Some(cfg.home.clone())
+        "XDG_DATA_HOME" | "GEMINI_API_KEY" => .Some("")
+        "BLOODBOT_CLAUDE_BIN" => .Some(cfg.claude_bin.clone())
+        "BLOODBOT_CODEX_BIN" => .Some(cfg.codex_bin.clone())
+        "BLOODBOT_GEMINI_BIN" => .Some(cfg.gemini_bin.clone())
+        "BLOODBOT_OPENCODE_BIN" => .Some(cfg.opencode_bin.clone())
+        "BLOODBOT_API_TOKEN" => if !cfg.secret_token.is_empty() { .Some(cfg.secret_token.clone()) } else { .None }
+        _ => .None
+    }
+}
+
+priv layer DoctorStubEnv(cfg: DoctorStubCfg): std.sys.Env needs { std.sys.Env } {
+    fn var(name: str) -> Option<str> {
+        if stub_env_lookup(cfg, name) is .Some(v) { return .Some(v) }
+        std.sys.Env.var(name)
+    }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> {
+        if stub_env_lookup(cfg, name) is .Some(v) {
+            return .Some(std.bytes.Bytes.from_vec(std.bytes.of_str(v)))
+        }
+        std.sys.Env.var_bytes(name)
+    }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> {
+        let out = std.sys.Env.vars_bytes()
+        if !cfg.secret_token.is_empty() {
+            out.push(std.sys.EnvEntryBytes {
+                key: std.bytes.Bytes.from_vec(std.bytes.of_str("BLOODBOT_API_TOKEN")),
+                value: std.bytes.Bytes.from_vec(std.bytes.of_str(cfg.secret_token)),
+            })
+        }
+        out
+    }
+    fn arg(i: u64) -> Option<str> { std.sys.Env.arg(i) }
+    fn arg0_bytes() -> Option<std.bytes.Bytes> { std.sys.Env.arg0_bytes() }
+    fn arg_bytes(i: u64) -> Option<std.bytes.Bytes> { std.sys.Env.arg_bytes(i) }
+    fn hostname() -> str fails { std.sys.IoError } { std.sys.Env.hostname()? }
+}
+
+priv fn find_status_by_name(items: [ProviderStatus], name: str) -> Option<ProviderStatus> {
+    for st in items {
+        if st.name == name { return .Some(st.clone()) }
+    }
+    .None
+}
+
+priv fn setup_doctor_stub_home(home: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.join(home, ".gemini"))?
+    std.sys.Fs.make_dir_all(std.path.join(home, ".local/share/opencode"))?
+    std.sys.write_text(std.path.join(home, ".gemini/google_accounts.json"), r#"{"active":"dev@example.com"}"#)?
+    // Non-JSON auth.json forces `opencode auth list` to run in the same single wave.
+    std.sys.write_text(std.path.join(home, ".local/share/opencode/auth.json"), "trigger-cli-probe")?
+}
+
+priv fn write_four_delayed_stubs(base: str, delay_s: str) -> (str, str, str, str) needs { std.sys.Fs, std.sys.Process } {
+    let c_bin = std.path.join(base, "claude")
+    let x_bin = std.path.join(base, "codex")
+    let g_bin = std.path.join(base, "gemini")
+    let o_bin = std.path.join(base, "opencode")
+    let guard = "if [ -n \"$$BLOODBOT_API_TOKEN\" ]; then echo 'SECRET_LEAKED'; exit 9; fi"
+    make_exec_script(c_bin, "#!/bin/sh\n${guard}\nsleep ${delay_s}\nif [ \"$$1\" = \"--version\" ]; then echo '2.1.99 (Claude Code)'; exit 0; fi\necho '{\"loggedIn\":true,\"planTier\":\"max_5x\"}'\nexit 0\n")
+    make_exec_script(x_bin, "#!/bin/sh\n${guard}\nsleep ${delay_s}\nif [ \"$$1\" = \"--version\" ]; then echo 'codex-cli 0.42.0'; exit 0; fi\necho 'Logged in using ChatGPT' >&2\nexit 0\n")
+    make_exec_script(g_bin, "#!/bin/sh\n${guard}\nsleep ${delay_s}\nif [ \"$$1\" = \"--version\" ]; then echo 'gemini-cli 1.4.0'; exit 0; fi\nexit 0\n")
+    make_exec_script(o_bin, "#!/bin/sh\n${guard}\nsleep ${delay_s}\nif [ \"$$1\" = \"--version\" ]; then echo 'opencode 1.19.0'; exit 0; fi\necho 'anthropic (oauth)'\nexit 0\n")
+    (c_bin, x_bin, g_bin, o_bin)
+}
+
+test "doctor parallel wave: 4 delayed stubs resolve auth + version in one concurrent wave without leaking secrets" {
+    provide { std.sys.Host } {
+        let base = "/tmp/bloodbot_doc_par_${make_id("p")}"
+        defer auth_test_cleanup(base)
+        let home = std.path.join(base, "home")
+        let data = std.path.join(base, "data")
+        setup_doctor_stub_home(home)?
+        let (c_bin, x_bin, g_bin, o_bin) = write_four_delayed_stubs(base, "0.15")
+        let cfg = DoctorStubCfg {
+            data_dir: data,
+            home: home,
+            claude_bin: c_bin,
+            codex_bin: x_bin,
+            gemini_bin: g_bin,
+            opencode_bin: o_bin,
+            secret_token: "bb_doctor_secret_999",
+        }
+
+        provide { DoctorStubEnv(cfg) } {
+            let t0 = std.sys.Clock.now()
+            let provs = detect_providers_at(true, 1_000_000)
+            let cold_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+
+            assert provs.len() == 4u64
+            let .Some(c) = find_status_by_name(provs.view_of(), "claude") else { assert false }
+            let .Some(x) = find_status_by_name(provs.view_of(), "codex") else { assert false }
+            let .Some(g) = find_status_by_name(provs.view_of(), "gemini") else { assert false }
+            let .Some(o) = find_status_by_name(provs.view_of(), "opencode") else { assert false }
+
+            assert c.available && c.auth_detected && c.version == "2.1.99 (Claude Code)"
+            assert c.note.contains("max_5x")
+            assert x.available && x.auth_detected && x.version == "codex-cli 0.42.0"
+            assert x.note.contains("chatgpt")
+            assert g.available && g.auth_detected && g.version == "gemini-cli 1.4.0"
+            assert o.available && o.auth_detected && o.version == "opencode 1.19.0"
+
+            // 7 subprocesses x 150ms = 1050ms sequential sum; single wave must finish far faster.
+            assert cold_ms < 750u64
+
+            // Warm cache hits zero subprocesses and preserves all parsed fields.
+            let t1 = std.sys.Clock.now()
+            let warm = detect_providers_at(false, 1_005_000)
+            let warm_ms = (std.sys.Clock.now() - t1) / 1_000_000u64
+            assert warm == provs
+            assert warm_ms < 100u64
+        }
+    }
+}
+
+test "doctor parallel wave: one hanging stub times out in a single deadline while 3 fast siblings succeed" {
+    provide { std.sys.Host } {
+        let base = "/tmp/bloodbot_doc_hang_${make_id("h")}"
+        defer auth_test_cleanup(base)
+        let home = std.path.join(base, "home")
+        let data = std.path.join(base, "data")
+        setup_doctor_stub_home(home)?
+        let (_, x_bin, g_bin, o_bin) = write_four_delayed_stubs(base, "0.04")
+        let hang_bin = std.path.join(base, "claude_hang")
+        make_exec_script(hang_bin, "#!/bin/sh\nexec sleep 4\n")
+        let cfg = DoctorStubCfg {
+            data_dir: data,
+            home: home,
+            claude_bin: hang_bin,
+            codex_bin: x_bin,
+            gemini_bin: g_bin,
+            opencode_bin: o_bin,
+        }
+
+        provide { DoctorStubEnv(cfg) } {
+            let t0 = std.sys.Clock.now()
+            let provs = detect_providers_at(true, 2_000_000)
+            let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+
+            let .Some(c) = find_status_by_name(provs.view_of(), "claude") else { assert false }
+            let .Some(x) = find_status_by_name(provs.view_of(), "codex") else { assert false }
+            let .Some(g) = find_status_by_name(provs.view_of(), "gemini") else { assert false }
+            let .Some(o) = find_status_by_name(provs.view_of(), "opencode") else { assert false }
+
+            assert c.available && !c.auth_detected && c.version.is_empty()
+            assert x.available && x.auth_detected && x.version == "codex-cli 0.42.0"
+            assert g.available && g.auth_detected && g.version == "gemini-cli 1.4.0"
+            assert o.available && o.auth_detected && o.version == "opencode 1.19.0"
+
+            // Shared single deadline (~2.5s) instead of stacked 2.5s + 2.0s + 0.5s + 0.5s (>5.5s).
+            assert elapsed_ms < 4_200u64
+        }
+    }
+}
+
+test "doctor parallel wave: check_claude_codex_auth_parallel runs concurrently and handles spawn fallback" {
+    provide { std.sys.Host } {
+        let base = "/tmp/bloodbot_doc_cc_${make_id("c")}"
+        defer auth_test_cleanup(base)
+        let home = std.path.join(base, "home")
+        let data = std.path.join(base, "data")
+        std.sys.Fs.make_dir_all(std.path.join(home, ".claude"))?
+        let (c_bin, x_bin, _, _) = write_four_delayed_stubs(base, "0.15")
+
+        let t0 = std.sys.Clock.now()
+        let (c1, x1) = check_claude_codex_auth_parallel(data, c_bin, x_bin, home, true, 3_000_000)
+        let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+        assert c1.state == "signed_in" && c1.plan == "max_5x"
+        assert x1.state == "signed_in" && x1.plan == "chatgpt"
+        assert elapsed_ms < 500u64
+
+        // Non-executable claude stub fails to spawn -> falls back to ~/.claude/.credentials.json while codex succeeds.
+        let bad_bin = std.path.join(base, "non_exec_claude")
+        std.sys.write_text(bad_bin, "not executable")?
+        std.sys.write_text(std.path.join(home, ".claude/.credentials.json"), r#"{"claudeAiOauth":{"accessToken":"tok"}}"#)?
+        let (c2, x2) = check_claude_codex_auth_parallel(data, bad_bin, x_bin, home, true, 3_010_000)
+        assert c2.state == "signed_in"
+        assert x2.state == "signed_in" && x2.plan == "chatgpt"
+    }
+}
