@@ -1,0 +1,432 @@
+namespace bloodbot
+
+// ---------------------------------------------------------------------------
+// Phase 3 CLI Ergonomics: Safe Subcommand --help, Aliases, Levenshtein Hints,
+// Instant Read-Only Fleet Diagnostics, and Routine Dry-Run Simulator.
+// ---------------------------------------------------------------------------
+
+priv const CE_PROMPT_PREVIEW_MAX: u64 = 2000u64
+priv const CE_MAX_SUGGEST_DIST: u64 = 2u64
+
+@derive(std.Json, Eq, Show)
+pub struct FleetDiagnostics {
+    pub ok: bool
+    pub version: str
+    pub db_path: str
+    pub db_bytes: i64
+    pub wal_bytes: i64
+    pub agents_total: i64
+    pub agents_paused: i64
+    pub threads_total: i64
+    pub active_runs: i64
+    pub pending_approvals: i64
+    pub routines_enabled: i64
+    pub open_waits: i64
+    pub checked_at_ms: i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct RoutineSimResult {
+    pub routine_id: str
+    pub name: str
+    pub enabled: bool
+    pub schedule: str
+    pub would_wake: bool
+    pub verdict: str
+    pub gate_ran: bool
+    pub gate_exit: i64
+    pub prompt_preview: str
+    pub dry_run: bool
+}
+
+// ---------------------------------------------------------------------------
+// 1. Safe Global Subcommand --help / -h Interception (cl-0061)
+// ---------------------------------------------------------------------------
+
+pub fn rest_wants_help(rest: [str]) -> bool {
+    if rest.len() <= 1u64 { return false }
+    for i in 1u64..rest.len() {
+        let a = rest[i]
+        if a == "--" { return false }
+        if a == "--help" || a == "-h" { return true }
+    }
+    false
+}
+
+priv fn ce_help_entries() -> Vec<(str, str)> {
+    [
+        ("status", "usage: bloodbot status [--db PATH] [--json]\n  Instant read-only fleet diagnostics (DB/WAL bytes, agents, threads, active runs, approvals, routines, waits).\n  example: bloodbot status --json\n"),
+        ("doctor", "usage: bloodbot doctor [--db PATH] [--repo DIR] [--json]\n  Inspect Claude/Codex/Gemini CLIs, blood-browser, clot, skills, and DB health.\n  example: bloodbot doctor --json\n"),
+        ("init", "usage: bloodbot init [--template solo-founder|app-studio|repo-maintainer] [--workspace DIR] [--dry-run] [--json]\n  Initialize SQLite DB, default builder agent, optional team template, and mcp-config.json.\n  example: bloodbot init --template solo-founder\n"),
+        ("serve", "usage: bloodbot serve [--host 127.0.0.1] [--port 7777] [--db PATH] [--repo DIR]\n  Start the pure-Blood Mission Control HTTP/SSE server.\n  example: bloodbot serve --host 127.0.0.1 --port 7777\n"),
+        ("auth-hash", "usage: bloodbot auth-hash [password] [--salt HEX]\n  Generate a salted SHA-256 BLOODBOT_PASSWORD_HASH for remote login.\n  example: bloodbot auth-hash\n"),
+        ("open", "usage: bloodbot open [--window] [--host H] [--port P]\n  Start BloodBot if needed and open Mission Control in the browser.\n  example: bloodbot open --window\n"),
+        ("service", "usage: bloodbot service <install|uninstall|status|restart> [--host H] [--port P]\n  Manage the background launchd/systemd Mission Control service.\n  example: bloodbot service status\n"),
+        ("app", "usage: bloodbot app <install|uninstall|status> [--dock|--menubar] [--native]\n  Manage BloodBot.app (macOS) or desktop menu entry (Linux).\n  example: bloodbot app status\n"),
+        ("update", "usage: bloodbot update [--check] [--json]\n  Check or install the latest verified release (SHA256SUMS + service restart).\n  example: bloodbot update --check\n"),
+        ("agent", "usage: bloodbot agent <list|add|show|pause|resume|delete> [name|id] [--provider P] [--model M] [--workspace DIR] [--skills CSV] [--json]\n  Manage named persistent agents (alias: agents).\n  example: bloodbot agent add builder --provider claude --workspace .\n"),
+        ("thread", "usage: bloodbot thread <list|new|show|search|pin|unpin|archive|rename> [id] [--agent ID] [--title T] [--limit N] [--json]\n  Inspect and organize agent conversation threads (alias: threads).\n  example: bloodbot thread list --agent builder --json\n"),
+        ("chat", "usage: bloodbot chat <agent> <prompt> [--thread ID] [--dry-run] [--json]\n  Run a live agent turn with skills and MCP tools.\n  example: bloodbot chat builder \"Summarize open tasks\"\n"),
+        ("spawn", "usage: bloodbot spawn <agent> <prompt> [--role R] [--parent RUN_ID] [--thread ID] [--dry-run] [--json]\n  Launch an asynchronous background subagent run.\n  example: bloodbot spawn researcher \"Audit logs\" --role auditor\n"),
+        ("runs", "usage: bloodbot runs <list|show|stream|stop|steer> [run_id] [--status S] [--parent ID] [--after SEQ] [--limit N] [--json]\n  Inspect, stream, steer, or stop background runs (alias: run).\n  example: bloodbot runs list --status running --json\n"),
+        ("board", "usage: bloodbot board <open|claim|next|done|list|show|search|tree|pulse|outcome|gate> [args] [--owner O] [--status S] [--json]\n  Coordinate tasks on the unified SQLite work board (alias: jobs).\n  example: bloodbot board list --status open --json\n"),
+        ("jobs", "usage: bloodbot jobs <open|claim|next|done|list|show|search|tree|pulse|outcome|gate> [args]\n  Alias for `bloodbot board`.\n  example: bloodbot jobs next --owner builder\n"),
+        ("usage", "usage: bloodbot usage [--limit N] [--json]\n  Show token and turn usage summary plus recent usage events.\n  example: bloodbot usage --limit 25 --json\n"),
+        ("traces", "usage: bloodbot traces [--trace ID] [--agent ID] [--limit N] [--json]\n  Inspect execution trace spans across providers and tools (alias: trace).\n  example: bloodbot traces --agent builder --limit 50\n"),
+        ("tables", "usage: bloodbot tables <list|query|exec|delete> [sql|name] [--system] [--json]\n  Query or manage shared user SQLite tables with bb_* protection (alias: table).\n  example: bloodbot tables list --json\n"),
+        ("memories", "usage: bloodbot memories <list|add|search|delete> [args] [--agent ID] [--scope agent|shared] [--label L] [--json]\n  Manage persistent searchable agent memories (alias: memory).\n  example: bloodbot memories search \"deploy\" --agent builder\n"),
+        ("skills", "usage: bloodbot skills <list|show> [name] [--repo DIR] [--json]\n  Discover and inspect SKILL.md instruction packages (alias: skill).\n  example: bloodbot skills list --json\n"),
+        ("routines", "usage: bloodbot routines <list|add|run-due|simulate> [id] [--name N] [--schedule CRON] [--prompt P] [--gate CMD] [--payload TEXT] [--no-gate] [--json]\n  Manage scheduled/webhook routines and dry-run trigger simulations (alias: routine).\n  example: bloodbot routines simulate rtn_123 --payload '{\"ok\":true}' --json\n"),
+        ("approvals", "usage: bloodbot approvals <list|approve|deny> [id] [--status pending|all] [--note TEXT] [--json]\n  Review and decide human-in-the-loop approval requests (alias: approval).\n  example: bloodbot approvals list --status pending --json\n"),
+        ("mailbox", "usage: bloodbot mailbox <list|send|read> [args] [--to AGENT] [--unread] [--subject S] [--expects-reply] [--json]\n  Send and inspect asynchronous inter-agent mailbox messages.\n  example: bloodbot mailbox list --to builder --unread\n"),
+        ("channel", "usage: bloodbot channel <list|create|post|history> [args] [--members a,b] [--description D] [--limit N] [--json]\n  Manage shared multi-agent group channels (alias: channels).\n  example: bloodbot channel list --json\n"),
+        ("vault", "usage: bloodbot vault <list|save|delete> [name|id] [--kind api_key|login] [--scope global] [--json]\n  Store encrypted secrets without ever echoing raw values (alias: vaults).\n  example: bloodbot vault list --json\n"),
+        ("mcp", "usage: bloodbot mcp <list|add|enable|disable|delete> [args] [--args '[]'] [--env-keys '[]'] [--scope global] [--json]\n  Manage external MCP servers merged into mcp-config.json.\n  example: bloodbot mcp list --json\n"),
+        ("companion", "usage: bloodbot companion <serve|plist|list|add|delete|run> [args] [--host H] [--port 7778] [--token TOK] [--workspace DIR] [--json]\n  Run or manage remote companion nodes (alias: companions).\n  example: bloodbot companion list --json\n"),
+        ("companion-plist", "usage: bloodbot companion-plist [--host H] [--port 7778] [--bin PATH] [--workspace DIR] [--allow-computer-use] [--out FILE]\n  Render a macOS LaunchAgent plist for the companion daemon.\n  example: bloodbot companion-plist --out ~/Library/LaunchAgents/com.bloodbot.companion.plist\n"),
+        ("template", "usage: bloodbot template <list|apply> [solo-founder|app-studio|repo-maintainer] [--workspace DIR] [--dry-run] [--json]\n  List or apply starter multi-agent team templates (alias: templates).\n  example: bloodbot template list --json\n"),
+        ("crm-wake", "usage: bloodbot crm-wake --json <payload> [--dry-run]\n  Evaluate or process a CRM wake event with the Four-Stops guard.\n  example: bloodbot crm-wake --json '{\"event\":\"lead\"}' --dry-run\n"),
+        ("browser", "usage: bloodbot browser <status|fetch> [url] [--json]\n  Check blood-browser availability or fetch a page as markdown.\n  example: bloodbot browser status\n"),
+        ("gate", "usage: bloodbot gate <check|run> [args] [--repo DIR] [--json]\n  Run local clot/gate verification checks.\n  example: bloodbot gate check\n"),
+        ("policy", "usage: bloodbot policy <list|add|check|delete> [args] [--json]\n  Inspect or manage command approval policies.\n  example: bloodbot policy list --json\n"),
+        ("mcp-bridge", "usage: bloodbot mcp-bridge [--db PATH]\n  Run the stdio JSON-RPC 2.0 MCP server for agent tool calls.\n  example: bloodbot mcp-bridge --db ~/.bloodbot/bloodbot.db\n"),
+        ("migrate-openbot", "usage: bloodbot migrate-openbot [--openbot-dir DIR] [--openbot-config DIR] [--provider claude] [--apply] [--json]\n  Dry-run-first migration of OpenBot agents, skills, and non-sensitive tables (never reads vaults/cookies/secrets; alias: migrate).\n  example: bloodbot migrate-openbot --json\n"),
+        ("hooks", "usage: bloodbot hooks install [--repo DIR]\n  Install opt-in git commit-msg Task trailer hook.\n  example: bloodbot hooks install --repo .\n"),
+        ("fleet", "usage: bloodbot fleet <export|import|checklist> [--out FILE] [--bundle FILE] [--openbot-root DIR] [--apply] [--json]\n  Export or import a zero-secret SHA-256 verified fleet bundle (import dry-runs unless --apply).\n  example: bloodbot fleet checklist\n"),
+        ("providers", "usage: bloodbot providers <list|status|login> [args] [--json]\n  Inspect configured subscription CLI and direct-API providers.\n  example: bloodbot providers list --json\n"),
+        ("hub", "usage: bloodbot hub <list|search|install> [args] [--json]\n  Browse and manage MCP hub integrations.\n  example: bloodbot hub list --json\n"),
+        ("version", "usage: bloodbot version [--json]\n  Print the compiled bloodbot version.\n  example: bloodbot version --json\n"),
+        ("help", "usage: bloodbot help\n  Show top-level usage and commands; pass `<command> --help` for subcommand details.\n  example: bloodbot routines --help\n"),
+    ]
+}
+
+pub fn subcommand_help_text(cmd: str) -> str {
+    let key = canonical_cli_cmd(ascii_lower_str(cmd.trim()))
+    for entry in ce_help_entries() {
+        if entry.0 == key { return entry.1.clone() }
+    }
+    "usage: bloodbot <command> [flags]\n  Run `bloodbot help` to see all available commands.\n"
+}
+
+// ---------------------------------------------------------------------------
+// 2. Canonical CLI Aliases + Levenshtein "Did You Mean?" Errors (cl-a8e2)
+// ---------------------------------------------------------------------------
+
+priv fn ce_alias_pairs() -> Vec<(str, str)> {
+    [
+        ("agents", "agent"), ("threads", "thread"), ("channels", "channel"), ("vaults", "vault"),
+        ("companions", "companion"), ("templates", "template"), ("routine", "routines"),
+        ("skill", "skills"), ("memory", "memories"), ("table", "tables"), ("approval", "approvals"),
+        ("trace", "traces"), ("run", "runs"), ("migrate", "migrate-openbot"),
+    ]
+}
+
+pub fn canonical_cli_cmd(raw: str) -> str {
+    let lo = ascii_lower_str(raw.trim())
+    for pair in ce_alias_pairs() {
+        if pair.0 == lo { return pair.1.clone() }
+    }
+    raw.clone()
+}
+
+priv const CE_VALID_CMDS_CSV: str = "help,version,init,status,doctor,serve,auth-hash,service,open,app,update,agent,thread,chat,spawn,runs,board,jobs,usage,traces,tables,memories,skills,routines,approvals,mailbox,channel,vault,mcp,companion,companion-plist,template,crm-wake,browser,gate,policy,mcp-bridge,migrate-openbot,hooks,fleet,providers,hub"
+priv const CE_MAX_CMD_LEN: u64 = 15u64
+
+priv fn ce_min3(a: u64, b: u64, c: u64) -> u64 {
+    let ab = if a < b { a } else { b }
+    if ab < c { ab } else { c }
+}
+
+priv fn ce_lev_bounded(ab: [u8], bb: [u8], max_d: u64, mut row: Vec<u64>) -> u64 {
+    let m = ab.len
+    let n = bb.len
+    let diff = if m >= n { m - n } else { n - m }
+    if diff > max_d { return max_d + 1u64 }
+    if m == n && std.bytes.eq(ab, bb) { return 0u64 }
+    for j in 0u64..(n + 1u64) { row[j] = j }
+    for i in 1u64..(m + 1u64) {
+        let diag = row[0u64]
+        row[0u64] = i
+        let row_min = i
+        let ai = ab[i - 1u64]
+        for j in 1u64..(n + 1u64) {
+            let up = row[j]
+            let cost = if ai == bb[j - 1u64] { 0u64 } else { 1u64 }
+            let v = ce_min3(up + 1u64, row[j - 1u64] + 1u64, diag + cost)
+            diag = up
+            row[j] = v
+            if v < row_min { row_min = v }
+        }
+        if row_min > max_d { return max_d + 1u64 }
+    }
+    row[n]
+}
+
+pub fn suggest_cli_cmd(raw: str) -> str {
+    let probe = ascii_lower_str(raw.trim())
+    let pb: [u8] = probe
+    if pb.len == 0u64 || pb.len > CE_MAX_CMD_LEN + CE_MAX_SUGGEST_DIST { return "" }
+    let table: [u8] = CE_VALID_CMDS_CSV
+    let row: Vec<u64> = []
+    for _k in 0u64..(CE_MAX_CMD_LEN + 2u64) { row.push(0u64) }
+    let best_start: u64 = 0u64
+    let best_end: u64 = 0u64
+    let best_dist: u64 = CE_MAX_SUGGEST_DIST + 1u64
+    let pos: u64 = 0u64
+    while pos < table.len {
+        let end = pos
+        while end < table.len && table[end] != ',' { end += 1u64 }
+        let d = ce_lev_bounded(pb, table[pos..end], best_dist - 1u64, mut row)
+        if d < best_dist {
+            best_dist = d
+            best_start = pos
+            best_end = end
+            if d == 0u64 { break }
+        }
+        pos = if end < table.len { end + 1u64 } else { table.len }
+    }
+    if best_dist <= CE_MAX_SUGGEST_DIST { CE_VALID_CMDS_CSV[best_start..best_end].clone() } else { "" }
+}
+
+pub fn format_unknown_cmd_error(raw: str, as_json: bool) -> str {
+    let sug = suggest_cli_cmd(raw)
+    let err = "unknown command: ${raw}"
+    let why = "'${raw}' is not a recognized bloodbot top-level command"
+    let fix = if !sug.is_empty() {
+        "did you mean `bloodbot ${sug}`? (or run `bloodbot help`)"
+    } else {
+        "run `bloodbot help` to see all available commands"
+    }
+    if as_json {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("ok", false)
+        w.field_str("error", err)
+        w.field_str("why", why)
+        w.field_str("fix", fix)
+        w.field_str("suggestion", sug)
+        w.end_object()
+        return w.finish()
+    }
+    "error: ${err}\nwhy: ${why}\nfix: ${fix}"
+}
+
+// ---------------------------------------------------------------------------
+// 3. Instant < 10 ms Read-Only Fleet Diagnostics (bloodbot status / HTTP)
+// ---------------------------------------------------------------------------
+
+priv fn ce_file_bytes(path: str) -> i64 needs { std.sys.Fs } {
+    if path.is_empty() || path == ":memory:" { return 0i64 }
+    try { std.sys.Fs.stat(path)?.len.to_i64() } catch { std.sys.IoError { .. } => 0i64 }
+}
+
+priv const CE_DIAG_SQL_NOW: str = "SELECT COUNT(*), COALESCE(SUM(CASE WHEN paused != 0 THEN 1 ELSE 0 END), 0), (SELECT COUNT(*) FROM bb_threads), (SELECT COUNT(*) FROM bb_active_runs WHERE status IN ('running', 'queued')), (SELECT COUNT(*) FROM bb_approvals WHERE status = 'pending'), (SELECT COUNT(*) FROM bb_routines WHERE enabled != 0), (SELECT COUNT(*) FROM bb_waits WHERE status = 'open' AND (expires_ms = 0 OR expires_ms > ?)) FROM bb_agents"
+priv const CE_DIAG_SQL_ALL: str = "SELECT COUNT(*), COALESCE(SUM(CASE WHEN paused != 0 THEN 1 ELSE 0 END), 0), (SELECT COUNT(*) FROM bb_threads), (SELECT COUNT(*) FROM bb_active_runs WHERE status IN ('running', 'queued')), (SELECT COUNT(*) FROM bb_approvals WHERE status = 'pending'), (SELECT COUNT(*) FROM bb_routines WHERE enabled != 0), (SELECT COUNT(*) FROM bb_waits WHERE status = 'open') FROM bb_agents"
+
+priv fn ce_empty_diag(db_path: str, db_bytes: i64, wal_bytes: i64, now: i64) -> FleetDiagnostics {
+    FleetDiagnostics {
+        ok: false, version: VERSION, db_path: db_path.clone(),
+        db_bytes: db_bytes, wal_bytes: wal_bytes, agents_total: 0i64, agents_paused: 0i64,
+        threads_total: 0i64, active_runs: 0i64, pending_approvals: 0i64,
+        routines_enabled: 0i64, open_waits: 0i64, checked_at_ms: now,
+    }
+}
+
+pub fn collect_fleet_diagnostics(mut db: bsqlite.Database, db_path: str, now: i64) -> FleetDiagnostics needs { std.sys.Fs } {
+    let db_bytes = ce_file_bytes(db_path)
+    let wal_bytes = if db_path.is_empty() || db_path == ":memory:" { 0i64 } else { ce_file_bytes("${db_path}-wal") }
+    let rs_res = if now > 0i64 {
+        let p: Vec<bsqlite.OwnedVal> = [sql_int(now)]
+        try db.query_params(CE_DIAG_SQL_NOW, p)
+    } else {
+        try db.query(CE_DIAG_SQL_ALL)
+    }
+    match rs_res {
+        .Ok(rs) => {
+            if rs.rows.is_empty() { return ce_empty_diag(db_path, db_bytes, wal_bytes, now) }
+            let r = rs.rows[0u64]
+            FleetDiagnostics {
+                ok: true, version: VERSION, db_path: db_path.clone(),
+                db_bytes: db_bytes, wal_bytes: wal_bytes,
+                agents_total: row_i64(r, 0u64), agents_paused: row_i64(r, 1u64),
+                threads_total: row_i64(r, 2u64), active_runs: row_i64(r, 3u64),
+                pending_approvals: row_i64(r, 4u64), routines_enabled: row_i64(r, 5u64),
+                open_waits: row_i64(r, 6u64), checked_at_ms: now,
+            }
+        }
+        .Err(_) => ce_empty_diag(db_path, db_bytes, wal_bytes, now)
+    }
+}
+
+priv fn ce_open_ro_busy(db_path: str) -> Result<bsqlite.Database, bsqlite.Error> needs { std.sys.Fs, std.sys.Clock } {
+    let attempt: i64 = 0i64
+    while attempt < STORE_BUSY_TRIES {
+        match move try bsqlite.Database.open(db_path) {
+            .Ok(db) => return .Ok(move db)
+            .Err(.Busy) => store_busy_backoff(attempt)
+            .Err(e) => return .Err(e)
+        }
+        attempt += 1i64
+    }
+    try bsqlite.Database.open(db_path)
+}
+
+pub fn cmd_status(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    let now = now_ms()
+    let .Ok(db) = move ce_open_ro_busy(opts.db_path) else {
+        let diag = ce_empty_diag(opts.db_path, 0i64, 0i64, now)
+        if opts.json { write_stdout("${std.json.encode(diag)}\n") }
+        else { write_stderr("status: could not open database ${opts.db_path}") }
+        return 1u8
+    }
+    defer bsqlite.Database.close(move db)
+    let diag = collect_fleet_diagnostics(mut db, opts.db_path, now)
+    if opts.json {
+        write_stdout("${std.json.encode(diag)}\n")
+    } else {
+        write_stdout("""
+BloodBot Status v${diag.version}
+  DB:         ${diag.db_path} (${std.text.show(diag.db_bytes)} B, WAL ${std.text.show(diag.wal_bytes)} B)
+  Agents:     ${std.text.show(diag.agents_total)} total (${std.text.show(diag.agents_paused)} paused)
+  Threads:    ${std.text.show(diag.threads_total)}  Active runs: ${std.text.show(diag.active_runs)}
+  Approvals:  ${std.text.show(diag.pending_approvals)} pending  Routines: ${std.text.show(diag.routines_enabled)} enabled  Waits: ${std.text.show(diag.open_waits)} open
+""")
+    }
+    if diag.ok { 0u8 } else { 1u8 }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Safe Routine Trigger Dry-Run Simulator (Never Writes / Never Wakes)
+// ---------------------------------------------------------------------------
+
+priv fn ce_cap_preview(s: str) -> str {
+    let clean = redact_text(s)
+    if clean.len() <= CE_PROMPT_PREVIEW_MAX { return clean }
+    truncate_preview(clean, CE_PROMPT_PREVIEW_MAX - 3u64)
+}
+
+priv fn ce_mk_sim(r: Routine, wake: bool, verdict: str, ran: bool, exit_code: i64, preview: str) -> RoutineSimResult {
+    RoutineSimResult {
+        routine_id: r.id.clone(), name: r.name.clone(), enabled: r.enabled,
+        schedule: r.schedule.clone(), would_wake: wake, verdict: verdict.clone(),
+        gate_ran: ran, gate_exit: exit_code, prompt_preview: preview.clone(), dry_run: true,
+    }
+}
+
+priv fn ce_sim_eval_gate(
+    mut db: bsqlite.Database, r: Routine, run_gate: bool, preview: str,
+) -> RoutineSimResult needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let gate = r.gate_cmd.trim()
+    if gate.is_empty() { return ce_mk_sim(r, true, "would_wake", false, 0i64, preview) }
+    if !run_gate { return ce_mk_sim(r, true, "would_wake:gate_not_run", false, 0i64, preview) }
+    if gate == "board" {
+        let passed = try { board_gate(mut db, r.agent_id)?.0 } catch { _ => false }
+        return ce_mk_sim(r, passed, if passed { "would_wake" } else { "skipped:board_gate" }, true, if passed { 0i64 } else { 1i64 }, preview)
+    }
+    let sh = run_shell_gate_capture(gate)
+    let quiet = sh.0 && is_quiet_skip_output(sh.1, sh.2)
+    let wake = sh.0 && !quiet
+    let verdict = if wake { "would_wake" } else if quiet { "skipped:quiet_skip" } else { "skipped:gate_cmd" }
+    ce_mk_sim(r, wake, verdict, true, sh.1, preview)
+}
+
+pub fn simulate_routine_trigger(
+    mut db: bsqlite.Database, routine_id: str, payload: str, run_gate: bool,
+) -> Result<RoutineSimResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let rid = routine_id.trim()
+    if rid.is_empty() { return .Err("missing required argument: routine_id") }
+    let r_opt = try { get_routine(mut db, rid)? } catch { e => return .Err("db error: ${e}") }
+    let .Some(r) = r_opt else { return .Err("Routine not found: ${rid}") }
+    let preview = ce_cap_preview(rsig_test_prompt(r.clone(), payload))
+    if !r.enabled { return .Ok(ce_mk_sim(r, false, "disabled", false, 0i64, preview)) }
+    if rw_clean_schedule(r.schedule).is_err() {
+        return .Ok(ce_mk_sim(r, false, "invalid_schedule", false, 0i64, preview))
+    }
+    let meta = get_routine_meta(mut db, r.id)
+    if meta.ends_at_ms > 0i64 && now_ms() > meta.ends_at_ms {
+        return .Ok(ce_mk_sim(r, false, "expired", false, 0i64, preview))
+    }
+    if !meta.only_contains.is_empty() || (!meta.field_filters_json.is_empty() && meta.field_filters_json != "{}") {
+        let fdec = evaluate_routine_event_filters(meta, payload)
+        if !fdec.matched { return .Ok(ce_mk_sim(r, false, "skipped:${fdec.reason}", false, 0i64, preview)) }
+    }
+    .Ok(ce_sim_eval_gate(mut db, r, run_gate, preview))
+}
+
+// ---------------------------------------------------------------------------
+// 5. Coordinator Wiring Hooks (CLI + HTTP)
+// ---------------------------------------------------------------------------
+
+priv fn ce_sim_arg_id(rest: [str]) -> str {
+    let i: u64 = 2u64
+    while i < rest.len() {
+        let a = rest[i]
+        if a == "--run-gate" || a == "--no-gate" { i += 1u64 }
+        else if a.starts_with("--") { i += 2u64 }
+        else { return a.clone() }
+    }
+    ""
+}
+
+priv fn ce_cmd_routines_simulate(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    let rid = ce_sim_arg_id(opts.rest.view_of())
+    if rid.trim().is_empty() {
+        write_stderr("usage: bloodbot routines simulate <routine_id> [--payload TEXT] [--no-gate] [--json]")
+        return 2u8
+    }
+    let db = match move ce_open_ro_busy(opts.db_path) {
+        .Ok(d) => move d
+        .Err(e) => { write_stderr("db error: ${e}"); return 1u8 }
+    }
+    defer bsqlite.Database.close(move db)
+    match simulate_routine_trigger(mut db, rid, flag_str(opts.rest, "--payload", ""), !flag_bool(opts.rest, "--no-gate")) {
+        .Err(msg) => { write_stderr("routines simulate: ${msg}"); 1u8 }
+        .Ok(res) => {
+            if opts.json { write_stdout("${std.json.encode(res)}\n") }
+            else {
+                write_stdout("""
+Routine Simulate [${res.verdict}] (dry_run=true)
+  routine:    ${res.routine_id} (${res.name})  schedule=${res.schedule}  enabled=${std.text.show(res.enabled)}
+  would_wake: ${std.text.show(res.would_wake)}  gate_ran=${std.text.show(res.gate_ran)}  gate_exit=${std.text.show(res.gate_exit)}
+  preview:    ${res.prompt_preview}
+""")
+            }
+            0u8
+        }
+    }
+}
+
+pub fn try_cli_ergonomics(cmd: str, opts: CliOpts) -> Option<u8> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    let canon = canonical_cli_cmd(cmd)
+    if rest_wants_help(opts.rest.view_of()) {
+        write_stdout(subcommand_help_text(canon))
+        return .Some(0u8)
+    }
+    if canon == "status" { return .Some(cmd_status(opts)) }
+    if canon == "routines" && opts.rest.len() >= 2u64 && opts.rest[1u64] == "simulate" {
+        return .Some(ce_cmd_routines_simulate(opts))
+    }
+    .None
+}
+
+pub fn try_route_cli_ergonomics(
+    mut db: bsqlite.Database, req: HttpRequest, db_path: str,
+) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { bsqlite.Error } {
+    if req.method == "GET" && req.path == "/api/fleet/diagnostics" {
+        return .Some(ok_json(collect_fleet_diagnostics(mut db, db_path, now_ms())))
+    }
+    if req.method == "POST" {
+        if seg_between(req.path, "/api/routines/", "/simulate") is .Some(id) {
+            let payload = json_str(req.body, "payload", "")
+            let run_gate = json_bool(req.body, "run_gate", false)
+            return .Some(match simulate_routine_trigger(mut db, id, payload, run_gate) {
+                .Ok(res) => ok_json(res)
+                .Err(msg) => {
+                    let st = if msg.starts_with("Routine not found:") { 404u16 } else { 400u16 }
+                    http_error(st, msg)
+                }
+            })
+        }
+    }
+    .None
+}

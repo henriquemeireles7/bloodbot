@@ -1,0 +1,219 @@
+namespace bloodbot
+
+// ---------------------------------------------------------------------------
+// Phase 3 CLI Ergonomics Tests: --help interception, aliases, Levenshtein
+// suggestions, FleetDiagnostics, RoutineSimResult, and HTTP routes.
+// ---------------------------------------------------------------------------
+
+priv fn cet_req(method: str, path: str, body: str) -> HttpRequest {
+    HttpRequest { method: method.clone(), path: path.clone(), query: "", content_length: body.len(), body: body.clone() }
+}
+
+priv fn cet_seed_db(mut db: bsqlite.Database) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    upsert_agent(mut db, Agent { id: "ag_1", name: "Builder", provider: "mock", paused: false, created_ms: 100, updated_ms: 100 })?
+    upsert_agent(mut db, Agent { id: "ag_2", name: "PausedOne", provider: "mock", paused: true, created_ms: 101, updated_ms: 101 })?
+    create_thread(mut db, Thread { id: "th_1", agent_id: "ag_1", title: "Main", created_ms: 100, updated_ms: 100 })?
+    create_thread(mut db, Thread { id: "th_2", agent_id: "ag_2", title: "Side", created_ms: 101, updated_ms: 101 })?
+    let _ = db.exec("""
+        INSERT INTO bb_active_runs (id, thread_id, agent_id, status, started_ms) VALUES
+            ('run_1', 'th_1', 'ag_1', 'running', 100),
+            ('run_2', 'th_1', 'ag_1', 'queued', 101),
+            ('run_3', 'th_1', 'ag_1', 'done', 102);
+    """)?
+    create_approval(mut db, ApprovalItem { id: "apr_1", agent_id: "ag_1", title: "Spend $5", status: "pending", created_ms: 100 })?
+    create_approval(mut db, ApprovalItem { id: "apr_2", agent_id: "ag_1", title: "Old", status: "approved", created_ms: 101 })?
+    upsert_routine(mut db, Routine { id: "rtn_en", agent_id: "ag_1", name: "Enabled", schedule: "@hourly", prompt: "Check status", gate_cmd: "", enabled: true, created_ms: 100 })?
+    upsert_routine(mut db, Routine { id: "rtn_dis", agent_id: "ag_1", name: "Disabled", schedule: "@daily", prompt: "Sleep", gate_cmd: "", enabled: false, created_ms: 101 })?
+    create_wait(mut db, EventWait { id: "wt_1", agent_id: "ag_1", event_kind: "mailbox", status: "open", expires_ms: 0, created_ms: 100 })?
+    create_wait(mut db, EventWait { id: "wt_2", agent_id: "ag_1", event_kind: "approval", status: "open", expires_ms: 500, created_ms: 100 })?
+    create_wait(mut db, EventWait { id: "wt_3", agent_id: "ag_1", event_kind: "webhook", status: "closed", expires_ms: 0, created_ms: 100 })?
+}
+
+test "cli_ergonomics: rest_wants_help intercepts --help/-h and stops at --" {
+    let a: Vec<str> = ["migrate-openbot", "--help"]
+    assert rest_wants_help(a.view_of())
+    let b: Vec<str> = ["migrate-openbot", "--apply", "-h"]
+    assert rest_wants_help(b.view_of())
+    let c: Vec<str> = ["chat", "builder", "--", "--help"]
+    assert !rest_wants_help(c.view_of())
+    let d: Vec<str> = ["chat", "builder", "--", "-h"]
+    assert !rest_wants_help(d.view_of())
+    let e: Vec<str> = ["status"]
+    assert !rest_wants_help(e.view_of())
+    let empty: Vec<str> = []
+    assert !rest_wants_help(empty.view_of())
+
+    let h_mig = subcommand_help_text("migrate-openbot")
+    assert h_mig.contains("migrate-openbot") && h_mig.contains("--apply") && h_mig.contains("Dry-run")
+    let h_alias = subcommand_help_text("agents")
+    assert h_alias.contains("bloodbot agent")
+    let h_stat = subcommand_help_text("status")
+    assert h_stat.contains("bloodbot status") && h_stat.contains("--json")
+    let h_rtn = subcommand_help_text("routines")
+    assert h_rtn.contains("simulate")
+}
+
+test "cli_ergonomics: canonical_cli_cmd maps aliases and preserves canonical/unknown" {
+    assert canonical_cli_cmd("agents") == "agent"
+    assert canonical_cli_cmd("threads") == "thread"
+    assert canonical_cli_cmd("channels") == "channel"
+    assert canonical_cli_cmd("vaults") == "vault"
+    assert canonical_cli_cmd("companions") == "companion"
+    assert canonical_cli_cmd("templates") == "template"
+    assert canonical_cli_cmd("routine") == "routines"
+    assert canonical_cli_cmd("skill") == "skills"
+    assert canonical_cli_cmd("memory") == "memories"
+    assert canonical_cli_cmd("table") == "tables"
+    assert canonical_cli_cmd("approval") == "approvals"
+    assert canonical_cli_cmd("trace") == "traces"
+    assert canonical_cli_cmd("run") == "runs"
+    assert canonical_cli_cmd("migrate") == "migrate-openbot"
+    assert canonical_cli_cmd("status") == "status"
+    assert canonical_cli_cmd("xyzzy") == "xyzzy"
+}
+
+test "cli_ergonomics: suggest_cli_cmd and format_unknown_cmd_error text + JSON" {
+    assert suggest_cli_cmd("agnts") == "agent"
+    assert suggest_cli_cmd("stats") == "status"
+    assert suggest_cli_cmd("doctr") == "doctor"
+    assert suggest_cli_cmd("routins") == "routines"
+    assert suggest_cli_cmd("xyzzy") == ""
+    assert suggest_cli_cmd("") == ""
+
+    let txt_sug = format_unknown_cmd_error("stats", false)
+    assert txt_sug.contains("error: unknown command: stats")
+    assert txt_sug.contains("why:")
+    assert txt_sug.contains("fix: did you mean `bloodbot status`?")
+
+    let txt_none = format_unknown_cmd_error("xyzzy", false)
+    assert txt_none.contains("error: unknown command: xyzzy")
+    assert txt_none.contains("fix: run `bloodbot help`")
+
+    let js_sug = format_unknown_cmd_error("agnts", true)
+    assert js_sug.contains("\"ok\":false")
+    assert js_sug.contains("\"error\":\"unknown command: agnts\"")
+    assert js_sug.contains("\"suggestion\":\"agent\"")
+    assert js_sug.contains("\"why\":") && js_sug.contains("\"fix\":")
+
+    let js_none = format_unknown_cmd_error("xyzzy", true)
+    assert js_none.contains("\"ok\":false") && js_none.contains("\"suggestion\":\"\"")
+}
+
+test "fleet_diagnostics: collects exact counts, DB bytes, WAL bytes, and HTTP route" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bb-ce-diag")?
+        let db_path = "${dir.path()}/diag.db"
+        defer std.test.TempDir.close_quiet(move dir)
+
+        let db = open_store(db_path)?
+        defer bsqlite.Database.close(move db)
+        cet_seed_db(mut db)?
+        // Ensure a non-empty WAL sidecar exists to verify wal_bytes reporting.
+        let wal_path = "${db_path}-wal"
+        let has_wal = try { std.sys.Fs.stat(wal_path)?.len > 0u64 } catch { _ => false }
+        if !has_wal {
+            let _ = try std.sys.write_text(wal_path, "wal-bytes-marker-12345")
+        }
+
+        let d1 = collect_fleet_diagnostics(mut db, db_path, 200i64)
+        assert d1.ok
+        assert d1.version == VERSION
+        assert d1.db_path == db_path
+        assert d1.db_bytes > 0i64
+        assert d1.wal_bytes > 0i64
+        assert d1.agents_total == 2i64
+        assert d1.agents_paused == 1i64
+        assert d1.threads_total == 2i64
+        assert d1.active_runs == 2i64
+        assert d1.pending_approvals == 1i64
+        assert d1.routines_enabled == 1i64
+        assert d1.open_waits == 2i64
+        assert d1.checked_at_ms == 200i64
+
+        // After expires_ms=500 passes, only wt_1 (expires_ms=0) remains open.
+        let d2 = collect_fleet_diagnostics(mut db, db_path, 600i64)
+        assert d2.open_waits == 1i64
+
+        // HTTP route GET /api/fleet/diagnostics returns 200 JSON.
+        let res_opt = try_route_cli_ergonomics(mut db, cet_req("GET", "/api/fleet/diagnostics", ""), db_path)?
+        assert res_opt is .Some(res) && res.status == 200u16 && res.body.contains("\"agents_total\":2") && res.body.contains("\"pending_approvals\":1")
+
+        // Empty DB still returns ok=true with all zero counts.
+        let empty_db = open_memory_store()?
+        defer bsqlite.Database.close(move empty_db)
+        let d0 = collect_fleet_diagnostics(mut empty_db, ":memory:", 0i64)
+        assert d0.ok && d0.agents_total == 0i64 && d0.threads_total == 0i64 && d0.open_waits == 0i64
+
+        // try_cli_ergonomics handles --help immediately without touching DB and handles status.
+        let help_opts = CliOpts { db_path: "/nonexistent/never-opened.db", json: false, dry_run: false, host: "127.0.0.1", port: 7777u16, repo_dir: ".", rest: ["migrate-openbot", "--help"] }
+        assert try_cli_ergonomics("migrate-openbot", help_opts) == .Some(0u8)
+        let stat_opts = CliOpts { db_path: db_path.clone(), json: true, dry_run: false, host: "127.0.0.1", port: 7777u16, repo_dir: ".", rest: ["status"] }
+        assert try_cli_ergonomics("status", stat_opts) == .Some(0u8)
+        let sim_opts = CliOpts { db_path: db_path.clone(), json: true, dry_run: false, host: "127.0.0.1", port: 7777u16, repo_dir: ".", rest: ["routines", "simulate", "rtn_en", "--payload", "hello"] }
+        assert try_cli_ergonomics("routines", sim_opts) == .Some(0u8)
+    }
+}
+
+test "simulate_routine: disabled, redacted payload, $0 gate skip vs wake, 0 rows written, and HTTP route" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        upsert_agent(mut db, Agent { id: "ag_sim", name: "SimBot", provider: "mock", created_ms: 10, updated_ms: 10 })?
+        upsert_routine(mut db, Routine { id: "rtn_off", agent_id: "ag_sim", name: "Off", schedule: "@hourly", prompt: "Never wake", gate_cmd: "", enabled: false, created_ms: 10 })?
+        upsert_routine(mut db, Routine { id: "rtn_pay", agent_id: "ag_sim", name: "Pay", schedule: "webhook", prompt: "Inspect webhook", gate_cmd: "", enabled: true, created_ms: 10 })?
+        upsert_routine(mut db, Routine { id: "rtn_skip", agent_id: "ag_sim", name: "GateSkip", schedule: "@hourly", prompt: "Run work", gate_cmd: "exit 3", enabled: true, created_ms: 10 })?
+        upsert_routine(mut db, Routine { id: "rtn_ok", agent_id: "ag_sim", name: "GateWake", schedule: "@hourly", prompt: "Run work", gate_cmd: "echo ok", enabled: true, created_ms: 10 })?
+        upsert_routine(mut db, Routine { id: "rtn_flt", agent_id: "ag_sim", name: "Filtered", schedule: "webhook", prompt: "Deploy alert", gate_cmd: "", enabled: true, created_ms: 10 })?
+        upsert_routine_meta(mut db, RoutineMeta { routine_id: "rtn_flt", only_contains: "deploy", updated_ms: 10 })?
+
+        // 1. Disabled routine does not wake.
+        let r_off = simulate_routine_trigger(mut db, "rtn_off", "", true)
+        assert r_off is .Ok(so) && !so.would_wake && so.verdict == "disabled" && so.dry_run && !so.gate_ran
+
+        // 2. Enabled routine redacts secrets in payload and caps preview <= 2000 bytes.
+        let fake_tok = "${"ghp_"}1234567890abcdefghij1234567890"
+        let r_pay = simulate_routine_trigger(mut db, "rtn_pay", "token=${fake_tok}", false)
+        assert r_pay is .Ok(sp) && sp.would_wake && sp.verdict == "would_wake" && sp.dry_run && !sp.prompt_preview.contains(fake_tok) && sp.prompt_preview.len() <= 2000u64
+
+        // 2b. Very long payload is strictly capped to <= 2000 bytes.
+        let big = std.text.Builder.new()
+        for _k in 0u64..260u64 { big.push_str("0123456789") }
+        let r_big = simulate_routine_trigger(mut db, "rtn_pay", big.finish(), false)
+        assert r_big is .Ok(sb) && sb.prompt_preview.len() <= 2000u64 && sb.prompt_preview.ends_with("...")
+
+        // 3. $0 gate skip vs wake.
+        let r_sk = simulate_routine_trigger(mut db, "rtn_skip", "", true)
+        assert r_sk is .Ok(ss) && !ss.would_wake && ss.gate_ran && ss.gate_exit == 3i64 && ss.verdict == "skipped:gate_cmd"
+        let r_wk = simulate_routine_trigger(mut db, "rtn_ok", "", true)
+        assert r_wk is .Ok(sw) && sw.would_wake && sw.gate_ran && sw.gate_exit == 0i64 && sw.verdict == "would_wake"
+
+        // 4. Event filter blocks non-matching payload and passes matching payload.
+        let r_fmiss = simulate_routine_trigger(mut db, "rtn_flt", "hello world", false)
+        assert r_fmiss is .Ok(fm) && !fm.would_wake && fm.verdict.contains("only_contains")
+        let r_fhit = simulate_routine_trigger(mut db, "rtn_flt", "prod deploy started", false)
+        assert r_fhit is .Ok(fh) && fh.would_wake && fh.verdict == "would_wake"
+
+        // 4b. Board gate (skip when no open task, wake once open task owned by agent) + invalid schedule + quiet_skip.
+        upsert_routine(mut db, Routine { id: "rtn_bd", agent_id: "ag_sim", name: "Board", schedule: "@hourly", prompt: "Do board", gate_cmd: "board", enabled: true, created_ms: 10 })?
+        let r_bd0 = simulate_routine_trigger(mut db, "rtn_bd", "", true)
+        assert r_bd0 is .Ok(b0) && !b0.would_wake && b0.gate_ran && b0.gate_exit == 1i64 && b0.verdict == "skipped:board_gate"
+        let _bt = board_open(mut db, BoardTask { id: "t_sim1", title: "Work", owner: "ag_sim", status: "open", created_ms: 10, updated_ms: 10 })?
+        let r_bd1 = simulate_routine_trigger(mut db, "rtn_bd", "", true)
+        assert r_bd1 is .Ok(b1) && b1.would_wake && b1.gate_ran && b1.gate_exit == 0i64 && b1.verdict == "would_wake"
+
+        upsert_routine(mut db, Routine { id: "rtn_bad", agent_id: "ag_sim", name: "BadCron", schedule: "99 * * * *", prompt: "Bad", gate_cmd: "", enabled: true, created_ms: 10 })?
+        let r_bad = simulate_routine_trigger(mut db, "rtn_bad", "", false)
+        assert r_bad is .Ok(sb) && !sb.would_wake && sb.verdict == "invalid_schedule"
+
+        // 5. HTTP POST /api/routines/:id/simulate (200 and 404).
+        let h_ok = try_route_cli_ergonomics(mut db, cet_req("POST", "/api/routines/rtn_ok/simulate", r#"{"payload":"ping","run_gate":true}"#), "")?
+        assert h_ok is .Some(ho) && ho.status == 200u16 && ho.body.contains("\"would_wake\":true") && ho.body.contains("\"dry_run\":true")
+        let h_404 = try_route_cli_ergonomics(mut db, cet_req("POST", "/api/routines/rtn_missing/simulate", "{}"), "")?
+        assert h_404 is .Some(hm) && hm.status == 404u16
+
+        // 6. Strictly read-only: 0 rows written to bb_routine_runs and run_count remains 0.
+        let runs_rs = db.query("SELECT COUNT(*) FROM bb_routine_runs")?
+        assert row_i64(runs_rs.rows[0u64], 0u64) == 0i64
+        assert get_routine(mut db, "rtn_ok")? is .Some(rt) && rt.run_count == 0i64
+    }
+}

@@ -1,0 +1,254 @@
+namespace bloodbot
+
+// Tests for src/run_waterfall.blood (cl-976d):
+// per-run latency waterfall, tool-filtered traces, usage breakdown, HTTP & CLI hooks.
+
+priv fn wft_agent(id: str, name: str, provider: str) -> Agent {
+    Agent {
+        id: id.clone(), name: name.clone(), provider: provider.clone(),
+        workspace: ".", created_ms: 1000i64, updated_ms: 1000i64,
+    }
+}
+
+priv fn wft_run(id: str, agent_id: str, trace_id: str, stream_path: str, status: str, started: i64, ended: i64) -> ActiveRun {
+    ActiveRun {
+        id: id.clone(), thread_id: "th_${id}", agent_id: agent_id.clone(),
+        trace_id: trace_id.clone(), role: "agent", prompt: "test run",
+        status: status.clone(), stream_path: stream_path.clone(),
+        started_ms: started, updated_ms: if ended > 0i64 { ended } else { started }, ended_ms: ended,
+    }
+}
+
+priv fn wft_usage(id: str, agent_id: str, provider: str, in_tok: i64, out_tok: i64, dur: i64, status: str) -> UsageEvent {
+    UsageEvent {
+        id: id.clone(), agent_id: agent_id.clone(), thread_id: "th_u",
+        provider: provider.clone(), model: "m1",
+        input_tokens: in_tok, output_tokens: out_tok, duration_ms: dur,
+        turns: 1i64, status: status.clone(), created_ms: 5000i64,
+    }
+}
+
+priv fn wft_trace(id: str, trace_id: str, agent_id: str, kind: str, name: str, status: str, start: i64, dur: i64) -> TraceSpan {
+    TraceSpan {
+        id: id.clone(), trace_id: trace_id.clone(), agent_id: agent_id.clone(),
+        thread_id: "th_t", kind: kind.clone(), name: name.clone(), status: status.clone(),
+        input_preview: "in_${name}", output_preview: "out_${name}",
+        started_ms: start, ended_ms: start + dur, duration_ms: dur,
+    }
+}
+
+test "waterfall: multi-tool NDJSON pairing, share_pct math, unclosed span, trace merge, and secret redaction" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bb-wf-multi")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+
+        let sp = "${dir.path()}/run_wf1.jsonl"
+        // Run spans 1000..3000 (total_ms = 2000).
+        // Tool 1 (tool_start/tool_done): 1100..1600 = 500ms -> 25%
+        // Tool 2 (tool_call/tool_result error): 1700..2100 = 400ms -> 20%
+        // Tool 3 (tool_start unclosed): 2200..ended(3000) = 800ms -> 40%
+        // Consecutive deltas: 2110..2190 = 80ms -> 4%
+        let evs: Vec<StreamEvent> = [
+            StreamEvent { seq: 1, run_id: "run_wf1", thread_id: "th_wf1", kind: "start", text: "go", ts_ms: 1000 },
+            StreamEvent { seq: 2, run_id: "run_wf1", thread_id: "th_wf1", kind: "tool_start", text: "bash", meta: "{\"id\":\"t1\",\"name\":\"bash\",\"input\":\"curl -H Authorization: Bearer sk-ant-api03-secretsecretsecretsecret123456\"}", ts_ms: 1100 },
+            StreamEvent { seq: 3, run_id: "run_wf1", thread_id: "th_wf1", kind: "tool_done", text: "ok", meta: "{\"id\":\"t1\",\"output\":\"200 OK\"}", ts_ms: 1600 },
+            StreamEvent { seq: 4, run_id: "run_wf1", thread_id: "th_wf1", kind: "tool_call", text: "read_file", meta: "{\"tool_id\":\"t2\",\"input\":\"/etc/hosts\"}", ts_ms: 1700 },
+            StreamEvent { seq: 5, run_id: "run_wf1", thread_id: "th_wf1", kind: "tool_result", text: "error", meta: "{\"tool_id\":\"t2\",\"status\":\"error\",\"error\":\"permission denied token=ghp_1234567890abcdef1234567890abcdef1234\"}", ts_ms: 2100 },
+            StreamEvent { seq: 6, run_id: "run_wf1", thread_id: "th_wf1", kind: "delta", text: "part1 ", ts_ms: 2110 },
+            StreamEvent { seq: 7, run_id: "run_wf1", thread_id: "th_wf1", kind: "delta", text: "part2", ts_ms: 2190 },
+            StreamEvent { seq: 8, run_id: "run_wf1", thread_id: "th_wf1", kind: "tool_start", text: "search_web", meta: "{\"id\":\"t3\",\"name\":\"search_web\",\"input\":\"blood lang\"}", ts_ms: 2200 },
+        ]
+        for ev in evs { append_stream_event(sp, ev) }
+
+        // Add matching DB trace span for the same trace_id (1 new + 1 duplicate of bash to verify dedup).
+        record_trace_span(mut db, wft_trace("sp_turn", "tr_wf1", "ag_1", "turn", "run_agent_turn", "ok", 1000, 2000))?
+        record_trace_span(mut db, wft_trace("sp_dup", "tr_wf1", "ag_1", "tool", "bash", "ok", 1102, 500))?
+
+        // Run is still running (ended_ms = 0); pass now = 3000 so unclosed tool uses ended_ms = 3000.
+        create_active_run(mut db, wft_run("run_wf1", "ag_1", "tr_wf1", sp, "running", 1000, 0))?
+
+        let .Ok(wf) = build_run_waterfall(mut db, "run_wf1", 3000i64) else { assert false; return }
+        assert wf.run_id == "run_wf1"
+        assert wf.agent_id == "ag_1"
+        assert wf.started_ms == 1000i64 && wf.ended_ms == 3000i64 && wf.total_ms == 2000i64
+        assert wf.tool_calls == 3i64 && wf.tool_errors == 1i64
+        assert wf.span_count == 5i64 && wf.spans.len() == 5u64
+
+        // Ordered by offset_ms ASC:
+        // 0: turn (offset 0, dur 2000, share 100)
+        assert wf.spans[0u64].kind == "turn" && wf.spans[0u64].offset_ms == 0i64 && wf.spans[0u64].share_pct == 100i64
+        // 1: bash (offset 100, dur 500, share 25, secret redacted!)
+        let s1 = wf.spans[1u64]
+        assert s1.kind == "tool" && s1.name == "bash" && s1.status == "ok"
+        assert s1.offset_ms == 100i64 && s1.duration_ms == 500i64 && s1.share_pct == 25i64
+        assert !s1.detail.contains("sk-ant-api03-secretsecret") && s1.detail.contains("200 OK")
+        // 2: read_file (offset 700, dur 400, share 20, status error, ghp secret redacted!)
+        let s2 = wf.spans[2u64]
+        assert s2.kind == "tool" && s2.name == "read_file" && s2.status == "error"
+        assert s2.offset_ms == 700i64 && s2.duration_ms == 400i64 && s2.share_pct == 20i64
+        assert !s2.detail.contains("ghp_1234567890abcdef")
+        // 3: coalesced delta (offset 1110, dur 80, share 4)
+        let s3 = wf.spans[3u64]
+        assert s3.kind == "delta" && s3.offset_ms == 1110i64 && s3.duration_ms == 80i64 && s3.share_pct == 4i64
+        // 4: unclosed search_web (offset 1200, dur 800, share 40, status running)
+        let s4 = wf.spans[4u64]
+        assert s4.kind == "tool" && s4.name == "search_web" && s4.status == "running"
+        assert s4.offset_ms == 1200i64 && s4.duration_ms == 800i64 && s4.share_pct == 40i64
+    }
+}
+
+test "waterfall: missing run returns Err and HTTP 404, detail is capped" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bb-wf-404")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+
+        assert build_run_waterfall(mut db, "run_nope", 5000i64) is .Err(msg) && msg == "run not found"
+        let r404 = try_route_run_waterfall(mut db, HttpRequest { method: "GET", path: "/api/runs/run_nope/waterfall", query: "" })?
+        assert r404 is .Some(res) && res.status == 404u16 && res.body.contains("run not found")
+
+        // Verify detail capping at <= 243 bytes (240 + "...")
+        let sp = "${dir.path()}/run_cap.jsonl"
+        let big = std.text.Builder.new()
+        for _i in 0i64..40i64 { big.push_str("abcdefghij") }
+        append_stream_event(sp, StreamEvent { seq: 1, run_id: "run_cap", kind: "tool_start", text: "echo", meta: big.finish(), ts_ms: 100 })
+        append_stream_event(sp, StreamEvent { seq: 2, run_id: "run_cap", kind: "tool_end", text: "ok", meta: "", ts_ms: 200 })
+        create_active_run(mut db, wft_run("run_cap", "ag_1", "", sp, "completed", 100, 300))?
+
+        let .Ok(wf) = build_run_waterfall(mut db, "run_cap", 999i64) else { assert false; return }
+        assert wf.spans.len() == 1u64
+        assert wf.spans[0u64].duration_ms == 100i64 && wf.spans[0u64].share_pct == 50i64
+        assert wf.spans[0u64].detail.len() <= 243u64 && wf.spans[0u64].detail.ends_with("...")
+    }
+}
+
+test "usage_breakdown: multi-agent & multi-provider SQL aggregation, ordering, limit, and empty DB" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+
+        // Empty DB
+        let .Ok(empty) = query_usage_breakdown(mut db, 10i64) else { assert false; return }
+        assert empty.total_turns == 0i64 && empty.total_tokens == 0i64
+        assert empty.by_agent.is_empty() && empty.by_provider.is_empty()
+
+        upsert_agent(mut db, wft_agent("ag_alpha", "Alpha Coder", "claude"))?
+        upsert_agent(mut db, wft_agent("ag_beta", "Beta Ops", "codex"))?
+        // ag_alpha uses both claude (2 events: 4500 tok, 1 err, dur 300+500) and codex (1 event: 500 tok, 0 err, dur 100)
+        // -> combined ag_alpha: 3 turns, 5000 tokens, 1 error, avg_ms = (300+500+100)/3 = 300
+        record_usage(mut db, wft_usage("u1", "ag_alpha", "claude", 1000, 500, 300, "ok"))?
+        record_usage(mut db, wft_usage("u2", "ag_alpha", "claude", 2000, 1000, 500, "error"))?
+        record_usage(mut db, wft_usage("u2b", "ag_alpha", "codex", 400, 100, 100, "ok"))?
+        // ag_beta (codex): 1 event -> 400+100 = 500 tokens, 0 errors, avg_ms = 200
+        record_usage(mut db, wft_usage("u3", "ag_beta", "codex", 400, 100, 200, "ok"))?
+        // ag_ghost (no agent row, gemini): 1 event -> 5000+1000 = 6000 tokens -> ranks #1, label falls back to agent_id
+        record_usage(mut db, wft_usage("u4", "ag_ghost", "gemini", 5000, 1000, 900, "ok"))?
+
+        let .Ok(bd) = query_usage_breakdown(mut db, 10i64) else { assert false; return }
+        assert bd.total_turns == 5i64 && bd.total_tokens == 11_500i64
+        assert bd.by_agent.len() == 3u64
+        assert bd.by_agent[0u64].key == "ag_ghost" && bd.by_agent[0u64].label == "ag_ghost" && bd.by_agent[0u64].total_tokens == 6000i64
+        assert bd.by_agent[1u64].key == "ag_alpha" && bd.by_agent[1u64].label == "Alpha Coder"
+        assert bd.by_agent[1u64].turns == 3i64 && bd.by_agent[1u64].total_tokens == 5000i64 && bd.by_agent[1u64].errors == 1i64 && bd.by_agent[1u64].avg_ms == 300i64
+        assert bd.by_agent[2u64].key == "ag_beta" && bd.by_agent[2u64].label == "Beta Ops" && bd.by_agent[2u64].total_tokens == 500i64
+
+        assert bd.by_provider.len() == 3u64
+        assert bd.by_provider[0u64].key == "gemini" && bd.by_provider[0u64].total_tokens == 6000i64
+        assert bd.by_provider[1u64].key == "claude" && bd.by_provider[1u64].total_tokens == 4500i64 && bd.by_provider[1u64].errors == 1i64
+        assert bd.by_provider[2u64].key == "codex" && bd.by_provider[2u64].total_tokens == 1000i64 && bd.by_provider[2u64].avg_ms == 150i64
+
+        // Limit=1 truncates buckets while preserving exact global totals
+        let .Ok(top1) = query_usage_breakdown(mut db, 1i64) else { assert false; return }
+        assert top1.total_turns == 5i64 && top1.total_tokens == 11_500i64
+        assert top1.by_agent.len() == 1u64 && top1.by_agent[0u64].key == "ag_ghost"
+        assert top1.by_provider.len() == 1u64 && top1.by_provider[0u64].key == "gemini"
+    }
+}
+
+test "traces_filtered: --tool substring safety, --slowest ordering, and combined filters" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+
+        record_trace_span(mut db, wft_trace("s1", "tr_1", "ag_a", "tool", "read_file", "ok", 1000, 120))?
+        record_trace_span(mut db, wft_trace("s2", "tr_1", "ag_a", "tool", "readXfile", "ok", 1100, 900))?
+        record_trace_span(mut db, wft_trace("s3", "tr_2", "ag_b", "tool", "bash_exec", "error", 1200, 450))?
+        record_trace_span(mut db, wft_trace("s4", "tr_2", "ag_a", "tool", "bash_exec", "ok", 1300, 50))?
+
+        // Underscore in tool_filter must match literally (not LIKE wildcard -> excludes readXfile)
+        let rf = query_traces_filtered(mut db, "", "", "read_file", false, 20i64)?
+        assert rf.len() == 1u64 && rf[0u64].id == "s1"
+
+        // Slowest ordering across all traces
+        let slow = query_traces_filtered(mut db, "", "", "", true, 2i64)?
+        assert slow.len() == 2u64 && slow[0u64].id == "s2" && slow[1u64].id == "s3"
+
+        // Combined tool + agent + slowest
+        let comb = query_traces_filtered(mut db, "", "ag_b", "BASH", true, 10i64)?
+        assert comb.len() == 1u64 && comb[0u64].id == "s3"
+    }
+}
+
+test "waterfall HTTP routes and CLI cmd_traces_ext round-trips" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bb-wf-http")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db_path = "${dir.path()}/wf.db"
+        {
+            let db = open_store(db_path)?
+            defer bsqlite.Database.close(move db)
+
+            let sp = "${dir.path()}/run_http.jsonl"
+            append_stream_event(sp, StreamEvent { seq: 1, run_id: "run_http", kind: "tool_start", text: "grep", meta: "{\"id\":\"g1\",\"input\":\"TODO\"}", ts_ms: 5000 })
+            append_stream_event(sp, StreamEvent { seq: 2, run_id: "run_http", kind: "tool_done", text: "ok", meta: "{\"id\":\"g1\",\"output\":\"3 hits\"}", ts_ms: 5250 })
+            create_active_run(mut db, wft_run("run_http", "ag_h", "tr_h", sp, "completed", 5000, 5500))?
+            upsert_agent(mut db, wft_agent("ag_h", "HTTP Bot", "claude"))?
+            record_usage(mut db, wft_usage("uh1", "ag_h", "claude", 300, 200, 500, "ok"))?
+            record_trace_span(mut db, wft_trace("th1", "tr_h", "ag_h", "tool", "grep", "ok", 5000, 250))?
+            record_trace_span(mut db, wft_trace("th2", "tr_h", "ag_h", "tool", "bash", "ok", 5300, 100))?
+
+            // GET /api/runs/:id/waterfall
+            let wf_res = try_route_run_waterfall(mut db, HttpRequest { method: "GET", path: "/api/runs/run_http/waterfall", query: "" })?
+            assert wf_res is .Some(r1) && r1.status == 200u16
+            let .Some(r1) = wf_res else { assert false; return }
+            let dec_wf = std.json.decode<RunWaterfall>(r1.body)?
+            assert dec_wf.run_id == "run_http" && dec_wf.total_ms == 500i64 && dec_wf.tool_calls == 2i64
+            assert dec_wf.spans.len() == 2u64 && dec_wf.spans[0u64].name == "grep" && dec_wf.spans[0u64].share_pct == 50i64
+            assert dec_wf.spans[1u64].name == "bash" && dec_wf.spans[1u64].share_pct == 20i64
+
+            // GET /api/usage/breakdown
+            let bd_res = try_route_run_waterfall(mut db, HttpRequest { method: "GET", path: "/api/usage/breakdown", query: "limit=5" })?
+            let .Some(r2) = bd_res else { assert false; return }
+            assert r2.status == 200u16
+            let dec_bd = std.json.decode<UsageBreakdown>(r2.body)?
+            assert dec_bd.total_tokens == 500i64 && dec_bd.by_agent[0u64].label == "HTTP Bot"
+
+            // GET /api/traces?tool=grep and ?slowest=1&limit=1
+            let t_res = try_route_run_waterfall(mut db, HttpRequest { method: "GET", path: "/api/traces", query: "tool=grep" })?
+            let .Some(r3) = t_res else { assert false; return }
+            let dec_t = std.json.decode<Vec<TraceSpan>>(r3.body)?
+            assert dec_t.len() == 1u64 && dec_t[0u64].name == "grep"
+
+            let s_res = try_route_run_waterfall(mut db, HttpRequest { method: "GET", path: "/api/traces", query: "slowest=1&limit=1" })?
+            let .Some(r4) = s_res else { assert false; return }
+            let dec_s = std.json.decode<Vec<TraceSpan>>(r4.body)?
+            assert dec_s.len() == 1u64 && dec_s[0u64].id == "th1"
+
+            // Plain /api/traces without tool/slowest falls through (.None)
+            assert try_route_run_waterfall(mut db, HttpRequest { method: "GET", path: "/api/traces", query: "limit=10" })?.is_none()
+            // Non-GET falls through (.None)
+            assert try_route_run_waterfall(mut db, HttpRequest { method: "POST", path: "/api/usage/breakdown", query: "" })?.is_none()
+        }
+
+        // CLI cmd_traces_ext smoke checks
+        let opts_run = CliOpts { db_path: db_path.clone(), json: true, dry_run: false, host: "127.0.0.1", port: DEFAULT_PORT, repo_dir: ".", rest: ["traces", "--run", "run_http"] }
+        assert cmd_traces_ext(opts_run) == 0u8
+        let opts_miss = CliOpts { db_path: db_path.clone(), json: false, dry_run: false, host: "127.0.0.1", port: DEFAULT_PORT, repo_dir: ".", rest: ["traces", "--run", "run_missing"] }
+        assert cmd_traces_ext(opts_miss) == 1u8
+        let opts_slow = CliOpts { db_path: db_path.clone(), json: true, dry_run: false, host: "127.0.0.1", port: DEFAULT_PORT, repo_dir: ".", rest: ["traces", "--tool", "grep", "--slowest", "5"] }
+        assert cmd_traces_ext(opts_slow) == 0u8
+    }
+}

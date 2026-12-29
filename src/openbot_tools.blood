@@ -396,6 +396,15 @@ pub fn obt_call_compat_tool(
     ts: i64,
 ) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
     if tool_name == "archive_threads" { return .Some(obt_t_archive_threads(mut db, args, ts)) }
+    if tool_name == "fork_thread" {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("thread_id", arg_str(args, "thread_id", arg_str(args, "threadId", "")))
+        w.field_str("from_message_id", arg_str(args, "from_message_id", arg_str(args, "fromMessageId", "")))
+        w.field_str("title", arg_str(args, "title", ""))
+        w.end_object()
+        return .Some(mcp_fork_thread(mut db, w.finish()))
+    }
     if tool_name == "read_agent" { return .Some(obt_t_read_agent(mut db, args)) }
     if tool_name == "update_profile" { return .Some(obt_t_update_profile(mut db, args)) }
     if obt_call_data_compat(mut db, tool_name, args) is .Some(r) { return .Some(r) }
@@ -406,6 +415,7 @@ pub fn obt_call_compat_tool(
 
 pub fn obt_push_tool_specs(mut w: Vec<ToolSpec>) {
     push_tool_spec(mut w, "archive_threads", "Archive one or more chat threads by threadIds array or thread_id", r#"{"type":"object","properties":{"threadIds":{"type":"array","items":{"type":"string"}},"thread_ids":{"type":"array","items":{"type":"string"}},"thread_id":{"type":"string"}},"required":[]}"#)
+    push_tool_spec(mut w, "fork_thread", "Fork a chat thread from an optional message ID into a new branch with lineage", r#"{"type":"object","properties":{"thread_id":{"type":"string"},"from_message_id":{"type":"string"},"title":{"type":"string"}},"required":["thread_id"]}"#)
     obt_push_channel_tool_specs(mut w)
 }
 

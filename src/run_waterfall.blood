@@ -1,0 +1,438 @@
+namespace bloodbot
+
+// Per-run latency waterfall, tool-filtered traces & per-agent/provider usage breakdown (cl-976d).
+
+priv const WF_DETAIL_MAX: u64 = 240u64
+priv const WF_TRACE_COLS: str = "id, trace_id, parent_span_id, agent_id, thread_id, kind, name, status, input_preview, output_preview, error_msg, started_ms, ended_ms, duration_ms"
+
+@derive(std.Json, Eq, Show)
+pub struct WaterfallSpan {
+    pub seq: i64 = 0, pub kind: str = "", pub name: str = "", pub status: str = "ok",
+    pub offset_ms: i64 = 0, pub duration_ms: i64 = 0, pub share_pct: i64 = 0, pub detail: str = "",
+}
+
+@derive(std.Json, Eq, Show)
+pub struct RunWaterfall {
+    pub run_id: str = "", pub agent_id: str = "", pub thread_id: str = "", pub status: str = "",
+    pub started_ms: i64 = 0, pub ended_ms: i64 = 0, pub total_ms: i64 = 0,
+    pub span_count: i64 = 0, pub tool_calls: i64 = 0, pub tool_errors: i64 = 0,
+    pub spans: Vec<WaterfallSpan> = [],
+}
+
+@derive(std.Json, Eq, Show)
+pub struct UsageBucket {
+    pub key: str, pub label: str, pub turns: i64 = 0,
+    pub input_tokens: i64 = 0, pub output_tokens: i64 = 0, pub total_tokens: i64 = 0,
+    pub errors: i64 = 0, pub avg_ms: i64 = 0,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct UsageBreakdown {
+    pub total_turns: i64 = 0, pub total_tokens: i64 = 0,
+    pub by_agent: Vec<UsageBucket> = [], pub by_provider: Vec<UsageBucket> = [],
+}
+
+priv struct WfToolMeta { id: str = "", name: str = "", status: str = "", input: str = "", output: str = "", error: str = "" }
+priv struct WfRawEv { seq: i64 = 0, ts_ms: i64 = 0, kind: str = "", text: str = "", meta: str = "" }
+priv struct WfSpanBuf {
+    seq: i64 = 0, kind: str = "", name: str = "", status: str = "ok",
+    start_ms: i64 = 0, end_ms: i64 = 0, open: bool = false, tool_id: str = "", detail: str = "",
+}
+priv struct WfBucketAcc {
+    key: str, label: str, turns: i64 = 0, input_tokens: i64 = 0,
+    output_tokens: i64 = 0, total_tokens: i64 = 0, errors: i64 = 0, dur_ms: i64 = 0, count: i64 = 0,
+}
+
+priv fn wf_first_nonempty(a: str, b: str) -> str { let at = a.trim(); if !at.is_empty() { at } else { b.trim() } }
+priv fn wf_clean_detail(s: str) -> str { let t = s.trim(); if t.is_empty() { "" } else { truncate_preview(redact_text(t), WF_DETAIL_MAX) } }
+
+priv fn wf_share_pct(dur_ms: i64, total_ms: i64) -> i64 {
+    if total_ms <= 0i64 || dur_ms <= 0i64 { return 0i64 }
+    let pct = (dur_ms * 100i64 + total_ms / 2i64) / total_ms
+    if pct > 100i64 { 100i64 } else { pct }
+}
+
+priv fn wf_is_err_status(s: str) -> bool {
+    let low = std.text.ascii_lower_str(s.trim())
+    low == "error" || low == "failed" || low == "timeout"
+}
+
+priv fn wf_is_status_word(s: str) -> bool {
+    let low = std.text.ascii_lower_str(s.trim())
+    low == "ok" || low == "error" || low == "failed" || low == "success" || low == "completed"
+}
+
+priv fn wf_apply_meta_field(mut out: WfToolMeta, k: [u8], v: std.json.Cursor) fails { std.json.Bad } {
+    if !(v.kind()? is .Str) { return }
+    if std.bytes.eq(k, "id") || std.bytes.eq(k, "tool_id") || std.bytes.eq(k, "tool_use_id") { if out.id.is_empty() { out.id = v.as_str()? } }
+    else if std.bytes.eq(k, "name") || std.bytes.eq(k, "tool") { if out.name.is_empty() { out.name = v.as_str()? } }
+    else if std.bytes.eq(k, "status") { out.status = v.as_str()? }
+    else if std.bytes.eq(k, "input") { out.input = v.as_str()? }
+    else if std.bytes.eq(k, "output") || std.bytes.eq(k, "result") { if out.output.is_empty() { out.output = v.as_str()? } }
+    else if std.bytes.eq(k, "error") { out.error = v.as_str()? }
+}
+
+priv fn wf_parse_tool_meta(meta: str) -> WfToolMeta {
+    let out = WfToolMeta {}
+    let t = meta.trim()
+    if !t.starts_with("{") { return out }
+    let raw: [u8] = t
+    let it = std.json.Cursor.new(raw)
+    let _ok: bool = try { while it.next_field()? is .Some(f) { wf_apply_meta_field(mut out, f.key_raw, f.value)? }; true } catch { std.json.Bad { .. } => false }
+    out
+}
+
+priv fn wf_find_open_tool(bufs: [WfSpanBuf], open_tools: [u64], tool_id: str, tool_name: str) -> Option<u64> {
+    if open_tools.is_empty() { return .None }
+    if !tool_id.is_empty() {
+        for pos in 0u64..open_tools.len() { if bufs[open_tools[pos]].tool_id == tool_id { return .Some(pos) } }
+    }
+    if !tool_name.is_empty() {
+        for pos in 0u64..open_tools.len() { if bufs[open_tools[pos]].name == tool_name { return .Some(pos) } }
+    }
+    if tool_id.is_empty() { return .Some(open_tools.len() - 1u64) }
+    .None
+}
+
+priv fn wf_remove_open_pos(mut open_tools: Vec<u64>, pos: u64) {
+    let i = pos
+    while i + 1u64 < open_tools.len() { open_tools[i] = open_tools[i + 1u64]; i += 1u64 }
+    let _ = try open_tools.pop()
+}
+
+priv fn wf_push_tool_start(mut bufs: Vec<WfSpanBuf>, mut open_tools: Vec<u64>, ev: WfRawEv) {
+    let m = wf_parse_tool_meta(ev.meta)
+    let name = wf_first_nonempty(m.name, wf_first_nonempty(ev.text, "tool"))
+    let detail = wf_first_nonempty(m.input, if ev.meta.trim().starts_with("{") { "" } else { ev.meta })
+    open_tools.push(bufs.len())
+    bufs.push(WfSpanBuf {
+        seq: ev.seq, kind: "tool", name: name, status: "running",
+        start_ms: ev.ts_ms, end_ms: 0i64, open: true, tool_id: m.id, detail: detail,
+    })
+}
+
+priv fn wf_push_tool_end(mut bufs: Vec<WfSpanBuf>, mut open_tools: Vec<u64>, ev: WfRawEv) {
+    let m = wf_parse_tool_meta(ev.meta)
+    let st = if wf_is_err_status(m.status) || wf_is_err_status(ev.text) { "error" } else { "ok" }
+    let tname = wf_first_nonempty(m.name, if wf_is_status_word(ev.text) { "" } else { ev.text.trim() })
+    let end_detail = wf_first_nonempty(m.error, wf_first_nonempty(m.output, if ev.meta.trim().starts_with("{") { "" } else { ev.meta }))
+    if wf_find_open_tool(bufs.view_of(), open_tools.view_of(), m.id, tname) is .Some(pos) {
+        let idx = open_tools[pos]
+        wf_remove_open_pos(mut open_tools, pos)
+        bufs[idx].open = false; bufs[idx].end_ms = ev.ts_ms; bufs[idx].status = st
+        if !end_detail.is_empty() {
+            bufs[idx].detail = if bufs[idx].detail.is_empty() { end_detail } else { "${bufs[idx].detail} -> ${end_detail}" }
+        }
+        return
+    }
+    bufs.push(WfSpanBuf {
+        seq: ev.seq, kind: "tool", name: if tname.is_empty() { "tool" } else { tname }, status: st,
+        start_ms: ev.ts_ms, end_ms: ev.ts_ms, open: false, tool_id: m.id, detail: end_detail,
+    })
+}
+
+priv fn wf_push_coalesced(mut bufs: Vec<WfSpanBuf>, ev: WfRawEv) {
+    if !bufs.is_empty() {
+        let last = bufs.len() - 1u64
+        if !bufs[last].open && bufs[last].kind == ev.kind {
+            if ev.ts_ms > bufs[last].end_ms { bufs[last].end_ms = ev.ts_ms }
+            if bufs[last].detail.len() < 320u64 && !ev.text.is_empty() { bufs[last].detail = "${bufs[last].detail}${ev.text}" }
+            return
+        }
+    }
+    bufs.push(WfSpanBuf {
+        seq: ev.seq, kind: ev.kind.clone(), name: ev.kind.clone(), status: "ok",
+        start_ms: ev.ts_ms, end_ms: ev.ts_ms, open: false, detail: ev.text.clone(),
+    })
+}
+
+priv fn wf_ingest_raw(mut bufs: Vec<WfSpanBuf>, mut open_tools: Vec<u64>, ev: WfRawEv) {
+    match ev.kind {
+        "tool_start" | "tool_call" => wf_push_tool_start(mut bufs, mut open_tools, ev)
+        "tool_done" | "tool_end" | "tool_result" => wf_push_tool_end(mut bufs, mut open_tools, ev)
+        "delta" | "thinking" => wf_push_coalesced(mut bufs, ev)
+        "error" => bufs.push(WfSpanBuf {
+            seq: ev.seq, kind: "error", name: "error", status: "error",
+            start_ms: ev.ts_ms, end_ms: ev.ts_ms, open: false, detail: wf_first_nonempty(ev.text, ev.meta),
+        })
+        "steer" | "steps" => bufs.push(WfSpanBuf {
+            seq: ev.seq, kind: ev.kind.clone(), name: ev.kind.clone(), status: "ok",
+            start_ms: ev.ts_ms, end_ms: ev.ts_ms, open: false, detail: ev.text.clone(),
+        })
+        _ => {}
+    }
+}
+
+priv fn wf_apply_ev_field(mut ev: WfRawEv, k: [u8], v: std.json.Cursor) fails { std.json.Bad } {
+    if std.bytes.eq(k, "seq") { if v.kind()? is .Number { ev.seq = v.as_i64()? }; return }
+    if std.bytes.eq(k, "ts_ms") { if v.kind()? is .Number { ev.ts_ms = v.as_i64()? }; return }
+    if !(v.kind()? is .Str) { return }
+    if std.bytes.eq(k, "kind") { ev.kind = v.as_str()? }
+    else if std.bytes.eq(k, "text") { ev.text = v.as_str()? }
+    else if std.bytes.eq(k, "meta") { ev.meta = v.as_str()? }
+}
+
+priv fn wf_parse_ndjson_line(line: str, mut bufs: Vec<WfSpanBuf>, mut open_tools: Vec<u64>, mut max_seq: i64, mut min_ts: i64) {
+    let raw: [u8] = line
+    let it = std.json.Cursor.new(raw)
+    let ev = WfRawEv {}
+    let ok: bool = try { while it.next_field()? is .Some(f) { wf_apply_ev_field(mut ev, f.key_raw, f.value)? }; true } catch { std.json.Bad { .. } => false }
+    if !ok || ev.kind.is_empty() { return }
+    if ev.seq > max_seq { max_seq = ev.seq }
+    if ev.ts_ms > 0i64 && (min_ts == 0i64 || ev.ts_ms < min_ts) { min_ts = ev.ts_ms }
+    wf_ingest_raw(mut bufs, mut open_tools, ev)
+}
+
+priv fn wf_scan_stream(stream_path: str, mut bufs: Vec<WfSpanBuf>, mut max_seq: i64, mut min_ts: i64) needs { std.sys.Fs } {
+    if stream_path.is_empty() { return }
+    let content = try { std.sys.Fs.read_text(stream_path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return }
+    let open_tools: Vec<u64> = Vec.with_capacity(8u64)
+    for raw_line in content.lines() {
+        let t = raw_line.trim()
+        if t.len() >= 2u64 && t.byte(0u64) == '{' { wf_parse_ndjson_line(t, mut bufs, mut open_tools, mut max_seq, mut min_ts) }
+    }
+}
+
+priv fn wf_has_dup_span(bufs: [WfSpanBuf], kind: str, name: str, start_ms: i64) -> bool {
+    for b in bufs {
+        if b.kind == kind && b.name == name {
+            let diff = if b.start_ms >= start_ms { b.start_ms - start_ms } else { start_ms - b.start_ms }
+            if diff <= 10i64 { return true }
+        }
+    }
+    false
+}
+
+priv fn wf_merge_db_traces(mut db: bsqlite.Database, trace_id: str, mut bufs: Vec<WfSpanBuf>, mut next_seq: i64) needs { std.sys.Fs } {
+    if trace_id.is_empty() { return }
+    let rs = match try db.query_params("SELECT ${WF_TRACE_COLS} FROM bb_trace_spans WHERE trace_id = ? ORDER BY started_ms ASC, id ASC LIMIT 200", [sql_text(trace_id)]) {
+        .Ok(r) => r
+        .Err(_) => return
+    }
+    for row in rs.rows {
+        let s = store_decode_trace(row)
+        if wf_has_dup_span(bufs.view_of(), s.kind, s.name, s.started_ms) { continue }
+        next_seq += 1i64
+        let end_t = if s.ended_ms >= s.started_ms && s.ended_ms > 0i64 { s.ended_ms } else { s.started_ms + s.duration_ms }
+        let det = wf_first_nonempty(s.error_msg, wf_first_nonempty(s.output_preview, s.input_preview))
+        bufs.push(WfSpanBuf {
+            seq: next_seq, kind: s.kind, name: s.name, status: s.status,
+            start_ms: s.started_ms, end_ms: end_t, open: false, detail: det,
+        })
+    }
+}
+
+priv fn wf_sort_spans(mut spans: Vec<WaterfallSpan>) {
+    let i = 1u64
+    while i < spans.len() {
+        let cur = spans[i].clone()
+        let j = i
+        while j > 0u64 {
+            let prev = spans[j - 1u64].clone()
+            let after = prev.offset_ms > cur.offset_ms || (prev.offset_ms == cur.offset_ms && prev.seq > cur.seq)
+            if !after { break }
+            spans[j] = prev; j -= 1u64
+        }
+        spans[j] = cur; i += 1u64
+    }
+}
+
+// 1. Per-Run Latency Waterfall Builder
+pub fn build_run_waterfall(mut db: bsqlite.Database, run_id: str, now: i64) -> Result<RunWaterfall, str> needs { std.sys.Fs } {
+    let run_opt = try { get_active_run(mut db, run_id)? } catch { e => return .Err("database error loading run: ${e}") }
+    let .Some(run) = run_opt else { return .Err("run not found") }
+
+    let bufs: Vec<WfSpanBuf> = Vec.with_capacity(64u64)
+    let max_seq = 0i64; let min_ts = 0i64
+    wf_scan_stream(run.stream_path, mut bufs, mut max_seq, mut min_ts)
+    wf_merge_db_traces(mut db, run.trace_id, mut bufs, mut max_seq)
+
+    let started = if run.started_ms > 0i64 { run.started_ms } else { min_ts }
+    let raw_end = if run.ended_ms > 0i64 { run.ended_ms } else if now > 0i64 { now } else { run.updated_ms }
+    let ended = if raw_end >= started { raw_end } else { started }
+    let total_ms = ended - started
+
+    let spans: Vec<WaterfallSpan> = Vec.with_capacity(bufs.len())
+    let tool_calls = 0i64; let tool_errors = 0i64
+    let need_sort = false; let prev_off = -1i64; let prev_seq = -1i64
+    for b in bufs {
+        let end_t = if b.open { ended } else { b.end_ms }
+        let off = if b.start_ms > started { b.start_ms - started } else { 0i64 }
+        let dur = if end_t > b.start_ms { end_t - b.start_ms } else { 0i64 }
+        if b.kind == "tool" {
+            tool_calls += 1i64
+            if wf_is_err_status(b.status) { tool_errors += 1i64 }
+        }
+        if !spans.is_empty() && (off < prev_off || (off == prev_off && b.seq < prev_seq)) { need_sort = true }
+        prev_off = off; prev_seq = b.seq
+        spans.push(WaterfallSpan {
+            seq: b.seq, kind: b.kind, name: b.name, status: b.status,
+            offset_ms: off, duration_ms: dur, share_pct: wf_share_pct(dur, total_ms),
+            detail: wf_clean_detail(b.detail),
+        })
+    }
+    if need_sort { wf_sort_spans(mut spans) }
+    .Ok(RunWaterfall {
+        run_id: run.id, agent_id: run.agent_id, thread_id: run.thread_id, status: run.status,
+        started_ms: started, ended_ms: ended, total_ms: total_ms,
+        span_count: spans.len().to_i64(), tool_calls: tool_calls, tool_errors: tool_errors, spans: spans,
+    })
+}
+
+// 2. Per-Agent & Per-Provider Usage Breakdown (Single-Scan SQL Aggregation)
+priv fn wf_acc_add(mut xs: Vec<WfBucketAcc>, mut idx_map: std.Map<str, u64>, key: str, label: str, turns: i64, in_t: i64, out_t: i64, errs: i64, dur: i64, cnt: i64) {
+    if idx_map.get_cloned_str(key) is .Some(i) {
+        xs[i].turns += turns; xs[i].input_tokens += in_t; xs[i].output_tokens += out_t
+        xs[i].total_tokens += in_t + out_t; xs[i].errors += errs; xs[i].dur_ms += dur; xs[i].count += cnt
+        return
+    }
+    idx_map.insert(key.clone(), xs.len())
+    xs.push(WfBucketAcc {
+        key: key.clone(), label: if label.is_empty() { key.clone() } else { label.clone() },
+        turns: turns, input_tokens: in_t, output_tokens: out_t, total_tokens: in_t + out_t,
+        errors: errs, dur_ms: dur, count: cnt,
+    })
+}
+
+priv fn wf_finish_buckets(acc: [WfBucketAcc], limit: i64) -> Vec<UsageBucket> {
+    let out: Vec<UsageBucket> = Vec.with_capacity(acc.len())
+    for a in acc {
+        out.push(UsageBucket {
+            key: a.key.clone(), label: a.label.clone(), turns: a.turns, input_tokens: a.input_tokens,
+            output_tokens: a.output_tokens, total_tokens: a.total_tokens, errors: a.errors,
+            avg_ms: if a.count > 0i64 { a.dur_ms / a.count } else { 0i64 },
+        })
+    }
+    let i = 1u64
+    while i < out.len() {
+        let cur = out[i].clone()
+        let j = i
+        while j > 0u64 {
+            let prev = out[j - 1u64].clone()
+            let swap = prev.total_tokens < cur.total_tokens || (prev.total_tokens == cur.total_tokens && prev.key > cur.key)
+            if !swap { break }
+            out[j] = prev; j -= 1u64
+        }
+        out[j] = cur; i += 1u64
+    }
+    let cap = limit.to_u64()
+    while out.len() > cap { let _ = try out.pop() }
+    out
+}
+
+pub fn query_usage_breakdown(mut db: bsqlite.Database, limit: i64) -> Result<UsageBreakdown, str> needs { std.sys.Fs } {
+    let lim = if limit <= 0i64 { 20i64 } else if limit > 200i64 { 200i64 } else { limit }
+    let sql = "SELECT u.agent_id, COALESCE(MAX(a.name), ''), u.provider, COALESCE(SUM(u.turns), 0), COALESCE(SUM(u.input_tokens), 0), COALESCE(SUM(u.output_tokens), 0), COALESCE(SUM(CASE WHEN u.status != 'ok' THEN 1 ELSE 0 END), 0), COALESCE(SUM(u.duration_ms), 0), COUNT(*) FROM bb_usage_events u LEFT JOIN bb_agents a ON a.id = u.agent_id GROUP BY u.agent_id, u.provider"
+    let rs = try { db.query(sql)? } catch { e => return .Err("usage breakdown query failed: ${e}") }
+    let total_turns = 0i64; let total_tokens = 0i64
+    let ag_acc: Vec<WfBucketAcc> = Vec.with_capacity(rs.rows.len()); let ag_idx: std.Map<str, u64> = std.Map.new()
+    let pr_acc: Vec<WfBucketAcc> = Vec.with_capacity(8u64); let pr_idx: std.Map<str, u64> = std.Map.new()
+    for row in rs.rows {
+        let aid = row_str(row, 0u64); let aname = row_str(row, 1u64); let prov = row_str(row, 2u64)
+        let turns = row_i64(row, 3u64); let in_t = row_i64(row, 4u64); let out_t = row_i64(row, 5u64)
+        let errs = row_i64(row, 6u64); let dur = row_i64(row, 7u64); let cnt = row_i64(row, 8u64)
+        total_turns += turns; total_tokens += in_t + out_t
+        wf_acc_add(mut ag_acc, mut ag_idx, aid, aname, turns, in_t, out_t, errs, dur, cnt)
+        wf_acc_add(mut pr_acc, mut pr_idx, prov, prov, turns, in_t, out_t, errs, dur, cnt)
+    }
+    .Ok(UsageBreakdown {
+        total_turns: total_turns, total_tokens: total_tokens,
+        by_agent: wf_finish_buckets(ag_acc.view_of(), lim),
+        by_provider: wf_finish_buckets(pr_acc.view_of(), lim),
+    })
+}
+
+// 3. Tool-Filtered & Slowest-First Trace Query
+pub fn query_traces_filtered(
+    mut db: bsqlite.Database, trace_id: str, agent_id: str, tool_filter: str, slowest: bool, limit: i64,
+) -> Vec<TraceSpan> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let lim = if limit <= 0i64 { 100i64 } else if limit > 1000i64 { 1000i64 } else { limit }
+    let conds: Vec<str> = []; let params: Vec<bsqlite.OwnedVal> = []
+    if !trace_id.trim().is_empty() { conds.push("trace_id = ?"); params.push(sql_text(trace_id.trim())) }
+    if !agent_id.trim().is_empty() { conds.push("agent_id = ?"); params.push(sql_text(agent_id.trim())) }
+    if !tool_filter.trim().is_empty() { conds.push("instr(lower(name), ?) > 0"); params.push(sql_text(std.text.ascii_lower_str(tool_filter.trim()))) }
+    params.push(sql_int(lim))
+    let where_sql = if conds.is_empty() { "" } else { " WHERE ${std.text.join(conds, " AND ")}" }
+    let order_sql = if slowest { "ORDER BY duration_ms DESC, started_ms DESC, id DESC" } else { "ORDER BY started_ms DESC, id DESC" }
+    let sql = "SELECT ${WF_TRACE_COLS} FROM bb_trace_spans${where_sql} ${order_sql} LIMIT ?" // clot-ok: compile-time literal WHERE/ORDER clauses and const column list; all values bound via params
+    let rs = db.query_params(sql, params)?
+    let out: Vec<TraceSpan> = Vec.with_capacity(rs.rows.len())
+    for row in rs.rows { out.push(store_decode_trace(row)) }
+    out
+}
+
+// 4. Coordinator HTTP & CLI Wiring Hooks
+priv fn wf_route_traces(mut db: bsqlite.Database, req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let tool = query_param(req.query, "tool").trim()
+    let slowest_raw = query_param(req.query, "slowest").trim()
+    if tool.is_empty() && slowest_raw.is_empty() { return .None }
+    let low_s = std.text.ascii_lower_str(slowest_raw)
+    let slowest = !low_s.is_empty() && low_s != "0" && low_s != "false"
+    let lim_raw = query_param(req.query, "limit").trim()
+    let lim = if !lim_raw.is_empty() { parse_i64_or(lim_raw, 200i64) }
+        else if slowest && low_s != "1" && low_s != "true" { parse_i64_or(low_s, 200i64) }
+        else { 200i64 }
+    .Some(ok_json(query_traces_filtered(mut db, query_param(req.query, "trace_id"), query_param(req.query, "agent_id"), tool, slowest, lim)?))
+}
+
+pub fn try_route_run_waterfall(
+    mut db: bsqlite.Database, req: HttpRequest,
+) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if req.method != "GET" { return .None }
+    if seg_between(req.path, "/api/runs/", "/waterfall") is .Some(rid) {
+        return match build_run_waterfall(mut db, rid, now_ms()) {
+            .Ok(wf) => .Some(ok_json(wf))
+            .Err(msg) => .Some(http_error(if msg == "run not found" { 404u16 } else { 500u16 }, msg))
+        }
+    }
+    if req.path == "/api/usage/breakdown" {
+        return match query_usage_breakdown(mut db, parse_i64_or(query_param(req.query, "limit"), 20i64)) {
+            .Ok(bd) => .Some(ok_json(bd))
+            .Err(msg) => .Some(http_error(500u16, msg))
+        }
+    }
+    if req.path == "/api/traces" { return wf_route_traces(mut db, req)? }
+    .None
+}
+
+priv fn wf_open_cli_db(db_path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    if (try { std.sys.Fs.exists(db_path)? } catch { std.sys.IoError { .. } => false }) {
+        if (try bsqlite.Database.open(db_path)) is .Ok(db) {
+            if (try { store_user_version(mut db)? } catch { _ => 0i64 }) >= STORE_SCHEMA_VERSION { return db }
+            bsqlite.Database.close(move db)
+        }
+    }
+    let db = bsqlite.Database.open_rw(db_path)?
+    let res = try init_schema(mut db)
+    if res is .Err(e) { bsqlite.Database.close(move db); fail e }
+    db
+}
+
+priv fn wf_print_waterfall(wf: RunWaterfall, json_out: bool) needs { std.sys.Stdio } {
+    if json_out { write_stdout("${std.json.encode(wf)}\n"); return }
+    write_stdout("Run ${wf.run_id} (${wf.agent_id}) status=${wf.status} total=${wf.total_ms}ms spans=${wf.span_count} tools=${wf.tool_calls} errors=${wf.tool_errors}\n")
+    for s in wf.spans {
+        let det = if s.detail.is_empty() { "" } else { "\t${s.detail}" }
+        write_stdout("  +${s.offset_ms}ms\t${s.duration_ms}ms (${s.share_pct}%)\t${s.kind}:${s.name}\t${s.status}${det}\n")
+    }
+}
+
+pub fn cmd_traces_ext(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    let db = try { wf_open_cli_db(opts.db_path)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+    defer bsqlite.Database.close(move db)
+    let run_id = flag_str(opts.rest, "--run", "").trim()
+    if !run_id.is_empty() {
+        return match build_run_waterfall(mut db, run_id, now_ms()) {
+            .Ok(wf) => { wf_print_waterfall(wf, opts.json); 0u8 }
+            .Err(msg) => { write_stderr("traces waterfall failed: ${msg}"); 1u8 }
+        }
+    }
+    let slowest_raw = flag_str(opts.rest, "--slowest", "").trim()
+    let has_slowest = !slowest_raw.is_empty() || flag_bool(opts.rest, "--slowest")
+    let lim_raw = flag_str(opts.rest, "--limit", "").trim()
+    let limit = if !lim_raw.is_empty() { parse_i64_or(lim_raw, 50i64) } else if !slowest_raw.is_empty() && !slowest_raw.starts_with("--") { parse_i64_or(slowest_raw, 50i64) } else { 50i64 }
+    let spans = try { query_traces_filtered(mut db, flag_str(opts.rest, "--trace", ""), flag_str(opts.rest, "--agent", ""), flag_str(opts.rest, "--tool", ""), has_slowest, limit)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
+    if opts.json { write_stdout("${std.json.encode(spans)}\n"); return 0u8 }
+    for s in spans { write_stdout("${s.trace_id}\t${s.agent_id}\t${s.kind}:${s.name}\t${s.status}\t${s.duration_ms}ms\n") }
+    0u8
+}

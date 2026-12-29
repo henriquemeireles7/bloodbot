@@ -524,6 +524,9 @@ pub fn default_data_dir() -> str needs { std.sys.Env } {
     if std.sys.Env.var("BLOODBOT_HOME") is .Some(v) {
         if !v.is_empty() { return v }
     }
+    if std.sys.Env.var("BLOODBOT_DATA_DIR") is .Some(v) {
+        if !v.is_empty() { return v }
+    }
     let home = default_home_dir()
     "${home}/.bloodbot"
 }

@@ -319,22 +319,8 @@ priv fn cmd_usage(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sy
     0u8
 }
 
-priv fn cmd_traces(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
-    let trace_id = flag_str(opts.rest, "--trace", "")
-    let agent_id = flag_str(opts.rest, "--agent", "")
-    let limit = parse_i64_or(flag_str(opts.rest, "--limit", "50"), 50)
-    let db = try { open_store_ro(opts.db_path)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
-    defer bsqlite.Database.close(move db)
-
-    let spans = try { list_traces(mut db, trace_id, agent_id, limit)? } catch { e => { write_stderr("db error: ${e}"); return 1u8 } }
-    if opts.json {
-        write_stdout("${std.json.encode(spans)}\n")
-    } else {
-        for s in spans {
-            write_stdout("${s.trace_id}\t${s.agent_id}\t${s.kind}:${s.name}\t${s.status}\t${std.text.show(s.duration_ms)}ms\n")
-        }
-    }
-    0u8
+priv fn cmd_traces(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    cmd_traces_ext(opts)
 }
 
 priv fn cmd_tables_list(mut db: bsqlite.Database, opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {

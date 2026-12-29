@@ -622,6 +622,19 @@ priv fn handle_data_ops_route(
     handle_ops_route(mut db, req, db_path)?
 }
 
+priv fn handle_rivals_route(
+    mut db: bsqlite.Database, req: HttpRequest, db_path: str, repo_dir: str,
+) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random } fails { bsqlite.Error } {
+    if req.method == "GET" && req.path == "/api/workspace/diff" { return .Some(ok_json(capture_run_diff_summary(repo_dir))) }
+    if try_route_run_waterfall(mut db, req)? is .Some(r) { return .Some(r) }
+    if try_route_thread_fork(mut db, req)? is .Some(r) { return .Some(r) }
+    if try_route_cli_ergonomics(mut db, req, db_path)? is .Some(r) { return .Some(r) }
+    if req.method == "GET" && req.path == "/api/traces" {
+        return .Some(ok_json(list_traces(mut db, query_param(req.query, "trace_id"), query_param(req.query, "agent_id"), srv_parse_i64_or(query_param(req.query, "limit"), 200))?))
+    }
+    .None
+}
+
 priv fn route_api_inner(
     mut db: bsqlite.Database, req: HttpRequest, db_path: str, repo_dir: str,
 ) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } fails { bsqlite.Error } {
@@ -635,9 +648,7 @@ priv fn route_api_inner(
     if req.method == "GET" && req.path == "/api/pulse" { return ok_json(build_pulse(mut db, now_ms())?) }
     if req.method == "GET" && req.path == "/api/events" { return http_sse("pulse", std.json.encode(build_pulse(mut db, now_ms())?)) }
     if req.method == "GET" && req.path == "/api/usage" { return ok_json(UsagePayload { summary: summarize_usage(mut db)?, events: list_usage(mut db, 100)? }) }
-    if req.method == "GET" && req.path == "/api/traces" {
-        return ok_json(list_traces(mut db, query_param(req.query, "trace_id"), query_param(req.query, "agent_id"), srv_parse_i64_or(query_param(req.query, "limit"), 200))?)
-    }
+    match move handle_rivals_route(mut db, req, db_path, repo_dir)? { .Some(r) => return r, .None => {} }
     match move handle_providers_with_db(mut db, req) { .Some(r) => return r, .None => {} }
     // Exact paths only (tables query/exec with params, threads/archive, channel lead): before generic thread routes.
     match move handle_openbot_tools_route(mut db, req, db_path)? { .Some(r) => return r, .None => {} }

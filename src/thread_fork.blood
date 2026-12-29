@@ -1,0 +1,406 @@
+namespace bloodbot
+
+// ---------------------------------------------------------------------------
+// Atomic Thread Forking & Run Git Diff Stat Summary
+// ---------------------------------------------------------------------------
+
+priv const TF_MAX_TITLE_BYTES: u64 = 120u64
+priv const TF_GIT_TIMEOUT_NS: u64 = 5_000_000_000u64
+priv const TF_GIT_MAX_OUT_BYTES: u64 = 512u64
+priv const TF_LINEAGE_KEY_PREFIX: str = "thread_fork:"
+priv const TF_MSG_COLS: str = "id, thread_id, agent_id, role, content, tool_calls_json, trace_id, created_ms"
+
+@derive(std.Json, Eq, Show)
+pub struct ThreadForkResult {
+    pub thread_id: str = ""
+    pub parent_thread_id: str = ""
+    pub forked_from_msg_id: str = ""
+    pub agent_id: str = ""
+    pub title: str = ""
+    pub copied_messages: i64 = 0
+    pub created_at: i64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct RunDiffSummary {
+    pub available: bool = false
+    pub files_changed: i64 = 0
+    pub insertions: i64 = 0
+    pub deletions: i64 = 0
+    pub stat_line: str = ""
+}
+
+// ---------------------------------------------------------------------------
+// Thread Forking Helpers & Core Atomic Fork
+// ---------------------------------------------------------------------------
+
+priv fn tf_u64_from_bytes(bs: [u8], off: u64) -> u64 {
+    let acc: u64 = 0u64
+    for i in 0u64..8u64 {
+        acc = (acc << 8u64) | bs[off + i].to_u64()
+    }
+    acc
+}
+
+// Single getrandom(16) syscall produces both thread_id and message ID prefix.
+priv fn tf_new_id_pair(seed: i64) -> (str, str) needs { std.sys.Random } {
+    let (r1, r2) = try {
+        let bs = std.sys.Random.bytes(16u64)?
+        (tf_u64_from_bytes(bs.view_of(), 0u64), tf_u64_from_bytes(bs.view_of(), 8u64))
+    } catch {
+        std.os.Errno { .. } => (seed.to_u64(), seed.to_u64() ^ 0x5A5A_5A5Au64)
+    }
+    let h1 = u64_to_hex((seed.to_u64() ^ r1) & 0xFFFF_FFFF_FFFFu64)
+    let h2 = u64_to_hex((seed.to_u64() ^ r2) & 0xFFFF_FFFF_FFFFu64)
+    ("th_${h1}", "msg_${h2}_")
+}
+
+priv fn tf_cap_title(s: str) -> str {
+    if s.len() <= TF_MAX_TITLE_BYTES { s } else { truncate_preview(s, TF_MAX_TITLE_BYTES) }
+}
+
+priv fn tf_clean_title(custom_title: str, parent_title: str) -> str {
+    let ct = ca_collapse_ws(custom_title)
+    if !ct.is_empty() { return tf_cap_title(ct) }
+    let pt = ca_collapse_ws(parent_title)
+    let base = if pt.is_empty() { "Fork: Thread" } else { "Fork: ${pt}" }
+    tf_cap_title(base)
+}
+
+priv fn tf_lineage_key(thread_id: str) -> str {
+    "${TF_LINEAGE_KEY_PREFIX}${thread_id}"
+}
+
+priv fn tf_save_lineage(
+    mut tx: bsqlite.Database,
+    thread_id: str,
+    lineage_json: str,
+    now: i64,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let key = tf_lineage_key(thread_id)
+    if (try set_setting(mut tx, key, lineage_json, now)).is_ok() { return }
+    ensure_settings_table(mut tx)?
+    set_setting(mut tx, key, lineage_json, now)?
+}
+
+// Single-query lookup for source thread metadata + optional cutoff message rowid.
+priv fn tf_load_source_and_cutoff(
+    mut tx: bsqlite.Database,
+    src_tid: str,
+    from_mid: str,
+) -> Result<(str, str, i64), str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if from_mid.is_empty() {
+        let rs = tx.query_params("SELECT agent_id, title FROM bb_threads WHERE id = ? LIMIT 1", [sql_text(src_tid)])?
+        if rs.rows.is_empty() { return .Err("Thread not found: ${src_tid}") }
+        return .Ok((row_str(rs.rows[0u64], 0u64), row_str(rs.rows[0u64], 1u64), -1i64))
+    }
+    let rs = tx.query_params(
+        "SELECT t.agent_id, t.title, COALESCE((SELECT m.rowid FROM bb_messages m WHERE m.id = ? AND m.thread_id = t.id LIMIT 1), -1) FROM bb_threads t WHERE t.id = ? LIMIT 1",
+        [sql_text(from_mid), sql_text(src_tid)],
+    )?
+    if rs.rows.is_empty() { return .Err("Thread not found: ${src_tid}") }
+    let cutoff = row_i64(rs.rows[0u64], 2u64)
+    if cutoff < 0i64 {
+        return .Err("Message '${from_mid}' not found in thread '${src_tid}'")
+    }
+    .Ok((row_str(rs.rows[0u64], 0u64), row_str(rs.rows[0u64], 1u64), cutoff))
+}
+
+priv fn tf_insert_forked_thread(
+    mut tx: bsqlite.Database,
+    new_tid: str,
+    agent_id: str,
+    title: str,
+    now: i64,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        sql_text(new_tid), sql_text(agent_id), sql_text(title),
+        sql_int(now), sql_int(now),
+    ]
+    let _ = tx.exec_params(
+        "INSERT INTO bb_threads (id, agent_id, title, provider_session_id, status, pinned, archived, created_ms, updated_ms) VALUES (?, ?, ?, '', 'idle', 0, 0, ?, ?)",
+        params,
+    )?
+}
+
+// Single-statement SQLite bulk copy with monotonic right-edge PK keys.
+priv fn tf_copy_messages_bulk(
+    mut tx: bsqlite.Database,
+    src_tid: str,
+    new_tid: str,
+    msg_prefix_sep: str,
+    cutoff_rowid: i64,
+) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    if cutoff_rowid >= 0i64 {
+        tx.exec_params(
+            "INSERT INTO bb_messages (${TF_MSG_COLS}) SELECT ? || (1000000000 + rowid), ?, agent_id, role, content, tool_calls_json, trace_id, created_ms FROM bb_messages WHERE thread_id = ? AND rowid <= ? ORDER BY rowid ASC",
+            [sql_text(msg_prefix_sep), sql_text(new_tid), sql_text(src_tid), sql_int(cutoff_rowid)],
+        )? // clot-ok: compile-time const column list (TF_MSG_COLS)
+    } else {
+        tx.exec_params(
+            "INSERT INTO bb_messages (${TF_MSG_COLS}) SELECT ? || (1000000000 + rowid), ?, agent_id, role, content, tool_calls_json, trace_id, created_ms FROM bb_messages WHERE thread_id = ? ORDER BY rowid ASC",
+            [sql_text(msg_prefix_sep), sql_text(new_tid), sql_text(src_tid)],
+        )? // clot-ok: compile-time const column list (TF_MSG_COLS)
+    }
+}
+
+pub fn fork_thread(
+    mut db: bsqlite.Database,
+    source_thread_id: str,
+    from_message_id: str,
+    custom_title: str,
+    now: i64,
+) -> Result<ThreadForkResult, str> needs { std.sys.Fs, std.sys.Random } {
+    let src_tid = source_thread_id.trim()
+    if src_tid.is_empty() { return .Err("source thread_id is required") }
+    let from_mid = from_message_id.trim()
+    let (new_tid, msg_prefix_sep) = tf_new_id_pair(now)
+    try {
+        db.transaction_immediate(|mut tx: bsqlite.Database| -> Result<ThreadForkResult, str> {
+            let (agent_id, parent_title, cutoff) = match tf_load_source_and_cutoff(mut tx, src_tid, from_mid)? {
+                .Ok(t) => t
+                .Err(msg) => return .Err(msg)
+            }
+            let title = tf_clean_title(custom_title, parent_title)
+            tf_insert_forked_thread(mut tx, new_tid, agent_id, title, now)?
+            let copied = tf_copy_messages_bulk(mut tx, src_tid, new_tid, msg_prefix_sep, cutoff)?
+            let res = ThreadForkResult {
+                thread_id: new_tid.clone(),
+                parent_thread_id: src_tid.clone(),
+                forked_from_msg_id: from_mid.clone(),
+                agent_id: agent_id,
+                title: title,
+                copied_messages: copied,
+                created_at: now,
+            }
+            tf_save_lineage(mut tx, new_tid, std.json.encode(res), now)?
+            .Ok(res)
+        })?
+    } catch {
+        e => .Err(bsqlite.error_text(e))
+    }
+}
+
+pub fn get_thread_fork_lineage(mut db: bsqlite.Database, thread_id: str) -> Option<ThreadForkResult> needs { std.sys.Fs } {
+    let tid = thread_id.trim()
+    if tid.is_empty() { return .None }
+    let raw = try { get_setting(mut db, tf_lineage_key(tid))? } catch { _ => return .None }
+    if raw.trim().is_empty() { return .None }
+    try { .Some(std.json.decode<ThreadForkResult>(raw)?) } catch { std.json.Bad { .. } => .None }
+}
+
+// ---------------------------------------------------------------------------
+// Git Diff Shortstat Parser & Safe Runner
+// ---------------------------------------------------------------------------
+
+priv fn tf_parse_leading_i64(seg: str) -> Option<i64> {
+    let t = seg.trim()
+    if t.is_empty() { return .None }
+    let end: u64 = 0u64
+    while end < t.len() {
+        let b = t.byte(end)
+        if b < '0' || b > '9' { break }
+        end += 1u64
+    }
+    if end == 0u64 { return .None }
+    try { .Some(std.num.parse_i64(t[0u64..end].clone())?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+}
+
+priv fn tf_first_nonempty_line(raw: str) -> str {
+    for line in raw.lines() {
+        let t = line.trim()
+        if !t.is_empty() { return t }
+    }
+    ""
+}
+
+priv fn tf_apply_shortstat_part(part: str, mut summary: RunDiffSummary) -> bool {
+    let t = part.trim()
+    let .Some(n) = tf_parse_leading_i64(t) else { return false }
+    if t.contains("file") && t.contains("changed") {
+        summary.files_changed = n
+        return true
+    }
+    if t.contains("insertion") {
+        summary.insertions = n
+        return true
+    }
+    if t.contains("deletion") {
+        summary.deletions = n
+        return true
+    }
+    false
+}
+
+pub fn parse_git_shortstat(raw: str) -> RunDiffSummary {
+    let line = tf_first_nonempty_line(raw)
+    if line.is_empty() {
+        return RunDiffSummary { available: true, files_changed: 0, insertions: 0, deletions: 0, stat_line: "" }
+    }
+    let summary = RunDiffSummary { available: false, files_changed: 0, insertions: 0, deletions: 0, stat_line: line.clone() }
+    let matched = false
+    for part in line.split(",") {
+        if tf_apply_shortstat_part(part, mut summary) { matched = true }
+    }
+    if !matched { return RunDiffSummary {} }
+    summary.available = true
+    summary
+}
+
+priv fn tf_valid_repo_dir(raw: str) -> Option<str> needs { std.sys.Fs } {
+    let d = raw.trim()
+    if d.is_empty() || d.starts_with("-") || d.len() > 512u64 { return .None }
+    if bloodkit.proc.has_path_traversal(d) || bloodkit.proc.has_shell_metachars(d) { return .None }
+    if !bloodkit.http.is_valid_header_value(d) { return .None }
+    let ok = try { std.sys.Fs.exists(d)? } catch { std.sys.IoError { .. } => false }
+    if !ok { return .None }
+    .Some(d)
+}
+
+pub fn capture_run_diff_summary(repo_dir: str) -> RunDiffSummary needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let .Some(dir) = tf_valid_repo_dir(repo_dir) else { return RunDiffSummary {} }
+    let cmd = std.sys.command("git")
+    cmd.args.push("-C")
+    cmd.args.push(dir)
+    cmd.args.push("diff")
+    cmd.args.push("--shortstat")
+    cmd.args.push("HEAD")
+    scrub_child_env(mut cmd)
+    std.sys.timeout(mut cmd, TF_GIT_TIMEOUT_NS)
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return RunDiffSummary {}
+    }
+    if !(out.status is .Code { code: 0u8 }) { return RunDiffSummary {} }
+    let (bounded, _) = bloodkit.proc.truncate_output_utf8(out.stdout.trim(), TF_GIT_MAX_OUT_BYTES)
+    let safe_out = redact_text(bounded)
+    let parsed = parse_git_shortstat(safe_out)
+    RunDiffSummary {
+        available: parsed.available,
+        files_changed: parsed.files_changed,
+        insertions: parsed.insertions,
+        deletions: parsed.deletions,
+        stat_line: redact_text(parsed.stat_line),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Coordinator Wiring Hooks: HTTP, CLI, MCP
+// ---------------------------------------------------------------------------
+
+priv fn tf_not_forked_json(tid: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("forked", false)
+    w.field_str("thread_id", tid)
+    w.end_object()
+    w.finish()
+}
+
+priv fn tf_parse_json_obj_ok(body: str) -> bool {
+    let t = body.trim()
+    if t.is_empty() { return true }
+    let raw: [u8] = t
+    let c = std.json.Cursor.new(raw)
+    try { (c.kind()? is .Object) && c.raw()?.len() == t.len() } catch { std.json.Bad { .. } => false }
+}
+
+priv fn tf_http_fork_post(
+    mut db: bsqlite.Database,
+    tid: str,
+    body: str,
+) -> HttpResponse needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !tf_parse_json_obj_ok(body) { return http_error(400u16, "Invalid JSON request body") }
+    let from_mid = json_str(body, "from_message_id", "")
+    let title = json_str(body, "title", "")
+    match fork_thread(mut db, tid, from_mid, title, now_ms()) {
+        .Ok(res) => http_json(201u16, "Created", std.json.encode(res))
+        .Err(msg) => {
+            let status = if msg.starts_with("Thread not found:") { 404u16 } else { 400u16 }
+            http_error(status, msg)
+        }
+    }
+}
+
+pub fn try_route_thread_fork(
+    mut db: bsqlite.Database,
+    req: HttpRequest,
+) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    if req.method == "POST" {
+        if seg_between(req.path, "/api/threads/", "/fork") is .Some(tid) {
+            return .Some(tf_http_fork_post(mut db, tid, req.body))
+        }
+    }
+    if req.method == "GET" {
+        if seg_between(req.path, "/api/threads/", "/lineage") is .Some(tid) {
+            return match get_thread_fork_lineage(mut db, tid) {
+                .Some(lin) => .Some(ok_json(lin))
+                .None => .Some(http_json(200u16, "OK", tf_not_forked_json(tid)))
+            }
+        }
+    }
+    .None
+}
+
+priv fn tf_cli_dry_run(tid: str, from_mid: str, title: str) -> u8 needs { std.sys.Stdio } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("dry_run", true)
+    w.field_str("parent_thread_id", tid)
+    w.field_str("forked_from_msg_id", from_mid)
+    w.field_str("title", title)
+    w.end_object()
+    write_stdout("${w.finish()}\n")
+    0u8
+}
+
+pub fn try_cli_thread_fork(
+    opts: CliOpts,
+) -> Option<u8> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    if opts.rest.len() < 2u64 || canonical_cli_cmd(opts.rest[0u64]) != "thread" || opts.rest[1u64] != "fork" {
+        return .None
+    }
+    let pos = positional_args(opts.rest, 2u64)
+    if pos.is_empty() {
+        write_stderr("usage: bloodbot thread fork <thread_id> [--from <msg_id>] [--title <title>]")
+        return .Some(2u8)
+    }
+    let tid = pos[0u64].clone()
+    let from_mid = flag_str(opts.rest, "--from", "")
+    let title = flag_str(opts.rest, "--title", "")
+    if opts.dry_run { return .Some(tf_cli_dry_run(tid, from_mid, title)) }
+    let db = try { open_ready_db(opts.db_path)? } catch { e => { return .Some(cliv4_db_err(e)) } }
+    defer bsqlite.Database.close(move db)
+    match fork_thread(mut db, tid, from_mid, title, now_ms()) {
+        .Ok(res) => {
+            if opts.json { write_stdout("${std.json.encode(res)}\n") }
+            else { write_stdout("Forked ${res.parent_thread_id} -> ${res.thread_id} (${std.text.show(res.copied_messages)} messages): ${res.title}\n") }
+            .Some(0u8)
+        }
+        .Err(msg) => {
+            write_stderr("thread fork failed: ${msg}")
+            .Some(1u8)
+        }
+    }
+}
+
+priv fn tf_mcp_arg(args_json: str, k1: str, k2: str) -> str {
+    let v = json_str(args_json, k1, "").trim()
+    if !v.is_empty() { v } else { json_str(args_json, k2, "").trim() }
+}
+
+pub fn mcp_fork_thread(
+    mut db: bsqlite.Database,
+    args_json: str,
+) -> (bool, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !tf_parse_json_obj_ok(args_json) { return (false, "invalid JSON arguments") }
+    let tid = tf_mcp_arg(args_json, "thread_id", "threadId")
+    if tid.is_empty() { return (false, "missing required argument: thread_id") }
+    let from_mid = tf_mcp_arg(args_json, "from_message_id", "fromMessageId")
+    let title = json_str(args_json, "title", "")
+    match fork_thread(mut db, tid, from_mid, title, now_ms()) {
+        .Ok(res) => (true, std.json.encode(res))
+        .Err(msg) => (false, msg)
+    }
+}

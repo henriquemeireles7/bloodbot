@@ -1,0 +1,386 @@
+namespace bloodbot
+
+// ---------------------------------------------------------------------------
+// Tests for Atomic Thread Forking & Run Git Diff Stat Summary
+// ---------------------------------------------------------------------------
+
+priv fn tft_msg(id: str, tid: str, role: str, content: str, ts: i64) -> Message {
+    Message {
+        id: id.clone(),
+        thread_id: tid.clone(),
+        agent_id: "ag_tf",
+        role: role.clone(),
+        content: content.clone(),
+        tool_calls_json: if role == "assistant" { "[{\"name\":\"read\"}]" } else { "[]" },
+        trace_id: "tr_${id}",
+        created_ms: ts,
+    }
+}
+
+priv fn tft_git_ok(dir: str, args: [str]) -> bool needs { std.sys.Env, std.sys.Process } {
+    let cmd = std.sys.command("git")
+    cmd.args.push("-C")
+    cmd.args.push(dir.clone())
+    for a in args { cmd.args.push(a.clone()) }
+    scrub_child_env(mut cmd)
+    std.sys.timeout(mut cmd, 5_000_000_000u64)
+    let out = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => return false }
+    out.status is .Code { code: 0u8 }
+}
+
+test "thread_fork: full fork copies all messages with fresh IDs, empty session_id, and records lineage" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        init_schema(mut db)?
+
+        create_thread(mut db, Thread {
+            id: "th_parent",
+            agent_id: "ag_tf",
+            title: "Original Plan",
+            provider_session_id: "claude_sess_live_999",
+            status: "active",
+            created_ms: 1000,
+            updated_ms: 2000,
+        })?
+        add_message(mut db, tft_msg("m1", "th_parent", "user", "Step one", 1001))?
+        add_message(mut db, tft_msg("m2", "th_parent", "assistant", "Done step one", 1002))?
+        add_message(mut db, tft_msg("m3", "th_parent", "user", "Step two", 1003))?
+
+        let res = match fork_thread(mut db, "th_parent", "", "", 5000) {
+            .Ok(r) => r
+            .Err(e) => { assert false; return }
+        }
+        assert !res.thread_id.is_empty() && res.thread_id != "th_parent"
+        assert res.parent_thread_id == "th_parent"
+        assert res.forked_from_msg_id == ""
+        assert res.agent_id == "ag_tf"
+        assert res.title == "Fork: Original Plan"
+        assert res.copied_messages == 3i64
+        assert res.created_at == 5000i64
+
+        // Forked thread exists with cleared provider_session_id so parent CLI session is never hijacked.
+        let .Some(forked_th) = get_thread(mut db, res.thread_id)? else { assert false; return }
+        assert forked_th.provider_session_id.is_empty()
+        assert forked_th.agent_id == "ag_tf"
+        assert forked_th.title == "Fork: Original Plan"
+        assert forked_th.status == "idle"
+
+        // Parent thread is completely untouched.
+        let .Some(parent_th) = get_thread(mut db, "th_parent")? else { assert false; return }
+        assert parent_th.provider_session_id == "claude_sess_live_999"
+        assert parent_th.title == "Original Plan"
+        let parent_msgs = list_messages(mut db, "th_parent")?
+        assert parent_msgs.len() == 3u64
+
+        // Forked messages have fresh IDs and preserve role, content, tool_calls_json, trace_id, created_ms.
+        let fork_msgs = list_messages(mut db, res.thread_id)?
+        assert fork_msgs.len() == 3u64
+        for i in 0u64..3u64 {
+            assert fork_msgs[i].id != parent_msgs[i].id
+            assert fork_msgs[i].thread_id == res.thread_id
+            assert fork_msgs[i].agent_id == parent_msgs[i].agent_id
+            assert fork_msgs[i].role == parent_msgs[i].role
+            assert fork_msgs[i].content == parent_msgs[i].content
+            assert fork_msgs[i].tool_calls_json == parent_msgs[i].tool_calls_json
+            assert fork_msgs[i].trace_id == parent_msgs[i].trace_id
+            assert fork_msgs[i].created_ms == parent_msgs[i].created_ms
+        }
+
+        // Lineage readback matches exactly; non-forked parent returns None.
+        let .Some(lin) = get_thread_fork_lineage(mut db, res.thread_id) else { assert false; return }
+        assert lin == res
+        assert get_thread_fork_lineage(mut db, "th_parent").is_none()
+    }
+}
+
+test "thread_fork: prefix fork copies up to and including from_message_id with custom title" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        init_schema(mut db)?
+
+        create_thread(mut db, Thread { id: "th_pfx", agent_id: "ag_tf", title: "Root", created_ms: 100, updated_ms: 100 })?
+        add_message(mut db, tft_msg("p1", "th_pfx", "user", "First", 101))?
+        add_message(mut db, tft_msg("p2", "th_pfx", "assistant", "Second", 102))?
+        add_message(mut db, tft_msg("p3", "th_pfx", "user", "Third", 103))?
+        add_message(mut db, tft_msg("p4", "th_pfx", "assistant", "Fourth", 104))?
+
+        let res = match fork_thread(mut db, "th_pfx", "p2", "  Alt   Branch  ", 9000) {
+            .Ok(r) => r
+            .Err(_) => { assert false; return }
+        }
+        assert res.copied_messages == 2i64
+        assert res.forked_from_msg_id == "p2"
+        assert res.title == "Alt Branch"
+
+        let msgs = list_messages(mut db, res.thread_id)?
+        assert msgs.len() == 2u64
+        assert msgs[0u64].content == "First"
+        assert msgs[1u64].content == "Second"
+        assert list_messages(mut db, "th_pfx")?.len() == 4u64
+    }
+}
+
+test "thread_fork: rejects cross-thread from_message_id, unknown message, and unknown thread atomically" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        init_schema(mut db)?
+
+        create_thread(mut db, Thread { id: "th_a", agent_id: "ag_tf", title: "Thread A", created_ms: 100, updated_ms: 100 })?
+        create_thread(mut db, Thread { id: "th_b", agent_id: "ag_tf", title: "Thread B", created_ms: 100, updated_ms: 100 })?
+        add_message(mut db, tft_msg("ma1", "th_a", "user", "In A", 101))?
+        add_message(mut db, tft_msg("mb1", "th_b", "user", "In B", 102))?
+
+        // Unknown thread rejected.
+        assert fork_thread(mut db, "th_missing", "", "", 200).is_err()
+        assert fork_thread(mut db, "   ", "", "", 200).is_err()
+
+        // Cross-thread from_message_id rejected.
+        let cross = fork_thread(mut db, "th_a", "mb1", "", 200)
+        assert cross.is_err()
+
+        // Unknown message ID rejected.
+        let unk = fork_thread(mut db, "th_a", "m_nonexistent", "", 200)
+        assert unk.is_err()
+
+        // Zero orphan threads created on rejected forks.
+        assert list_threads(mut db, "")?.len() == 2u64
+    }
+}
+
+test "thread_fork: HTTP routes POST /api/threads/:id/fork and GET /api/threads/:id/lineage" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        init_schema(mut db)?
+
+        create_thread(mut db, Thread {
+            id: "th_http",
+            agent_id: "ag_tf",
+            title: "HTTP Thread",
+            provider_session_id: "sess_http_1",
+            created_ms: 100,
+            updated_ms: 100,
+        })?
+        add_message(mut db, tft_msg("hm1", "th_http", "user", "Alpha", 101))?
+        add_message(mut db, tft_msg("hm2", "th_http", "assistant", "Beta", 102))?
+        add_message(mut db, tft_msg("hm3", "th_http", "user", "Gamma", 103))?
+
+        // Unrelated route returns None.
+        assert try_route_thread_fork(mut db, HttpRequest { method: "GET", path: "/api/threads", query: "" })?.is_none()
+
+        // Non-forked thread lineage returns 200 {"forked":false,"thread_id":tid}.
+        let .Some(r_non) = try_route_thread_fork(mut db, HttpRequest {
+            method: "GET", path: "/api/threads/th_http/lineage", query: "",
+        })? else { assert false; return }
+        assert r_non.status == 200u16
+        assert r_non.body.contains("\"forked\":false")
+        assert r_non.body.contains("\"thread_id\":\"th_http\"")
+
+        // POST /api/threads/th_http/fork returns 201 JSON ThreadForkResult.
+        let .Some(r_fork) = try_route_thread_fork(mut db, HttpRequest {
+            method: "POST",
+            path: "/api/threads/th_http/fork",
+            query: "",
+            body: "{\"from_message_id\":\"hm2\",\"title\":\"HTTP Branch\"}",
+        })? else { assert false; return }
+        assert r_fork.status == 201u16
+        let forked = std.json.decode<ThreadForkResult>(r_fork.body)?
+        assert forked.parent_thread_id == "th_http"
+        assert forked.forked_from_msg_id == "hm2"
+        assert forked.title == "HTTP Branch"
+        assert forked.copied_messages == 2i64
+
+        // GET /api/threads/<new_tid>/lineage returns 200 JSON ThreadForkResult.
+        let .Some(r_lin) = try_route_thread_fork(mut db, HttpRequest {
+            method: "GET", path: "/api/threads/${forked.thread_id}/lineage", query: "",
+        })? else { assert false; return }
+        assert r_lin.status == 200u16
+        let lin = std.json.decode<ThreadForkResult>(r_lin.body)?
+        assert lin == forked
+
+        // 404 for unknown thread, 400 for invalid message ID and invalid JSON.
+        let .Some(r_404) = try_route_thread_fork(mut db, HttpRequest {
+            method: "POST", path: "/api/threads/th_nope/fork", query: "", body: "{}",
+        })? else { assert false; return }
+        assert r_404.status == 404u16
+
+        let .Some(r_400_msg) = try_route_thread_fork(mut db, HttpRequest {
+            method: "POST", path: "/api/threads/th_http/fork", query: "", body: "{\"from_message_id\":\"bad_id\"}",
+        })? else { assert false; return }
+        assert r_400_msg.status == 400u16
+
+        let .Some(r_400_json) = try_route_thread_fork(mut db, HttpRequest {
+            method: "POST", path: "/api/threads/th_http/fork", query: "", body: "{bad json",
+        })? else { assert false; return }
+        assert r_400_json.status == 400u16
+    }
+}
+
+test "thread_fork: MCP mcp_fork_thread handles success, aliases, and validation errors" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        init_schema(mut db)?
+
+        create_thread(mut db, Thread { id: "th_mcp", agent_id: "ag_tf", title: "MCP Thread", created_ms: 100, updated_ms: 100 })?
+        add_message(mut db, tft_msg("mm1", "th_mcp", "user", "One", 101))?
+        add_message(mut db, tft_msg("mm2", "th_mcp", "assistant", "Two", 102))?
+
+        let (ok1, out1) = mcp_fork_thread(mut db, "{\"thread_id\":\"th_mcp\",\"from_message_id\":\"mm1\",\"title\":\"MCP Fork\"}")
+        assert ok1
+        let r1 = std.json.decode<ThreadForkResult>(out1)?
+        assert r1.parent_thread_id == "th_mcp"
+        assert r1.forked_from_msg_id == "mm1"
+        assert r1.copied_messages == 1i64
+        assert r1.title == "MCP Fork"
+
+        let (ok_miss, err_miss) = mcp_fork_thread(mut db, "{}")
+        assert !ok_miss && err_miss.contains("thread_id")
+
+        let (ok_bad, _) = mcp_fork_thread(mut db, "{\"thread_id\":\"th_mcp\",\"from_message_id\":\"wrong\"}")
+        assert !ok_bad
+
+        let (ok_json, _) = mcp_fork_thread(mut db, "not-json")
+        assert !ok_json
+    }
+}
+
+test "git_shortstat: parse_git_shortstat handles singular, plural, insertions-only, deletions-only, clean, and invalid" {
+    let clean = parse_git_shortstat("")
+    assert clean.available && clean.files_changed == 0 && clean.insertions == 0 && clean.deletions == 0 && clean.stat_line == ""
+
+    let ws_clean = parse_git_shortstat("   \n\t ")
+    assert ws_clean.available && ws_clean.files_changed == 0
+
+    let full = parse_git_shortstat(" 3 files changed, 42 insertions(+), 7 deletions(-)\n")
+    assert full.available && full.files_changed == 3 && full.insertions == 42 && full.deletions == 7
+    assert full.stat_line == "3 files changed, 42 insertions(+), 7 deletions(-)"
+
+    let sing = parse_git_shortstat(" 1 file changed, 1 insertion(+), 1 deletion(-)")
+    assert sing.available && sing.files_changed == 1 && sing.insertions == 1 && sing.deletions == 1
+
+    let ins_only = parse_git_shortstat(" 2 files changed, 15 insertions(+)")
+    assert ins_only.available && ins_only.files_changed == 2 && ins_only.insertions == 15 && ins_only.deletions == 0
+
+    let del_only = parse_git_shortstat(" 1 file changed, 9 deletions(-)")
+    assert del_only.available && del_only.files_changed == 1 && del_only.insertions == 0 && del_only.deletions == 9
+
+    let mode_only = parse_git_shortstat(" 1 file changed")
+    assert mode_only.available && mode_only.files_changed == 1 && mode_only.insertions == 0 && mode_only.deletions == 0
+
+    let bad = parse_git_shortstat("fatal: not a git repository (or any of the parent directories): .git")
+    assert !bad.available && bad.files_changed == 0 && bad.stat_line == ""
+}
+
+test "git_shortstat: capture_run_diff_summary works on real temp git repo and returns unavailable on non-git dir" {
+    provide { std.sys.Host } {
+        let non_git = std.r#test.TempDir.with_prefix("bb-tf-nongit")?
+        defer std.test.TempDir.close_quiet(move non_git)
+        let ng = capture_run_diff_summary(non_git.path())
+        assert !ng.available && ng.files_changed == 0
+
+        assert !capture_run_diff_summary("").available
+        assert !capture_run_diff_summary("-evil").available
+
+        let repo = std.r#test.TempDir.with_prefix("bb-tf-git")?
+        defer std.test.TempDir.close_quiet(move repo)
+        let rdir = repo.path()
+        assert tft_git_ok(rdir, ["init", "-q"])
+        assert tft_git_ok(rdir, ["config", "user.email", "test@bloodbot.local"])
+        assert tft_git_ok(rdir, ["config", "user.name", "BloodBot Test"])
+        let fpath = "${rdir}/hello.txt"
+        std.sys.Fs.write(fpath, std.bytes.of_str("line1\nline2\nline3\n"))?
+        assert tft_git_ok(rdir, ["add", "hello.txt"])
+        assert tft_git_ok(rdir, ["commit", "-q", "-m", "init"])
+
+        // Clean working tree -> available=true, 0 changes.
+        let s_clean = capture_run_diff_summary(rdir)
+        assert s_clean.available && s_clean.files_changed == 0 && s_clean.insertions == 0 && s_clean.deletions == 0
+
+        // Modify file: delete line2, add two lines -> 1 file changed, 2 insertions(+), 1 deletion(-).
+        std.sys.Fs.write(fpath, std.bytes.of_str("line1\nline2_new\nline2_extra\nline3\n"))?
+        let s_dirty = capture_run_diff_summary(rdir)
+        assert s_dirty.available
+        assert s_dirty.files_changed == 1i64
+        assert s_dirty.insertions == 2i64
+        assert s_dirty.deletions == 1i64
+        assert s_dirty.stat_line.contains("1 file changed")
+    }
+}
+
+test "thread_fork: CLI try_cli_thread_fork handles fork, flags, dry-run, and non-matching subcommands" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bb-tf-cli")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db_path = "${dir.path()}/cli.db"
+        {
+            let db = open_store(db_path)?
+            defer bsqlite.Database.close(move db)
+            create_thread(mut db, Thread { id: "th_cli", agent_id: "ag_tf", title: "CLI Thread", created_ms: 100, updated_ms: 100 })?
+            add_message(mut db, tft_msg("cm1", "th_cli", "user", "First", 101))?
+            add_message(mut db, tft_msg("cm2", "th_cli", "assistant", "Second", 102))?
+        }
+
+        // Unrelated command returns None.
+        let other_opts = CliOpts { db_path: db_path.clone(), json: false, dry_run: false, host: "127.0.0.1", port: 7777u16, repo_dir: ".", rest: ["thread", "list"] }
+        assert try_cli_thread_fork(other_opts).is_none()
+
+        // Missing thread_id returns exit code 2.
+        let bad_opts = CliOpts { db_path: db_path.clone(), json: false, dry_run: false, host: "127.0.0.1", port: 7777u16, repo_dir: ".", rest: ["thread", "fork"] }
+        assert try_cli_thread_fork(bad_opts) == .Some(2u8)
+
+        // Dry run succeeds without writing a new thread.
+        let dry_opts = CliOpts { db_path: db_path.clone(), json: true, dry_run: true, host: "127.0.0.1", port: 7777u16, repo_dir: ".", rest: ["thread", "fork", "th_cli", "--from", "cm1", "--title", "Dry Fork"] }
+        assert try_cli_thread_fork(dry_opts) == .Some(0u8)
+
+        // Real CLI fork creates the forked thread in DB.
+        let ok_opts = CliOpts { db_path: db_path.clone(), json: true, dry_run: false, host: "127.0.0.1", port: 7777u16, repo_dir: ".", rest: ["thread", "fork", "th_cli", "--from", "cm1", "--title", "CLI Fork"] }
+        assert try_cli_thread_fork(ok_opts) == .Some(0u8)
+
+        let db2 = open_store(db_path)?
+        defer bsqlite.Database.close(move db2)
+        let threads = list_threads(mut db2, "")?
+        assert threads.len() == 2u64
+        let found_fork = false
+        for t in threads {
+            if t.id != "th_cli" {
+                assert t.title == "CLI Fork"
+                assert t.provider_session_id.is_empty()
+                assert list_messages(mut db2, t.id)?.len() == 1u64
+                assert get_thread_fork_lineage(mut db2, t.id).is_some()
+                found_fork = true
+            }
+        }
+        assert found_fork
+    }
+}
+
+test "thread_fork: repeated forks produce unique IDs, cap long titles, and stay FTS-searchable" {
+    provide { std.sys.Host } {
+        let db = open_memory_store()?
+        defer bsqlite.Database.close(move db)
+        init_schema(mut db)?
+
+        let long_title = "Very long engineering thread title that exceeds one hundred and twenty characters so we can confirm the forked title is capped cleanly without overflowing"
+        create_thread(mut db, Thread { id: "th_rep", agent_id: "ag_tf", title: long_title, created_ms: 100, updated_ms: 100 })?
+        add_message(mut db, tft_msg("rm1", "th_rep", "user", "unique_fork_fts_token_alpha", 101))?
+        add_message(mut db, tft_msg("rm2", "th_rep", "assistant", "second reply", 102))?
+
+        let f1 = match fork_thread(mut db, "th_rep", "", "", 1000) { .Ok(r) => r, .Err(_) => { assert false; return } }
+        let f2 = match fork_thread(mut db, "th_rep", "", "", 1000) { .Ok(r) => r, .Err(_) => { assert false; return } }
+        assert f1.thread_id != f2.thread_id
+        assert f1.title.starts_with("Fork: ") && f1.title.len() <= 123u64
+
+        let m1 = list_messages(mut db, f1.thread_id)?
+        let m2 = list_messages(mut db, f2.thread_id)?
+        assert m1.len() == 2u64 && m2.len() == 2u64
+        assert m1[0u64].id != m2[0u64].id && m1[0u64].id != "rm1"
+
+        // FTS5 index stays synchronized with bulk-copied messages (1 original + 2 forks = 3 hits).
+        let hits = search_messages(mut db, "unique_fork_fts_token_alpha", 10i64)?
+        assert hits.len() == 3u64
+    }
+}

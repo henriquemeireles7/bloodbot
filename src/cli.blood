@@ -200,6 +200,7 @@ COMMANDS:
   help                                  Show this help
   init [--template <name>]              Initialize DB, optional team template, and mcp-config.json
   doctor                                Inspect Claude/Codex/Gemini, blood-browser, clot, skills, DB
+  status                                Fast fleet diagnostics (DB/WAL size, agents, runs, approvals, waits)
   serve [--host H] [--port P]           Start Mission Control HTTP/SSE server
   auth-hash [password] [--salt HEX]     Generate BLOODBOT_PASSWORD_HASH (sha256$$<salt>$$<hash>)
   open [--window]                       Start BloodBot if needed and open Mission Control
@@ -208,17 +209,17 @@ COMMANDS:
                                         Manage BloodBot.app (macOS) or app-menu entry (Linux)
   update [--check]                      Install the latest release (checks SHA256SUMS, restarts the service)
   agent list|add|show|pause|resume|delete
-  thread list|new|show|search|pin|unpin|archive|rename
+  thread list|new|show|search|fork|pin|unpin|archive|rename
   chat <agent> <prompt> [--thread ID]   Run a live agent turn with skills + MCP tools
   spawn <agent> <prompt> [--role R] [--parent ID] [--thread ID]
   runs list|show|stream|stop|steer      Inspect and control background subagent runs
   board|jobs open|claim|next|done|list|show|search|tree|pulse|outcome|gate
   usage [--limit N]                     Show token/turn usage summary & recent events
-  traces [--trace ID] [--agent ID] [--limit N]
+  traces [--trace ID] [--agent ID] [--tool NAME] [--run ID] [--slowest N] [--limit N]
   tables list|query|exec|delete         Inspect or run SQL on user data tables
   memories list|add|search|delete       Manage persistent agent memories
   skills list|show                      Discover and inspect SKILL.md files
-  routines list|add|run-due             Manage scheduled routines
+  routines list|add|run-due|simulate    Manage or dry-run scheduled routines
   approvals list|approve|deny           Review human-in-the-loop approvals
   mailbox list|send|read                Inter-agent mailbox messages
   channel list|create|post|history      Shared multi-agent group channels
@@ -666,7 +667,7 @@ priv fn run_cli_command(cmd: str, opts: CliOpts) -> Option<u8> needs { std.sys.F
         "app" => .Some(cmd_app(opts))
         "update" => .Some(cmd_update(opts))
         "agent" => .Some(cmd_agent(opts))
-        "thread" => .Some(cmd_thread(opts))
+        "thread" => .Some(match try_cli_thread_fork(opts) { .Some(c) => c, .None => cmd_thread(opts) })
         "chat" => .Some(cmd_chat(opts))
         "board" => .Some(cmd_board(opts))
         "jobs" => .Some(cmd_board(opts))
@@ -695,12 +696,12 @@ pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio
         print_help()
         return 0u8
     }
-    let cmd = opts.rest[0u64].clone()
-    if cmd == "help" || cmd == "--help" || cmd == "-h" {
+    let raw_cmd = opts.rest[0u64].clone()
+    if raw_cmd == "help" || raw_cmd == "--help" || raw_cmd == "-h" {
         print_help()
         return 0u8
     }
-    if cmd == "version" || cmd == "--version" || cmd == "-V" {
+    if raw_cmd == "version" || raw_cmd == "--version" || raw_cmd == "-V" {
         if opts.json {
             write_stdout("{\"name\":\"bloodbot\",\"version\":\"${VERSION}\"}\n")
         } else {
@@ -708,9 +709,12 @@ pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio
         }
         return 0u8
     }
+    let cmd = canonical_cli_cmd(raw_cmd)
+    if try_cli_ergonomics(cmd, opts) is .Some(code) { return code }
     if run_cli_command(cmd, opts) is .Some(code) { return code }
     if cmd_v04_dispatch(cmd, opts) is .Some(code) { return code }
 
-    write_stderr("unknown command: ${cmd} (run `bloodbot help`)")
+    let msg = format_unknown_cmd_error(raw_cmd, opts.json)
+    if opts.json { write_stdout("${msg}\n") } else { write_stderr(msg) }
     2u8
 }

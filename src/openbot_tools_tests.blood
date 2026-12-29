@@ -314,13 +314,16 @@ test "openbot_tools compat archive_threads read_agent update_profile and aliases
         let dl = obt_test_compat(mut db, "list_tables", "{}", 463i64)
         assert dl is .Some((true, dlb)) && dlb.contains("\"rowCount\":1") && dlb.contains("\"name\":\"notes\"")
 
-        // Tool spec schemas parse cleanly for MCP catalog registration.
+        // Tool spec schemas parse cleanly for MCP catalog registration (7 prior + fork_thread).
         let specs: Vec<ToolSpec> = []
         obt_push_tool_specs(mut specs)
-        assert specs.len() == 7u64
+        assert specs.len() == 8u64
+        let saw_fork = false
         for sp in specs {
+            if sp.name == "fork_thread" { saw_fork = true }
             let _parsed = mcp.Schema.parse(sp.schema)?
         }
+        assert saw_fork
     }
 }
 
