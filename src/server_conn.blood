@@ -1,9 +1,8 @@
 namespace bloodbot
 
-// Non-blocking incremental HTTP/1.1 connection reader for the single-threaded
-// Poll loop. Each socket keeps its own ConnReadBuf so partial headers or
-// partial POST bodies park in std.sys.Poller on WouldBlock without blocking
-// healthy clients (zero std.time.sleep in the event loop).
+// TEMP(bloodbot:cl-c322): legacy non-blocking incremental HTTP/1.1 connection reader,
+// reachable only when BLOODBOT_POLL_LEGACY=1 is set (and unit tests).
+// Remove after one release on bloodkit.http.
 
 priv const CONN_READ_MAX_CHUNKS: i64 = 8i64
 

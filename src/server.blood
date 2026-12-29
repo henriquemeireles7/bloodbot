@@ -723,10 +723,9 @@ pub fn start_http_server(
         return 2u8
     }
     let db = try { open_store_retry(db_path)? } catch { e => { write_stderr("bloodbot: failed to open database ${db_path}: ${e}"); return 1u8 } }
-    defer bsqlite.Database.close(move db)
     let listener = try {
         std.sys.Net.listen(std.sys.SocketAddr.V4 { ip: parse_ipv4(host), port: port }, std.sys.ListenOptions {})?
-    } catch { std.sys.IoError { path, .. } => { write_stderr("bloodbot: failed to listen on ${host}:${port} (${path})"); return 1u8 } }
+    } catch { std.sys.IoError { path, .. } => { bsqlite.Database.close(move db); write_stderr("bloodbot: failed to listen on ${host}:${port} (${path})"); return 1u8 } }
     defer std.sys.Net.close_quiet(move listener)
 
     // A fresh server ends any drain the previous one started; queued runs resume on the next tick.
@@ -745,9 +744,10 @@ pub fn start_http_server(
     let display_host = if host.trim().is_empty() { "127.0.0.1" } else { host.trim() }
     write_stdout("BloodBot v${VERSION} Mission Control listening on http://${display_host}:${port}\n")
 
-    // Poll every socket at once; the plain blocking loop below is only the
-    // fallback for a system without readiness polling.
-    let polled = provide { std.sys.Poll.Live } { serve_poll_loop(mut db, mut cache, listener, db_path, repo_dir) }
+    // Poll every socket at once via bloodkit.http (or legacy with BLOODBOT_POLL_LEGACY=1);
+    // the plain blocking loop below is only the fallback for a system without readiness polling.
+    let (polled, db) = provide { std.sys.Poll.Live } { serve_poll_loop_dispatch(move db, mut cache, listener, db_path, repo_dir) }
+    defer bsqlite.Database.close(move db)
     let running = !polled
     while running {
         let accepted: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch {

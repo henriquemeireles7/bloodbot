@@ -176,8 +176,246 @@ priv fn serve_event(
     true
 }
 
-/// The accept loop. Returns false when the listener itself is gone.
-priv fn serve_poll_loop(
+// TEMP(bloodbot:cl-c322): one-release escape hatch to revert Mission Control
+// to the legacy local poll loop when BLOODBOT_POLL_LEGACY=1 is set.
+pub fn poll_legacy_requested() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var("BLOODBOT_POLL_LEGACY") {
+        .Some(v) => v.trim() == "1"
+        .None => false
+    }
+}
+
+priv const SRV_DEFAULT_CSP: str = "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'" // clot-ok: Mission Control SPA uses escaped inline handlers on localhost
+priv const SRV_SANDBOX_CSP: str = "default-src 'none'; sandbox"
+
+priv struct PollServeCtx {
+    cache: ServerCache
+    db_path: str
+    repo_dir: str
+}
+
+priv fn srv_kit_config(cache: ServerCache) -> bloodkit.http.ServerConfig {
+    bloodkit.http.ServerConfig {
+        bind_host: cache.bind_host.clone(),
+        port: cache.port,
+        api_token: cache.auth_cfg.api_token.clone(),
+        extra_hosts: cache.extra_hosts.clone(),
+        max_header_bytes: MAX_HTTP_HEADER_BYTES,
+        max_body_bytes: MAX_HTTP_BODY_BYTES,
+        read_timeout_ms: HTTP_READ_TIMEOUT_MS,
+        idle_timeout_ms: IDLE_CONN_MAX_MS,
+        idle_conn_cap: IDLE_CONN_CAP,
+        max_keepalive_requests: 1000u64,
+    }
+}
+
+priv fn kit_head_to_bb_req(head: bloodkit.http.HttpHead, need_auth: bool) -> HttpRequest {
+    HttpRequest {
+        method: head.method.clone(),
+        path: head.path.clone(),
+        query: "",
+        auth_header: if need_auth { head.auth_header.clone() } else { "" },
+        host_header: head.host.clone(),
+        origin_header: head.origin.clone(),
+        referer_header: head.referer.clone(),
+        fetch_site: head.fetch_site.clone(),
+        cookie_header: if need_auth { head.cookie_header.clone() } else { "" },
+        keep_alive: head.keep_alive,
+        content_length: head.content_length,
+    }
+}
+
+priv fn fast_accepts_gzip(val: str) -> bool {
+    let bs: [u8] = val
+    if bs.len == 0u64 { return false }
+    let has_semi = false
+    for b in bs {
+        if b == ';' { has_semi = true; break }
+    }
+    if has_semi { return accepts_gzip(ascii_lower_str(val)) }
+    let pos: u64 = 0u64
+    while pos < bs.len {
+        let comma = hdr_find_byte(bs, pos, bs.len, ',')
+        let (ts, te) = hdr_trim_ws(bs, pos, comma)
+        if (te - ts == 4u64 && hdr_eq_ci(bs, ts, te, "gzip")) || (te - ts == 1u64 && bs[ts] == '*') {
+            return true
+        }
+        pos = if comma < bs.len { comma + 1u64 } else { bs.len }
+    }
+    false
+}
+
+priv fn kit_apply_extra_header(mut req: HttpRequest, move h: bloodkit.http.HttpHeader) {
+    let nb: [u8] = h.name
+    let n = nb.len
+    if n == 13u64 {
+        if hdr_eq_ci(nb, 0u64, n, "if-none-match") { req.if_none_match = move h.value; return }
+        if hdr_eq_ci(nb, 0u64, n, "last-event-id") { req.last_event_id = move h.value }
+        return
+    }
+    if n == 15u64 {
+        if hdr_eq_ci(nb, 0u64, n, "accept-encoding") { req.accept_gzip = fast_accepts_gzip(h.value); return }
+        if hdr_eq_ci(nb, 0u64, n, "x-forwarded-for") { req.forwarded_for = move h.value }
+        return
+    }
+    if n == 16u64 {
+        if hdr_eq_ci(nb, 0u64, n, "x-webhook-secret") { req.webhook_secret = move h.value }
+        return
+    }
+    if n == 17u64 {
+        if hdr_eq_ci(nb, 0u64, n, "x-forwarded-proto") { req.forwarded_proto = ascii_lower_str(h.value) }
+        return
+    }
+    if n == 20u64 {
+        if hdr_eq_ci(nb, 0u64, n, "x-freewill-signature") { req.freewill_sig = move h.value; return }
+        if hdr_eq_ci(nb, 0u64, n, "x-bloodbot-signature") { req.webhook_sig = move h.value }
+    }
+}
+
+priv fn kit_req_to_bb_req(move r: bloodkit.http.HttpRequest) -> HttpRequest {
+    let headers = move r.headers
+    let out = HttpRequest {
+        method: move r.method,
+        path: move r.path,
+        query: move r.query,
+        auth_header: move r.auth_header,
+        host_header: move r.host,
+        origin_header: move r.origin,
+        referer_header: move r.referer,
+        fetch_site: move r.fetch_site,
+        cookie_header: move r.cookie_header,
+        keep_alive: r.keep_alive,
+        content_length: r.content_length,
+        body: move r.body,
+    }
+    for h in move headers {
+        kit_apply_extra_header(mut out, move h)
+    }
+    out
+}
+
+priv fn is_kit_emitted_sec_header(name_lo: str) -> bool {
+    name_lo == "x-content-type-options"
+        || name_lo == "x-frame-options"
+        || name_lo == "referrer-policy"
+}
+
+priv fn bb_parse_extra_headers(raw: str, custom_sec: bool, mut extra: Vec<bloodkit.http.HttpHeader>) -> str {
+    let custom_csp = ""
+    for raw_line in raw.lines() {
+        let line = raw_line.trim()
+        if line.is_empty() { continue }
+        let colon_opt: Option<u64> = try { .Some(line.find(":")?) } catch { std.NotFound { .. } => .None }
+        let .Some(colon) = colon_opt else { continue }
+        let name = line[0u64..colon].trim()
+        let val = line[(colon + 1u64)..line.len()].trim()
+        if name.is_empty() { continue }
+        let name_lo = ascii_lower_str(name)
+        if custom_sec && name_lo == "content-security-policy" {
+            custom_csp = val
+            continue
+        }
+        if is_kit_emitted_sec_header(name_lo) { continue }
+        extra.push(bloodkit.http.HttpHeader { name: name, value: val })
+    }
+    custom_csp
+}
+
+priv fn bb_to_kit_resp(move res: HttpResponse) -> bloodkit.http.HttpResponse {
+    if res.etag.is_empty() && res.extra_headers.is_empty() && res.body_bytes.is_empty() && !res.sandbox_csp && !res.custom_sec {
+        let cache = if res.cache.is_empty() { "no-cache" } else { move res.cache }
+        return bloodkit.http.HttpResponse {
+            status: res.status,
+            status_text: move res.status_text,
+            content_type: move res.content_type,
+            body: move res.body,
+            cache_control: move cache,
+            is_sse: res.is_sse,
+            csp: SRV_DEFAULT_CSP,
+        }
+    }
+    let extra: Vec<bloodkit.http.HttpHeader> = []
+    if !res.etag.is_empty() {
+        extra.push(bloodkit.http.HttpHeader { name: "ETag", value: res.etag })
+    }
+    let csp = if !res.extra_headers.is_empty() {
+        bb_parse_extra_headers(res.extra_headers, res.custom_sec, mut extra)
+    } else {
+        ""
+    }
+    if csp.is_empty() {
+        csp = if res.sandbox_csp { SRV_SANDBOX_CSP } else { SRV_DEFAULT_CSP }
+    }
+    let body_bytes: Option<std.bytes.Bytes> = if !res.body_bytes.is_empty() {
+        let bs = std.bytes.Bytes.with_capacity(res.body_bytes.len())
+        bs.push_bytes(res.body_bytes.view_of())
+        .Some(move bs)
+    } else {
+        .None
+    }
+    let body = if body_bytes.is_some() { "" } else { move res.body }
+    let cache = if res.cache.is_empty() { "no-cache" } else { move res.cache }
+    bloodkit.http.HttpResponse {
+        status: res.status,
+        status_text: move res.status_text,
+        content_type: move res.content_type,
+        body: move body,
+        body_bytes: move body_bytes,
+        cache_control: move cache,
+        extra_headers: move extra,
+        is_sse: res.is_sse,
+        csp: move csp,
+    }
+}
+
+priv fn srv_head_guard(ctx: PollServeCtx, head: bloodkit.http.HttpHead) -> bloodkit.http.HeadDecision needs { std.sys.Clock, std.sys.Env } {
+    let pre = kit_head_to_bb_req(head, srv_cache_auth_on(ctx.cache))
+    match move srv_guard(pre, ctx.cache) {
+        .Some(denied) => .Reject(bb_to_kit_resp(move denied))
+        .None => .Allow
+    }
+}
+
+priv fn serve_poll_loop_kit_with_cfg(
+    move db: bsqlite.Database, mut ctx: PollServeCtx, listener: std.os.Fd, cfg: bloodkit.http.ServerConfig, max_requests: u64,
+) -> (bsqlite.Database, bloodkit.http.ServeStats) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Poll } {
+    let db_mu = std.sync.Mutex.new(move db)
+    let stats = bloodkit.http.serve_poll_loop_ctx_guarded_bounded(
+        listener,
+        cfg,
+        max_requests,
+        mut ctx,
+        |c, head| srv_head_guard(c, head),
+        |mut c, move req| {
+            let bb_req = kit_req_to_bb_req(move req)
+            let out = db_mu.with { mut d => srv_respond(mut d, mut c.cache, bb_req, c.db_path, c.repo_dir, true) }
+            bb_to_kit_resp(move out)
+        },
+        |mut c| {
+            db_mu.with { mut d => routine_tick_at(mut d, mut c.cache, c.db_path, now_ms()) }
+        },
+        ROUTINE_TICK_MS,
+    )
+    (std.sync.Mutex.into_inner(move db_mu), stats)
+}
+
+/// Primary Mission Control poll loop backed by `bloodkit.http` (or legacy when `BLOODBOT_POLL_LEGACY=1`).
+priv fn serve_poll_loop_dispatch(
+    move db: bsqlite.Database, mut cache: ServerCache, listener: std.os.Fd, db_path: str, repo_dir: str,
+) -> (bool, bsqlite.Database) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Poll } {
+    if poll_legacy_requested() {
+        let ok = serve_poll_loop_legacy(mut db, mut cache, listener, db_path, repo_dir)
+        return (ok, move db)
+    }
+    let cfg = srv_kit_config(cache)
+    let ctx = PollServeCtx { cache: move cache, db_path: db_path.clone(), repo_dir: repo_dir.clone() }
+    let (db_out, _stats) = serve_poll_loop_kit_with_cfg(move db, mut ctx, listener, cfg, 0u64)
+    cache = move ctx.cache
+    (true, move db_out)
+}
+
+// TEMP(bloodbot:cl-c322): legacy local poll loop kept for one release behind BLOODBOT_POLL_LEGACY=1.
+priv fn serve_poll_loop_legacy(
     mut db: bsqlite.Database, mut cache: ServerCache, listener: std.os.Fd, db_path: str, repo_dir: str,
 ) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Poll } {
     let .Some(p) = open_listener_poller(listener) else { return false }

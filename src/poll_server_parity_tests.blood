@@ -1,0 +1,482 @@
+namespace bloodbot
+
+// Parity & regression suite for cl-cfca: Mission Control over
+// `bloodkit.http.serve_poll_loop_ctx_guarded_bounded` vs `BLOODBOT_POLL_LEGACY=1`.
+
+priv layer PollLegacyEnv(val: str): std.sys.Env needs { std.sys.Env } {
+    fn var(name: str) -> Option<str> {
+        if name == "BLOODBOT_POLL_LEGACY" { .Some(val.clone()) } else { std.sys.Env.var(name) }
+    }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> {
+        if name == "BLOODBOT_POLL_LEGACY" {
+            .Some(std.bytes.Bytes.from_vec(std.bytes.of_str(val)))
+        } else {
+            std.sys.Env.var_bytes(name)
+        }
+    }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { std.sys.Env.vars_bytes() }
+    fn arg(i: u64) -> Option<str> { std.sys.Env.arg(i) }
+    fn arg0_bytes() -> Option<std.bytes.Bytes> { std.sys.Env.arg0_bytes() }
+    fn arg_bytes(i: u64) -> Option<std.bytes.Bytes> { std.sys.Env.arg_bytes(i) }
+    fn hostname() -> str fails { std.sys.IoError } { std.sys.Env.hostname()? }
+}
+
+priv fn psp_connect(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.connect(
+        std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: port },
+        .Some(std.os.Timespec { sec: 3, nsec: 0 }),
+    )?
+}
+
+priv fn psp_send_str(fd: std.os.Fd, text: str) needs { std.sys.Net } {
+    let raw: [u8] = text
+    let _ = try std.sys.Net.send(fd, raw)
+}
+
+priv fn psp_recv_all_bytes(fd: std.os.Fd) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Clock } {
+    let _nb = try std.sys.Net.set_nonblocking(fd, true)
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    let deadline = now_ms() + 3_000i64
+    loop {
+        if comp_recv_chunk_deadline(fd, mut buf, 16_384u64, deadline) <= 0i64 { break }
+    }
+    buf
+}
+
+priv fn psp_recv_all(fd: std.os.Fd) -> str needs { std.sys.Net, std.sys.Clock } {
+    let buf = psp_recv_all_bytes(fd)
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+priv fn psp_recv_until(fd: std.os.Fd, needle: str, timeout_ms: i64) -> str needs { std.sys.Net, std.sys.Clock } {
+    let _nb = try std.sys.Net.set_nonblocking(fd, true)
+    let buf = std.bytes.Bytes.with_capacity(1024u64)
+    let deadline = now_ms() + timeout_ms
+    loop {
+        let cur = std.text.from_utf8_lossy(buf.view_of())
+        if cur.contains(needle) { return cur }
+        let n = comp_recv_chunk_deadline(fd, mut buf, 4096u64, deadline)
+        if n <= 0i64 { return std.text.from_utf8_lossy(buf.view_of()) }
+    }
+    ""
+}
+
+priv fn psp_parse_cl(hdr: str) -> u64 {
+    for raw_line in hdr.lines() {
+        let line = raw_line.trim()
+        let colon_opt: Option<u64> = try { .Some(line.find(":")?) } catch { std.NotFound { .. } => .None }
+        if colon_opt is .Some(c) {
+            if ascii_lower_str(line[0u64..c].trim()) == "content-length" {
+                return try { std.num.parse_u64(line[(c + 1u64)..line.len()].trim())? } catch { _ => 0u64 }
+            }
+        }
+    }
+    0u64
+}
+
+priv fn psp_take_one_resp(mut carry: std.bytes.Bytes) -> Option<(str, Vec<u8>)> {
+    let view = carry.view_of()
+    let .Some(sep) = find_crlf_crlf(view) else { return .None }
+    let hdr = std.text.from_utf8_lossy(view[0u64..sep])
+    let clen = psp_parse_cl(hdr)
+    let body_start = sep + 4u64
+    let total = body_start + clen
+    if view.len() < total { return .None }
+    let body = Vec.with_capacity<u8>(clen)
+    for i in body_start..total { body.push(view[i]) }
+    let rem = view.len() - total
+    let next = std.bytes.Bytes.with_capacity(rem)
+    if rem > 0u64 { next.push_bytes(view[total..view.len()]) }
+    carry = move next
+    .Some((hdr, move body))
+}
+
+priv fn psp_recv_one_resp(fd: std.os.Fd, mut carry: std.bytes.Bytes) -> (str, Vec<u8>) needs { std.sys.Net, std.sys.Clock } {
+    let _nb = try std.sys.Net.set_nonblocking(fd, true)
+    let deadline = now_ms() + 3_000i64
+    loop {
+        if psp_take_one_resp(mut carry) is .Some(pair) { return pair }
+        if comp_recv_chunk_deadline(fd, mut carry, 16_384u64, deadline) <= 0i64 { break }
+    }
+    ("", [])
+}
+
+priv fn psp_make_cache(port: u16, password: str, move assets: Vec<StaticAsset>) -> ServerCache needs { std.sys.Env, std.sys.Clock } {
+    let auth_cfg = if password.is_empty() { RemoteAuthConfig {} } else { RemoteAuthConfig { password: password.clone() } }
+    let cache = ServerCache {
+        port: port,
+        bind_host: "127.0.0.1",
+        self_bin: "",
+        api_tok: "",
+        extra_hosts: "",
+        auth_cfg: auth_cfg,
+        assets: move assets,
+        ui_tag_json: "{\"ui\":\"test\"}",
+        last_routine_check_ms: now_ms(),
+    }
+    srv_init_cache(mut cache)
+    cache
+}
+
+test "poll_server_parity: legacy switch, header mapping, binary/gzip/ETag/Set-Cookie/CSP/SSE adapter" {
+    provide { std.sys.Host } {
+        provide { PollLegacyEnv("1") } { assert poll_legacy_requested() }
+        provide { PollLegacyEnv("0") } { assert !poll_legacy_requested() }
+        provide { PollLegacyEnv("") } { assert !poll_legacy_requested() }
+
+        // Request adapter preserves every Mission Control header
+        let kit_req = bloodkit.http.HttpRequest {
+            method: "POST",
+            path: "/api/webhooks/demo",
+            query: "a=1",
+            host: "127.0.0.1:7777",
+            origin: "http://127.0.0.1:7777",
+            referer: "http://127.0.0.1:7777/",
+            fetch_site: "same-origin",
+            auth_header: "Bearer tok123",
+            cookie_header: "bb_session=abc",
+            content_length: 4u64,
+            keep_alive: true,
+            headers: [
+                bloodkit.http.HttpHeader { name: "If-None-Match", value: "\"v1\"" },
+                bloodkit.http.HttpHeader { name: "Last-Event-ID", value: "ev-42" },
+                bloodkit.http.HttpHeader { name: "X-Freewill-Signature", value: "fw-sig" },
+                bloodkit.http.HttpHeader { name: "X-Webhook-Secret", value: "wh-sec" },
+                bloodkit.http.HttpHeader { name: "X-BloodBot-Signature", value: "bb-sig" },
+                bloodkit.http.HttpHeader { name: "X-Forwarded-Proto", value: "HTTPS" },
+                bloodkit.http.HttpHeader { name: "X-Forwarded-For", value: "100.64.0.9" },
+                bloodkit.http.HttpHeader { name: "Accept-Encoding", value: "br, GZIP" },
+            ],
+            body: "ping",
+        }
+        let bb = kit_req_to_bb_req(move kit_req)
+        assert bb.method == "POST" && bb.path == "/api/webhooks/demo" && bb.query == "a=1"
+        assert bb.host_header == "127.0.0.1:7777" && bb.origin_header == "http://127.0.0.1:7777"
+        assert bb.referer_header == "http://127.0.0.1:7777/" && bb.fetch_site == "same-origin"
+        assert bb.auth_header == "Bearer tok123" && bb.cookie_header == "bb_session=abc"
+        assert bb.if_none_match == "\"v1\"" && bb.last_event_id == "ev-42"
+        assert bb.freewill_sig == "fw-sig" && bb.webhook_secret == "wh-sec" && bb.webhook_sig == "bb-sig"
+        assert bb.forwarded_proto == "https" && bb.forwarded_for == "100.64.0.9"
+        assert bb.accept_gzip && bb.keep_alive && bb.content_length == 4u64 && bb.body == "ping"
+
+        // Default SEC_HEADERS CSP
+        let def_wire = bloodkit.http.encode_response(bb_to_kit_resp(http_json(200u16, "OK", "{\"ok\":true}")))
+        assert def_wire.contains("Content-Security-Policy: default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'\r\n")
+        assert cct_count(def_wire, "X-Content-Type-Options:") == 1u64
+
+        // Sandbox CSP + binary body_bytes + ETag + Set-Cookie + Retry-After
+        let bin_res = HttpResponse {
+            status: 200u16,
+            status_text: "OK",
+            content_type: "application/octet-stream",
+            body_bytes: [0x1fu8, 0x8bu8, 0x08u8, 0x00u8],
+            etag: "\"bin-1\"",
+            extra_headers: "Set-Cookie: bb_session=tok; HttpOnly; SameSite=Lax; Path=/\r\nRetry-After: 60\r\nContent-Encoding: gzip\r\n",
+            sandbox_csp: true,
+            cache: "private, max-age=3600",
+        }
+        let bin_wire = bloodkit.http.encode_response_bytes(bb_to_kit_resp(move bin_res))
+        let bin_txt = std.text.from_utf8_lossy(bin_wire.view_of())
+        assert bin_txt.contains("Content-Length: 4\r\n")
+        assert bin_txt.contains("Cache-Control: private, max-age=3600\r\n")
+        assert bin_txt.contains("Content-Security-Policy: default-src 'none'; sandbox\r\n")
+        assert bin_txt.contains("ETag: \"bin-1\"\r\n")
+        assert bin_txt.contains("Set-Cookie: bb_session=tok; HttpOnly; SameSite=Lax; Path=/\r\n")
+        assert bin_txt.contains("Retry-After: 60\r\n")
+        assert bin_txt.contains("Content-Encoding: gzip\r\n")
+        assert bin_wire.view_of()[bin_wire.len() - 4u64] == 0x1fu8 && bin_wire.view_of()[bin_wire.len() - 3u64] == 0x8bu8
+
+        // custom_sec (OUT_SITE_SEC_HEADERS) must NOT duplicate standard security headers
+        let site_res = HttpResponse {
+            status: 200u16,
+            status_text: "OK",
+            content_type: "text/html; charset=utf-8",
+            body: "<h1>site</h1>",
+            extra_headers: OUT_SITE_SEC_HEADERS.clone(),
+            custom_sec: true,
+        }
+        let site_wire = bloodkit.http.encode_response(bb_to_kit_resp(move site_res))
+        assert cct_count(site_wire, "X-Content-Type-Options:") == 1u64
+        assert cct_count(site_wire, "X-Frame-Options:") == 1u64
+        assert cct_count(site_wire, "Referrer-Policy:") == 1u64
+        assert cct_count(site_wire, "Content-Security-Policy:") == 1u64
+        assert site_wire.contains("sandbox allow-scripts allow-forms") && site_wire.contains("connect-src 'none'")
+
+        // SSE framing: no Content-Length, Connection: close, retry: 3000 + event: pulse
+        let sse_wire = bloodkit.http.encode_response(bb_to_kit_resp(http_sse("pulse", "{\"ok\":true}")))
+        assert sse_wire.contains("Content-Type: text/event-stream; charset=utf-8\r\n")
+        assert !sse_wire.contains("Content-Length:")
+        assert sse_wire.contains("Connection: close\r\n\r\nretry: 3000\nevent: pulse\ndata: {\"ok\":true}\n\n")
+    }
+}
+
+test "poll_server_parity: live Mission Control health, SSE, keep-alive pipelining, Set-Cookie, and gzip+ETag over bloodkit.http" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = "/tmp/bb_psp_live_${make_id("t")}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let db_path = std.path.join(dir, "test.db")
+        let lis = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0u16 },
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move lis)
+        let port = std.sys.Net.local_port(lis)?
+
+        // Large JS asset so gzip_asset compresses it and produces ETag + Content-Encoding: gzip
+        let js_src = std.text.Builder.new()
+        let r = 0i64
+        while r < 80i64 { js_src.push_str("console.log('bloodbot-mission-control-asset');\n"); r += 1i64 }
+        let big_js = js_src.finish()
+
+        let db = open_store(db_path)?
+        let assets: Vec<StaticAsset> = [static_asset_raw("/app.js", "application/javascript; charset=utf-8", big_js.clone())]
+        let cache = psp_make_cache(port, "secret-pass-42", move assets)
+        let cfg = srv_kit_config(cache)
+        let ctx = PollServeCtx { cache: move cache, db_path: db_path.clone(), repo_dir: dir.clone() }
+
+        scope {
+            let cli = fork {
+                // 1) POST /api/auth/login -> 200 + Set-Cookie
+                let c1 = psp_connect(port)?
+                defer std.sys.Net.close_quiet(move c1)
+                let carry1 = std.bytes.Bytes.with_capacity(2048u64)
+                let login_body = "{\"password\":\"secret-pass-42\"}"
+                psp_send_str(
+                    c1,
+                    "POST /api/auth/login HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nOrigin: http://127.0.0.1:${port}\r\nContent-Length: ${login_body.len()}\r\n\r\n${login_body}",
+                )
+                let (login_hdr, login_b) = psp_recv_one_resp(c1, mut carry1)
+                assert login_hdr.starts_with("HTTP/1.1 200 OK")
+                assert login_hdr.contains("Set-Cookie: bb_session=") && login_hdr.contains("HttpOnly; SameSite=Lax")
+                assert std.text.from_utf8_lossy(login_b.view_of()).contains("\"ok\":true")
+                let tok = ra_extract_set_cookie_token("${login_hdr}\r\n")
+                assert !tok.is_empty()
+
+                // 2) Keep-alive pipelining: 2 authenticated /api/health requests on the same socket
+                let h_req = "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nCookie: bb_session=${tok}\r\n\r\n"
+                psp_send_str(c1, "${h_req}${h_req}")
+                let (h1_hdr, h1_body) = psp_recv_one_resp(c1, mut carry1)
+                let (h2_hdr, h2_body) = psp_recv_one_resp(c1, mut carry1)
+                assert h1_hdr.starts_with("HTTP/1.1 200 OK") && h1_hdr.contains("Connection: keep-alive")
+                assert h2_hdr.starts_with("HTTP/1.1 200 OK") && h2_hdr.contains("Connection: keep-alive")
+                assert std.text.from_utf8_lossy(h1_body.view_of()).contains("\"ok\":true")
+                assert std.text.from_utf8_lossy(h2_body.view_of()).contains("\"version\":\"${VERSION}\"")
+
+                // 3) Gzip binary body_bytes + ETag on /app.js, then 304 Not Modified on If-None-Match
+                psp_send_str(c1, "GET /app.js HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAccept-Encoding: gzip\r\n\r\n")
+                let (js_hdr, js_gz) = psp_recv_one_resp(c1, mut carry1)
+                assert js_hdr.starts_with("HTTP/1.1 200 OK")
+                assert js_hdr.contains("Content-Encoding: gzip") && js_hdr.contains("Vary: Accept-Encoding")
+                let etag = ""
+                for ln in js_hdr.lines() {
+                    if ln.starts_with("ETag: ") { etag = ln[6u64..ln.len()].trim() }
+                }
+                assert !etag.is_empty()
+                let plain: Vec<u8> = try { std.compress.gzip.decompress(js_gz.view_of(), 1_000_000u64)? } catch { _ => [] }
+                assert std.text.from_utf8_lossy(plain.view_of()) == big_js
+
+                psp_send_str(c1, "GET /app.js HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAccept-Encoding: gzip\r\nIf-None-Match: ${etag}\r\nConnection: close\r\n\r\n")
+                let (not_mod_hdr, not_mod_body) = psp_recv_one_resp(c1, mut carry1)
+                assert not_mod_hdr.starts_with("HTTP/1.1 304 Not Modified") && not_mod_body.is_empty()
+
+                // 4) SSE /api/events over separate socket
+                let c2 = psp_connect(port)?
+                defer std.sys.Net.close_quiet(move c2)
+                psp_send_str(c2, "GET /api/events HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nCookie: bb_session=${tok}\r\n\r\n")
+                let sse_raw = psp_recv_all(c2)
+                assert sse_raw.starts_with("HTTP/1.1 200 OK\r\n")
+                assert sse_raw.contains("Content-Type: text/event-stream; charset=utf-8\r\n")
+                assert !sse_raw.contains("Content-Length:")
+                assert sse_raw.contains("Connection: close\r\n")
+                assert sse_raw.contains("retry: 3000\nevent: pulse\ndata: ")
+                true
+            }
+
+            // 1 login + 2 pipelined /api/health + 1 gzip /app.js + 1 304 /app.js + 1 /api/events = 6 requests
+            let (db_out, st) = provide { std.sys.Poll.Live } {
+                serve_poll_loop_kit_with_cfg(move db, mut ctx, lis, cfg, 6u64)
+            }
+            bsqlite.Database.close(move db_out)
+            let joined = std.tasks.Task.join(move cli)
+            assert joined is .Ok(ok) && ok
+            assert st.served == 6u64 && st.final_pending_write_bytes == 0u64
+        }
+    }
+}
+
+test "poll_server_parity: pre-body head_guard 403, Expect 100-continue, 413 body cap, and 408 read timeout" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = "/tmp/bb_psp_guard_${make_id("t")}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let db_path = std.path.join(dir, "test.db")
+        let lis = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0u16 },
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move lis)
+        let port = std.sys.Net.local_port(lis)?
+
+        let cfg = bloodkit.http.ServerConfig {
+            bind_host: "127.0.0.1",
+            port: port,
+            max_header_bytes: MAX_HTTP_HEADER_BYTES,
+            max_body_bytes: 2048u64,
+            read_timeout_ms: 80i64,
+            idle_timeout_ms: 5_000i64,
+            idle_conn_cap: IDLE_CONN_CAP,
+            max_keepalive_requests: 100u64,
+        }
+        let db = open_store(db_path)?
+        let cache = psp_make_cache(port, "", [])
+        let ctx = PollServeCtx { cache: move cache, db_path: db_path.clone(), repo_dir: dir.clone() }
+
+        scope {
+            let cli = fork {
+                // 1) Evil Host rejected BEFORE body read and BEFORE 100 Continue
+                let t0 = now_ms()
+                let bad_host = psp_connect(port)?
+                defer std.sys.Net.close_quiet(move bad_host)
+                psp_send_str(
+                    bad_host,
+                    "POST /api/agents HTTP/1.1\r\nHost: evil.example:7777\r\nExpect: 100-continue\r\nContent-Length: 1024\r\n\r\n",
+                )
+                let r_host = psp_recv_all(bad_host)
+                assert now_ms() - t0 < 500i64
+                assert !r_host.contains("100 Continue") && r_host.starts_with("HTTP/1.1 403 Forbidden\r\n")
+
+                // 2) Cross-origin Origin rejected BEFORE body read and BEFORE 100 Continue
+                let t1 = now_ms()
+                let bad_orig = psp_connect(port)?
+                defer std.sys.Net.close_quiet(move bad_orig)
+                psp_send_str(
+                    bad_orig,
+                    "POST /api/agents HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nOrigin: https://evil.example\r\nExpect: 100-continue\r\nContent-Length: 1024\r\n\r\n",
+                )
+                let r_orig = psp_recv_all(bad_orig)
+                assert now_ms() - t1 < 500i64
+                assert !r_orig.contains("100 Continue") && r_orig.starts_with("HTTP/1.1 403 Forbidden\r\n")
+
+                // 3) Oversized body (> max_body_bytes) rejected with 413 Payload Too Large
+                let big = psp_connect(port)?
+                defer std.sys.Net.close_quiet(move big)
+                psp_send_str(big, "POST /api/agents HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nContent-Length: 999999\r\n\r\n")
+                let r_413 = psp_recv_all(big)
+                assert r_413.starts_with("HTTP/1.1 413 Payload Too Large\r\n")
+
+                // 4) Stalled partial request hits 80ms read_timeout_ms -> 408 Request Timeout
+                let slow = psp_connect(port)?
+                defer std.sys.Net.close_quiet(move slow)
+                psp_send_str(slow, "GET /api/hea")
+                let r_408 = psp_recv_all(slow)
+                assert r_408.starts_with("HTTP/1.1 408 Request Timeout\r\n")
+
+                // 5) Valid POST /api/agents with Expect: 100-continue receives 100 Continue then 200 OK
+                let good = psp_connect(port)?
+                defer std.sys.Net.close_quiet(move good)
+                let body = "{\"name\":\"parity-agent\"}"
+                psp_send_str(
+                    good,
+                    "POST /api/agents HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nOrigin: http://127.0.0.1:${port}\r\nExpect: 100-continue\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n",
+                )
+                let cont = psp_recv_until(good, "100 Continue\r\n\r\n", 1_000i64)
+                assert cont == "HTTP/1.1 100 Continue\r\n\r\n"
+                psp_send_str(good, body)
+                let _ = try std.sys.Net.shutdown_write(good)
+                let r_ok = psp_recv_all(good)
+                assert r_ok.starts_with("HTTP/1.1 200 OK\r\n") && r_ok.contains("\"name\":\"parity-agent\"")
+                true
+            }
+
+            // Only the valid POST /api/agents (1 request) counts toward served;
+            // pre-body 403/413/408 rejections happen before handler dispatch.
+            let (db_out, st) = provide { std.sys.Poll.Live } {
+                serve_poll_loop_kit_with_cfg(move db, mut ctx, lis, cfg, 1u64)
+            }
+            bsqlite.Database.close(move db_out)
+            let joined = std.tasks.Task.join(move cli)
+            assert joined is .Ok(ok) && ok
+            assert st.served == 1u64 && st.rejected_413 >= 1u64 && st.rejected_408 >= 1u64
+        }
+    }
+}
+
+priv fn psp_legacy_roundtrip(
+    mut db: bsqlite.Database, mut cache: ServerCache, lis: std.os.Fd, port: u16,
+    db_path: str, repo_dir: str, wire: str,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } fails { std.sys.IoError } {
+    let cli = psp_connect(port)?
+    defer std.sys.Net.close_quiet(move cli)
+    psp_send_str(cli, wire)
+    let srv = std.sys.Net.accept(lis)?
+    defer std.sys.Net.close_quiet(move srv)
+    let _nb = try std.sys.Net.set_nonblocking(srv, true)
+    let rd = ConnReadBuf {}
+    let _keep = conn_drive_nb(mut db, mut cache, srv, mut rd, db_path, repo_dir)
+    let _ = try std.sys.Net.shutdown_write(srv)
+    psp_recv_all(cli)
+}
+
+test "poll_server_parity: BLOODBOT_POLL_LEGACY=1 parity on /api/health, /api/events SSE, and 403 Host guard" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/bb_psp_legacy_${make_id("t")}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let db_path = std.path.join(dir, "test.db")
+        let lis = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0u16 },
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move lis)
+        let port = std.sys.Net.local_port(lis)?
+        let dead_lis = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0u16 },
+            std.sys.ListenOptions {},
+        )?
+        let raw_dead = std.os.into_raw(move dead_lis)
+        std.sys.Net.close_quiet(std.os.from_raw(raw_dead))
+        let cache = psp_make_cache(port, "", [])
+        let db = open_store(db_path)?
+
+        let r_health = try {
+            psp_legacy_roundtrip(
+                mut db, mut cache, lis, port, db_path, dir,
+                "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n",
+            )?
+        } catch { _ => "" }
+        assert r_health.starts_with("HTTP/1.1 200 OK\r\n") && r_health.contains("\"ok\":true") && r_health.contains("\"version\":\"${VERSION}\"")
+
+        let r_sse = try {
+            psp_legacy_roundtrip(
+                mut db, mut cache, lis, port, db_path, dir,
+                "GET /api/events HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n",
+            )?
+        } catch { _ => "" }
+        assert r_sse.starts_with("HTTP/1.1 200 OK\r\n")
+        assert r_sse.contains("Content-Type: text/event-stream; charset=utf-8\r\n")
+        assert !r_sse.contains("Content-Length:")
+        assert r_sse.contains("retry: 3000\nevent: pulse\ndata: ")
+
+        let r_403 = try {
+            psp_legacy_roundtrip(
+                mut db, mut cache, lis, port, db_path, dir,
+                "POST /api/agents HTTP/1.1\r\nHost: evil.example:7777\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+            )?
+        } catch { _ => "" }
+        assert r_403.starts_with("HTTP/1.1 403 Forbidden\r\n")
+
+        // Verify serve_poll_loop_dispatch honors BLOODBOT_POLL_LEGACY=1 vs default on closed listener
+        let dead_fd = std.os.from_raw(raw_dead)
+        let (leg_ok, db2) = provide { PollLegacyEnv("1"), std.sys.Poll.Live } {
+            serve_poll_loop_dispatch(move db, mut cache, dead_fd, db_path, dir)
+        }
+        assert !leg_ok
+        let (kit_ok, db3) = provide { PollLegacyEnv("0"), std.sys.Poll.Live } {
+            serve_poll_loop_dispatch(move db2, mut cache, dead_fd, db_path, dir)
+        }
+        assert kit_ok
+        let _ = std.os.into_raw(move dead_fd)
+        bsqlite.Database.close(move db3)
+    }
+}
