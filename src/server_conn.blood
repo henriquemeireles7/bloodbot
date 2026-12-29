@@ -154,7 +154,7 @@ priv fn conn_send_reply(conn: std.os.Fd, res: HttpResponse, ka: bool) -> bool ne
 priv fn conn_drive_nb(
     mut db: bsqlite.Database, mut cache: ServerCache, conn: std.os.Fd, mut st: ConnReadBuf,
     db_path: str, repo_dir: str,
-) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
+) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } {
     let bursts = 0i64
     while bursts < 16i64 {
         let now = now_ms()

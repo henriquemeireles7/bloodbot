@@ -282,7 +282,7 @@ priv fn attempt_backup_target(
     cross: bool,
     prior_ctx: str,
     mut sink: LiveSink,
-) -> (ProviderTurnResult, TraceSpan) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
+) -> (ProviderTurnResult, TraceSpan) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots } {
     let fb_start = now_ms()
     live_emit(mut sink, "status", "Switching to backup ${target.provider} (${reason})...", "")
     let backup_sid = if cross { "" } else { ctx.existing_sid.clone() }
@@ -301,7 +301,7 @@ pub fn try_provider_failover(
     ctx: FailoverCtx,
     primary_res: ProviderTurnResult,
     mut sink: LiveSink,
-) -> FailoverOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
+) -> FailoverOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots } {
     if turn_succeeded(primary_res) || ctx.agent.backup_models.is_empty() {
         return FailoverOutcome { res: primary_res.clone() }
     }

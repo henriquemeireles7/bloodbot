@@ -357,14 +357,72 @@ priv fn da_https_request(u: DirectApiParsedUrl, method: str, req_path: str, head
     DaHttpReply { status: status, body: std.bytes.Bytes.into_str_lossy(move feed.body_buf), error: err }
 }
 
-priv fn da_send_http(url: str, method: str, headers: [bloodkit.http.HttpHeader], body: str, stream_kind: str, timeout_ms: i64, mut acc: DirectApiStreamAcc, mut sink: LiveSink) -> DaHttpReply needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+priv fn da_build_client_opts(parsed: DirectApiParsedUrl, method: str, headers: [bloodkit.http.HttpHeader], stream_kind: str, timeout_ms: i64) -> bloodkit.http.ClientOptions {
+    let policy = if parsed.scheme == "http" || da_is_loopback_host(parsed.host) {
+        bloodkit.http.NetworkPolicy.Loopback
+    } else {
+        bloodkit.http.NetworkPolicy.PrivateLan
+    }
+    let hdrs: Vec<bloodkit.http.HttpHeader> = Vec.with_capacity(headers.len + 3u64)
+    hdrs.push(bloodkit.http.HttpHeader { name: "User-Agent", value: "bloodbot/0.5" })
+    let has_ct = false
+    let has_ae = false
+    for h in headers {
+        let nlen = h.name.len()
+        if nlen == 12u64 && bloodkit.http.ascii_lower_str(h.name) == "content-type" { has_ct = true }
+        else if nlen == 15u64 && bloodkit.http.ascii_lower_str(h.name) == "accept-encoding" { has_ae = true }
+        hdrs.push(h.clone())
+    }
+    if method == "POST" && !has_ct {
+        hdrs.push(bloodkit.http.HttpHeader { name: "Content-Type", value: "application/json" })
+    }
+    let is_stream = !stream_kind.is_empty()
+    if is_stream && !has_ae {
+        hdrs.push(bloodkit.http.HttpHeader { name: "Accept-Encoding", value: "identity" })
+    }
+    bloodkit.http.ClientOptions {
+        network_policy: policy,
+        follow_redirects: false,
+        timeout_ms: timeout_ms,
+        max_response_bytes: DA_MAX_RESP_BYTES,
+        headers: hdrs,
+        raw_bytes_only: is_stream,
+    }
+}
+
+priv fn da_send_native(parsed: DirectApiParsedUrl, method: str, req_path: str, headers: [bloodkit.http.HttpHeader], body: str, stream_kind: str, timeout_ms: i64, mut acc: DirectApiStreamAcc, mut sink: LiveSink) -> DaHttpReply needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let req_url = "${parsed.origin}${req_path}"
+    let opts = da_build_client_opts(parsed, method, headers, stream_kind, timeout_ms)
+    let resp = match bloodkit.http.http_request_safe(method, req_url, body, opts) {
+        .Ok(r) => r
+        .Err(e) => return DaHttpReply { error: e }
+    }
+    let is_stream = !stream_kind.is_empty()
+    if is_stream && resp.status >= 200u16 && resp.status < 300u16 {
+        let ct_lo = bloodkit.http.ascii_lower_str(bloodkit.http.response_header(resp, "content-type"))
+        if ct_lo.contains("text/event-stream") {
+            let feed = DaSseFeed { kind: stream_kind.clone(), is_sse: true }
+            da_feed_plain(mut feed, resp.body_bytes.view_of(), mut acc, mut sink)
+            da_feed_finish(mut feed, mut acc, mut sink)
+            return DaHttpReply { status: resp.status, body: "" }
+        }
+    }
+    let body_str = if is_stream { std.text.from_utf8_lossy(resp.body_bytes.view_of()) } else { resp.body }
+    DaHttpReply { status: resp.status, body: body_str }
+}
+
+priv fn da_send_http(url: str, method: str, headers: [bloodkit.http.HttpHeader], body: str, stream_kind: str, timeout_ms: i64, mut acc: DirectApiStreamAcc, mut sink: LiveSink) -> DaHttpReply needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     let parsed = match direct_api_parse_url(url) { .Ok(p) => p, .Err(e) => return DaHttpReply { error: e } }
     let req_path = if parsed.path.is_empty() { "/" } else { parsed.path.clone() }
-    if parsed.scheme == "http" {
-        da_http_tcp_request(parsed, method, req_path, headers, body, stream_kind, timeout_ms, mut acc, mut sink)
-    } else {
-        da_https_request(parsed, method, req_path, headers, body, stream_kind, timeout_ms, mut acc, mut sink)
+    // TEMP(bloodbot): one-release escape hatch when BLOODBOT_HTTP_PYTHON=1 is set.
+    if http_python_fallback_requested() {
+        return if parsed.scheme == "http" {
+            da_http_tcp_request(parsed, method, req_path, headers, body, stream_kind, timeout_ms, mut acc, mut sink)
+        } else {
+            da_https_request(parsed, method, req_path, headers, body, stream_kind, timeout_ms, mut acc, mut sink)
+        }
     }
+    da_send_native(parsed, method, req_path, headers, body, stream_kind, timeout_ms, mut acc, mut sink)
 }
 
 // ---------------------------------------------------------------------------
@@ -405,7 +463,7 @@ priv fn da_anthropic_endpoint(base_url: str, suffix: str) -> str {
     if clean.ends_with("/v1") { "${clean}${suffix}" } else { "${clean}/v1${suffix}" }
 }
 
-pub fn direct_api_fetch_models(cfg: DirectApiConfig, api_key: str) -> Vec<ModelInfo> needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+pub fn direct_api_fetch_models(cfg: DirectApiConfig, api_key: str) -> Vec<ModelInfo> needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     let parsed = match direct_api_parse_url(cfg.base_url) { .Ok(p) => p, .Err(_) => return [] }
     let base = "${parsed.origin}${parsed.path}"
     let hdrs = da_auth_headers(cfg.kind, api_key)
@@ -541,7 +599,7 @@ priv fn da_init_messages(kind: str, system_prompt: str, history_json: str, user_
     msgs
 }
 
-priv fn da_run_one_round(valid: DirectApiConfig, eff_model: str, system_prompt: str, msgs_json: str, tools_json: str, hdrs: [bloodkit.http.HttpHeader], api_key: str, opts: TurnOpts, mut sink: LiveSink) -> Result<DirectApiStreamAcc, str> needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+priv fn da_run_one_round(valid: DirectApiConfig, eff_model: str, system_prompt: str, msgs_json: str, tools_json: str, hdrs: [bloodkit.http.HttpHeader], api_key: str, opts: TurnOpts, mut sink: LiveSink) -> Result<DirectApiStreamAcc, str> needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     let req_body = if valid.kind == "anthropic" {
         build_anthropic_messages_request(eff_model, system_prompt, msgs_json, tools_json, opts)
     } else {
@@ -568,7 +626,7 @@ pub fn direct_api_run_turn(
     history_json: str,
     opts: TurnOpts,
     mut sink: LiveSink,
-) -> ProviderTurnResult needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+) -> ProviderTurnResult needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     let start_ms = now_ms()
     let valid = match validate_direct_api_config(cfg) {
         .Ok(v) => v

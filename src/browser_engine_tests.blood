@@ -3,7 +3,7 @@ namespace bloodbot
 // Tests for Named Browser Profiles, Cookie Isolation, URL Guardrails,
 // blood-browser Priority 1, Pure-Blood HTTP driver, and Real Headless Chromium.
 
-priv fn brtest_call(mut db: bsqlite.Database, tool: str, json: str) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+priv fn brtest_call(mut db: bsqlite.Database, tool: str, json: str) -> (bool, str) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     let raw = std.bytes.of_str(json)
     br_call_tool(mut db, tool, .Some(std.json.Cursor.new(raw.view_of()))) ?? (false, "not a browser tool")
 }

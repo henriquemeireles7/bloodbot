@@ -1,6 +1,6 @@
 namespace bloodbot
 
-priv fn rwtest_call(mut db: bsqlite.Database, tool: str, json: str, ts: i64) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
+priv fn rwtest_call(mut db: bsqlite.Database, tool: str, json: str, ts: i64) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots } {
     let raw = std.bytes.of_str(json)
     mcp04_call_tool(mut db, "", tool, .Some(std.json.Cursor.new(raw.view_of())), ts) ?? (false, "unknown tool")
 }

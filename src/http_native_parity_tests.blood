@@ -1,0 +1,341 @@
+namespace bloodbot
+
+// Comprehensive parity tests for `cl-f3a5`: proves native `bloodkit.http`
+// transport matches the `BLOODBOT_HTTP_PYTHON=1` fallback across all 4 HTTP
+// helpers (`browser_http`, `companion_mcp`, `mcp_oauth_http`,
+// `provider_direct_api_http`) against a real local loopback HTTP/1.1 server.
+
+priv layer HttpPyFallbackEnv(val: str): std.sys.Env needs { std.sys.Env } {
+    fn var(name: str) -> Option<str> {
+        if name == "BLOODBOT_HTTP_PYTHON" { .Some(val.clone()) } else { std.sys.Env.var(name) }
+    }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> {
+        if name == "BLOODBOT_HTTP_PYTHON" {
+            .Some(std.bytes.Bytes.from_vec(std.bytes.of_str(val)))
+        } else {
+            std.sys.Env.var_bytes(name)
+        }
+    }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { std.sys.Env.vars_bytes() }
+    fn arg(i: u64) -> Option<str> { std.sys.Env.arg(i) }
+    fn arg0_bytes() -> Option<std.bytes.Bytes> { std.sys.Env.arg0_bytes() }
+    fn arg_bytes(i: u64) -> Option<std.bytes.Bytes> { std.sys.Env.arg_bytes(i) }
+    fn hostname() -> str fails { std.sys.IoError } { std.sys.Env.hostname()? }
+}
+
+priv const HTTP_PARITY_SRV_PY: str = r#"
+import http.server, json, sys
+
+class H(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *a): pass
+    def _send(self, code, ctype, body, extra=None):
+        raw = body.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Connection", "close")
+        for k, v in (extra or []):
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(raw)
+    def _chunk(self, text):
+        b = text.encode("utf-8")
+        self.wfile.write(f"{len(b):x}\r\n".encode("ascii") + b + b"\r\n")
+        self.wfile.flush()
+    def do_GET(self):
+        ck = self.headers.get("Cookie", "")
+        if self.path == "/multi-cookie":
+            self._send(200, "text/html; charset=utf-8", "<title>Multi</title><p>OK</p>", [
+                ("Set-Cookie", "alpha=one; Path=/"),
+                ("Set-Cookie", "beta=two; Path=/; HttpOnly"),
+            ])
+        elif self.path == "/redir":
+            self._send(302, "text/html", "", [
+                ("Location", "/landed"),
+                ("Set-Cookie", "hop=yes; Path=/"),
+            ])
+        elif self.path == "/landed":
+            self._send(200, "text/html", f"<title>Landed</title><p>CK={ck}</p>")
+        elif self.path == "/health":
+            self._send(200, "application/json", json.dumps({"ok": True, "role": "companion"}))
+        elif self.path == "/.well-known/oauth-authorization-server":
+            self._send(200, "application/json", json.dumps({
+                "issuer": "http://127.0.0.1",
+                "authorization_endpoint": "http://127.0.0.1/auth",
+                "token_endpoint": "http://127.0.0.1/token",
+            }))
+        elif self.path == "/v1/models":
+            self._send(200, "application/json", json.dumps({"data": [{"id": "m-native-1"}, {"id": "m-native-2"}]}))
+        else:
+            self._send(404, "application/json", json.dumps({"error": "not found"}))
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length") or "0")
+        raw = self.rfile.read(n).decode("utf-8", errors="replace")
+        auth = self.headers.get("Authorization", "")
+        ck = self.headers.get("Cookie", "")
+        ct = self.headers.get("Content-Type", "")
+        if self.path == "/form-echo":
+            self._send(200, "text/html", f"<title>Echo</title><p>BODY={raw}|CK={ck}|CT={ct}</p>")
+        elif self.path == "/read":
+            if auth != "Bearer parity_comp_tok":
+                return self._send(401, "application/json", json.dumps({"ok": False, "error": "unauthorized"}))
+            self._send(200, "application/json", json.dumps({"ok": True, "echo": raw}))
+        elif self.path == "/mcp":
+            self._send(200, "application/json", json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"ok": True}}), [
+                ("Mcp-Session-Id", "sess_parity_42"),
+            ])
+        elif self.path == "/mcp-sse":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.send_header("Mcp-Session-Id", "sess_sse_99")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self._chunk("event: message\n")
+            self._chunk('data: {"jsonrpc":"2.0","id":1,"result":{"stream":true}}\n\n')
+            self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
+        elif self.path == "/v1/chat/json":
+            self._send(200, "application/json", json.dumps({"choices": [{"message": {"content": "plain json reply"}}]}))
+        elif self.path == "/v1/chat/completions":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            for ln in [
+                'data: {"model":"gpt-parity","choices":[{"delta":{"reasoning_content":"step 1"}}]}',
+                'data: {"model":"gpt-parity","choices":[{"delta":{"content":"Hello "}}]}',
+                'data: {"model":"gpt-parity","choices":[{"delta":{"content":"native!"}}]}',
+                'data: {"usage":{"prompt_tokens":12,"completion_tokens":5}}',
+                'data: [DONE]',
+            ]:
+                self._chunk(ln + "\n")
+            self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
+        elif self.path == "/v1/chat/err":
+            self._send(401, "application/json", json.dumps({"error": {"message": "bad token"}}))
+        else:
+            self._send(404, "application/json", json.dumps({"error": "unknown"}))
+
+class Srv(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+    def handle_error(self, *a): pass
+
+srv = Srv(("127.0.0.1", 0), H)
+print(srv.server_address[1], flush=True)
+srv.serve_forever()
+"#
+
+priv fn parity_start_http_server() -> Result<(std.sys.IoChild, u16), str> needs { std.sys.Process, std.sys.Clock } {
+    let cmd = std.sys.command("python3")
+    std.sys.arg(mut cmd, "-u")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, HTTP_PARITY_SRV_PY)
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let child = try { std.sys.spawn_io(cmd, opts)? } catch { e => return .Err("spawn failed: ${e}") }
+    let buf = std.bytes.Bytes.with_capacity(64u64)
+    let deadline = now_ms() + 10_000i64
+    while now_ms() < deadline {
+        let _n = try child.read_stdout_within(mut buf, 100_000_000u64)
+        let txt = std.text.from_utf8_lossy(buf.view_of())
+        if txt.contains("\n") {
+            let p = s04_parse_i64_or(txt.trim(), 0i64)
+            if p > 0i64 && p <= 65535i64 { return .Ok((move child, p.to_u16())) }
+        }
+    }
+    std.sys.IoChild.abort(move child)
+    .Err("parity HTTP server did not print port")
+}
+
+test "http_native_parity: BLOODBOT_HTTP_PYTHON fallback flag and Tailscale CGNAT classifier" {
+    provide { std.sys.Host } {
+        provide { HttpPyFallbackEnv("") } { assert !http_python_fallback_requested() }
+        provide { HttpPyFallbackEnv("0") } { assert !http_python_fallback_requested() }
+        provide { HttpPyFallbackEnv("1") } { assert http_python_fallback_requested() }
+        provide { HttpPyFallbackEnv(" 1 ") } { assert http_python_fallback_requested() }
+
+        assert comp_is_tailscale_cgnat("100.64.12.34")
+        assert comp_is_tailscale_cgnat("100.127.255.254")
+        assert !comp_is_tailscale_cgnat("100.100.100.200")
+        assert !comp_is_tailscale_cgnat("127.0.0.1")
+        assert !comp_is_tailscale_cgnat("192.168.1.10")
+        assert !comp_is_tailscale_cgnat("169.254.169.254")
+    }
+}
+
+test "http_native_parity: browser_http native vs BLOODBOT_HTTP_PYTHON=1 cookies, redirects, POST, and metadata block" {
+    provide { std.sys.Host } {
+        let .Ok((srv, port)) = parity_start_http_server() else { assert false; return }
+        defer std.sys.IoChild.abort(move srv)
+
+        let u_mc = BrParsedUrl { host: "127.0.0.1", port: port, path: "/multi-cookie", scheme: "http" }
+        let r_nat = provide { HttpPyFallbackEnv("") } { brh_send_once(u_mc.clone(), "GET", "", "", "", "") }
+        let r_py = provide { HttpPyFallbackEnv("1") } { brh_send_once(u_mc.clone(), "GET", "", "", "", "") }
+        let .Ok(rn) = r_nat else { assert false; return }
+        let .Ok(rp) = r_py else { assert false; return }
+        assert rn.status == 200u16 && rn.status == rp.status
+        assert rn.body == rp.body
+        assert rn.set_cookies == rp.set_cookies && rn.set_cookies.len() == 2u64
+
+        // Redirect hop with cookie persistence via brh_fetch
+        let base = "/tmp/bb_http_parity_br_${make_id("b")}"
+        let p_nat = "${base}/nat"
+        let p_py = "${base}/py"
+        std.sys.Fs.make_dir_all(p_nat)?
+        std.sys.Fs.make_dir_all(p_py)?
+        defer wtest_cleanup_tree(base)
+
+        let f_nat = provide { HttpPyFallbackEnv("") } { brh_fetch(p_nat, "http://127.0.0.1:${port}/redir", "GET", "", "", "") }
+        let f_py = provide { HttpPyFallbackEnv("1") } { brh_fetch(p_py, "http://127.0.0.1:${port}/redir", "GET", "", "", "") }
+        assert f_nat == f_py
+        assert f_nat is .Ok(pair) && pair.0.ends_with("/landed") && pair.1.contains("CK=hop=yes")
+
+        // POST form echo with Cookie and Content-Type
+        let u_post = BrParsedUrl { host: "127.0.0.1", port: port, path: "/form-echo", scheme: "http" }
+        let p1 = provide { HttpPyFallbackEnv("") } { brh_send_once(u_post.clone(), "POST", "k=v", "a=1&b=2", "application/x-www-form-urlencoded", "") }
+        let p2 = provide { HttpPyFallbackEnv("1") } { brh_send_once(u_post.clone(), "POST", "k=v", "a=1&b=2", "application/x-www-form-urlencoded", "") }
+        let .Ok(pn) = p1 else { assert false; return }
+        let .Ok(pp) = p2 else { assert false; return }
+        assert pn.status == 200u16 && pn.status == pp.status && pn.body == pp.body
+        assert pn.body.contains("BODY=a=1&b=2|CK=k=v|CT=application/x-www-form-urlencoded")
+
+        // Blocked cloud metadata IP rejected in both native and Python paths
+        let u_meta = BrParsedUrl { host: "169.254.169.254", port: 80u16, path: "/latest/meta-data/", scheme: "http" }
+        assert (provide { HttpPyFallbackEnv("") } { brh_send_once(u_meta.clone(), "GET", "", "", "", "") }).is_err()
+        assert (provide { HttpPyFallbackEnv("1") } { brh_send_once(u_meta.clone(), "GET", "", "", "", "") }).is_err()
+        let u_ali = BrParsedUrl { host: "100.100.100.200", port: 80u16, path: "/", scheme: "http" }
+        assert (provide { HttpPyFallbackEnv("") } { brh_send_once(u_ali, "GET", "", "", "", "") }).is_err()
+    }
+}
+
+test "http_native_parity: companion_mcp native vs BLOODBOT_HTTP_PYTHON=1 health, Bearer 200 & 401" {
+    provide { std.sys.Host } {
+        let .Ok((srv, port)) = parity_start_http_server() else { assert false; return }
+        defer std.sys.IoChild.abort(move srv)
+
+        let h_nat = provide { HttpPyFallbackEnv("") } { comp_mcp_http_exec("127.0.0.1", port, "parity_comp_tok", "health", "{}") }
+        let h_py = provide { HttpPyFallbackEnv("1") } { comp_mcp_http_exec("127.0.0.1", port, "parity_comp_tok", "health", "{}") }
+        assert h_nat.0 && h_nat == h_py && h_nat.1.contains("companion")
+
+        let ok_nat = provide { HttpPyFallbackEnv("") } { comp_mcp_http_exec("127.0.0.1", port, "parity_comp_tok", "read", r#"{"path":"a.txt"}"#) }
+        let ok_py = provide { HttpPyFallbackEnv("1") } { comp_mcp_http_exec("127.0.0.1", port, "parity_comp_tok", "read", r#"{"path":"a.txt"}"#) }
+        assert ok_nat.0 && ok_nat == ok_py && ok_nat.1.contains("a.txt")
+
+        let unauth_nat = provide { HttpPyFallbackEnv("") } { comp_mcp_http_exec("127.0.0.1", port, "wrong_tok", "read", r#"{"path":"a.txt"}"#) }
+        let unauth_py = provide { HttpPyFallbackEnv("1") } { comp_mcp_http_exec("127.0.0.1", port, "wrong_tok", "read", r#"{"path":"a.txt"}"#) }
+        assert !unauth_nat.0 && !unauth_py.0
+        assert unauth_nat.1 == unauth_py.1
+        assert unauth_nat.1.contains("unauthorized")
+    }
+}
+
+test "http_native_parity: mcp_oauth_http native vs BLOODBOT_HTTP_PYTHON=1 metadata, Mcp-Session-Id, and chunked SSE" {
+    provide { std.sys.Host } {
+        let .Ok((srv, port)) = parity_start_http_server() else { assert false; return }
+        defer std.sys.IoChild.abort(move srv)
+
+        let get_hdrs: Vec<bloodkit.http.HttpHeader> = [bloodkit.http.HttpHeader { name: "Accept", value: "application/json" }]
+        let m_url = "http://127.0.0.1:${port}/.well-known/oauth-authorization-server"
+        let m_nat = provide { HttpPyFallbackEnv("") } { oa_send_http(m_url, "GET", get_hdrs.view_of(), "") }
+        let m_py = provide { HttpPyFallbackEnv("1") } { oa_send_http(m_url, "GET", get_hdrs.view_of(), "") }
+        let .Ok(mn) = m_nat else { assert false; return }
+        let .Ok(mp) = m_py else { assert false; return }
+        assert mn.status == 200u16 && mn.status == mp.status && mn.body == mp.body && mn.content_type == mp.content_type
+
+        let post_hdrs: Vec<bloodkit.http.HttpHeader> = [
+            bloodkit.http.HttpHeader { name: "Content-Type", value: "application/json" },
+            bloodkit.http.HttpHeader { name: "Accept", value: "application/json, text/event-stream" },
+        ]
+        let j_nat = provide { HttpPyFallbackEnv("") } { oa_send_http("http://127.0.0.1:${port}/mcp", "POST", post_hdrs.view_of(), r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#) }
+        let j_py = provide { HttpPyFallbackEnv("1") } { oa_send_http("http://127.0.0.1:${port}/mcp", "POST", post_hdrs.view_of(), r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#) }
+        let .Ok(jn) = j_nat else { assert false; return }
+        let .Ok(jp) = j_py else { assert false; return }
+        assert jn.status == 200u16 && jn.status == jp.status
+        assert jn.session_id == "sess_parity_42" && jn.session_id == jp.session_id
+        assert jn.body == jp.body
+
+        let s_nat = provide { HttpPyFallbackEnv("") } { oa_send_http("http://127.0.0.1:${port}/mcp-sse", "POST", post_hdrs.view_of(), r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#) }
+        let s_py = provide { HttpPyFallbackEnv("1") } { oa_send_http("http://127.0.0.1:${port}/mcp-sse", "POST", post_hdrs.view_of(), r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#) }
+        let .Ok(sn) = s_nat else { assert false; return }
+        let .Ok(sp) = s_py else { assert false; return }
+        assert sn.status == 200u16 && sn.status == sp.status
+        assert sn.session_id == "sess_sse_99" && sn.session_id == sp.session_id
+        assert sn.content_type == sp.content_type && sn.body == sp.body
+
+        // Metadata IP blocked before network
+        assert (provide { HttpPyFallbackEnv("") } { oa_send_http("https://169.254.169.254/token", "POST", post_hdrs.view_of(), "") }).is_err()
+    }
+}
+
+test "http_native_parity: provider_direct_api_http native vs BLOODBOT_HTTP_PYTHON=1 models, non-SSE JSON, chunked SSE, and 401" {
+    provide { std.sys.Host } {
+        let .Ok((srv, port)) = parity_start_http_server() else { assert false; return }
+        defer std.sys.IoChild.abort(move srv)
+
+        let dir = "/tmp/bb_http_parity_da_${make_id("d")}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer wtest_cleanup_tree(dir)
+
+        let hdrs: Vec<bloodkit.http.HttpHeader> = [bloodkit.http.HttpHeader { name: "Accept", value: "application/json, text/event-stream" }]
+
+        // 1. GET /v1/models (non-streaming)
+        let a1 = DirectApiStreamAcc {}
+        let s1 = live_off()
+        let g_nat = provide { HttpPyFallbackEnv("") } { da_send_http("http://127.0.0.1:${port}/v1/models", "GET", hdrs.view_of(), "", "", 10_000i64, mut a1, mut s1) }
+        let a2 = DirectApiStreamAcc {}
+        let s2 = live_off()
+        let g_py = provide { HttpPyFallbackEnv("1") } { da_send_http("http://127.0.0.1:${port}/v1/models", "GET", hdrs.view_of(), "", "", 10_000i64, mut a2, mut s2) }
+        assert g_nat.status == 200u16 && g_nat.status == g_py.status && g_nat.body == g_py.body
+
+        // 2. POST non-SSE JSON response
+        let aj1 = DirectApiStreamAcc {}
+        let sj1 = live_off()
+        let j_nat = provide { HttpPyFallbackEnv("") } { da_send_http("http://127.0.0.1:${port}/v1/chat/json", "POST", hdrs.view_of(), "{}", "openai", 10_000i64, mut aj1, mut sj1) }
+        let aj2 = DirectApiStreamAcc {}
+        let sj2 = live_off()
+        let j_py = provide { HttpPyFallbackEnv("1") } { da_send_http("http://127.0.0.1:${port}/v1/chat/json", "POST", hdrs.view_of(), "{}", "openai", 10_000i64, mut aj2, mut sj2) }
+        assert j_nat.status == 200u16 && j_nat.status == j_py.status && j_nat.body == j_py.body
+
+        // 3. POST chunked streaming SSE (OpenAI format + LiveSink + Builder flush parity)
+        let as1 = DirectApiStreamAcc {}
+        let ss1 = LiveSink { path: "${dir}/nat.ndjson", run_id: "r1", thread_id: "t1" }
+        let sse_nat = provide { HttpPyFallbackEnv("") } { da_send_http("http://127.0.0.1:${port}/v1/chat/completions", "POST", hdrs.view_of(), "{}", "openai", 10_000i64, mut as1, mut ss1) }
+        let as2 = DirectApiStreamAcc {}
+        let ss2 = LiveSink { path: "${dir}/py.ndjson", run_id: "r1", thread_id: "t1" }
+        let sse_py = provide { HttpPyFallbackEnv("1") } { da_send_http("http://127.0.0.1:${port}/v1/chat/completions", "POST", hdrs.view_of(), "{}", "openai", 10_000i64, mut as2, mut ss2) }
+        assert sse_nat.status == 200u16 && sse_nat.status == sse_py.status
+        assert as1.model == "gpt-parity" && as1.model == as2.model
+        assert as1.thinking == "step 1" && as1.thinking == as2.thinking
+        assert as1.text == "Hello native!" && as1.text == as2.text
+        assert as1.input_tokens == 12i64 && as1.input_tokens == as2.input_tokens
+        assert as1.output_tokens == 5i64 && as1.output_tokens == as2.output_tokens
+        let ev_nat = read_stream_events(ss1.path, 0)
+        let ev_py = read_stream_events(ss2.path, 0)
+        assert ev_nat.len() >= 2u64 && ev_py.len() >= 2u64
+        assert ev_nat[0u64].kind == "thinking" && ev_nat[0u64].text == "step 1"
+        assert ev_py[0u64].kind == "thinking" && ev_py[0u64].text == "step 1"
+        let nat_deltas = std.text.Builder.new()
+        for e in ev_nat { if e.kind == "delta" { nat_deltas.push_str(e.text) } }
+        let py_deltas = std.text.Builder.new()
+        for e in ev_py { if e.kind == "delta" { py_deltas.push_str(e.text) } }
+        assert nat_deltas.finish() == "Hello native!" && py_deltas.finish() == "Hello native!"
+
+        // 4. POST 401 error parity
+        let ae1 = DirectApiStreamAcc {}
+        let se1 = live_off()
+        let e_nat = provide { HttpPyFallbackEnv("") } { da_send_http("http://127.0.0.1:${port}/v1/chat/err", "POST", hdrs.view_of(), "{}", "openai", 10_000i64, mut ae1, mut se1) }
+        let ae2 = DirectApiStreamAcc {}
+        let se2 = live_off()
+        let e_py = provide { HttpPyFallbackEnv("1") } { da_send_http("http://127.0.0.1:${port}/v1/chat/err", "POST", hdrs.view_of(), "{}", "openai", 10_000i64, mut ae2, mut se2) }
+        assert e_nat.status == 401u16 && e_nat.status == e_py.status && e_nat.body == e_py.body
+    }
+}

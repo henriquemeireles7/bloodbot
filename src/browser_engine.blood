@@ -577,7 +577,7 @@ priv fn br_exec_playwright(py_bin: str, chrome_bin: str, profile: str, profile_d
     }
 }
 
-pub fn br_dispatch(profile: str, profile_dir: str, req: BrDriverReq, ts: i64) -> BrowserActionResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+pub fn br_dispatch(profile: str, profile_dir: str, req: BrDriverReq, ts: i64) -> BrowserActionResult needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     if req.action == "list_tabs" { return br_list_tabs_result(profile, profile_dir) }
     let bb = detect_blood_browser()
     if bb.0 && !bb.1.is_empty() && !br_is_command_cli(bb.1) { return br_exec_blood_browser(bb.1, profile, profile_dir, req) }
@@ -694,7 +694,7 @@ priv fn br_caller_key(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -
     fleet_caller(mut db, args).0
 }
 
-priv fn br_run_action(mut db: bsqlite.Database, args: Option<std.json.Cursor>, req: BrDriverReq) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+priv fn br_run_action(mut db: bsqlite.Database, args: Option<std.json.Cursor>, req: BrDriverReq) -> (bool, str) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     let aid = br_caller_key(mut db, args)
     let prof_arg = arg_str(args, "profile", "")
     let resolved = try { resolve_browser_profile(mut db, aid, prof_arg, default_data_dir())? } catch { e => return (false, "db error: ${e}") }
@@ -710,19 +710,19 @@ priv fn br_t_set_profile(mut db: bsqlite.Database, args: Option<std.json.Cursor>
     match res { .Ok(p) => (true, std.json.encode(p)), .Err(m) => (false, m) }
 }
 
-priv fn br_t_open(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+priv fn br_t_open(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> (bool, str) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     let url = match validate_browser_url(arg_str(args, "url", "")) { .Ok(u) => u, .Err(e) => return (false, e) }
     br_run_action(mut db, args, BrDriverReq { action: "open", url: url })
 }
 
-priv fn br_t_click(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+priv fn br_t_click(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> (bool, str) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     let sel = arg_str(args, "selector", "").trim()
     let txt = arg_str(args, "text", "").trim()
     if sel.is_empty() && txt.is_empty() { return (false, "selector or text is required") }
     br_run_action(mut db, args, BrDriverReq { action: "click", selector: sel, text: txt })
 }
 
-priv fn br_t_type(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+priv fn br_t_type(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> (bool, str) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     let sel = arg_str(args, "selector", "").trim()
     if sel.is_empty() { return (false, "selector is required") }
     let txt = arg_str(args, "text", "")
@@ -730,14 +730,14 @@ priv fn br_t_type(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> (b
     br_run_action(mut db, args, BrDriverReq { action: "type", selector: sel, text: txt, submit: arg_bool(args, "submit", false) })
 }
 
-priv fn br_t_script(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+priv fn br_t_script(mut db: bsqlite.Database, args: Option<std.json.Cursor>) -> (bool, str) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     let sc = arg_str(args, "script", "")
     if sc.trim().is_empty() { return (false, "script is required") }
     if sc.len() > BR_MAX_SCRIPT_BYTES { return (false, "script exceeds 32 KiB limit") }
     br_run_action(mut db, args, BrDriverReq { action: "run_script", script: sc })
 }
 
-priv fn br_call_tool(mut db: bsqlite.Database, tool_name: str, args: Option<std.json.Cursor>) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+priv fn br_call_tool(mut db: bsqlite.Database, tool_name: str, args: Option<std.json.Cursor>) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     if tool_name == "set_browser_profile" { return .Some(br_t_set_profile(mut db, args)) }
     if tool_name == "browser_open" || tool_name == "browser_navigate" { return .Some(br_t_open(mut db, args)) }
     if tool_name == "browser_snapshot" { return .Some(br_run_action(mut db, args, BrDriverReq { action: "snapshot" })) }
@@ -753,13 +753,13 @@ priv fn br_http_res(pair: (bool, str)) -> HttpResponse {
     if pair.0 { http_json(200u16, "OK", pair.1) } else { http_error(400u16, pair.1) }
 }
 
-priv fn br_query_action(mut db: bsqlite.Database, query: str, action: str) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+priv fn br_query_action(mut db: bsqlite.Database, query: str, action: str) -> HttpResponse needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     let body = "{\"profile\":${std.json.encode(query_param(query, "profile"))},\"agent_id\":${std.json.encode(query_param(query, "agent_id"))}}"
     let raw = std.bytes.of_str(body)
     br_http_res(br_run_action(mut db, .Some(std.json.Cursor.new(raw.view_of())), BrDriverReq { action: action.clone() }))
 }
 
-priv fn br_http_get(mut db: bsqlite.Database, req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { bsqlite.Error } {
+priv fn br_http_get(mut db: bsqlite.Database, req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { bsqlite.Error } {
     if req.path == "/api/browser/profiles" { return .Some(http_json(200u16, "OK", std.json.encode(list_browser_profiles(mut db, default_data_dir())?))) }
     if req.path == "/api/browser/snapshot" { return .Some(br_query_action(mut db, req.query, "snapshot")) }
     if req.path == "/api/browser/screenshot" { return .Some(br_query_action(mut db, req.query, "screenshot")) }
@@ -767,7 +767,7 @@ priv fn br_http_get(mut db: bsqlite.Database, req: HttpRequest) -> Option<HttpRe
     .None
 }
 
-pub fn handle_browser_route(mut db: bsqlite.Database, req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { bsqlite.Error } {
+pub fn handle_browser_route(mut db: bsqlite.Database, req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { bsqlite.Error } {
     if req.path.starts_with("/api/computer/") { return handle_computer_control_route(mut db, req)? }
     if req.path.starts_with("/api/runtime/") { return handle_run_reliability_route(mut db, req)? }
     if req.method == "GET" { return br_http_get(mut db, req)? }

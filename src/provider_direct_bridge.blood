@@ -77,7 +77,7 @@ pub fn dispatch_provider_with_db(
     existing_session_id: str,
     mcp_config_path: str,
     mut sink: LiveSink,
-) -> ProviderTurnResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Random } {
+) -> ProviderTurnResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } {
     if is_direct_api_provider(agent.provider) {
         let .Some(cfg) = direct_api_get(agent.provider) else {
             return err_turn(agent.provider, agent.model, 0, "direct api provider not found: ${agent.provider}")
@@ -91,7 +91,7 @@ pub fn dispatch_provider_with_db(
     dispatch_cli_provider_opts(base_prov, agent, opts, user_prompt, system_prompt, existing_session_id, mcp_config_path, mut sink)
 }
 
-priv fn direct_api_models_http(mut db: bsqlite.Database, pid: str) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Random } {
+priv fn direct_api_models_http(mut db: bsqlite.Database, pid: str) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.TlsRoots } {
     let .Some(cfg) = direct_api_get(pid) else { return http_error(404u16, "unknown provider: ${pid}") }
     let key = if cfg.api_key_name.is_empty() { "" } else {
         match direct_api_resolve_secret_internal(mut db, cfg.api_key_name) { .Some(s) => s, .None => "" }
@@ -99,7 +99,7 @@ priv fn direct_api_models_http(mut db: bsqlite.Database, pid: str) -> HttpRespon
     ok_json(direct_api_fetch_models(cfg, key))
 }
 
-priv fn direct_api_test_http(mut db: bsqlite.Database, pid: str, body: str) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Random } {
+priv fn direct_api_test_http(mut db: bsqlite.Database, pid: str, body: str) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.TlsRoots } {
     let .Some(cfg) = direct_api_get(pid) else { return http_error(404u16, "unknown provider: ${pid}") }
     let model = first_nonempty(s04_json_str(body, "model", ""), cfg.default_model)
     if !model.is_empty() && !is_safe_cli_token(model) {
@@ -134,7 +134,7 @@ priv fn merge_provider_cards_json(base_json: str, extra: Vec<ProviderCard>) -> s
 
 /// Full `/api/providers*` router combining CLI/ACP/Account routes with DB-backed
 /// Direct HTTP API (`api:<id>`) routes and merged provider cards.
-pub fn handle_providers_with_db(mut db: bsqlite.Database, req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Random } {
+pub fn handle_providers_with_db(mut db: bsqlite.Database, req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } {
     if !req.path.starts_with("/api/providers") { return .None }
     if req.path == "/api/providers/direct" || req.path.starts_with("/api/providers/direct/") {
         if handle_direct_api_route(mut db, req) is .Some(resp) {

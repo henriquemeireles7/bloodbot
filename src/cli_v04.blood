@@ -73,7 +73,7 @@ priv fn cliv4_thread_ctl(
     .Some(cliv4_finish(opts.json, ok, "ok", tid, "Updated thread ${tid} (${sub})", "thread not found: ${tid}"))
 }
 
-priv fn cliv4_exec_run(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net } {
+priv fn cliv4_exec_run(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots } {
     let run_id = flag_str(opts.rest, "--run-id", "")
     if run_id.trim().is_empty() {
         let pos = positional_args(opts.rest, 1u64)
@@ -701,7 +701,7 @@ priv fn cliv4_stress_worker(opts: CliOpts) -> u8 needs { std.sys.Fs, std.sys.Std
 pub fn cmd_v04_dispatch(
     cmd: str,
     opts: CliOpts,
-) -> Option<u8> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random } {
+) -> Option<u8> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } {
     if cmd == "_exec-run" { return .Some(cliv4_exec_run(opts)) }
     if cmd == "_provider-test" { return .Some(cli_provider_test(opts)) }
     if cmd == "_provider-action" { return .Some(cli_provider_action(opts)) }

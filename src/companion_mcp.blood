@@ -306,7 +306,43 @@ priv struct CompMcpWireResp {
     body: str = ""
 }
 
-priv fn comp_mcp_http_exec(
+priv fn comp_is_tailscale_cgnat(host: str) -> bool {
+    let .Some(v4) = bloodkit.http.parse_ipv4_strict(host) else { return false }
+    (v4.addr & 0xffc0_0000u32) == 0x6440_0000u32 && v4.addr != 0x6464_64c8u32
+}
+
+priv fn comp_mcp_http_exec_native(
+    resolved_host: str,
+    port: u16,
+    token: str,
+    action: str,
+    payload: str,
+) -> (bool, str) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    if resolved_host.starts_with("100.") && comp_is_tailscale_cgnat(resolved_host) {
+        return companion_exec_remote(resolved_host, port, token, action, payload)
+    }
+    let host_part = if resolved_host.contains(":") { "[${resolved_host}]" } else { resolved_host.clone() }
+    let url = "http://${host_part}:${port}/${action}"
+    let method = if action == "health" { "GET" } else { "POST" }
+    let req_body = if action == "health" { "" } else { payload.clone() }
+    let hdrs: Vec<bloodkit.http.HttpHeader> = [
+        bloodkit.http.HttpHeader { name: "Authorization", value: "Bearer ${token}" },
+        bloodkit.http.HttpHeader { name: "Content-Type", value: "application/json" },
+    ]
+    let opts = bloodkit.http.ClientOptions {
+        network_policy: bloodkit.http.NetworkPolicy.PrivateLan,
+        follow_redirects: false,
+        timeout_ms: if action == "run" { 35_000i64 } else { 15_000i64 },
+        max_response_bytes: COMP_MAX_RESP_BYTES,
+        headers: hdrs,
+    }
+    match bloodkit.http.http_request_safe(method, url, req_body, opts) {
+        .Ok(resp) => (resp.status >= 200u16 && resp.status < 300u16, resp.body)
+        .Err(err) => (false, "companion request failed: ${comp_scrub_token(err, token)}")
+    }
+}
+
+priv fn comp_mcp_http_exec_python(
     resolved_host: str,
     port: u16,
     token: str,
@@ -362,10 +398,24 @@ priv fn comp_mcp_http_exec(
     }
 }
 
+priv fn comp_mcp_http_exec(
+    resolved_host: str,
+    port: u16,
+    token: str,
+    action: str,
+    payload: str,
+) -> (bool, str) needs { std.sys.Net, std.sys.Dns, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    // TEMP(bloodbot): one-release escape hatch when BLOODBOT_HTTP_PYTHON=1 is set.
+    if http_python_fallback_requested() {
+        return comp_mcp_http_exec_python(resolved_host, port, token, action, payload)
+    }
+    comp_mcp_http_exec_native(resolved_host, port, token, action, payload)
+}
+
 pub fn comp_mcp_user_computer(
     mut db: bsqlite.Database,
     args: Option<std.json.Cursor>,
-) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+) -> (bool, str) needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     let action = comp_normalize_action(arg_str(args, "action", ""))
     if action.is_empty() {
         return (false, "missing required argument: action")
@@ -410,7 +460,7 @@ priv fn comp_mcp_call_tool(
     mut db: bsqlite.Database,
     tool_name: str,
     args: Option<std.json.Cursor>,
-) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+) -> Option<(bool, str)> needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     if tool_name == "user_computer" {
         return .Some(comp_mcp_user_computer(mut db, args))
     }

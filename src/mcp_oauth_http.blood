@@ -192,10 +192,46 @@ priv fn oa_https_tls(u: OAuthParsedUrl, method: str, req_path: str, headers: [bl
     oa_parse_tls_out(std.text.from_utf8_lossy(out.view_of()))
 }
 
-priv fn oa_send_http(url: str, method: str, headers: [bloodkit.http.HttpHeader], body: str) -> Result<OaHttpReply, str> needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+priv fn oa_send_http_native(parsed: OAuthParsedUrl, method: str, req_path: str, headers: [bloodkit.http.HttpHeader], body: str) -> Result<OaHttpReply, str> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let policy = if parsed.scheme == "http" || oa_is_loopback_host(parsed.host) {
+        bloodkit.http.NetworkPolicy.Loopback
+    } else {
+        bloodkit.http.NetworkPolicy.PrivateLan
+    }
+    let hdrs: Vec<bloodkit.http.HttpHeader> = Vec.with_capacity(headers.len + 1u64)
+    hdrs.push(bloodkit.http.HttpHeader { name: "User-Agent", value: "bloodbot/0.5" })
+    for h in headers { hdrs.push(h.clone()) }
+    let opts = bloodkit.http.ClientOptions {
+        network_policy: policy,
+        follow_redirects: false,
+        timeout_ms: OA_HTTP_TIMEOUT_MS,
+        max_response_bytes: OA_MAX_BODY_BYTES,
+        headers: hdrs,
+    }
+    let req_url = "${parsed.origin}${req_path}"
+    let resp = bloodkit.http.http_request_safe(method, req_url, body, opts)?
+    let ct = ""
+    let sid = ""
+    for h in resp.headers {
+        if ct.is_empty() && h.name == "content-type" { ct = h.value.clone() }
+        else if sid.is_empty() && h.name == "mcp-session-id" { sid = h.value.clone() }
+    }
+    .Ok(OaHttpReply {
+        status: resp.status,
+        content_type: ct,
+        body: resp.body,
+        session_id: sid,
+    })
+}
+
+priv fn oa_send_http(url: str, method: str, headers: [bloodkit.http.HttpHeader], body: str) -> Result<OaHttpReply, str> needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     let parsed = oauth_parse_url(url)?
     let base_path = if parsed.path.is_empty() { "/" } else { parsed.path.clone() }
     let req_path = if parsed.query.is_empty() { base_path } else { "${base_path}?${parsed.query}" }
+    // TEMP(bloodbot): one-release escape hatch when BLOODBOT_HTTP_PYTHON=1 is set.
+    if !http_python_fallback_requested() {
+        return oa_send_http_native(parsed, method, req_path, headers, body)
+    }
     let rep = if parsed.scheme == "http" {
         oa_http_tcp(parsed, method, req_path, headers, body, OA_HTTP_TIMEOUT_MS)
     } else {
@@ -252,7 +288,7 @@ priv fn oa_parse_as_meta(body: str, resource: str) -> Result<OAuthServerMeta, st
 /// Discovers OAuth 2.0 metadata via RFC 9728 (`/.well-known/oauth-protected-resource`)
 /// and RFC 8414 (`/.well-known/oauth-authorization-server`). Every discovered URL
 /// is re-validated through `oauth_validate_endpoint_url` to prevent SSRF.
-pub fn oauth_discover_metadata(server_url: str) -> Result<OAuthServerMeta, str> needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+pub fn oauth_discover_metadata(server_url: str) -> Result<OAuthServerMeta, str> needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     let parsed = oauth_parse_url(server_url)?
     let hdrs: Vec<bloodkit.http.HttpHeader> = [bloodkit.http.HttpHeader { name: "Accept", value: "application/json" }]
     let auth_origin = parsed.origin.clone()
@@ -278,7 +314,7 @@ pub fn oauth_discover_metadata(server_url: str) -> Result<OAuthServerMeta, str> 
 
 /// Performs RFC 7591 Dynamic Client Registration for a public PKCE client
 /// (`token_endpoint_auth_method: "none"`) and returns the assigned `client_id`.
-pub fn oauth_register_client(reg_endpoint: str, redirect_uri: str) -> Result<str, str> needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+pub fn oauth_register_client(reg_endpoint: str, redirect_uri: str) -> Result<str, str> needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     let valid_reg = oauth_validate_endpoint_url(reg_endpoint)?
     let valid_red = oauth_validate_endpoint_url(redirect_uri)?
     let body = "{\"client_name\":\"BloodBot\",\"redirect_uris\":[${json_quote(valid_red)}],\"grant_types\":[\"authorization_code\",\"refresh_token\"],\"response_types\":[\"code\"],\"token_endpoint_auth_method\":\"none\"}"
@@ -322,7 +358,7 @@ priv fn oa_parse_token_bundle(body: str, token_endpoint: str, client_id: str, pr
 }
 
 /// Exchanges an OAuth 2.0 authorization code with PKCE `code_verifier`.
-pub fn oauth_exchange_code(token_endpoint: str, client_id: str, code: str, code_verifier: str, redirect_uri: str) -> Result<OAuthTokenBundle, str> needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+pub fn oauth_exchange_code(token_endpoint: str, client_id: str, code: str, code_verifier: str, redirect_uri: str) -> Result<OAuthTokenBundle, str> needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     let valid_ep = oauth_validate_endpoint_url(token_endpoint)?
     if client_id.trim().is_empty() || code.trim().is_empty() || code_verifier.trim().is_empty() || redirect_uri.trim().is_empty() {
         return .Err("missing required OAuth token exchange parameters")
@@ -344,7 +380,7 @@ pub fn oauth_exchange_code(token_endpoint: str, client_id: str, code: str, code_
 
 /// Returns a valid OAuth `access_token` from BloodBot's encrypted Vault,
 /// automatically refreshing via `refresh_token` if within 60 s of expiry.
-pub fn oauth_refresh_token(mut db: bsqlite.Database, server_name: str, now: i64) -> Result<str, str> needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+pub fn oauth_refresh_token(mut db: bsqlite.Database, server_name: str, now: i64) -> Result<str, str> needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     let .Some(b) = oauth_load_token_bundle_internal(mut db, server_name) else {
         return .Err("OAuth not connected for MCP server: ${server_name}")
     }
@@ -396,7 +432,7 @@ pub fn oauth_extract_jsonrpc_body(content_type: str, body: str) -> Result<str, s
 
 /// Calls a remote HTTP MCP server with an auto-refreshed OAuth Bearer token,
 /// supporting both `application/json` and `text/event-stream` (SSE) responses.
-pub fn mcp_http_jsonrpc_call(mut db: bsqlite.Database, server_name: str, server_url: str, method: str, params_json: str, now: i64) -> Result<str, str> needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+pub fn mcp_http_jsonrpc_call(mut db: bsqlite.Database, server_name: str, server_url: str, method: str, params_json: str, now: i64) -> Result<str, str> needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     if oauth_load_token_bundle_internal(mut db, server_name) is .Some(b) && b.server_url != server_url {
         return .Err("MCP address changed, sign in again")
     }
@@ -409,7 +445,7 @@ pub fn mcp_http_jsonrpc_call(mut db: bsqlite.Database, server_name: str, server_
 /// public servers; `session_id` is echoed back as `Mcp-Session-Id`. A
 /// notification sends no id and accepts an empty 202. Returns
 /// (JSON-RPC body, session id the server handed out or the one passed in).
-pub fn mcp_http_session_call(server_url: str, token: str, session_id: str, method: str, params_json: str, notify: bool) -> Result<(str, str), str> needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+pub fn mcp_http_session_call(server_url: str, token: str, session_id: str, method: str, params_json: str, notify: bool) -> Result<(str, str), str> needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     let valid_url = oauth_validate_endpoint_url(server_url)?
     if method.trim().is_empty() { return .Err("MCP JSON-RPC method is required") }
     let params = if params_json.trim().is_empty() { "{}" } else { params_json.trim() }
@@ -487,7 +523,7 @@ priv fn oa_build_authorize_url(auth_ep: str, client_id: str, redirect_uri: str, 
     if scope.trim().is_empty() { base } else { "${base}&scope=${oauth_url_encode(scope.trim())}" }
 }
 
-priv fn oa_handle_start(mut db: bsqlite.Database, raw_name: str, req: HttpRequest) -> HttpResponse needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+priv fn oa_handle_start(mut db: bsqlite.Database, raw_name: str, req: HttpRequest) -> HttpResponse needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     let name = match oauth_clean_server_name(url_decode(raw_name)) { .Ok(n) => n, .Err(e) => return http_error(400u16, e) }
     let body = if req.body.trim().is_empty() { "{}" } else { req.body }
     let body_url = json_str(body, "server_url", "")
@@ -520,7 +556,7 @@ priv fn oa_handle_start(mut db: bsqlite.Database, raw_name: str, req: HttpReques
     oa_no_store_json(200u16, std.json.encode(res))
 }
 
-priv fn oa_handle_callback(mut db: bsqlite.Database, req: HttpRequest) -> HttpResponse needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+priv fn oa_handle_callback(mut db: bsqlite.Database, req: HttpRequest) -> HttpResponse needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     let err_q = query_param(req.query, "error").trim()
     if !err_q.is_empty() {
         let desc = query_param(req.query, "error_description").trim()
@@ -580,7 +616,7 @@ priv fn oa_handle_statuses(mut db: bsqlite.Database) -> HttpResponse needs { std
 
 /// HTTP route handler for remote MCP OAuth 2.0 + PKCE endpoints.
 /// Wire with a 2-line hook in `src/server.blood` / `src/settings_routes.blood`.
-pub fn handle_mcp_oauth_route(mut db: bsqlite.Database, req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+pub fn handle_mcp_oauth_route(mut db: bsqlite.Database, req: HttpRequest) -> Option<HttpResponse> needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     if !req.path.starts_with("/api/mcp/") { return .None }
     if req.method == "GET" && req.path == "/api/mcp/oauth/callback" {
         return .Some(oa_handle_callback(mut db, req))

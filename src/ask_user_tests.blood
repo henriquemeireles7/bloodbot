@@ -21,7 +21,7 @@ priv fn qtest_rm_tree(path: str) needs { std.sys.Fs } {
     let _rm = try std.sys.Fs.remove_tree(path)
 }
 
-priv fn qtest_decide(mut db: bsqlite.Database, id: str, body: str) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net } {
+priv fn qtest_decide(mut db: bsqlite.Database, id: str, body: str) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots } {
     route_api(mut db, HttpRequest { method: "POST", path: "/api/approvals/${id}/decide", query: "", body: body.clone() }, ":memory:", ".")
 }
 
