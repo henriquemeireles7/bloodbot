@@ -250,5 +250,19 @@ test "waterfall HTTP routes and CLI cmd_traces_ext round-trips" {
         assert cmd_traces_ext(opts_miss) == 1u8
         let opts_slow = CliOpts { db_path: db_path.clone(), json: true, dry_run: false, host: "127.0.0.1", port: DEFAULT_PORT, repo_dir: ".", rest: ["traces", "--tool", "grep", "--slowest", "5"] }
         assert cmd_traces_ext(opts_slow) == 0u8
+
+        // Regression (cl-fdde R3/R4): zero-clone O(N log N) merge sort preserves (offset_ms, seq) on 250 reversed spans.
+        let rev: Vec<WaterfallSpan> = Vec.with_capacity(250u64)
+        for i in 0i64..250i64 {
+            let off = (249i64 - i) / 3i64
+            let sq = 250i64 - i
+            rev.push(WaterfallSpan { seq: sq, kind: "tool", name: "t", status: "ok", offset_ms: off, duration_ms: 1i64, share_pct: 1i64, detail: "" })
+        }
+        wf_sort_spans(mut rev)
+        assert rev.len() == 250u64
+        for i in 1u64..rev.len() {
+            let p = rev[i - 1u64]; let c = rev[i]
+            assert p.offset_ms < c.offset_ms || (p.offset_ms == c.offset_ms && p.seq <= c.seq)
+        }
     }
 }

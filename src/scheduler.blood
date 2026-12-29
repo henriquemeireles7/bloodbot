@@ -262,9 +262,25 @@ pub fn cron_is_valid(expr: str) -> bool {
     cron_field_valid(fields[4], 0, 6, true)
 }
 
-pub fn run_shell_gate_capture(gate_cmd: str) -> (bool, i64, str) needs { std.sys.Process, std.sys.Env } {
+priv enum ShellGateStatus {
+    Passed,
+    QuietSkipped,
+    BlockedHighRisk,
+    TimedOut,
+    ExecError,
+    NonZero,
+}
+
+priv struct ShellGateExec {
+    status: ShellGateStatus
+    exit_code: i64
+    stdout: str
+    combined: str
+}
+
+priv fn run_shell_gate_exec(gate_cmd: str) -> ShellGateExec needs { std.sys.Process, std.sys.Env } {
     if classify_command_risk(gate_cmd) == "high" {
-        return (false, -1i64, "gate command blocked: high risk")
+        return ShellGateExec { status: .BlockedHighRisk, exit_code: -1i64, stdout: "", combined: "gate command blocked: high risk" }
     }
     let cmd = std.sys.command("sh") // clot-ok: routine gate command calls scrub_child_env with timeout
     std.sys.arg(mut cmd, "-c")
@@ -275,35 +291,27 @@ pub fn run_shell_gate_capture(gate_cmd: str) -> (bool, i64, str) needs { std.sys
     std.sys.timeout(mut cmd, GATE_CMD_TIMEOUT_NS)
     try {
         let out = std.sys.Process.run_status(cmd)?
-        if out.timed_out { return (false, -1i64, "gate command timed out") }
+        if out.timed_out {
+            return ShellGateExec { status: .TimedOut, exit_code: -1i64, stdout: "", combined: "gate command timed out" }
+        }
         let code = exit_code_i64(out.status)
-        let combined = clot.lib.redact.redact("${out.stdout}${out.stderr}".trim())
-        (code == 0i64, code, truncate_preview(combined, 2048u64))
+        let quiet = code == 0i64 && is_quiet_skip_output(0i64, out.stdout)
+        let st = if code == 0i64 { if quiet { ShellGateStatus.QuietSkipped } else { ShellGateStatus.Passed } } else { ShellGateStatus.NonZero }
+        let combined = truncate_preview(redact_text("${out.stdout}${out.stderr}".trim()), 2048u64)
+        ShellGateExec { status: st, exit_code: code, stdout: out.stdout, combined: combined }
     } catch {
-        std.sys.IoError { .. } => (false, -1i64, "failed to execute gate command")
+        std.sys.IoError { .. } => ShellGateExec { status: .ExecError, exit_code: -1i64, stdout: "", combined: "failed to execute gate command" }
     }
 }
 
+pub fn run_shell_gate_capture(gate_cmd: str) -> (bool, i64, str) needs { std.sys.Process, std.sys.Env } {
+    let r = run_shell_gate_exec(gate_cmd)
+    let ok = match r.status { .Passed | .QuietSkipped => true, _ => false }
+    (ok, r.exit_code, r.combined)
+}
+
 priv fn run_shell_gate(gate_cmd: str) -> bool needs { std.sys.Process, std.sys.Env } {
-    if classify_command_risk(gate_cmd) == "high" { return false }
-    let cmd = std.sys.command("sh") // clot-ok: routine gate command calls scrub_child_env with timeout
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, gate_cmd)
-    cmd.stdout = std.sys.Stream.Capture
-    cmd.stderr = std.sys.Stream.Capture
-    scrub_child_env(mut cmd)
-    std.sys.timeout(mut cmd, GATE_CMD_TIMEOUT_NS)
-    try {
-        let out = std.sys.Process.run_status(cmd)?
-        if out.timed_out { return false }
-        match out.status {
-            // Exit 0 passes unless an OpenBot-style check answered {"wakeAgent": false}.
-            .Code(c) => c == 0u8 && !is_quiet_skip_output(0i64, out.stdout)
-            .Signal(_) | .Unknown => false
-        }
-    } catch {
-        std.sys.IoError { .. } => false
-    }
+    run_shell_gate_exec(gate_cmd).status is .Passed
 }
 
 priv fn routine_mark(mut db: bsqlite.Database, id: str, status: str, now: i64) needs { std.sys.Fs } {

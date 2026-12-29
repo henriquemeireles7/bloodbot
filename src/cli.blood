@@ -150,6 +150,15 @@ priv fn find_agent_any(
     find_agent_by_name(mut db, key)?
 }
 
+priv fn doctor_count_agents(mut db: bsqlite.Database) -> (bool, i64) needs { std.sys.Fs } {
+    match try db.query("SELECT COUNT(*) FROM bb_agents") {
+        .Ok(rs) => {
+            if rs.rows.is_empty() { (true, 0i64) } else { (true, row_i64(rs.rows[0u64], 0u64)) }
+        }
+        .Err(_) => (false, 0i64)
+    }
+}
+
 pub fn build_doctor_report(
     mut db: bsqlite.Database,
     db_path: str,
@@ -159,16 +168,7 @@ pub fn build_doctor_report(
     let browser = detect_blood_browser()
     let gate = detect_clot()
     let skills = discover_skill_headers(repo_dir)
-    let agents_res: Result<Vec<Agent>, bsqlite.Error> = try {
-        .Ok(list_agents(mut db)?)
-    } catch {
-        e => .Err(e)
-    }
-    let db_ok = agents_res.is_ok()
-    let agents_count: i64 = match agents_res {
-        .Ok(xs) => xs.len().to_i64()
-        .Err(_) => 0
-    }
+    let (db_ok, agents_count) = doctor_count_agents(mut db)
     DoctorReport {
         ok: db_ok,
         version: VERSION,

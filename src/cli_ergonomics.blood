@@ -361,7 +361,7 @@ priv fn ce_sim_arg_id(rest: [str]) -> str {
     let i: u64 = 2u64
     while i < rest.len() {
         let a = rest[i]
-        if a == "--run-gate" || a == "--no-gate" { i += 1u64 }
+        if a == "--run-gate" || a == "--no-gate" || a.contains("=") { i += 1u64 }
         else if a.starts_with("--") { i += 2u64 }
         else { return a.clone() }
     }

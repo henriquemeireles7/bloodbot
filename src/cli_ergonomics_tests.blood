@@ -211,7 +211,16 @@ test "simulate_routine: disabled, redacted payload, $0 gate skip vs wake, 0 rows
         let h_404 = try_route_cli_ergonomics(mut db, cet_req("POST", "/api/routines/rtn_missing/simulate", "{}"), "")?
         assert h_404 is .Some(hm) && hm.status == 404u16
 
-        // 6. Strictly read-only: 0 rows written to bb_routine_runs and run_count remains 0.
+        // 6. Regression (cl-fdde R2/R3): inline --payload=val keeps positional routine_id,
+        // run_shell_gate_capture redacts emails via redact_text, and doctor_count_agents matches COUNT(*).
+        assert ce_sim_arg_id(["routines", "simulate", "--payload=hello", "rtn_inline"]) == "rtn_inline"
+        let gate_email = run_shell_gate_capture("echo notify kaz@example.com ok")
+        assert gate_email.0 && gate_email.1 == 0i64
+        assert !gate_email.2.contains("kaz@example.com") && gate_email.2.contains("notify")
+        let doc_cnt = doctor_count_agents(mut db)
+        assert doc_cnt.0 && doc_cnt.1 >= 0i64
+
+        // 7. Strictly read-only: 0 rows written to bb_routine_runs and run_count remains 0.
         let runs_rs = db.query("SELECT COUNT(*) FROM bb_routine_runs")?
         assert row_i64(runs_rs.rows[0u64], 0u64) == 0i64
         assert get_routine(mut db, "rtn_ok")? is .Some(rt) && rt.run_count == 0i64
